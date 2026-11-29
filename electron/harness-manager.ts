@@ -34,6 +34,8 @@ import { recordStartup, startupErrorFields, type StartupLogFields } from './star
 const RESTART_DELAYS_MS = [100, 200, 300];
 const STABLE_UPTIME_MS = 60_000;
 const GRACEFUL_STOP_MS = 5_000;
+/** POSIX 进程组强杀：SIGTERM 后给子进程的收口宽限期，之后 SIGKILL */
+const GROUP_KILL_GRACE_MS = 2_000;
 
 export type HarnessState = 'starting' | 'running' | 'restarting' | 'stopped' | 'gave-up';
 
@@ -148,6 +150,9 @@ export class HarnessManager {
     try {
       const launch = this.resolveEntry();
       child = spawn(launch.command, launch.args, {
+        // POSIX 上 detached：子进程成为独立进程组组长，收口时可以对整组
+        // 发信号（-pid），连 agent 孙进程一起结束。Windows 保持默认（走 taskkill /T）。
+        detached: process.platform !== 'win32',
         env: {
           ...process.env,
           ELECTRON_RUN_AS_NODE: '1',
@@ -291,12 +296,46 @@ export class HarnessManager {
     }, delay).unref?.();
   }
 
+  /**
+   * 强制结束整棵进程树。
+   *
+   * Windows 走 taskkill /PID <pid> /T /F（S3 实测专线）。POSIX 上 harness
+   * 以 detached 拉起（自成进程组），先对整组 SIGTERM，宽限 GROUP_KILL_GRACE_MS
+   * 后升级 SIGKILL；组信号失败（进程已不在 / 无权限）回退到只杀直接子进程。
+   */
   private forceKill(child: ChildProcess): void {
-    try {
-      child.kill();
-    } catch {
-      // 已经死了就算了
+    const pid = child.pid;
+    if (!pid) return;
+    if (process.platform === 'win32') {
+      try {
+        const tk = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        tk.on('error', () => child.kill());
+      } catch {
+        try {
+          child.kill();
+        } catch {
+          /* 已经死了就算了 */
+        }
+      }
+      return;
     }
+
+    const killGroup = (signal: NodeJS.Signals) => {
+      try {
+        process.kill(-pid, signal);
+      } catch {
+        try {
+          child.kill(signal);
+        } catch {
+          /* 已经死了就算了 */
+        }
+      }
+    };
+    killGroup('SIGTERM');
+    const escalate = setTimeout(() => killGroup('SIGKILL'), GROUP_KILL_GRACE_MS);
+    escalate.unref?.();
+    // 提前退出就别再补刀：pid 可能已被系统复用
+    child.once('exit', () => clearTimeout(escalate));
   }
 
   /**
@@ -315,7 +354,6 @@ export class HarnessManager {
     removeTokenFile(dataDirPath);
     if (!child) return;
 
-    const pid = child.pid;
     try {
       if (child.connected) child.disconnect();
     } catch {
@@ -329,14 +367,8 @@ export class HarnessManager {
       }
       if (Date.now() > deadline) {
         clearInterval(poll);
-        console.warn('[Harness] 优雅停止超时，升级 taskkill /T /F');
-        if (pid) {
-          try {
-            spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
-          } catch {
-            this.forceKill(child);
-          }
-        }
+        console.warn('[Harness] 优雅停止超时，升级进程组强杀');
+        this.forceKill(child);
       }
     }, 250);
     poll.unref?.();

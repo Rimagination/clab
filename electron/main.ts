@@ -427,6 +427,7 @@ function registerIpc() {
     const win = new BrowserWindow({
       width: 1080, height: 720, minWidth: 720, minHeight: 520, show: false,
       autoHideMenuBar: true, title: 'Clab', icon: join(__dirname, 'icon.png'),
+      ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const } : {}),
       backgroundColor: SURFACE_CONTENT[resolvedMode(currentThemeMode)],
       webPreferences: {
         nodeIntegration: false, contextIsolation: true, sandbox: true,
@@ -1081,7 +1082,6 @@ async function createWindow() {
   // 一并推一次，按钮不会因此停在错的字形上。
   mainWindow.on('enter-full-screen', pushWindowState);
   mainWindow.on('leave-full-screen', pushWindowState);
-  watchSystemTheme();
 
   /**
    * A154：关闭窗口先问偏好，而不是直接退出。
@@ -1301,7 +1301,11 @@ function showMainWindow() {
 }
 
 function createTray() {
-  const iconPath = join(__dirname, 'tray-icon.ico');
+  // macOS 用模板 PNG（黑色 + alpha，系统按菜单栏明暗自动着色）；
+  // Windows 维持 ico 多尺寸容器。
+  const iconPath = process.platform === 'darwin'
+    ? join(__dirname, 'tray-iconTemplate.png')
+    : join(__dirname, 'tray-icon.ico');
   const image = nativeImage.createFromPath(iconPath);
   if (image.isEmpty()) {
     // 图标缺失不该让应用起不来：托盘是附加件。开发态忘了跑 make-icons
@@ -1309,6 +1313,7 @@ function createTray() {
     console.warn(`[Main] 托盘图标缺失或无法解析：${iconPath}（跑 node scripts/make-icons.mjs 生成）`);
     return;
   }
+  if (process.platform === 'darwin') image.setTemplateImage(true);
   tray = new Tray(image);
   tray.setToolTip('Clab');
   console.log(`[Main] 托盘图标已创建：${iconPath}`);
@@ -1352,10 +1357,7 @@ if (!ownsInstance) {
   }
 
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    showMainWindow();
   });
 
   app.whenReady().then(async () => {
@@ -1369,6 +1371,7 @@ if (!ownsInstance) {
       return;
     }
     registerIpc();
+    watchSystemTheme();
     if (USE_HARNESS) authenticateChatVideoRequests();
     await createWindow();
     // 更新检查放在窗口之后：5s 延迟 + 每 6h 一次，绝不阻塞首屏
@@ -1392,7 +1395,9 @@ if (!ownsInstance) {
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) void createWindow();
+    // macOS Dock 点击：已有窗口时恢复/聚焦（可能只是被 hide 了），
+    // 全关掉时重建 —— 与托盘菜单的 showMainWindow 走同一条路。
+    showMainWindow();
   });
 }
 

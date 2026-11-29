@@ -33,7 +33,7 @@
  *    界面上要这么写，不能写成"你没有装 Node"（可能只是没进 PATH）。
  */
 
-import { findExecutable } from './probe.js';
+import { findExecutable, userAgentBinDirs } from './probe.js';
 import type { InstallEnv } from './types.js';
 
 /** 缓存有效期：60s。装完 Node 之后用户点「重新检测」不必等太久 */
@@ -45,9 +45,10 @@ function detect(): InstallEnv {
   // 纯文件系统查找，不起任何子进程 —— 保证这个函数必然立即返回。
   // `powershell` 找不到时再试 `pwsh`（PowerShell 7 的可执行名），
   // 非 Windows 上两个都没有，如实报 false。
+  const dirs = userAgentBinDirs();
   return {
-    node: { ok: Boolean(findExecutable('node')) },
-    powershell: { ok: Boolean(findExecutable('powershell') ?? findExecutable('pwsh')) },
+    node: { ok: Boolean(findExecutable('node', dirs)) },
+    powershell: { ok: Boolean(findExecutable('powershell', dirs) ?? findExecutable('pwsh', dirs)) },
   };
 }
 

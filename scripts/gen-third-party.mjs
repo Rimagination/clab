@@ -371,10 +371,13 @@ function bundledDirs() {
 }
 
 /**
- * 这两个 npm 平台包虽在 dependencies 树里，但 2026-11-19 起被
+ * 这些 npm 平台包虽在 dependencies 树里，但 2026-11-19 起被
  * electron-builder.yml 的 `files` 排除，改为用户首次使用时从 npm 镜像
  * 按需下载（vendorComponents.ts）。标注「原样进 asar」是过时信息 ——
  * 清单仍列出它们（多列不违规、更保守），但来源必须如实写。
+ *
+ * 2026-11-29（macOS 适配）：darwin 平台包与 win32 同策略，mac.files 同样
+ * 排除、同样按需下载，四个 darwin 条目一并登记。
  *
  * ⚠️ 与 electron-builder.yml 的 files 排除规则、vendorComponents.ts 的
  * 白名单三处必须同步；任一处改动都要回来核对这里。
@@ -382,6 +385,10 @@ function bundledDirs() {
 const ON_DEMAND_PACKAGES = new Set([
   '@anthropic-ai/claude-agent-sdk-win32-x64',
   '@openai/codex-win32-x64',
+  '@anthropic-ai/claude-agent-sdk-darwin-arm64',
+  '@anthropic-ai/claude-agent-sdk-darwin-x64',
+  '@openai/codex-darwin-arm64',
+  '@openai/codex-darwin-x64',
 ]);
 
 const seen = new Map();

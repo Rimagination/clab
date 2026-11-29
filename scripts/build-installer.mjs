@@ -46,6 +46,20 @@ const KEEP_UNPACKED = rawArgs.includes('--keep-unpacked');
 const extraArgs = rawArgs.filter(a => a !== '--keep-unpacked');
 
 /**
+ * 目标平台与架构。
+ *
+ * 默认仍是 win/x64（Windows 发版链路不加参数、行为不变）。显式传 `--mac`
+ * 时切到 mac，架构默认 arm64（本项目的 macOS 范围就是 Apple Silicon）；
+ * 显式传 `--win --arm64` / `--mac --universal` 等同样尊重调用方的架构参数。
+ */
+const explicitPlatform = extraArgs.find(a => ['--mac', '--win', '--linux'].includes(a));
+const archFlag = extraArgs.find(a => ['--x64', '--arm64', '--ia32', '--universal'].includes(a));
+const isMacTarget = explicitPlatform === '--mac';
+const isWinTarget = explicitPlatform === '--win' || !explicitPlatform;
+const targetArch = archFlag ?? (isMacTarget ? 'arm64' : 'x64');
+const targetFlags = [isMacTarget ? '--mac' : '--win', `--${targetArch}`];
+
+/**
  * 把 .npmrc 里的镜像配置映射成 electron-builder 认的环境变量。
  *
  * electron-builder 在打包阶段还要下载 winCodeSign / nsis 等辅助二进制，
@@ -169,7 +183,7 @@ const callerSetOutput = extraArgs.some(a => /^(?:--?c|--config)\.directories\.ou
 
 let outDir = DEFAULT_OUT;
 let configArg = [];
-if (fs.existsSync(LOCKED_ASAR)) {
+if (isWinTarget && fs.existsSync(LOCKED_ASAR)) {
   try {
     fs.unlinkSync(LOCKED_ASAR);
   } catch {
@@ -193,7 +207,7 @@ console.log('[build-installer] NODE_OPTIONS 已从子进程环境移除（避免
 for (const key of Object.values(MIRROR_ENV)) {
   if (env[key]) console.log(`[build-installer] ${key}=${env[key]}`);
 }
-console.log(`[build-installer] 目标平台 win/x64${extraArgs.length ? '，额外参数 ' + extraArgs.join(' ') : ''}`);
+console.log(`[build-installer] 目标平台 ${isMacTarget ? 'mac' : 'win'}/${targetArch}${extraArgs.length ? '，额外参数 ' + extraArgs.join(' ') : ''}`);
 console.log(
   `[build-installer] 输出目录：${callerSetOutput ? '（由调用方参数指定）' : `${outDir}/`}（快照到 release-pNN 时以此为源）`
 );
@@ -263,7 +277,11 @@ function healDefaultAppAsar() {
     }
   }
 }
-healDefaultAppAsar();
+// Windows 专属的 default_app.asar 防锁流程：mac 的 Electron 布局里没有
+// dist/resources/default_app.asar 这条路径，锁文件问题也不存在，整段跳过。
+if (isWinTarget) {
+  healDefaultAppAsar();
+}
 
 function restoreDefaultAppAsar(hidden) {
   if (!hidden) return;
@@ -276,29 +294,30 @@ function restoreDefaultAppAsar(hidden) {
   }
 }
 
-const hidden = hideDefaultAppAsar();
+const hidden = isWinTarget ? hideDefaultAppAsar() : false;
 
 /**
- * 打包成功后删掉 win-unpacked 中间产物。
+ * 打包成功后删掉 unpacked 中间产物。
  *
  * 一次完整打包产出约 3.5GB（win-unpacked 2.26GB + 两个安装包各 650MB），
  * 本机 E 盘只剩个位数 GB，留着中间产物必然把盘撑爆。安装包已生成，
- * win-unpacked 随时可用同一条命令重建，所以默认清理。
+ * unpacked 目录随时可用同一条命令重建，所以默认清理。mac 目标同理：
+ * 清 `mac-arm64` / `mac` 中间目录，dmg / zip 交付物保留。
  *
  * 例外：
  *   --keep-unpacked  → 调用方要复用它（例如分步打包、只跑 NSIS）
- *   --prepackaged    → win-unpacked 是**输入**而不是产物，删了会把用户的源目录干掉
+ *   --prepackaged    → unpacked 目录是**输入**而不是产物，删了会把用户的源目录干掉
  *   --dir            → 只产出 unpacked 目录、不产安装包，它本身就是交付物；
  *                      CI 发版链路紧接着要读里面的 resources/app.asar 签更新清单
  */
 function cleanupUnpacked(code) {
   if (code !== 0) return;
   if (KEEP_UNPACKED) {
-    console.log('[build-installer] --keep-unpacked：保留 win-unpacked');
+    console.log(`[build-installer] --keep-unpacked：保留 ${isMacTarget ? 'mac-arm64' : 'win-unpacked'}`);
     return;
   }
   if (extraArgs.includes('--prepackaged')) {
-    console.log('[build-installer] --prepackaged：win-unpacked 是输入目录，不删除');
+    console.log(`[build-installer] --prepackaged：${isMacTarget ? 'mac-arm64' : 'win-unpacked'} 是输入目录，不删除`);
     return;
   }
   if (extraArgs.includes('--dir')) {
@@ -308,16 +327,18 @@ function cleanupUnpacked(code) {
 
   const outArg = extraArgs.find(a => /^(?:--?c|--config)\.directories\.output=/.test(a));
   const outDir = outArg ? outArg.slice(outArg.indexOf('=') + 1) : DEFAULT_OUT;
-  const dir = path.join(outDir, 'win-unpacked');
-  if (!fs.existsSync(dir)) return;
-
-  console.log('[build-installer] 清理中间产物 win-unpacked（安装包已生成）');
-  hardDeleteAndReport(dir, path.relative(process.cwd(), dir) || dir);
+  const dirs = isMacTarget ? ['mac', 'mac-arm64'] : ['win-unpacked'];
+  for (const name of dirs) {
+    const dir = path.join(outDir, name);
+    if (!fs.existsSync(dir)) continue;
+    console.log(`[build-installer] 清理中间产物 ${name}（安装包已生成）`);
+    hardDeleteAndReport(dir, path.relative(process.cwd(), dir) || dir);
+  }
 }
 
 // configArg 必须排在 extraArgs **之后**：两者都可能给 `directories.output`，
 // 后出现的覆盖先出现的，这样「调用方显式指定 > 脚本自动回退」的优先级才成立。
-const child = spawn(process.execPath, [cli, '--win', '--x64', ...extraArgs, ...configArg], {
+const child = spawn(process.execPath, [cli, ...targetFlags, ...extraArgs, ...configArg], {
   stdio: 'inherit',
   env,
 });

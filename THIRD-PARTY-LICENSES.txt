@@ -44,7 +44,7 @@ Clab — 随安装包分发的第三方组件许可清单
   版权：（该包未随附独立版权行；包元数据 author：Anthropic <support@anthropic.com>）
   来源：后端依赖（原样进 app.asar）
 
-@anthropic-ai/claude-agent-sdk-win32-x64 0.3.316
+@anthropic-ai/claude-agent-sdk-darwin-arm64 0.3.316
   许可：SEE LICENSE IN LICENSE.md
   版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
   来源：按需下载（不随安装包，首次使用时从 npm 镜像取）
@@ -184,7 +184,7 @@ Clab — 随安装包分发的第三方组件许可清单
   版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
   来源：后端依赖（原样进 app.asar）
 
-@openai/codex 0.166.0-win32-x64
+@openai/codex 0.166.0-darwin-arm64
   许可：Apache-2.0
   版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
   来源：后端依赖（原样进 app.asar）
@@ -1030,7 +1030,7 @@ lucide-react 0.563.0
 marked 16.4.2
   许可：MIT
   版权：（该包未随附独立版权行；包元数据 author：Christopher Jeffrey）
-  来源：前端打包（Vite 内联进 dist）
+  来源：后端依赖（原样进 app.asar）
 
 math-intrinsics 1.1.0
   许可：MIT

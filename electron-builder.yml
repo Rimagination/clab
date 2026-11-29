@@ -38,19 +38,14 @@ files:
   - '!**/*.tsbuildinfo'
   - '!**/{CHANGELOG.md,README.md,readme.md,LICENSE,LICENSE.md}'
   - '!**/{.github,.vscode,__tests__,test,tests,example,examples,docs}/**'
-  # ── 瘦身批次 1（2026-11-19，S6 报告路线①）：排除非 win32-x64 平台二进制 ──
-  # 本安装包只面向 Windows x64；以下目录是 macOS/Linux/arm64 的副本，
-  # 打进包里纯属浪费（实测 node-pty arm64 28MB + ripgrep 四平台 + genie-trash/
-  # sandbox 的 mac/linux 目录，合计约 70-90MB）。
-  # 只删「非目标平台」的副本——win32-x64 一个都不动（冒烟闸门会验证）。
-  - '!node_modules/node-pty/prebuilds/darwin-arm64/**'
-  - '!node_modules/node-pty/prebuilds/darwin-x64/**'
-  - '!node_modules/node-pty/prebuilds/win32-arm64/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/ripgrep/{arm64-darwin,arm64-linux,x64-darwin,x64-linux}/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/genie-trash/{darwin-arm64,darwin-x64,linux-arm64,linux-x64}/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/macos*/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/darwin*/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/linux*/**'
+  # ── 瘦身批次 1（2026-11-19，S6 报告路线①）：排除非目标平台二进制 ──
+  # 安装包只面向单一平台；各平台的副本是纯浪费（实测 node-pty arm64 28MB +
+  # ripgrep 四平台 + genie-trash/sandbox 的 mac/linux 目录，合计约 70-90MB）。
+  #
+  # ⚠️ 这些排除按平台拆到 win.files / mac.files（2026-11-29 macOS 适配）：
+  # electron-builder 的目录遍历器在**目录级**排除后就不再下钻，靠平台层
+  # 正匹配「复活」被顶层排除的目录行不通（mac 首包实测缺 node-pty/ripgrep）。
+  # 各自平台的保留项 = 自己清单里的否定式之外就是保留。
   # ── 瘦身批次 2（2026-11-19）：Codex / Claude 运行组件改为按需下载 ──
   # 两个平台包各带一个几百 MB 的可执行文件（codex.exe 354.5MB + 资源 ≈ 479.5MB、
   # claude.exe 319.9MB），是安装包体积的绝对大头。它们不随包分发，用户第一次
@@ -160,6 +155,17 @@ win:
   # 不配的话 electron-builder 会用 Electron 默认的原子图标。
   # 它虽然也会自动找 build/icon.ico，但显式写出来，换路径时不会静默失效。
   icon: build/icon.ico
+  # 非 win32-x64 平台二进制排除（原顶层瘦身批次 1，Windows 清单逐字不动）：
+  # 只删「非目标平台」的副本——win32-x64 一个都不动（冒烟闸门会验证）。
+  files:
+    - '!node_modules/node-pty/prebuilds/darwin-arm64/**'
+    - '!node_modules/node-pty/prebuilds/darwin-x64/**'
+    - '!node_modules/node-pty/prebuilds/win32-arm64/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/ripgrep/{arm64-darwin,arm64-linux,x64-darwin,x64-linux}/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/genie-trash/{darwin-arm64,darwin-x64,linux-arm64,linux-x64}/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/macos*/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/darwin*/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/linux*/**'
   target:
     - target: nsis
       arch: [x64]
@@ -170,6 +176,44 @@ win:
   # 输出目录里只剩一个 exe，看不出少了一个）。两个目标各自命名，见下面两处。
   # artifactName 只用于其他目标兜底。
   artifactName: ${productName}-${version}-${arch}.${ext}
+
+# ── macOS（Apple Silicon arm64，签名策略：ad-hoc 起步）───────────────────
+#
+# - `identity: "-"` 是显式 ad-hoc 签名。注意 `CSC_IDENTITY_AUTO_DISCOVERY=false`
+#   （build-installer.mjs 里设的）只是关掉钥匙串发现，**不会**自动 ad-hoc ——
+#   没有这行，arm64 包会被跳过签名，Electron 直接拒启。
+# - Developer ID + notarize 是后续可选的发布配置，不在本里程碑内；届时需要
+#   换 identity、跑 notarize 并 staple，且不能沿用 auto-discovery=false。
+# - 图标直接用 512px PNG：electron-builder 会自行生成 ICNS。不要改 build/icon.png
+#   的 256×256（verify:logo 钉着），也不要手写 ICNS 容器。
+# - files 里的否定式只挡「非 darwin-arm64」的副本：保留 node-pty darwin-arm64、
+#   ripgrep arm64-darwin、genie-trash darwin-arm64 与 sandbox 的 macos 工具；
+#   其余平台副本和 darwin 版 Codex/Claude 平台包（按需下载策略）挡在包外。
+mac:
+  icon: build/icon-512.png
+  category: public.app-category.developer-tools
+  identity: '-'
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  target:
+    - target: dmg
+      arch: [arm64]
+    - target: zip
+      arch: [arm64]
+  # dmg 与 zip 扩展名不同，不存在 nsis/portable 那种同名互踩问题
+  artifactName: ${productName}-${version}-${arch}.${ext}
+  files:
+    # 排除 Windows / Linux 副本（darwin-arm64 不在否定清单里 = 保留）
+    - '!node_modules/node-pty/prebuilds/{darwin-x64,linux-*,win32-*}/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/ripgrep/{x64-darwin,arm64-linux,x64-linux,x64-win32}/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/genie-trash/{darwin-x64,linux-*}/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/genie-trash/win32-x64.exe'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/linux*/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/darwin-x64/**'
+    # darwin 版 Codex / Claude 平台包与 Windows 同策略：按需下载，不随包
+    - '!node_modules/@openai/codex-darwin-*/**'
+    - '!node_modules/@anthropic-ai/claude-agent-sdk-darwin-*/**'
 
 # ⚠️ 必须显式写 null。
 # 不写的话，electron-builder 会去看环境变量：只要环境里有 GITHUB_TOKEN / GH_TOKEN，

@@ -912,6 +912,8 @@ select:focus-visible {
      按钮占多高），渲染进程按它画这条横条。两边差 1px，按钮就会压在横条
      的底边线上；差得多，按钮会悬在横条上方或探到下面的标题栏里。 */
   --tc-titlebar-height: 40px;
+  /* macOS hiddenInset 下红绿灯占用的左侧宽度：自绘标题栏内容从这里起步 */
+  --tc-titlebar-mac-inset: 76px;
 
   /* ── 标题栏统一高度 ──
      主区标题栏 = 上下 py-5(40) + 标题行 24 + 间距 2 + 副标题 18 = 84，
@@ -1228,6 +1230,12 @@ select:focus-visible {
   -webkit-app-region: drag;
   /* 拖动时不要顺带选中文字，否则松手会留下一片高亮 */
   user-select: none;
+}
+
+/* macOS：红绿灯由系统画在左上角，自绘标题栏内容整体右移让位；
+   内容区仍旧可拖，红绿灯区域本身是系统控件，不用管。 */
+[data-titlebar][data-platform='darwin'] {
+  padding-left: var(--tc-titlebar-mac-inset);
 }
 
 .tc-drag button,

@@ -203,13 +203,20 @@ function findOneExecutable(cmd: string, extraDirs: string[], extraExts: string[]
 /** 展开形如 `%LOCALAPPDATA%\\hermes\\bin` 的路径模板 */
 export function expandPath(template: string): string {
   const expandedHome = template.replace(/^~(?=$|[\\/])/, () => homedir());
-  if (!isWindows) return expandedHome;
-  return expandedHome.replace(/%([^%]+)%/g, (whole, name: string) => {
-    const key = Object.keys(process.env).find(
-      k => k.toLowerCase() === name.toLowerCase()
-    );
-    return key ? process.env[key]! : whole;
-  });
+  if (isWindows) {
+    return expandedHome.replace(/%([^%]+)%/g, (whole, name: string) => {
+      const key = Object.keys(process.env).find(
+        k => k.toLowerCase() === name.toLowerCase()
+      );
+      return key ? process.env[key]! : whole;
+    });
+  }
+  // POSIX：%USERPROFILE% 这类模板按本机 home 展开，分隔符一并归一。
+  // 只展开 USERPROFILE 一个键 —— 其余 Windows 专属布局（%LOCALAPPDATA% 等）
+  // 没有 POSIX 对应物，留着原样让后续 isFile 自然落空，不瞎猜目录。
+  return expandedHome
+    .replace(/%USERPROFILE%/gi, () => homedir())
+    .replace(/\\/g, '/');
 }
 
 /**
@@ -300,6 +307,10 @@ export function userAgentBinDirs(): string[] {
   if (isWindows && process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'npm'));
   if (isWindows && process.env.LOCALAPPDATA) {
     dirs.push(path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'));
+  }
+  // macOS：GUI 启动的 PATH 缺 Homebrew / npm 全局目录，探测需要显式补上
+  if (process.platform === 'darwin') {
+    dirs.push('/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.npm-global', 'bin'));
   }
   return dirs;
 }
@@ -811,8 +822,8 @@ export interface ExecResult {
  * 挂死的 `gemini version` / `codebuddy-headless`（实测观察到过），它们继续
  * 占 CPU、占探测并发槽，而且下次探测还会再起一层。
  *
- * Windows 用 `taskkill /T` 按进程树回收；POSIX 没有进程组（spawn 未 detached），
- * 只能尽力杀直接子进程。
+ * Windows 用 `taskkill /T` 按进程树回收；POSIX 上 spawn 已 detached
+ * （自成进程组）时先对整组 SIGKILL，否则回退到只杀直接子进程。
  */
 export function killProcessTree(pid: number | undefined): void {
   if (!pid) return;
@@ -829,9 +840,13 @@ export function killProcessTree(pid: number | undefined): void {
     }
   }
   try {
-    process.kill(pid, 'SIGKILL');
+    process.kill(-pid, 'SIGKILL');
   } catch {
-    /* 已经退了 */
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      /* 已经退了 */
+    }
   }
 }
 

@@ -27,6 +27,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { findExecutable, userAgentBinDirs } from './probe.js';
 
 /** SDK 包名（与 package.json / 引导文案一致） */
 export const CLAUDE_SDK_PACKAGE = '@anthropic-ai/claude-agent-sdk';
@@ -84,9 +85,11 @@ export function claudeSdkEntryCandidates(opts: {
 
 /** 运行 `npm root -g`，失败/超时返回 null（不抛，探测失败不是错误） */
 function detectGlobalRoot(): string | null {
+  const npm = findExecutable(process.platform === 'win32' ? 'npm.cmd' : 'npm', userAgentBinDirs());
+  if (!npm) return null;
   try {
     return execFileSync(
-      process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      npm,
       ['root', '-g'],
       { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }
     ).trim() || null;

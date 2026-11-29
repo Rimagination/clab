@@ -38,7 +38,7 @@ import fs from 'fs';
 import path from 'path';
 import { dataDirPath } from '../paths.js';
 import { findDef } from './definitions.js';
-import { expandPath, findExecutable, resolveAnyLaunchTarget, runCapture } from './probe.js';
+import { expandPath, findExecutable, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
 import type { ModelOption } from './modelCatalog.js';
 
 export type ModelVerdict = 'ok' | 'routed' | 'invalid' | 'unknown';
@@ -252,7 +252,7 @@ export async function probeOneModel(
   if (!cli) {
     return { verdict: 'unknown', at: Date.now(), evidence: '该 Agent 没有 CLI 通道' };
   }
-  const binPath = findExecutable(cli.bin, (def.extraPaths ?? []).map(expandPath));
+  const binPath = findExecutable(cli.bin, [...(def.extraPaths ?? []).map(expandPath), ...userAgentBinDirs()]);
   if (!binPath) {
     return { verdict: 'unknown', at: Date.now(), evidence: `PATH 中未找到 ${cli.bin}` };
   }

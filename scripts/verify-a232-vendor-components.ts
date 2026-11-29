@@ -137,7 +137,10 @@ function ok(cond: boolean, label: string, detail?: string) {
   eq(resolveVendorComponentBinary('codex'), null, '未安装时应解析为 null');
   eq(vendorComponentStatus('codex').state, 'missing', '未安装时状态应为 missing');
 
-  const entry = path.join(vendorComponentRoot('codex'), 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');
+  const entryPath = process.platform === 'darwin' && process.arch === 'arm64'
+    ? 'vendor/aarch64-apple-darwin/bin/codex'
+    : VENDOR_COMPONENTS.codex.entryPath;
+  const entry = path.join(vendorComponentRoot('codex'), ...entryPath.split('/'));
   fs.mkdirSync(path.dirname(entry), { recursive: true });
   fs.writeFileSync(entry, 'stub');
   try {
@@ -145,7 +148,7 @@ function ok(cond: boolean, label: string, detail?: string) {
     eq(vendorComponentStatus('codex').installed, true, '文件落地后 installed 应为 true');
     eq(vendorComponentStatus('codex').state, 'installed', '文件落地后状态应为 installed');
     ok(
-      resolveEntryFile(vendorComponentRoot('codex'), VENDOR_COMPONENTS.codex.entryPath) === entry,
+      resolveEntryFile(vendorComponentRoot('codex'), entryPath) === entry,
       'resolveEntryFile 与公开解析函数必须一致'
     );
   } finally {
