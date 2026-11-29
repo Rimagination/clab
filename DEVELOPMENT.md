@@ -198,7 +198,9 @@ node scripts/verify-package-macos.mjs release/mac-arm64/Clab.app
 产物：`release/Clab-<版本>-arm64.dmg` 与 `.zip`（`--keep-unpacked` 保留
 `release/mac-arm64/Clab.app` 供 `verify:mac-package` 核对真实内容）。
 
-- 内部候选包使用 **ad-hoc** 签名（`mac.identity: "-"`）。挂载 DMG 后，可以对镜像内的
+- 内部候选包使用 **ad-hoc** 签名（`mac.identity: "-"`）。`CSC_IDENTITY_AUTO_DISCOVERY=false`
+  只关钥匙串发现，不会自动 ad-hoc。
+- 挂载 DMG 后，可以对镜像内的
   `Clab.app` 再运行 `verify-package-macos.mjs`，确认实际交付包能打开。
 - 公开下载包使用 **Developer ID Application** 签名，完成 Apple 公证并附加公证票据。
   发布前在干净的 Mac 环境下载并打开签名后的 DMG。
