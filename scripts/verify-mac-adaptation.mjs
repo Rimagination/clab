@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const failures = [];
@@ -39,8 +40,15 @@ function run(cmd, args, opts = {}) {
 
 /** a) PTY：用 Electron 的运行时（ELECTRON_RUN_AS_NODE）真正加载 node-pty 并跑 bash */
 {
-  const electronBin = path.join(ROOT, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron');
-  ok(fs.existsSync(electronBin), 'Electron.app 可执行文件存在（PTY 探针的宿主运行时）');
+  // Electron 44 materializes dist on first require; fresh npm ci alone has no binary.
+  let electronBin = path.join(ROOT, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron');
+  let electronError = '';
+  try {
+    electronBin = createRequire(import.meta.url)('electron');
+  } catch (error) {
+    electronError = error instanceof Error ? error.message : String(error);
+  }
+  ok(fs.existsSync(electronBin), 'Electron.app 可执行文件存在（PTY 探针的宿主运行时）', electronError || electronBin);
   if (fs.existsSync(electronBin)) {
     const probe = path.join(ROOT, '.tmp', 'mac-pty-probe.cjs');
     fs.mkdirSync(path.dirname(probe), { recursive: true });
