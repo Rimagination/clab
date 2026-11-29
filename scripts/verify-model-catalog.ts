@@ -604,7 +604,8 @@ function honestEmptySummary(catalogSrc: string): boolean {
     '接线：启动时必须预热目录（否则首次打开菜单要等 2 秒 CLI）'
   );
   ok(
-    modelsRouteSrc.includes('findDef(agentId)?.defaultModel ?? (await getDefaultModelForAgent(agentId))'),
+    /const definition = findDef\(agentId\)/.test(modelsRouteSrc) &&
+      modelsRouteSrc.includes('definition?.defaultModel ?? (await getDefaultModelForAgent(agentId))'),
     '接口：默认模型 = 定义表里的（opencode）优先，其次是 CLI 自己声明的（codex 的 config.toml）'
   );
   const cacheSrc = read('server/model-cache.ts');
@@ -1036,15 +1037,16 @@ function honestEmptySummary(catalogSrc: string): boolean {
   // ③ 前端的渲染纪律
   const chatInputSrc = read('src/components/ChatInput.tsx');
   ok(
-    /reasoningOfSelectedModel/.test(chatInputSrc) && /reasoningLevels && \(/.test(chatInputSrc),
-    'A62：ChatInput 的下拉必须挂在 reasoningLevels 上（没有档位表就不渲染）'
+    /reasoning=\{reasoning\?\.levels\.length && onReasoningEffortChange \? \{/.test(chatInputSrc),
+    'A62：ChatInput 的下拉必须挂在 reasoning.levels 上（没有档位表就不渲染）'
   );
   ok(
-    /!isGroup && selectedModel/.test(chatInputSrc),
+    /const reasoning = !isGroup && onReasoningEffortChange/.test(chatInputSrc),
     'A62：群聊没有单一模型，不能摆档位下拉（每个成员的档位表不同）'
   );
   ok(
-    /reasoningLevels\?\.find\(l => l\.value === reasoningEffort\)\?\.label \?\? null/.test(chatInputSrc),
+    /const activeEffort = reasoning\?\.levels\.find\(level => level\.value === reasoningEffort\)/.test(chatInputSrc) &&
+      /activeEffort\?\.label \?\? t\('chat\.input\.default'\)/.test(chatInputSrc),
     'A62：档位表里没有的已存值显示成「默认」，不谎报一个其实不在表里的档位'
   );
 
@@ -1327,7 +1329,9 @@ function honestEmptySummary(catalogSrc: string): boolean {
     'A151：手动模式要有输入框和确认键');
   ok(/data-model-manual-force/.test(popupSrc3),
     'A151：unknown 时要有「仍然使用」（否则缺二进制的 Agent 永远填不进去）');
-  ok(/onPointerDown=\{manual \? undefined/.test(popupSrc3),
+  const manualFormTag = /<div\b[^>]*data-model-manual-form[^>]*>/.exec(popupSrc3)?.[0] ?? '';
+  const manualInputTag = /<input\b[^>]*data-model-manual-input[^>]*>/.exec(popupSrc3)?.[0] ?? '';
+  ok(!!manualFormTag && !!manualInputTag && !/onPointerDown/.test(manualFormTag + manualInputTag),
     'A151：手动模式不许拦 pointerdown（拦了输入框拿不到焦点）');
   ok(/manualModel/.test(inputSrc3) && /manual=\{manualModel\}/.test(inputSrc3),
     'A151：ChatInput 要把 manual 透给浮层');
