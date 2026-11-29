@@ -226,10 +226,11 @@ eq(runHub.subscribe('no-such-run', () => {}), null, '不存在的 run：subscrib
 
 // ============= 7. 成员运行收尾：turn-runner 必须同时下发 closes 与 run_end =============
 // 这里做源码级守卫：turn-runner 不 import db，直接跑起来会开真实数据库；
-// 用离线断言锁住「正常结束必须是 emit([...closes, end])」这一个收尾动作。
+// 用离线断言锁住「正常结束必须是 emit([...closes, end])」这一个收尾动作；
+// end 可以附带 providerReceipt，但不能从同一次 emit 中消失。
 {
   const src = readFileSync(new URL('../server/turn-runner.ts', import.meta.url), 'utf8');
-  ok(/emit\(\[\.\.\.closes,\s*end\]\)/.test(src), 'turn-runner：正常结束同时下发块关闭与 run_end');
+  ok(/emit\(\[\.\.\.closes,\s*end(?:\b|\.)[^\n]*\]\)/.test(src), 'turn-runner：正常结束同时下发块关闭与 run_end');
 }
 
 // ============= 结果 =============
