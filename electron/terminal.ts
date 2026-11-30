@@ -56,7 +56,7 @@ const DEFAULT_ROWS = 24;
 export interface TerminalState {
   running: boolean;
   cwd: string | null;
-  /** 实际选中的 shell（cmd.exe / /bin/bash），给界面显示用 */
+  /** 实际选中的 shell（cmd.exe / 用户 shell），给界面显示用 */
   shell: string;
   /** 进程退出码。null = 还在跑 / 没启动过 */
   exitCode: number | null;
@@ -83,7 +83,7 @@ const IDLE: TerminalState = {
 };
 
 /**
- * 选 shell。Windows 用 cmd.exe（任何机器上都有），其余平台优先 bash。
+ * 选 shell。Windows 用 cmd.exe；POSIX 尊重 $SHELL，macOS 缺省用 zsh。
  *
  * ## cmd 为什么带 `/q`
  *
@@ -100,9 +100,10 @@ const IDLE: TerminalState = {
  * 但两个通道用同一个 pickShell()，多带一个 `/q` 在 PTY 下无害（PTY 里的 cmd
  * 一样认这个参数），所以不分开写 —— 少一处会分叉的真相。
  */
-export function pickShell(): { command: string; args: string[] } {
+export function pickShell(shell: string | undefined = process.env.SHELL): { command: string; args: string[] } {
   if (process.platform === 'win32') return { command: 'cmd.exe', args: ['/q'] };
-  return { command: '/bin/bash', args: [] };
+  const command = shell?.startsWith('/') ? shell : process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash';
+  return { command, args: [] };
 }
 
 /* ── node-pty 懒加载 ─────────────────────────────────────────────────────── */
@@ -215,7 +216,7 @@ export class TerminalSession {
     cwd: string,
     gen: number
   ): { ok: true } | { ok: false; error: string } {
-    const { command, args } = pickShell();
+    const { command, args } = pickShell(this.environment.SHELL);
     let proc: import('node-pty').IPty;
     try {
       proc = pty.spawn(command, args, {
@@ -224,7 +225,7 @@ export class TerminalSession {
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,
         cwd,
-        env: { ...this.environment, PROMPT: '$S' },
+        env: { ...this.environment, ...(process.platform === 'win32' ? { PROMPT: '$S' } : {}) },
         // Windows 10+ 上 ConPTY 是默认；显式写出来，换平台时不靠隐式判断
         useConpty: process.platform === 'win32' ? true : undefined,
       });
@@ -272,7 +273,7 @@ export class TerminalSession {
   private startPipe(cwd: string, gen: number): { ok: true } | { ok: false; error: string } {
     // args 必须真的传下去：pickShell() 算了半天，spawn 收一个 [] 就全废了
     //（这个 bug 在 A80 首发版里真实存在过 —— cmd 因此一直在双重回显）
-    const { command, args } = pickShell();
+    const { command, args } = pickShell(this.environment.SHELL);
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(command, args, {
@@ -285,7 +286,7 @@ export class TerminalSession {
         // 看着像 shell 串行了。提示符由渲染进程的自回显负责显示，cmd 这边压成
         // 一个空格即可（实测 PROMPT='' 会回退默认值，$S 才有效）。
         // 只影响这个子进程的环境，不动用户自己终端的 PROMPT。
-        env: { ...this.environment, PROMPT: '$S' },
+        env: { ...this.environment, ...(process.platform === 'win32' ? { PROMPT: '$S' } : {}) },
       });
     } catch (e) {
       return { ok: false, error: `启动 ${command} 失败：${e instanceof Error ? e.message : String(e)}` };

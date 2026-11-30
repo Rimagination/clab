@@ -704,6 +704,8 @@ export class AcpAdapter implements AgentProvider {
     const env = this.descriptor.id === 'antigravity' ? await antigravityNetworkEnv(spawnEnv) : spawnEnv;
     const child = spawn(target.command, [...target.prefixArgs, ...acpArgs], {
       cwd: process.cwd(),
+      // POSIX：detached 自成进程组，收口时组信号能连孙进程一起结束。
+      detached: process.platform !== 'win32',
       env,
       shell: false,
       windowsHide: true,

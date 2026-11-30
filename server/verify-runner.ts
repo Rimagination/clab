@@ -151,6 +151,9 @@ export function runVerifyCommand(opts: RunOptions): Promise<VerifyRunResult> {
         cwd,
         shell: true,
         windowsHide: true,
+        // POSIX：detached 让 shell 自成进程组，killTree 的负 pid 组信号
+        // 才能真正结束整棵树（之前没 detached，组杀必失败、只杀得掉 shell）。
+        detached: process.platform !== 'win32',
         env: {
           ...process.env,
           // 关掉颜色控制字符：报告要给人读，ANSI 码只会变成乱码

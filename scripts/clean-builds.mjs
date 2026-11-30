@@ -49,13 +49,20 @@ function listDirs(parent) {
   }
 }
 
-// release-builds/<build>/win-unpacked 与 7z 中间包
-for (const buildDir of listDirs(RELEASE_DIR)) {
-  const name = path.basename(buildDir);
-  pushIfExists(path.join(buildDir, 'win-unpacked'), `release-builds/${name}/win-unpacked`);
-  for (const f of fs.readdirSync(buildDir)) {
-    if (f.endsWith('.nsis.7z') || f === 'builder-debug.yml') {
-      pushIfExists(path.join(buildDir, f), `release-builds/${name}/${f}`);
+// release/ 与 release-builds/ 下的 unpacked 中间目录与 7z 中间包。
+// 交付物（setup.exe / portable.exe / dmg / zip）**不删**，与 Windows 口径一致：
+// 只清中间产物，安装包永远保留。
+const RELEASE_DIRS = [path.join(ROOT, 'release'), RELEASE_DIR];
+for (const relDir of RELEASE_DIRS) {
+  for (const buildDir of listDirs(relDir)) {
+    const name = path.basename(buildDir);
+    for (const unpacked of ['win-unpacked', 'mac', 'mac-arm64']) {
+      pushIfExists(path.join(buildDir, unpacked), `${path.relative(ROOT, buildDir)}/${unpacked}`);
+    }
+    for (const f of fs.readdirSync(buildDir)) {
+      if (f.endsWith('.nsis.7z') || f === 'builder-debug.yml') {
+        pushIfExists(path.join(buildDir, f), `${path.relative(ROOT, buildDir)}/${f}`);
+      }
     }
   }
 }
@@ -103,4 +110,4 @@ console.log(
   `[clean] 完成：释放 ${(freed / 1024 / 1024 / 1024).toFixed(2)} GB` +
     (remain > 1024 * 1024 ? `，未释放 ${(remain / 1024 / 1024).toFixed(1)} MB（文件被占用）` : '')
 );
-console.log('[clean] 安装包 exe 已保留在 release-builds/ 下');
+console.log('[clean] 安装包（exe / dmg / zip）已保留');

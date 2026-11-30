@@ -324,7 +324,10 @@ class UpdateController {
     this.state = {
       phase: 'idle',
       currentVersion: app.getVersion(),
-      supported: app.isPackaged,
+      // 替换链路（swap-helper）目前只支持 Windows：swap-helper-source.ts 里是
+      // PowerShell / Win32 进程枚举 / Restart Manager，且换 asar 会使 macOS
+      // 签名包失效。macOS 上直接判为不支持，界面会显示「不支持」而不是可点的按钮。
+      supported: app.isPackaged && process.platform === 'win32',
     };
   }
 
@@ -359,6 +362,9 @@ class UpdateController {
   start(): void {
     if (this.started) return;
     this.started = true;
+    // 不支持的平台（如 macOS）连定时器都不挂：check/download/quitAndInstall
+    // 各自还有 supported 兜底，这里只是不浪费一个永无用处的定时器。
+    if (!this.state.supported) return;
     this.reportBootOutcome();
     const schedule = (): void => {
       if (this.checkTimer) clearTimeout(this.checkTimer);

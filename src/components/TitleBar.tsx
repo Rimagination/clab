@@ -51,6 +51,8 @@ import appLogo from '../assets/app-logo.png';
 
 /** preload 暴露的桥。浏览器开发态是 undefined，所有调用都要可选 */
 interface WindowBridge {
+  /** 渲染进程平台标识（同步，preload 直接给字符串） */
+  platform?: string;
   windowControl?: {
     send(action: 'minimize' | 'maximize' | 'close'): void;
     query(): Promise<{ maximized: boolean }>;
@@ -58,7 +60,9 @@ interface WindowBridge {
   };
 }
 
-const bridge = (window as unknown as { clab?: WindowBridge }).clab?.windowControl;
+const clab = (window as unknown as { clab?: WindowBridge }).clab;
+const bridge = clab?.windowControl;
+const isDarwin = clab?.platform === 'darwin';
 
 /**
  * 三个按钮的字形。
@@ -185,6 +189,7 @@ export function TitleBar({
       // 列表栏 / 主区标题栏，多一个 header 会让那些下标整体错位一格。
       role="banner"
       data-titlebar
+      data-platform={clab?.platform}
       data-maximized={maximized ? '1' : undefined}
       aria-label={t('titleBar.label')}
       className="tc-drag flex shrink-0 items-center"
@@ -226,23 +231,29 @@ export function TitleBar({
 
       {/* 三个窗口按钮贴右上角，占满标题条高度 —— 与 Windows 自带控件的
           落点一致（用户不必重新学一个位置）。`ml-auto` 把它们推到最右，
-          标题文字再长也不会把按钮挤走。 */}
-      <div className="ml-auto flex h-full shrink-0 items-stretch" data-caption-group>
-        <CaptionButton action="minimize" label={t('window.minimize')}>
-          <Glyph d="M0 5h10" />
-        </CaptionButton>
-        <CaptionButton action="maximize" label={maximized ? t('window.restore') : t('window.maximize')}>
-          {maximized ? (
-            // 还原：前面一个实心框 + 后面一个只露左上两笔的框
-            <Glyph d="M2.5 2.5H9.5V9.5H2.5V2.5ZM0.5 6.5V0.5H6.5V2.5" />
-          ) : (
-            <Glyph rect />
-          )}
-        </CaptionButton>
-        <CaptionButton action="close" label={t('window.close')} danger>
-          <Glyph d="M0.5 0.5L9.5 9.5M9.5 0.5L0.5 9.5" />
-        </CaptionButton>
-      </div>
+          标题文字再长也不会把按钮挤走。
+
+          macOS 不渲染这一组：hiddenInset 下红绿灯由系统画，再画三个
+          等于双份窗口控制。浏览器开发态没有 bridge，platform 为 undefined，
+          照常渲染 —— DOM 与打靶脚本保持一致。 */}
+      {!isDarwin && (
+        <div className="ml-auto flex h-full shrink-0 items-stretch" data-caption-group>
+          <CaptionButton action="minimize" label={t('window.minimize')}>
+            <Glyph d="M0 5h10" />
+          </CaptionButton>
+          <CaptionButton action="maximize" label={maximized ? t('window.restore') : t('window.maximize')}>
+            {maximized ? (
+              // 还原：前面一个实心框 + 后面一个只露左上两笔的框
+              <Glyph d="M2.5 2.5H9.5V9.5H2.5V2.5ZM0.5 6.5V0.5H6.5V2.5" />
+            ) : (
+              <Glyph rect />
+            )}
+          </CaptionButton>
+          <CaptionButton action="close" label={t('window.close')} danger>
+            <Glyph d="M0.5 0.5L9.5 9.5M9.5 0.5L0.5 9.5" />
+          </CaptionButton>
+        </div>
+      )}
     </div>
   );
 }

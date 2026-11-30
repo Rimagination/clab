@@ -183,6 +183,33 @@ npm run clean:all            # 额外清 dist / dist-electron
   磁盘空间不释放；该工具先同盘 `rename` 到工作区外的 `<盘符>:\_clab-trash` 再永久删除。
 - 若空间滞留在回收站（`$Recycle.Bin`），需要用户手动清空回收站。
 
+### macOS 打包（Apple Silicon arm64，ad-hoc 签名）
+
+```bash
+npm ci          # 本地走镜像时：ELECTRON_MIRROR=https://registry.npmmirror.com/-/binary/electron/ npm ci
+                # （npm 11 起不再认 .npmrc 里的 electron_mirror 项目配置，需显式环境变量）
+npm run build && npm run build:electron
+node scripts/build-installer.mjs --mac --keep-unpacked
+npm run verify:mac-package
+```
+
+产物：`release/Clab-<版本>-arm64.dmg` 与 `.zip`（`--keep-unpacked` 保留
+`release/mac-arm64/Clab.app` 供 `verify:mac-package` 核对真实内容）。
+
+- 签名是 **ad-hoc**（`mac.identity: "-"`）。`CSC_IDENTITY_AUTO_DISCOVERY=false`
+  只关钥匙串发现，不会自动 ad-hoc —— 两件事不要混。
+- 首次打开**下载来的** dmg/zip 时 Gatekeeper 会拦：Apple 菜单 → 系统设置 →
+  隐私与安全性 → 安全性 → 点「仍要打开」（部分老系统可右键 → 打开）。
+  Developer ID + notarize 是后续可选发布配置，不在当前里程碑。
+- macOS 上**没有**应用内自动更新（updater 判不支持，界面显示「不支持」）；
+  Codex / Claude 的**内置下载**支持 win32-x64 与 darwin-arm64（规格见
+  `server/agents/vendorComponents.ts`，其余平台用官方或本机安装）；
+  Antigravity、WeChat 通道为 Windows 专属。
+- node-pty 的 `spawn-helper` 从 npm 解包后没有执行位，`build:electron` 会补
+  chmod；`verify:mac-package` 会核对打包产物里的执行位。
+- 图标无需手写 ICNS：electron-builder 用 `build/icon-512.png` 生成。
+  不要改 `build/icon.png` 的 256×256（`verify:logo` 钉着）。
+
 ### 更新产物（本地复现 CI）
 
 应用内更新走「只替换 `resources/app.asar`」，资产由同一套脚本生成，本地与

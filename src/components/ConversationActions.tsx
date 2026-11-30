@@ -71,6 +71,7 @@ export function ConversationActions({
   const [deleting, setDeleting] = useState(false);
   const flags = useSessionFlags();
   const remarks = useAgentRemarks();
+  const isMac = (window as unknown as { clab?: { platform?: string } }).clab?.platform === 'darwin';
 
   const target = sessions.find(session => session.id === menu?.id);
   const prompted = sessions.find(session => session.id === prompt?.id);
@@ -97,7 +98,10 @@ export function ConversationActions({
       const id = menu?.id ?? row?.dataset.conversationItem ?? row?.dataset.projectSessionRow ?? selectedId;
       const session = sessions.find(item => item.id === id);
       if (!session) return;
-      const key = event.key.toLowerCase();
+      // Option+R/P changes event.key on macOS (®/π); KeyboardEvent.code keeps the physical key.
+      const key = event.altKey && !event.shiftKey && /^Key[A-Z]$/.test(event.code)
+        ? event.code.slice(3).toLowerCase()
+        : event.key.toLowerCase();
       if (event.altKey && !event.shiftKey && key === 'r') setPrompt({ id: session.id, kind: 'title' });
       else if (session.archivedAt) return;
       else if (event.altKey && !event.shiftKey && key === 'p') onTogglePin(session.id, !session.pinned);
@@ -160,15 +164,15 @@ export function ConversationActions({
       .sort((a, b) => a.localeCompare(b));
     const projectKey = conversationProjectKey(session.cwd);
     const primary: ContextMenuItem[] = [
-      { key: 'rename', label: '重命名', icon: <PencilLine size={14} />, shortcut: 'Ctrl+Alt+R',
+      { key: 'rename', label: '重命名', icon: <PencilLine size={14} />, shortcut: isMac ? '⌘⌥R' : 'Ctrl+Alt+R',
         onSelect: () => setPrompt({ id, kind: 'title' }) },
     ];
     if (!archivedAt) {
       primary.push(
         { key: 'pin', label: pinned ? '取消置顶' : '置顶', icon: pinned ? <PinOff size={14} /> : <Pin size={14} />,
-          shortcut: 'Ctrl+Alt+P', onSelect: () => onTogglePin(id, !pinned) },
+          shortcut: isMac ? '⌘⌥P' : 'Ctrl+Alt+P', onSelect: () => onTogglePin(id, !pinned) },
         { key: 'unread', label: unread ? '标记为已读' : '标记为未读', icon: unread ? <MailOpen size={14} /> : <Mail size={14} />,
-          shortcut: 'Ctrl+Shift+U', onSelect: () => toggleUnread(session) },
+          shortcut: isMac ? '⌘⇧U' : 'Ctrl+Shift+U', onSelect: () => toggleUnread(session) },
         { key: 'project', label: '项目', icon: <FolderInput size={14} />, disabled: !canChange, onOpen: loadProjects,
           children: [
             ...projects.filter(project => project.managed && conversationProjectKey(project.path) !== projectKey).map(project => ({
@@ -213,7 +217,7 @@ export function ConversationActions({
       ] : []),
       { key: 'archive', label: archivedAt ? '取消归档' : '归档', divider: true, disabled: !canChange,
         icon: archivedAt ? <ArchiveRestore size={14} /> : <Archive size={14} />,
-        shortcut: archivedAt ? undefined : 'Ctrl+Shift+A', onSelect: () => onArchive(id, !archivedAt) },
+        shortcut: archivedAt ? undefined : isMac ? '⌘⇧A' : 'Ctrl+Shift+A', onSelect: () => onArchive(id, !archivedAt) },
       { key: 'delete', label: '永久删除', icon: <Trash2 size={14} />, danger: true, disabled: !canChange,
         onSelect: () => setPrompt({ id, kind: 'delete' }) },
     ];

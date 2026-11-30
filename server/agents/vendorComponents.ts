@@ -106,11 +106,58 @@ const ANTIGRAVITY_SPEC: GoogleVendorComponentSpec = {
   manifestBaseUrl: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests',
 };
 
+// macOS arm64 规格（2026-11-29 实测）：tarball 地址与 sha512 与 package-lock.json
+// 锁定值一致；入口路径与体积是从真实 tarball 里解包量出来的
+// （codex 268,972,064 B / claude 310,114,176 B）。
+const CODEX_DARWIN_ARM64_SPEC: NpmVendorComponentSpec = {
+  id: 'codex',
+  label: 'Codex',
+  agentIds: ['codex'],
+  packageName: '@openai/codex-darwin-arm64',
+  version: '0.166.0-darwin-arm64',
+  tarballUrls: [
+    'https://registry.npmmirror.com/@openai/codex/-/codex-0.166.0-darwin-arm64.tgz',
+    'https://registry.npmjs.org/@openai/codex/-/codex-0.166.0-darwin-arm64.tgz',
+  ],
+  integrity: 'sha512-5fWH6qqUInACcRADIewjlnRxDb4QLe0uriwehiZz0+viuAAB8I+WWefqw4xwHvyKaxeiGX4uK56+vrgfvFk3FQ==',
+  approxBytes: 268_972_064,
+  entryPath: 'vendor/aarch64-apple-darwin/bin/codex',
+};
+
+const CLAUDE_DARWIN_ARM64_SPEC: NpmVendorComponentSpec = {
+  id: 'claude',
+  label: 'Claude Code',
+  agentIds: ['claude'],
+  packageName: '@anthropic-ai/claude-agent-sdk-darwin-arm64',
+  version: '0.3.316',
+  tarballUrls: [
+    'https://registry.npmmirror.com/@anthropic-ai/claude-agent-sdk-darwin-arm64/-/claude-agent-sdk-darwin-arm64-0.3.316.tgz',
+    'https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-arm64/-/claude-agent-sdk-darwin-arm64-0.3.316.tgz',
+  ],
+  integrity: 'sha512-1I1oJ/YGqq4pFQvJqycD2e8pbsUQLLR+DwEzG9jQAGCoSKkxP1TBfHpjSik/0byCixyzpYObrYXPC0PKBIR91g==',
+  approxBytes: 310_114_176,
+  entryPath: 'claude',
+};
+
+const DARWIN_ARM64_SPECS: Partial<Record<VendorComponentId, NpmVendorComponentSpec>> = {
+  codex: CODEX_DARWIN_ARM64_SPEC,
+  claude: CLAUDE_DARWIN_ARM64_SPEC,
+};
+
 export const VENDOR_COMPONENTS = {
   codex: CODEX_SPEC,
   claude: CLAUDE_SPEC,
   antigravity: ANTIGRAVITY_SPEC,
 } satisfies Record<VendorComponentId, VendorComponentSpec>;
+
+/** 当前平台 + 架构应使用的规格：darwin-arm64 有实测规格时用它，否则回退默认表。 */
+function currentSpec(id: VendorComponentId): VendorComponentSpec {
+  if (process.platform === 'darwin' && process.arch === 'arm64') {
+    const darwin = DARWIN_ARM64_SPECS[id];
+    if (darwin) return darwin;
+  }
+  return VENDOR_COMPONENTS[id];
+}
 
 /** 组件 id 白名单。路由层拿到的是 URL 参数，必须先过这一关再谈路径。 */
 export function isVendorComponentId(value: unknown): value is VendorComponentId {
@@ -161,8 +208,7 @@ export function resolveEntryFile(root: string, entryPath: string): string | null
 
 /** 已安装时返回可执行文件绝对路径；没装返回 null（适配器用它做回退） */
 export function resolveVendorComponentBinary(id: VendorComponentId): string | null {
-  const spec = VENDOR_COMPONENTS[id];
-  if (!spec) return null;
+  const spec = currentSpec(id);
   return resolveEntryFile(vendorComponentRoot(id), spec.entryPath);
 }
 
@@ -202,7 +248,7 @@ function clearIdleTimer(job: DownloadJob): void {
 }
 
 export function vendorComponentStatus(id: VendorComponentId): VendorComponentStatus {
-  const spec = VENDOR_COMPONENTS[id];
+  const spec = currentSpec(id);
   const binaryPath = resolveVendorComponentBinary(id);
   const job = jobs.get(id);
   const base = {
@@ -232,7 +278,7 @@ export function vendorComponentStatus(id: VendorComponentId): VendorComponentSta
 export function listVendorComponentStatuses(): VendorComponentStatus[] {
   return Object.keys(VENDOR_COMPONENTS)
     .filter(isVendorComponentId)
-    .filter(id => id !== 'antigravity' || antigravityPlatform() !== null)
+    .filter(id => platformAvailable(id))
     .map(vendorComponentStatus);
 }
 
@@ -249,6 +295,20 @@ function antigravityPlatform(): 'amd64' | 'arm64' | null {
   if (process.arch === 'x64') return 'amd64';
   if (process.arch === 'arm64') return 'arm64';
   return null;
+}
+
+/**
+ * 该组件在当前平台是否有内置下载规格。
+ *
+ * Antigravity 上游只提供 Windows 安装器；Codex / Claude 的默认规格是
+ * win32-x64，darwin-arm64 有独立实测规格（见 DARWIN_ARM64_SPECS）。
+ * 其余平台直接判「无内置下载」，走官方或本机已装 CLI，绝不把
+ * Windows 二进制下下来当可用。
+ */
+function platformAvailable(id: VendorComponentId): boolean {
+  if (id === 'antigravity') return antigravityPlatform() !== null;
+  if (process.platform === 'win32') return true;
+  return process.platform === 'darwin' && process.arch === 'arm64' && Object.hasOwn(DARWIN_ARM64_SPECS, id);
 }
 
 export function parseAntigravityManifest(value: unknown, arch: 'amd64' | 'arm64') {
@@ -370,7 +430,7 @@ async function downloadTo(
 }
 
 async function installComponent(id: VendorComponentId, job: DownloadJob): Promise<void> {
-  const spec = VENDOR_COMPONENTS[id];
+  const spec = currentSpec(id);
   const base = path.join(dataDirPath, 'vendor');
   fs.mkdirSync(base, { recursive: true });
   const workDir = fs.mkdtempSync(path.join(base, `.tmp-${id}-`));
@@ -458,7 +518,14 @@ export function startVendorComponentDownload(
   id: VendorComponentId
 ): { ok: true } | { ok: false; error: string } {
   if (resolveVendorComponentBinary(id)) return { ok: false, error: '组件已就绪，无需下载' };
-  if (id === 'antigravity' && !antigravityPlatform()) return { ok: false, error: '当前平台请使用 Google 官方安装方式' };
+  if (!platformAvailable(id)) {
+    return {
+      ok: false,
+      error: id === 'antigravity'
+        ? '当前平台请使用 Google 官方安装方式'
+        : '当前平台暂不支持该组件的内置下载，请使用官方或本机安装方式',
+    };
+  }
   const running = jobs.get(id);
   if (running && !running.error) {
     return { ok: false, error: '这个组件正在下载中' };

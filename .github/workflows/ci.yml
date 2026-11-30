@@ -65,3 +65,47 @@ jobs:
 
       - name: Codex 运行组件与状态回归
         run: npm run verify:a157-codex-sdk
+
+  mac-package:
+    # macOS 只跑「打包 + 真产物闸门」，不进上面的静态矩阵：
+    # verify:ui 等打靶脚本是 Windows 机上的 Playwright 验收，移植到 mac 是另一件事。
+    name: macOS arm64 打包闸门
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      # macos-latest 官方标注为 arm64（3 核 M1）；显式断言，runner 变架构时立刻红
+      - name: 架构断言
+        run: test "$(uname -m)" = "arm64"
+
+      # 完整安装：Electron 二进制与 node-pty darwin-arm64 预编译件都要真下载，
+      # 不能复用静态矩阵的 --ignore-scripts 口径
+      - name: 安装依赖（完整）
+        run: npm ci
+        env:
+          npm_config_registry: https://registry.npmjs.org/
+
+      - name: 类型检查
+        run: npx tsc -b
+
+      - name: macOS 运行时适配闸门（PTY / 进程组 / 平台分支）
+        run: npm run verify:mac-adaptation
+
+      - name: 打包 dmg + zip（--keep-unpacked 供安装包闸门核对真实内容）
+        run: npm run build && npm run build:electron && node scripts/build-installer.mjs --mac --keep-unpacked
+
+      - name: 安装包闸门（结构 / 架构 / 原生内容 / ad-hoc 签名）
+        run: npm run verify:mac-package
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: clab-macos-arm64
+          path: |
+            release/*.dmg
+            release/*.zip

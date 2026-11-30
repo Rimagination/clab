@@ -5,7 +5,7 @@ import { stripVTControlCharacters } from 'node:util';
 import type { QuotaPool, QuotaReading, QuotaWindow } from '../../shared/agent-quota.js';
 import { bundledBinary as claudeSdkBinary } from './adapters/claude-sdk.js';
 import { claudeProfileEnv } from './claudeCredentials.js';
-import { expandPath, findExecutable, resolveAnyLaunchTarget, runCapture } from './probe.js';
+import { expandPath, findExecutable, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
 import { resolveVendorComponentBinary } from './vendorComponents.js';
 import { antigravityNetworkEnv, googleLoginUnreachable, withSystemHttpsProxy } from './antigravityNetwork.js';
 import { quotaHttpFailure, quotaJson, quotaNumber, quotaRequest, quotaResult, quotaTime, quotaWindow } from './quota-utils.js';
@@ -83,7 +83,7 @@ async function readClaudeSubscriptionQuota(configDir: string, base?: string): Pr
     if (reading?.state === 'available') return reading;
     if (reading?.state === 'read-failed') return reading;
   }
-  const binary = claudeSdkBinary() ?? findExecutable('claude', [expandPath('~/.local/bin')]);
+  const binary = claudeSdkBinary() ?? findExecutable('claude', [expandPath('~/.local/bin'), ...userAgentBinDirs()]);
   if (!binary) return { state: 'missing-cli' };
   const target = resolveAnyLaunchTarget(binary);
   const result = await runCapture(target, [...claudeProbeFlags, '--no-session-persistence', '-p', '--', '/usage'], {
@@ -195,7 +195,7 @@ function parseQoderTerminal(output: string): QuotaReading {
 }
 
 export async function readQoderCliQuota(cn: boolean): Promise<QuotaReading> {
-  const binary = findExecutable(cn ? 'qoderclicn' : 'qodercli', [expandPath('%APPDATA%\\npm')]);
+  const binary = findExecutable(cn ? 'qoderclicn' : 'qodercli', [expandPath('%APPDATA%\\npm'), ...userAgentBinDirs()]);
   if (!binary) return { state: 'missing-cli', detail: '可在对应版本的 Qoder CLI 登录后读取 /usage。' };
   const target = resolveAnyLaunchTarget(binary);
   const status = await runCapture(target, ['status', '--output', 'json'], { cwd: tmpdir(), timeoutMs: 9_000 });
@@ -234,7 +234,7 @@ export function parseAntigravityQuota(output: string): QuotaReading {
 
 export async function readAntigravityQuota(binaryPath?: string): Promise<QuotaReading> {
   const binary = resolveVendorComponentBinary('antigravity') ?? binaryPath
-    ?? findExecutable('agy', [expandPath('%LOCALAPPDATA%\\agy\\bin'), expandPath('~/.local/bin')]);
+    ?? findExecutable('agy', [expandPath('%LOCALAPPDATA%\\agy\\bin'), expandPath('~/.local/bin'), ...userAgentBinDirs()]);
   if (!binary) return { state: 'missing-cli', detail: '需要能运行的 Antigravity CLI 或已下载的 Clab 运行组件。' };
   const target = resolveAnyLaunchTarget(binary);
   const env = await antigravityNetworkEnv({ ...process.env, ...target.env });

@@ -32,6 +32,21 @@ if (typeof electron === 'string' || !electron.app) {
 const { app } = electron;
 const path = require('node:path');
 
+// Finder/Dock launches inherit launchd's minimal PATH. Seed common user install
+// locations before the harness, terminal, and CLI probes inherit the environment.
+if (process.platform === 'darwin') {
+  const home = require('node:os').homedir();
+  const inherited = (process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin').split(path.delimiter);
+  const extra = [
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    path.join(home, '.npm-global', 'bin'),
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.bun', 'bin'),
+  ];
+  process.env.PATH = [...new Set([...inherited, ...extra])].join(path.delimiter);
+}
+
 // `electron . --dev`：前端由 Vite 提供，后端仍跑在本进程里
 // （对应 PLAN §3.5 的「同一个 Vite dev server + Express 跑在 Electron 主进程」）。
 if (process.argv.includes('--dev')) {
@@ -186,8 +201,17 @@ if (process.env.PORT === undefined) process.env.PORT = '0';
       for (const p of candidates) if (fs.existsSync(p)) return p;
     }
     if (process.platform === 'darwin') {
-      const p = '/usr/local/bin/codebuddy';
-      if (fs.existsSync(p)) return p;
+      // GUI 启动的 PATH 里常常没有 Homebrew / npm 全局目录（launchd 只给
+      // /usr/bin:/bin:/usr/sbin:/sbin），补常见安装位。npm-global 用真实
+      // homedir 展开，不猜死一个前缀。
+      const os = require('node:os');
+      for (const p of [
+        '/opt/homebrew/bin/codebuddy',
+        '/usr/local/bin/codebuddy',
+        path.join(os.homedir(), '.npm-global', 'bin', 'codebuddy'),
+      ]) {
+        if (fs.existsSync(p)) return p;
+      }
     }
     return null;
   }

@@ -89,7 +89,10 @@ export function hardDelete(target, options = {}) {
   let victim = abs;
   let stagingRoot = null;
 
-  if (isInsideWorkspace(abs, workspaceRoot)) {
+  // 工作区内删除被转存回收站是本机 **Windows** 环境（Trae 沙箱）的坑。
+  // macOS 没有这层垫片，直接原生删除即可 —— 硬在 mac 上走 rename 反而会
+  // 试图在文件系统根建 `/_clab-trash`，权限不足时整条清理链直接失败。
+  if (process.platform === 'win32' && isInsideWorkspace(abs, workspaceRoot)) {
     // 同盘、工作区外：rename 只改目录项，不受文件体积影响
     stagingRoot = path.join(path.parse(abs).root, STAGING_DIR_NAME);
     try {

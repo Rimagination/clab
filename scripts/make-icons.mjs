@@ -12,7 +12,9 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const CHROME = process.env.CLAB_CHROME || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const CHROME = process.env.CLAB_CHROME || (process.platform === 'darwin'
+  ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+  : 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
 
 /** 唯一设计源。换 logo 就换这个文件，再跑本脚本。 */
 export const SRC = path.join(ROOT, 'build/logo-source.png');
@@ -44,6 +46,47 @@ async function raster(size) {
       ctx.roundRect(0, 0, px, px, px * 0.22);
       ctx.clip();
       ctx.drawImage(img, 0, 0, px, px);
+      return c.toDataURL('image/png');
+    },
+    [b64, size]
+  );
+  return Buffer.from(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64');
+}
+
+/**
+ * macOS 菜单栏模板图标：黑色字形 + 原 alpha（系统按明暗自动反色）。
+ * 与 raster() 同一套圆角裁剪，只是把像素压成黑。
+ */
+async function rasterTemplate(size) {
+  const b64 = (await readFile(SRC)).toString('base64');
+  await page.setViewportSize({ width: size, height: size });
+  await page.setContent(
+    `<!doctype html><html><head><meta charset="utf-8"><style>` +
+      `html,body{margin:0;padding:0;background:transparent}` +
+      `canvas{display:block}` +
+      `</style></head><body><canvas id="c" width="${size}" height="${size}"></canvas></body></html>`
+  );
+  const dataUrl = await page.evaluate(
+    async ([src, px]) => {
+      const img = new Image();
+      img.src = 'data:image/png;base64,' + src;
+      await img.decode();
+      const c = document.getElementById('c');
+      const ctx = c.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.beginPath();
+      ctx.roundRect(0, 0, px, px, px * 0.22);
+      ctx.clip();
+      ctx.drawImage(img, 0, 0, px, px);
+      const data = ctx.getImageData(0, 0, px, px);
+      for (let i = 0; i < data.data.length; i += 4) {
+        data.data[i] = 0;
+        data.data[i + 1] = 0;
+        data.data[i + 2] = 0;
+        // alpha 原样保留：模板图标靠 alpha 表达字形，系统负责着色
+      }
+      ctx.putImageData(data, 0, 0);
       return c.toDataURL('image/png');
     },
     [b64, size]
@@ -129,6 +172,11 @@ async function main() {
     const trayPngs = [];
     for (const s of SIZES_TRAY) trayPngs.push({ size: s, data: await raster(s) });
     await writeFile(path.join(ROOT, 'build/tray-icon.ico'), buildIco(trayPngs));
+
+    // macOS 菜单栏模板图标（黑色 + alpha，系统自动适配明暗），1x/2x 一套。
+    // 文件名带 Template 后缀 + setTemplateImage(true) 才是原生模板图标。
+    await writeFile(path.join(ROOT, 'build/tray-iconTemplate.png'), await rasterTemplate(16));
+    await writeFile(path.join(ROOT, 'build/tray-iconTemplate@2x.png'), await rasterTemplate(32));
 
     // BrowserWindow 的 icon（256 足够，Windows 自行缩放）
     await writeFile(path.join(ROOT, 'build/icon.png'), await raster(256));

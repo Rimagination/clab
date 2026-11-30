@@ -217,18 +217,26 @@ export function terminateGracefully(
     return () => {};
   }
 
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    /* 进程已死，忽略 */
-  }
-  const t = timers.setTimeout(() => {
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      /* 已经退了，忽略 */
+  const pid = child.pid;
+  // POSIX：子进程以 detached 拉起（自成进程组）时先对整组发信号，
+  // 组信号失败（ESRCH / 无权限 / 未 detached）回退到只杀直接子进程。
+  const signal = (s: NodeJS.Signals) => {
+    if (pid) {
+      try {
+        process.kill(-pid, s);
+        return;
+      } catch {
+        /* 组不存在，走下面的直接子进程 */
+      }
     }
-  }, graceMs);
+    try {
+      child.kill(s);
+    } catch {
+      /* 进程已死，忽略 */
+    }
+  };
+  signal('SIGTERM');
+  const t = timers.setTimeout(() => signal('SIGKILL'), graceMs);
   t.unref?.();
   return () => timers.clearTimeout(t);
 }
@@ -992,6 +1000,9 @@ export class CliAdapter implements AgentProvider {
       // CliChild / BidiChild，这里按事实收窄，别让后面每个调用点都写 `as`。
       child = spawn(target.command, [...target.prefixArgs, ...args], {
         cwd,
+        // POSIX：detached 让 CLI 自成进程组，terminateGracefully 的组信号
+        // 才能结束整棵树（CLI 常再拉起自己的子进程）。
+        detached: process.platform !== 'win32',
         // target.env 是启动目标的一部分（如 Trae 的 ELECTRON_RUN_AS_NODE=1），
         // 必须垫在子进程环境之上 —— 少了它 Electron 会以 GUI 模式启动，
         // 挂一个看不见的窗口，stdout 永远不出东西。

@@ -33,6 +33,14 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('clab', {
+  /**
+   * 渲染进程的平台标识（同步、只读、纯字符串，不走 IPC）。
+   *
+   * 自绘标题栏在 macOS 上要隐藏 Windows 三键、让出红绿灯位置 —— 这是
+   * 首帧布局信息，不能等异步 IPC 回来再跳一次版式。浏览器开发态没有
+   * 这层桥，前端按非 darwin 渲染，DOM 与现有打靶脚本完全一致。
+   */
+  platform: process.platform,
   readWorkBuddyWebQuota() {
     return ipcRenderer.invoke('clab:workbuddy-web-quota');
   },

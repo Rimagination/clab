@@ -14,7 +14,7 @@
  */
 
 import { build } from 'esbuild';
-import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 
 const OUT_DIR = 'dist-electron';
@@ -104,6 +104,9 @@ await cp('skills/group-chat', `${OUT_DIR}/group-chat-skills`, { recursive: true 
 try {
   await cp('build/icon.png', `${OUT_DIR}/icon.png`);
   await cp('build/tray-icon.ico', `${OUT_DIR}/tray-icon.ico`);
+  // macOS 托盘模板图标（main.ts 的 createTray 在 darwin 上读这一套）
+  await cp('build/tray-iconTemplate.png', `${OUT_DIR}/tray-iconTemplate.png`).catch(() => {});
+  await cp('build/tray-iconTemplate@2x.png', `${OUT_DIR}/tray-iconTemplate@2x.png`).catch(() => {});
 } catch {
   console.warn('⚠ 未找到 build/icon.png 或 build/tray-icon.ico，跳过窗口/托盘图标（先运行 node scripts/make-icons.mjs）');
 }
@@ -118,6 +121,24 @@ try {
  * 文件执行。
  */
 await cp('server/agents/adapters/sdk-settings-shim.cjs', `${OUT_DIR}/sdk-settings-shim.cjs`);
+
+/**
+ * macOS：node-pty 的 darwin 预编译件里 spawn-helper 从 npm tarball 解出来
+ * 没有执行位（posix_spawnp EACCES → PTY 直接不可用）。electron-builder 原样
+ * 拷贝文件模式，不在这里补位的话**打包态**同样起不来。dev（electron:dev）
+ * 与打包（build:electron 先行）两条链路都会经过这里，一次修两边。
+ */
+if (process.platform === 'darwin') {
+  for (const helper of ['node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper', 'node_modules/node-pty/prebuilds/darwin-x64/spawn-helper']) {
+    try {
+      if (await readFile(helper).catch(() => null)) {
+        await chmod(helper, 0o755);
+      }
+    } catch {
+      /* 没有该平台预编译件就不动 */
+    }
+  }
+}
 
 // A remote host installs this same backend and UI using its own Node and Git.
 // Include only selected build output and the production dependency manifest.
