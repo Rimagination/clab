@@ -8,10 +8,23 @@
     "needs-electron": "需要真跑打包后的 win-unpacked/Clab.exe，依赖本机有可执行的包。",
     "needs-built-app": "需要 dist / 浏览器 / 图标等构建产物，不能在主链构建之前跑。",
     "needs-local-cli": "依赖本机 Agent CLI、垫片或真实凭据，换机器结果不同。",
+    "source-probe": "反向探针会短暂修改受跟踪的源码，适合在独立工作树手动运行。",
     "known-red": "刻意不挂链的既有红灯，挂进去会让主链长期断在前段。",
     "retired": "脚本自述已退役，被测 UI 已不存在，保留仅作历史记录。"
   },
   "entries": {
+    "verify:connect": {
+      "category": "needs-built-app",
+      "reason": "使用编译后的 Connect 页面、系统浏览器，以及配置测试主机密钥的本地 Cloudflare Worker。"
+    },
+    "verify:codex-shared-provider": {
+      "category": "needs-local-cli",
+      "reason": "使用系统安装或 SDK 提供的 Codex CLI，通过回环服务验证凭据绑定和续接。"
+    },
+    "verify:agent-status-copy-probe": {
+      "category": "source-probe",
+      "reason": "临时改写源码来确认 Agent 状态文案闸门会拒绝回归，脚本结束后恢复文件。"
+    },
     "verify:remote-chat": {
       "category": "needs-built-app",
       "reason": "使用已构建的浏览器界面连接回环续聊端口，以隔离数据库验证配对、原会话续接及撤销访问。"
