@@ -10,9 +10,8 @@ Clab — 随安装包分发的第三方组件许可清单
      / xterm 等），因此同样需要署名；
   3. Electron 运行时本体（内含 Chromium）。
 
-例外：codex / claude 的 npm 平台包虽在依赖树里，但自 2026-11-19 起不随包，
-改为首次使用时从 npm 镜像按需下载；它们的「来源」字段如实标注，
-仍列出是因为清单宁多勿少（多列不违规，漏列才丢署名）。
+例外：Codex / Claude 的 npm 平台运行组件由用户按需获取，不随 Windows 或
+macOS 安装包分发，因此不在这份随包清单中。
 
 不在此列的：vite / tailwindcss / electron-builder / tsx 等
 纯构建与测试工具 —— 它们只在开发机上运行，产物里没有它们的代码。
@@ -21,7 +20,7 @@ Clab — 随安装包分发的第三方组件许可清单
 许可字段），打包时跟着父包一起进安装包。它们列在各自父包的「内嵌子包」下，
 许可与署名按**它自己的**声明算，不能只记父包。
 
-组件数：336　许可分布：MIT × 278 · Apache-2.0 × 15 · BSD-3-Clause × 12 · BSD-2-Clause × 12 · ISC × 11 · 0BSD × 3 · SEE LICENSE IN README.md × 1 · SEE LICENSE IN LICENSE.md × 1 · (MPL-2.0 OR Apache-2.0) × 1 · Unlicense × 1 · MPL-2.0 × 1
+组件数：334　许可分布：MIT × 278 · Apache-2.0 × 14 · BSD-3-Clause × 12 · BSD-2-Clause × 12 · ISC × 11 · 0BSD × 3 · SEE LICENSE IN README.md × 1 · (MPL-2.0 OR Apache-2.0) × 1 · Unlicense × 1 · MPL-2.0 × 1
 
 许可全文：各组件在自己的 npm 包里随附 LICENSE 文件，npm 公开源可下载。
 本项目不修改这些组件的源码（`patches/node-pty+1.1.0.patch` 仅调整本地构建参数，
@@ -43,11 +42,6 @@ Clab — 随安装包分发的第三方组件许可清单
   许可：SEE LICENSE IN README.md
   版权：（该包未随附独立版权行；包元数据 author：Anthropic <support@anthropic.com>）
   来源：后端依赖（原样进 app.asar）
-
-@anthropic-ai/claude-agent-sdk-darwin-arm64 0.3.316
-  许可：SEE LICENSE IN LICENSE.md
-  版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
-  来源：按需下载（不随安装包，首次使用时从 npm 镜像取）
 
 @anthropic-ai/sdk 1.3.0
   许可：Apache-2.0
@@ -180,11 +174,6 @@ Clab — 随安装包分发的第三方组件许可清单
   来源：后端依赖（原样进 app.asar）
 
 @openai/codex 0.166.0
-  许可：Apache-2.0
-  版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
-  来源：后端依赖（原样进 app.asar）
-
-@openai/codex 0.166.0-darwin-arm64
   许可：Apache-2.0
   版权：（该包未随附 LICENSE 文件，许可依据其 package.json 元数据）
   来源：后端依赖（原样进 app.asar）

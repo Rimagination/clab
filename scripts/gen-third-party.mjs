@@ -27,7 +27,7 @@
  */
 import { execSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -370,18 +370,9 @@ function bundledDirs() {
   return out;
 }
 
-/**
- * 这些 npm 平台包虽在 dependencies 树里，但 2026-11-19 起被
- * electron-builder.yml 的 `files` 排除，改为用户首次使用时从 npm 镜像
- * 按需下载（vendorComponents.ts）。标注「原样进 asar」是过时信息 ——
- * 清单仍列出它们（多列不违规、更保守），但来源必须如实写。
- *
- * 2026-11-29（macOS 适配）：darwin 平台包与 win32 同策略，mac.files 同样
- * 排除、同样按需下载，四个 darwin 条目一并登记。
- *
- * ⚠️ 与 electron-builder.yml 的 files 排除规则、vendorComponents.ts 的
- * 白名单三处必须同步；任一处改动都要回来核对这里。
- */
+// These platform-specific runtime archives are excluded by electron-builder.yml.
+// npm installs only the host's optional archive and npm aliases can have a
+// different name in package.json. Use the installed path to identify them.
 const ON_DEMAND_PACKAGES = new Set([
   '@anthropic-ai/claude-agent-sdk-win32-x64',
   '@openai/codex-win32-x64',
@@ -392,7 +383,7 @@ const ON_DEMAND_PACKAGES = new Set([
 ]);
 
 const seen = new Map();
-/** 每一条带上「它凭什么随包分发」：后端原样打包 / 前端构建内联 / 运行时本体 / 按需下载 */
+/** 每一条带上「它凭什么随包分发」：后端原样打包 / 前端构建内联 / 运行时本体 */
 function add(dir, pkg, origin) {
   const key = `${pkg.name}@${pkg.version}`;
   if (seen.has(key)) return;
@@ -401,14 +392,14 @@ function add(dir, pkg, origin) {
     version: pkg.version || '?',
     license: resolvedLicense(dir, pkg),
     copyright: copyrightOf(dir, pkg),
-    origin: ON_DEMAND_PACKAGES.has(pkg.name)
-      ? '按需下载（不随安装包，首次使用时从 npm 镜像取）'
-      : origin,
+    origin,
     nested: nestedPackages(dir, pkg.name),
   });
 }
 
 for (const dir of productionDirs()) {
+  const installedName = basename(dirname(dir)) + '/' + basename(dir);
+  if (ON_DEMAND_PACKAGES.has(installedName)) continue;
   const pj = join(dir, 'package.json');
   if (!existsSync(pj)) continue;
   let pkg;
@@ -453,9 +444,8 @@ const lines = [
   '     / xterm 等），因此同样需要署名；',
   '  3. Electron 运行时本体（内含 Chromium）。',
   '',
-  '例外：codex / claude 的 npm 平台包虽在依赖树里，但自 2026-11-19 起不随包，',
-  '改为首次使用时从 npm 镜像按需下载；它们的「来源」字段如实标注，',
-  '仍列出是因为清单宁多勿少（多列不违规，漏列才丢署名）。',
+  '例外：Codex / Claude 的 npm 平台运行组件由用户按需获取，不随 Windows 或',
+  'macOS 安装包分发，因此不在这份随包清单中。',
   '',
   '不在此列的：vite / tailwindcss / electron-builder / tsx 等',
   '纯构建与测试工具 —— 它们只在开发机上运行，产物里没有它们的代码。',
