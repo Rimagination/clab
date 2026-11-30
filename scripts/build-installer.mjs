@@ -56,7 +56,7 @@ const explicitPlatform = extraArgs.find(a => ['--mac', '--win', '--linux'].inclu
 const archFlag = extraArgs.find(a => ['--x64', '--arm64', '--ia32', '--universal'].includes(a));
 const isMacTarget = explicitPlatform === '--mac';
 const isWinTarget = explicitPlatform === '--win' || !explicitPlatform;
-const targetArch = archFlag ?? (isMacTarget ? 'arm64' : 'x64');
+const targetArch = archFlag?.slice(2) ?? (isMacTarget ? 'arm64' : 'x64');
 const targetFlags = [isMacTarget ? '--mac' : '--win', `--${targetArch}`];
 
 /**

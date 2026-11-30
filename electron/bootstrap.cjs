@@ -32,19 +32,42 @@ if (typeof electron === 'string' || !electron.app) {
 const { app } = electron;
 const path = require('node:path');
 
-// Finder/Dock launches inherit launchd's minimal PATH. Seed common user install
-// locations before the harness, terminal, and CLI probes inherit the environment.
+// Finder/Dock launches inherit launchd's minimal PATH. Read the login shell
+// before the harness, terminal, and CLI probes inherit the environment.
 if (process.platform === 'darwin') {
-  const home = require('node:os').homedir();
-  const inherited = (process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin').split(path.delimiter);
+  const { execFileSync } = require('node:child_process');
+  const { homedir, userInfo } = require('node:os');
+  const home = homedir();
+  const systemPaths = ['/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+  const inherited = (process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute);
+  let loginPaths = [];
+  if (inherited.every(dir => systemPaths.includes(dir))) {
+    try {
+      const shell = process.env.SHELL || userInfo().shell || '/bin/zsh';
+      if (path.isAbsolute(shell)) {
+        const output = execFileSync(shell, ['-ilc', 'printf "\\nCLAB_PATH=%s\\n" "$PATH"'], {
+          cwd: home,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 1500,
+          maxBuffer: 128 * 1024,
+        });
+        const marker = output.split(/\r?\n/).reverse().find(line => line.startsWith('CLAB_PATH='));
+        if (marker) loginPaths = marker.slice('CLAB_PATH='.length).split(path.delimiter).filter(path.isAbsolute);
+      }
+    } catch {
+      // Login scripts can require a terminal. The common install locations still apply.
+    }
+  }
   const extra = [
     '/opt/homebrew/bin',
     '/usr/local/bin',
     path.join(home, '.npm-global', 'bin'),
     path.join(home, '.local', 'bin'),
+    path.join(home, '.volta', 'bin'),
     path.join(home, '.bun', 'bin'),
   ];
-  process.env.PATH = [...new Set([...inherited, ...extra])].join(path.delimiter);
+  process.env.PATH = [...new Set([...loginPaths, ...inherited, ...extra, ...systemPaths])].join(path.delimiter);
 }
 
 // `electron . --dev`：前端由 Vite 提供，后端仍跑在本进程里
