@@ -32,7 +32,7 @@ let userProfile = { nickname: initialNickname, avatar: 'panda', avatarImage: '/a
 const avatarDirectory = join(dataDirectory, 'avatars');
 mkdirSync(avatarDirectory);
 writeFileSync(join(avatarDirectory, profileFile), png);
-const video = readFileSync(new URL('../website/assets/product-contacts.mp4', import.meta.url));
+const video = readFileSync(new URL('../website/assets/product-team.mp4', import.meta.url));
 const report = 'Attached report bytes from the original host.\n'.repeat(4600);
 const hiddenName = '.unshared.png';
 mkdirSync(session.cwd, { recursive: true });
