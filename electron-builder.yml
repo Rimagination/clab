@@ -158,6 +158,8 @@ win:
   # 非 win32-x64 平台二进制排除（原顶层瘦身批次 1，Windows 清单逐字不动）：
   # 只删「非目标平台」的副本——win32-x64 一个都不动（冒烟闸门会验证）。
   files:
+    # Keep this matcher scoped to the top-level runtime allowlist.
+    - package.json
     - '!node_modules/node-pty/prebuilds/darwin-arm64/**'
     - '!node_modules/node-pty/prebuilds/darwin-x64/**'
     - '!node_modules/node-pty/prebuilds/win32-arm64/**'
@@ -194,6 +196,9 @@ mac:
   category: public.app-category.developer-tools
   identity: '-'
   hardenedRuntime: true
+  extraResources:
+    - from: LICENSE
+      to: LICENSE
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.inherit.plist
   target:
