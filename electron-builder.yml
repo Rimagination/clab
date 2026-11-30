@@ -204,6 +204,8 @@ mac:
   # dmg 与 zip 扩展名不同，不存在 nsis/portable 那种同名互踩问题
   artifactName: ${productName}-${version}-${arch}.${ext}
   files:
+    # mac.files 需要正向匹配项，避免 electron-builder 补入通配符。
+    - package.json
     # 排除 Windows / Linux 副本（darwin-arm64 不在否定清单里 = 保留）
     - '!node_modules/node-pty/prebuilds/{darwin-x64,linux-*,win32-*}/**'
     - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/ripgrep/{x64-darwin,arm64-linux,x64-linux,x64-win32}/**'

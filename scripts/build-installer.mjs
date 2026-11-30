@@ -31,7 +31,7 @@
  * 用法：node scripts/build-installer.mjs [electron-builder 的额外参数]
  */
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -292,6 +292,13 @@ function restoreDefaultAppAsar(hidden) {
       `[build-installer] ★ 放回 default_app.asar 失败（${e.code}），它现在停在 ${DEFAULT_APP_ASAR + ASIDE_SUFFIX}`
     );
   }
+}
+
+// Electron downloads its runtime on first use. electron-builder expects the
+// unpacked runtime at electronDist before it starts packaging.
+const electronDist = path.join('node_modules', 'electron', 'dist');
+if (!extraArgs.includes('--prepackaged') && !fs.existsSync(electronDist)) {
+  execFileSync(process.execPath, ['-e', "require('electron')"], { env, stdio: 'inherit' });
 }
 
 const hidden = isWinTarget ? hideDefaultAppAsar() : false;
