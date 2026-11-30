@@ -2689,9 +2689,20 @@ const NATIVE_CONTACT_DEFS: AgentDefinition[] = [
 
 export const AGENT_DEFS: AgentDefinition[] = [...RAW_DEFS, ...NATIVE_CONTACT_DEFS, ...PROVIDER_CONTACT_DEFS].map(def => {
   const install = INSTALL_INFO[def.descriptor.id];
-  return install
-    ? { ...def, descriptor: { ...def.descriptor, install } }
-    : def;
+  if (!install) return def;
+  if (process.platform !== 'darwin' || install.requires !== 'powershell') {
+    return { ...def, descriptor: { ...def.descriptor, install } };
+  }
+  const note = '按官方页面的 macOS 步骤安装并登录，再回到 Clab 重新探测。';
+  const nativeInstall: AgentInstall = {
+    method: 'installer',
+    url: install.url,
+    requires: 'none',
+    note,
+    checkedAt: install.checkedAt,
+    checkedFrom: install.checkedFrom,
+  };
+  return { ...def, descriptor: { ...def.descriptor, install: nativeInstall, installHint: note } };
 });
 
 /**

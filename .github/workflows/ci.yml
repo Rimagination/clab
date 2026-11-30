@@ -70,7 +70,7 @@ jobs:
     # macOS 只跑「打包 + 真产物闸门」，不进上面的静态矩阵：
     # verify:ui 等打靶脚本是 Windows 机上的 Playwright 验收，移植到 mac 是另一件事。
     name: macOS arm64 打包闸门
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -79,7 +79,7 @@ jobs:
           node-version: '22'
           cache: npm
 
-      # macos-latest 官方标注为 arm64（3 核 M1）；显式断言，runner 变架构时立刻红
+      # 显式断言，避免 runner 架构变动时产生错误安装包。
       - name: 架构断言
         run: test "$(uname -m)" = "arm64"
 
@@ -101,6 +101,11 @@ jobs:
 
       - name: 安装包闸门（结构 / 架构 / 原生内容 / ad-hoc 签名）
         run: npm run verify:mac-package
+
+      - name: 安装包冒烟（标题栏 / Agent 探测 / PTY / 会话恢复）
+        run: |
+          app="$(find release -maxdepth 2 -type d -name Clab.app -print -quit)"
+          node scripts/verify-package-macos.mjs "$app"
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
