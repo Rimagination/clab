@@ -1676,7 +1676,7 @@ export const en: Record<MessageKey, string> = {
   'settings.update.section': 'Updates',
   // T8-3 (UI polish 2026-11-18): drop “this is browser dev mode” — the dev state is
   // already shown honestly as “Dev build” next to the version
-  'settings.update.unsupported': 'In-app updates are available only in the installed desktop build.',
+  'settings.update.unsupported': 'In-app updates are unavailable for this build.',
   'settings.update.viewNotes': 'View update notes',
 
   // ── A2A multi-machine collaboration ────────────────────────────────

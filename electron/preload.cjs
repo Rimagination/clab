@@ -368,6 +368,7 @@ contextBridge.exposeInMainWorld('clab', {
   },
 
   windowControl: process.argv.includes('--clab-conversation-window') ? undefined : {
+    nativeCaption: process.platform === 'darwin',
     /** @param {'minimize'|'maximize'|'close'} action */
     send(action) {
       if (action !== 'minimize' && action !== 'maximize' && action !== 'close') return;

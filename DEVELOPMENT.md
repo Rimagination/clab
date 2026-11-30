@@ -152,6 +152,27 @@ npm run build           # 前端 + 主进程
 npm run electron:build  # 出安装包
 ```
 
+### macOS 本地构建
+
+在目标架构的 Mac 上安装 Node.js 22.13+ 和 npm，执行：
+
+```bash
+npm ci
+npm run electron:build
+```
+
+`release/` 下生成 `Clab-<版本>-macOS-<架构>.dmg` 和对应的 `Clab.app`。本地构建使用 ad hoc 签名。对外分发版本需要 Developer ID 签名和 Apple 公证。
+
+可用生成的应用做冒烟验证。以 Apple Silicon 为例：
+
+```bash
+node scripts/verify-package-macos.mjs release/mac-arm64/Clab.app
+```
+
+macOS 从本机终端环境和 Homebrew 等常见位置查找 Agent。Codex 运行组件可按需下载，Claude Agent SDK 仍由用户自行安装。首次使用 Agent 时，按各厂商的流程授权。
+
+### Windows 构建
+
 Windows 上两个必须注意的点：
 
 - **`CODEBUDDY_SAFE_DELETE_ENABLED=0`** —— 构建要清 `dist`，默认走回收站会因 shim 超时卡在 `emptyDir`

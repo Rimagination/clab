@@ -52,6 +52,7 @@ import appLogo from '../assets/app-logo.png';
 /** preload 暴露的桥。浏览器开发态是 undefined，所有调用都要可选 */
 interface WindowBridge {
   windowControl?: {
+    nativeCaption: boolean;
     send(action: 'minimize' | 'maximize' | 'close'): void;
     query(): Promise<{ maximized: boolean }>;
     onStateChange(cb: (state: { maximized: boolean }) => void): () => void;
@@ -160,7 +161,7 @@ export function TitleBar({
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
-    if (!bridge) return;
+    if (!bridge || bridge.nativeCaption) return;
     let alive = true;
     // 初值：窗口可能是以最大化状态被恢复的，那时不会再有 maximize 事件
     void bridge
@@ -185,6 +186,7 @@ export function TitleBar({
       // 列表栏 / 主区标题栏，多一个 header 会让那些下标整体错位一格。
       role="banner"
       data-titlebar
+      data-native-caption={bridge?.nativeCaption ? '1' : undefined}
       data-maximized={maximized ? '1' : undefined}
       aria-label={t('titleBar.label')}
       className="tc-drag flex shrink-0 items-center"
@@ -227,22 +229,24 @@ export function TitleBar({
       {/* 三个窗口按钮贴右上角，占满标题条高度 —— 与 Windows 自带控件的
           落点一致（用户不必重新学一个位置）。`ml-auto` 把它们推到最右，
           标题文字再长也不会把按钮挤走。 */}
-      <div className="ml-auto flex h-full shrink-0 items-stretch" data-caption-group>
-        <CaptionButton action="minimize" label={t('window.minimize')}>
-          <Glyph d="M0 5h10" />
-        </CaptionButton>
-        <CaptionButton action="maximize" label={maximized ? t('window.restore') : t('window.maximize')}>
-          {maximized ? (
-            // 还原：前面一个实心框 + 后面一个只露左上两笔的框
-            <Glyph d="M2.5 2.5H9.5V9.5H2.5V2.5ZM0.5 6.5V0.5H6.5V2.5" />
-          ) : (
-            <Glyph rect />
-          )}
-        </CaptionButton>
-        <CaptionButton action="close" label={t('window.close')} danger>
-          <Glyph d="M0.5 0.5L9.5 9.5M9.5 0.5L0.5 9.5" />
-        </CaptionButton>
-      </div>
+      {!bridge?.nativeCaption && (
+        <div className="ml-auto flex h-full shrink-0 items-stretch" data-caption-group>
+          <CaptionButton action="minimize" label={t('window.minimize')}>
+            <Glyph d="M0 5h10" />
+          </CaptionButton>
+          <CaptionButton action="maximize" label={maximized ? t('window.restore') : t('window.maximize')}>
+            {maximized ? (
+              // 还原：前面一个实心框 + 后面一个只露左上两笔的框
+              <Glyph d="M2.5 2.5H9.5V9.5H2.5V2.5ZM0.5 6.5V0.5H6.5V2.5" />
+            ) : (
+              <Glyph rect />
+            )}
+          </CaptionButton>
+          <CaptionButton action="close" label={t('window.close')} danger>
+            <Glyph d="M0.5 0.5L9.5 9.5M9.5 0.5L0.5 9.5" />
+          </CaptionButton>
+        </div>
+      )}
     </div>
   );
 }

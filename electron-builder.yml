@@ -24,7 +24,6 @@ files:
   - dist-electron/**
   - connect/dist/**
   - node_modules/**
-  - package.json
   # MIT / Apache-2.0 / BSD 都要求「分发副本时保留版权与许可声明」。
   # 下面的 `!**/{...,LICENSE,LICENSE.md}` 为减小包体排除了各依赖的 LICENSE，
   # 这份清单（274 个组件的许可类型 + 版权行）就是把声明补回来的载体 ——
@@ -38,30 +37,9 @@ files:
   - '!**/*.tsbuildinfo'
   - '!**/{CHANGELOG.md,README.md,readme.md,LICENSE,LICENSE.md}'
   - '!**/{.github,.vscode,__tests__,test,tests,example,examples,docs}/**'
-  # ── 瘦身批次 1（2026-11-19，S6 报告路线①）：排除非 win32-x64 平台二进制 ──
-  # 本安装包只面向 Windows x64；以下目录是 macOS/Linux/arm64 的副本，
-  # 打进包里纯属浪费（实测 node-pty arm64 28MB + ripgrep 四平台 + genie-trash/
-  # sandbox 的 mac/linux 目录，合计约 70-90MB）。
-  # 只删「非目标平台」的副本——win32-x64 一个都不动（冒烟闸门会验证）。
-  - '!node_modules/node-pty/prebuilds/darwin-arm64/**'
-  - '!node_modules/node-pty/prebuilds/darwin-x64/**'
-  - '!node_modules/node-pty/prebuilds/win32-arm64/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/ripgrep/{arm64-darwin,arm64-linux,x64-darwin,x64-linux}/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/genie-trash/{darwin-arm64,darwin-x64,linux-arm64,linux-x64}/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/macos*/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/darwin*/**'
-  - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/linux*/**'
-  # ── 瘦身批次 2（2026-11-19）：Codex / Claude 运行组件改为按需下载 ──
-  # 两个平台包各带一个几百 MB 的可执行文件（codex.exe 354.5MB + 资源 ≈ 479.5MB、
-  # claude.exe 319.9MB），是安装包体积的绝对大头。它们不随包分发，用户第一次
-  # 使用对应 Agent 时由 `server/agents/vendorComponents.ts` 从 npm 镜像按
-  # package-lock.json 记录的 sha512 校验后下载到 `<dataDir>/vendor/<id>/`。
-  #
-  # ⚠️ 不要顺手删这两行下方的注释去「恢复内置」——那会把 setup 重新推回 385MB。
-  # 冒烟闸门 verify:package 会校验包里不含这两个目录，verify:a232 会校验
-  # 这里的排除规则仍然存在。
-  - '!node_modules/@openai/codex-win32-x64/**'
-  - '!node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/**'
+  # Codex 运行组件按需下载，Claude SDK 及其平台包由用户自行安装。
+  - '!node_modules/@openai/codex-{darwin,linux}-*/**'
+  - '!node_modules/@anthropic-ai/claude-agent-sdk-{darwin,linux}-*/**'
   # ── 合规改造（2026-11-23）：Claude SDK 本体改「用户自装」────────────
   # @anthropic-ai/claude-agent-sdk 本体约 5MB，许可是「All rights reserved」，
   # 随包分发属于再分发专有副本。改为排除：用户自行 npm i -g 安装，应用只在
@@ -149,6 +127,24 @@ nodeGypRebuild: false
 buildDependenciesFromSource: false
 
 win:
+  files:
+    # A positive pattern keeps builder from adding a catch-all to this file set.
+    - package.json
+    # ── 瘦身批次 1（2026-11-19，S6 报告路线①）：排除非 win32-x64 平台二进制 ──
+    # 本安装包只面向 Windows x64；以下目录是 macOS/Linux/arm64 的副本，
+    # 打进包里纯属浪费（实测 node-pty arm64 28MB + ripgrep 四平台 + genie-trash/
+    # sandbox 的 mac/linux 目录，合计约 70-90MB）。
+    # 只删「非目标平台」的副本——win32-x64 一个都不动（冒烟闸门会验证）。
+    - '!node_modules/node-pty/prebuilds/darwin-arm64/**'
+    - '!node_modules/node-pty/prebuilds/darwin-x64/**'
+    - '!node_modules/node-pty/prebuilds/win32-arm64/**'
+    - '!node_modules/@openai/codex-win32-x64/**'
+    - '!node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/ripgrep/{arm64-darwin,arm64-linux,x64-darwin,x64-linux}/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/genie-trash/{darwin-arm64,darwin-x64,linux-arm64,linux-x64}/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/macos*/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/darwin*/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/linux*/**'
   # 应用图标（多尺寸 .ico，由 scripts/make-icons.mjs 从 build/logo-source.png 栅格化生成）。
   #
   # 这一处同时决定了五件事，所以必须配：
@@ -170,6 +166,22 @@ win:
   # 输出目录里只剩一个 exe，看不出少了一个）。两个目标各自命名，见下面两处。
   # artifactName 只用于其他目标兜底。
   artifactName: ${productName}-${version}-${arch}.${ext}
+
+mac:
+  category: public.app-category.developer-tools
+  icon: build/icon-512.png
+  target: dmg
+  artifactName: ${productName}-${version}-macOS-${arch}.${ext}
+  files:
+    # A positive pattern keeps builder from adding a catch-all to this file set.
+    - package.json
+    - '!node_modules/node-pty/prebuilds/{linux,win32}-*/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/ripgrep/*-{linux,win32}/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/genie-trash/{linux,win32}-*/**'
+    - '!node_modules/@tencent-ai/agent-sdk/cli/vendor/sandbox-center-runtime-kit/**/{linux,win,win32,windows}*/**'
+  extraResources:
+    - from: LICENSE
+      to: LICENSE
 
 # ⚠️ 必须显式写 null。
 # 不写的话，electron-builder 会去看环境变量：只要环境里有 GITHUB_TOKEN / GH_TOKEN，

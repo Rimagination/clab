@@ -109,6 +109,43 @@ process.env.CLAB_WEB_DIR = path.join(app.getAppPath(), 'dist');
 // 真实端口由 main.ts 从 server.address() 读回。
 if (process.env.PORT === undefined) process.env.PORT = '0';
 
+// Finder starts GUI apps with a minimal PATH. Read the same PATH as a user
+// terminal before probing CLIs and spawning the backend. Keep the inherited
+// order when Clab was started from a configured shell.
+if (process.platform === 'darwin') {
+  const { execFileSync } = require('node:child_process');
+  const { userInfo } = require('node:os');
+  const systemPaths = ['/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+  const inherited = (process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute);
+  const home = app.getPath('home');
+  let loginPaths = [];
+  if (inherited.every(dir => systemPaths.includes(dir))) {
+    try {
+      const shell = process.env.SHELL || userInfo().shell || '/bin/zsh';
+      if (path.isAbsolute(shell)) {
+        const output = execFileSync(shell, ['-ilc', 'printf "\\nCLAB_PATH=%s\\n" "$PATH"'], {
+          cwd: home,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 1500,
+          maxBuffer: 128 * 1024,
+        });
+        const marker = output.split(/\r?\n/).reverse().find(line => line.startsWith('CLAB_PATH='));
+        if (marker) loginPaths = marker.slice('CLAB_PATH='.length).split(path.delimiter).filter(path.isAbsolute);
+      }
+    } catch {
+      // Some login scripts need an interactive terminal. Common install locations still work.
+    }
+  }
+  process.env.PATH = [...new Set([
+    ...loginPaths, ...inherited,
+    '/opt/homebrew/bin', '/usr/local/bin',
+    path.join(home, '.local', 'bin'), path.join(home, '.npm-global', 'bin'),
+    path.join(home, '.volta', 'bin'), path.join(home, '.bun', 'bin'),
+    ...systemPaths,
+  ])].join(path.delimiter);
+}
+
 // ── CodeBuddy CLI 探测（2026-10-30）────────────────────────────────
 // @tencent-ai/agent-sdk 内嵌的 CLI（cli/）因许可声明缺失，已从安装包排除。
 // SDK 本体 lib/（MIT）保留，但运行时 spawn CLI 需要本机已有 codebuddy。

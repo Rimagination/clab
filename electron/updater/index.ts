@@ -324,7 +324,8 @@ class UpdateController {
     this.state = {
       phase: 'idle',
       currentVersion: app.getVersion(),
-      supported: app.isPackaged,
+      // Replacing app.asar would invalidate the signed macOS application bundle.
+      supported: app.isPackaged && process.platform === 'win32',
     };
   }
 
@@ -357,7 +358,7 @@ class UpdateController {
 
   /** 启动后延迟检查一次，之后每 6 小时一次；只检查，不下载 */
   start(): void {
-    if (this.started) return;
+    if (!this.state.supported || this.started) return;
     this.started = true;
     this.reportBootOutcome();
     const schedule = (): void => {
@@ -689,6 +690,7 @@ class UpdateController {
    * 只在存在待确认标记时写 —— 正常启动不该在 temp 里留一个文件。
    */
   confirmHealthy(): void {
+    if (!this.state.supported) return;
     const marker = readMarker();
     // 只有 helper 真正换过文件（unconfirmed）才写健康文件。`pending` 只是
     // 「请求了替换」，helper 可能还没起来 —— 此时标记健康会误导 helper，

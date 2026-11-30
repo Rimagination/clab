@@ -2612,7 +2612,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     requires: 'none',
     // 故意不给 url：ZCode 只随桌面版分发，本应用不代管它的引擎与模型配置。
     // 核实不到可信的独立下载页，就不画按钮（画一个 404 比不画更糟）。
-    note: '随 ZCode 桌面版分发，没有命令行安装方式；装完把引擎软链到 PATH（本应用不代管它的模型配置）',
+    note: '随 ZCode 桌面版分发。安装后把引擎加入 PATH，可沿用本机配置，或在 Clab 的登录配置中绑定共享配置。',
     checkedAt: CHECKED,
     checkedFrom: '本机 ~/.zcode 为桌面版留下的配置；未找到可核实的独立下载页',
   },
@@ -2689,9 +2689,25 @@ const NATIVE_CONTACT_DEFS: AgentDefinition[] = [
 
 export const AGENT_DEFS: AgentDefinition[] = [...RAW_DEFS, ...NATIVE_CONTACT_DEFS, ...PROVIDER_CONTACT_DEFS].map(def => {
   const install = INSTALL_INFO[def.descriptor.id];
-  return install
-    ? { ...def, descriptor: { ...def.descriptor, install } }
-    : def;
+  if (!install) return def;
+  const platformInstall: AgentInstall = process.platform === 'darwin' && install.requires === 'powershell'
+    ? {
+      method: 'installer',
+      url: install.url,
+      requires: 'none',
+      note: '按官方页面的 macOS 步骤安装并登录，再回到 Clab 重新探测。',
+      checkedAt: install.checkedAt,
+      checkedFrom: install.checkedFrom,
+    }
+    : install;
+  return {
+    ...def,
+    descriptor: {
+      ...def.descriptor,
+      install: platformInstall,
+      ...(platformInstall !== install ? { installHint: platformInstall.note } : {}),
+    },
+  };
 });
 
 /**

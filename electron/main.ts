@@ -1301,7 +1301,8 @@ function showMainWindow() {
 }
 
 function createTray() {
-  const iconPath = join(__dirname, 'tray-icon.ico');
+  const macTray = process.platform === 'darwin';
+  const iconPath = join(__dirname, macTray ? 'icon.png' : 'tray-icon.ico');
   const image = nativeImage.createFromPath(iconPath);
   if (image.isEmpty()) {
     // 图标缺失不该让应用起不来：托盘是附加件。开发态忘了跑 make-icons
@@ -1309,7 +1310,7 @@ function createTray() {
     console.warn(`[Main] 托盘图标缺失或无法解析：${iconPath}（跑 node scripts/make-icons.mjs 生成）`);
     return;
   }
-  tray = new Tray(image);
+  tray = new Tray(macTray ? image.resize({ width: 18, height: 18 }) : image);
   tray.setToolTip('Clab');
   console.log(`[Main] 托盘图标已创建：${iconPath}`);
   tray.on('click', showMainWindow);
@@ -1392,7 +1393,11 @@ if (!ownsInstance) {
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) void createWindow();
+    if (process.platform === 'darwin') {
+      if (startupWindowShown) showMainWindow();
+    } else if (BrowserWindow.getAllWindows().length === 0) {
+      void createWindow();
+    }
   });
 }
 

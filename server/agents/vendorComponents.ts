@@ -61,7 +61,7 @@ interface GoogleVendorComponentSpec extends VendorComponentBase {
 
 export type VendorComponentSpec = NpmVendorComponentSpec | GoogleVendorComponentSpec;
 
-const CODEX_SPEC: NpmVendorComponentSpec = {
+const WINDOWS_CODEX_SPEC: NpmVendorComponentSpec = {
   id: 'codex',
   label: 'Codex',
   agentIds: ['codex'],
@@ -74,9 +74,44 @@ const CODEX_SPEC: NpmVendorComponentSpec = {
   integrity:
     'sha512-NS8Ps5oG5r19pCrMCUXwUqOui6odnUIoBlQkrjCJ+h1k6KiwCzC/+mI9d3nSZCqFoVONPBTmqyq8NYq3YaFGyA==',
   approxBytes: 479_500_000,
-  // 平台三元组写死 x64-windows：本安装包只面向 Windows x64（与 electron-builder.yml 一致）
   entryPath: 'vendor/x86_64-pc-windows-msvc/bin/codex.exe',
 };
+
+// The npm archive names and integrity values are pinned in package-lock.json.
+const MAC_CODEX_ARTIFACTS = {
+  arm64: {
+    triple: 'aarch64-apple-darwin',
+    integrity: 'sha512-5fWH6qqUInACcRADIewjlnRxDb4QLe0uriwehiZz0+viuAAB8I+WWefqw4xwHvyKaxeiGX4uK56+vrgfvFk3FQ==',
+  },
+  x64: {
+    triple: 'x86_64-apple-darwin',
+    integrity: 'sha512-Vj5wXJPizKmrzNtnRNQf9PP6FJkG3iJU/UO3NE4WvkENZGoQfmImdwf4MVRI5NgwjSuC6LT0HbBRHPVVnwGHuw==',
+  },
+};
+const macCodexArch = process.platform === 'darwin' && (process.arch === 'arm64' || process.arch === 'x64')
+  ? process.arch
+  : null;
+
+function macCodexSpec(arch: keyof typeof MAC_CODEX_ARTIFACTS): NpmVendorComponentSpec {
+  const platform = 'darwin-' + arch;
+  const version = '0.166.0-' + platform;
+  const tarball = '/@openai/codex/-/codex-' + version + '.tgz';
+  const { triple, integrity } = MAC_CODEX_ARTIFACTS[arch];
+  return {
+    id: 'codex',
+    label: 'Codex',
+    agentIds: ['codex'],
+    packageName: '@openai/codex-' + platform,
+    version,
+    tarballUrls: [
+      'https://registry.npmmirror.com' + tarball,
+      'https://registry.npmjs.org' + tarball,
+    ],
+    integrity,
+    approxBytes: 165_000_000,
+    entryPath: 'vendor/' + triple + '/bin/codex',
+  };
+}
 
 const CLAUDE_SPEC: NpmVendorComponentSpec = {
   id: 'claude',
@@ -107,7 +142,7 @@ const ANTIGRAVITY_SPEC: GoogleVendorComponentSpec = {
 };
 
 export const VENDOR_COMPONENTS = {
-  codex: CODEX_SPEC,
+  codex: macCodexArch ? macCodexSpec(macCodexArch) : WINDOWS_CODEX_SPEC,
   claude: CLAUDE_SPEC,
   antigravity: ANTIGRAVITY_SPEC,
 } satisfies Record<VendorComponentId, VendorComponentSpec>;
@@ -117,8 +152,14 @@ export function isVendorComponentId(value: unknown): value is VendorComponentId 
   return typeof value === 'string' && Object.hasOwn(VENDOR_COMPONENTS, value);
 }
 
+function supportsVendorComponent(id: VendorComponentId): boolean {
+  if (id === 'antigravity') return antigravityPlatform() !== null;
+  return process.platform !== 'darwin' || (id === 'codex' && macCodexArch !== null);
+}
+
 export function vendorComponentForAgent(agentId: string): VendorComponentSpec | null {
-  return Object.values(VENDOR_COMPONENTS).find(spec => spec.agentIds.includes(agentId)) ?? null;
+  return Object.values(VENDOR_COMPONENTS)
+    .find(spec => supportsVendorComponent(spec.id) && spec.agentIds.includes(agentId)) ?? null;
 }
 
 /** 安装根：`<dataDir>/vendor/<id>/`，与 chat.db / avatars 同级 */
@@ -162,7 +203,7 @@ export function resolveEntryFile(root: string, entryPath: string): string | null
 /** 已安装时返回可执行文件绝对路径；没装返回 null（适配器用它做回退） */
 export function resolveVendorComponentBinary(id: VendorComponentId): string | null {
   const spec = VENDOR_COMPONENTS[id];
-  if (!spec) return null;
+  if (!spec || !supportsVendorComponent(id)) return null;
   return resolveEntryFile(vendorComponentRoot(id), spec.entryPath);
 }
 
@@ -232,7 +273,7 @@ export function vendorComponentStatus(id: VendorComponentId): VendorComponentSta
 export function listVendorComponentStatuses(): VendorComponentStatus[] {
   return Object.keys(VENDOR_COMPONENTS)
     .filter(isVendorComponentId)
-    .filter(id => id !== 'antigravity' || antigravityPlatform() !== null)
+    .filter(supportsVendorComponent)
     .map(vendorComponentStatus);
 }
 
@@ -458,7 +499,7 @@ export function startVendorComponentDownload(
   id: VendorComponentId
 ): { ok: true } | { ok: false; error: string } {
   if (resolveVendorComponentBinary(id)) return { ok: false, error: '组件已就绪，无需下载' };
-  if (id === 'antigravity' && !antigravityPlatform()) return { ok: false, error: '当前平台请使用 Google 官方安装方式' };
+  if (!supportsVendorComponent(id)) return { ok: false, error: '当前平台请使用厂商官方安装方式' };
   const running = jobs.get(id);
   if (running && !running.error) {
     return { ok: false, error: '这个组件正在下载中' };

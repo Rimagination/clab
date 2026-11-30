@@ -235,8 +235,16 @@ for (const d of defs) {
 section('[10] 分布计数（改一条要有人知道）');
 const count = (m: InstallMethod) => defs.filter(d => d.install?.method === m).length;
 eq(count('npm'), 7, 'npm 类条数');
-eq(count('script'), 4, 'script 类条数');
-eq(count('installer'), 3, 'installer 类条数');
+const mac = process.platform === 'darwin';
+eq(count('script'), mac ? 0 : 4, 'script 类条数');
+eq(count('installer'), mac ? 7 : 3, 'installer 类条数');
+if (mac) {
+  for (const id of ['antigravity', 'kimicli', 'cursor', 'qoder']) {
+    const install = byId.get(id)?.install;
+    ok(install?.method === 'installer' && install.requires === 'none' && !!install.url,
+      id + ': macOS 应使用官网安装说明');
+  }
+}
 eq(count('key'), 27, 'key 类条数');
 eq(count('unknown'), 2, 'unknown 类条数');
 eq(defs.length, 43, '内置定义总数');

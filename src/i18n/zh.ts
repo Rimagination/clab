@@ -1671,7 +1671,7 @@ export const zh = {
   'settings.update.riskSuffix': '，不会触碰 data/ 里的会话、图片与设置。清单验签、sha512 与体积校验任何一项不通过都会拒绝安装。',
   'settings.update.section': '更新',
   // T8-3（UI 优化 2026-11-18）：删「当前是浏览器开发态」——开发态已在版本号处如实显示「开发版」
-  'settings.update.unsupported': '应用内更新只在安装后的桌面版可用。',
+  'settings.update.unsupported': '此构建未启用应用内更新。',
   'settings.update.viewNotes': '查看更新内容',
 
   // ── A2A 多机协作 ────────────────────────────────────────────────────

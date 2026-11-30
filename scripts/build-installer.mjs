@@ -45,6 +45,9 @@ const KEEP_UNPACKED = rawArgs.includes('--keep-unpacked');
 /** --keep-unpacked 是本脚本自己的开关，不能透传给 electron-builder（它不认识会直接报错）。 */
 const extraArgs = rawArgs.filter(a => a !== '--keep-unpacked');
 
+const macBuild = process.platform === 'darwin';
+const targetArgs = macBuild ? ['--mac', '--' + process.arch] : ['--win', '--x64'];
+
 /**
  * 把 .npmrc 里的镜像配置映射成 electron-builder 认的环境变量。
  *
@@ -169,7 +172,7 @@ const callerSetOutput = extraArgs.some(a => /^(?:--?c|--config)\.directories\.ou
 
 let outDir = DEFAULT_OUT;
 let configArg = [];
-if (fs.existsSync(LOCKED_ASAR)) {
+if (!macBuild && fs.existsSync(LOCKED_ASAR)) {
   try {
     fs.unlinkSync(LOCKED_ASAR);
   } catch {
@@ -188,12 +191,33 @@ if (fs.existsSync(LOCKED_ASAR)) {
   }
 }
 
+if (macBuild) {
+  // npm ships the Darwin prebuild's spawn-helper without its executable bit.
+  const ptyRoot = path.join('node_modules', 'node-pty');
+  const helpers = [
+    path.join(ptyRoot, 'build', 'Release', 'spawn-helper'),
+    path.join(ptyRoot, 'prebuilds', 'darwin-' + process.arch, 'spawn-helper'),
+  ].filter(file => fs.existsSync(file));
+  if (helpers.length === 0 && !extraArgs.includes('--prepackaged')) {
+    throw new Error('缺少当前架构的 node-pty spawn-helper，请先运行 npm ci');
+  }
+  for (const helper of helpers) {
+    fs.chmodSync(helper, fs.statSync(helper).mode | 0o111);
+  }
+
+  // 本地构建使用 ad hoc 签名。设置签名证书或启用身份发现时交给 builder。
+  if (env.CSC_IDENTITY_AUTO_DISCOVERY === 'false' && !env.CSC_LINK && !env.CSC_NAME &&
+      !extraArgs.some(arg => /^(?:--?c|--config)\.mac\.identity(?:=|$)/.test(arg))) {
+    configArg.push('-c.mac.identity=-');
+  }
+}
+
 const cli = path.join('node_modules', 'electron-builder', 'out', 'cli', 'cli.js');
 console.log('[build-installer] NODE_OPTIONS 已从子进程环境移除（避免 safe-delete 垫片干扰）');
 for (const key of Object.values(MIRROR_ENV)) {
   if (env[key]) console.log(`[build-installer] ${key}=${env[key]}`);
 }
-console.log(`[build-installer] 目标平台 win/x64${extraArgs.length ? '，额外参数 ' + extraArgs.join(' ') : ''}`);
+console.log(`[build-installer] 目标平台 ${macBuild ? 'mac/' + process.arch : 'win/x64'}${extraArgs.length ? '，额外参数 ' + extraArgs.join(' ') : ''}`);
 console.log(
   `[build-installer] 输出目录：${callerSetOutput ? '（由调用方参数指定）' : `${outDir}/`}（快照到 release-pNN 时以此为源）`
 );
@@ -263,7 +287,7 @@ function healDefaultAppAsar() {
     }
   }
 }
-healDefaultAppAsar();
+if (!macBuild) healDefaultAppAsar();
 
 function restoreDefaultAppAsar(hidden) {
   if (!hidden) return;
@@ -276,7 +300,7 @@ function restoreDefaultAppAsar(hidden) {
   }
 }
 
-const hidden = hideDefaultAppAsar();
+const hidden = !macBuild && hideDefaultAppAsar();
 
 /**
  * 打包成功后删掉 win-unpacked 中间产物。
@@ -292,7 +316,7 @@ const hidden = hideDefaultAppAsar();
  *                      CI 发版链路紧接着要读里面的 resources/app.asar 签更新清单
  */
 function cleanupUnpacked(code) {
-  if (code !== 0) return;
+  if (macBuild || code !== 0) return;
   if (KEEP_UNPACKED) {
     console.log('[build-installer] --keep-unpacked：保留 win-unpacked');
     return;
@@ -317,7 +341,7 @@ function cleanupUnpacked(code) {
 
 // configArg 必须排在 extraArgs **之后**：两者都可能给 `directories.output`，
 // 后出现的覆盖先出现的，这样「调用方显式指定 > 脚本自动回退」的优先级才成立。
-const child = spawn(process.execPath, [cli, '--win', '--x64', ...extraArgs, ...configArg], {
+const child = spawn(process.execPath, [cli, ...targetArgs, ...extraArgs, ...configArg], {
   stdio: 'inherit',
   env,
 });

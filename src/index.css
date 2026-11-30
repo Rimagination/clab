@@ -912,6 +912,7 @@ select:focus-visible {
      按钮占多高），渲染进程按它画这条横条。两边差 1px，按钮就会压在横条
      的底边线上；差得多，按钮会悬在横条上方或探到下面的标题栏里。 */
   --tc-titlebar-height: 40px;
+  --tc-mac-caption-inset: 76px;
 
   /* ── 标题栏统一高度 ──
      主区标题栏 = 上下 py-5(40) + 标题行 24 + 间距 2 + 副标题 18 = 84，
@@ -1255,6 +1256,8 @@ select:focus-visible {
 .tc-pane-button--label { gap: 4px; padding-inline: 8px; font-size: var(--text-caption); }
 .tc-pane-button:hover { background: var(--tc-hover-chrome); color: var(--td-text-color-primary); }
 .tc-pane-button:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: -2px; }
+[data-titlebar][data-native-caption] { padding-inline-start: var(--tc-mac-caption-inset); }
+
 [data-titlebar-history]:disabled { background: transparent; color: var(--td-text-color-disabled); cursor: default; }
 
 @media (pointer: coarse) {

@@ -25,9 +25,11 @@ import {
   extractTarball,
   isSafeTarEntry,
   isVendorComponentId,
+  listVendorComponentStatuses,
   parseAntigravityManifest,
   resolveEntryFile,
   resolveVendorComponentBinary,
+  startVendorComponentDownload,
   systemTarPath,
   vendorComponentRoot,
   vendorComponentStatus,
@@ -137,7 +139,13 @@ function ok(cond: boolean, label: string, detail?: string) {
   eq(resolveVendorComponentBinary('codex'), null, '未安装时应解析为 null');
   eq(vendorComponentStatus('codex').state, 'missing', '未安装时状态应为 missing');
 
-  const entry = path.join(vendorComponentRoot('codex'), 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');
+  const mac = process.platform === 'darwin';
+  const triple = mac ? (process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin') : 'x86_64-pc-windows-msvc';
+  const entry = path.join(vendorComponentRoot('codex'), 'vendor', triple, 'bin', mac ? 'codex' : 'codex.exe');
+  if (mac) {
+    eq(listVendorComponentStatuses().map(status => status.id), ['codex'], 'macOS 只提供兼容的组件下载');
+    eq(startVendorComponentDownload('claude').ok, false, 'macOS 拒绝下载 Windows Claude 组件');
+  }
   fs.mkdirSync(path.dirname(entry), { recursive: true });
   fs.writeFileSync(entry, 'stub');
   try {
