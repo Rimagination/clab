@@ -183,24 +183,25 @@ npm run clean:all            # 额外清 dist / dist-electron
   磁盘空间不释放；该工具先同盘 `rename` 到工作区外的 `<盘符>:\_clab-trash` 再永久删除。
 - 若空间滞留在回收站（`$Recycle.Bin`），需要用户手动清空回收站。
 
-### macOS 打包（Apple Silicon arm64，ad-hoc 签名）
+### macOS 候选包（Apple Silicon arm64）
 
 ```bash
 npm ci          # 本地走镜像时：ELECTRON_MIRROR=https://registry.npmmirror.com/-/binary/electron/ npm ci
                 # （npm 11 起不再认 .npmrc 里的 electron_mirror 项目配置，需显式环境变量）
 npm run build && npm run build:electron
-node scripts/build-installer.mjs --mac --keep-unpacked
+npm run verify:mac-adaptation
+node scripts/build-installer.mjs --mac --arm64 --keep-unpacked --publish never
 npm run verify:mac-package
+node scripts/verify-package-macos.mjs release/mac-arm64/Clab.app
 ```
 
 产物：`release/Clab-<版本>-arm64.dmg` 与 `.zip`（`--keep-unpacked` 保留
 `release/mac-arm64/Clab.app` 供 `verify:mac-package` 核对真实内容）。
 
-- 签名是 **ad-hoc**（`mac.identity: "-"`）。`CSC_IDENTITY_AUTO_DISCOVERY=false`
-  只关钥匙串发现，不会自动 ad-hoc —— 两件事不要混。
-- 首次打开**下载来的** dmg/zip 时 Gatekeeper 会拦：Apple 菜单 → 系统设置 →
-  隐私与安全性 → 安全性 → 点「仍要打开」（部分老系统可右键 → 打开）。
-  Developer ID + notarize 是后续可选发布配置，不在当前里程碑。
+- 内部候选包使用 **ad-hoc** 签名（`mac.identity: "-"`）。挂载 DMG 后，可以对镜像内的
+  `Clab.app` 再运行 `verify-package-macos.mjs`，确认实际交付包能打开。
+- 公开下载包使用 **Developer ID Application** 签名，完成 Apple 公证并附加公证票据。
+  发布前在干净的 Mac 环境下载并打开签名后的 DMG。
 - macOS 上**没有**应用内自动更新（updater 判不支持，界面显示「不支持」）；
   Codex / Claude 的**内置下载**支持 win32-x64 与 darwin-arm64（规格见
   `server/agents/vendorComponents.ts`，其余平台用官方或本机安装）；

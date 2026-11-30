@@ -2612,7 +2612,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     requires: 'none',
     // 故意不给 url：ZCode 只随桌面版分发，本应用不代管它的引擎与模型配置。
     // 核实不到可信的独立下载页，就不画按钮（画一个 404 比不画更糟）。
-    note: '随 ZCode 桌面版分发，没有命令行安装方式；装完把引擎软链到 PATH（本应用不代管它的模型配置）',
+    note: '随 ZCode 桌面版分发。安装后把引擎加入 PATH，可沿用本机配置，或在 Clab 的登录配置中绑定共享配置。',
     checkedAt: CHECKED,
     checkedFrom: '本机 ~/.zcode 为桌面版留下的配置；未找到可核实的独立下载页',
   },
