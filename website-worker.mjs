@@ -1,12 +1,27 @@
-const installer = 'Clab-0.1.0-x64-setup.exe';
-const installerSize = '185165034';
-const releaseUrl = `https://github.com/Rimagination/clab/releases/download/0.1.0/${installer}`;
+const releaseBase = 'https://github.com/Rimagination/clab/releases/download';
+const downloads = new Map([
+  ['/download/Clab-0.1.0-x64-setup.exe', {
+    installer: 'Clab-0.1.0-x64-setup.exe',
+    installerSize: '185165034',
+    releaseTag: '0.1.0',
+    contentType: 'application/octet-stream',
+  }],
+  ['/download/Clab-0.1.0-arm64.dmg', {
+    installer: 'Clab-0.1.0-arm64.dmg',
+    installerSize: '190156568',
+    releaseTag: '0.1.0-macos',
+    contentType: 'application/x-apple-diskimage',
+  }],
+]);
 
 export default {
   async fetch(request, env) {
-    if (new URL(request.url).pathname !== `/download/${installer}`) {
+    const download = downloads.get(new URL(request.url).pathname);
+    if (!download) {
       return env.ASSETS.fetch(request);
     }
+    const { installer, installerSize, releaseTag, contentType } = download;
+    const releaseUrl = `${releaseBase}/${releaseTag}/${installer}`;
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
     }
@@ -35,7 +50,7 @@ export default {
     }
 
     const headers = new Headers({
-      'Content-Type': 'application/octet-stream',
+      'Content-Type': contentType,
       'Content-Disposition': `attachment; filename="${installer}"`,
       'Cache-Control': 'public, max-age=3600',
       'X-Content-Type-Options': 'nosniff',

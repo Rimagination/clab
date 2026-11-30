@@ -293,6 +293,8 @@ section[id] { scroll-margin-top: 32px; }
 .start h2 { font-size: clamp(1.9rem, 4.3vw, 2.8rem); }
 .start p { margin-top: 8px; color: var(--muted); }
 .start-actions { display: grid; justify-items: center; gap: 7px; flex: none; }
+.start-downloads { display: flex; flex-wrap: wrap; gap: 14px 18px; }
+.start-download { display: grid; justify-items: center; gap: 7px; }
 .start-actions small { color: var(--muted); font-size: .8125rem; }
 .start-links { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .start-source { color: var(--purple); font-size: .875rem; text-underline-offset: 3px; }
