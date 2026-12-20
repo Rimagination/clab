@@ -3,6 +3,8 @@
 </p>
 <h1 align="center">Clab</h1>
 <p align="center">和不同 Agent 分别聊，需要协作时就拉个群。</p>
+
+<p align="center">Bring Codex, Claude Code and Gemini CLI into a local multi-agent group chat. Assign separate tasks, compare replies and hand off a conversation without retyping the context.</p>
 <p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">下载 Windows 版</a> · <a href="./README.en.md">English</a></p>
 <p align="center"><a href="#这是什么">这是什么</a> · <a href="#能做什么">能做什么</a> · <a href="#快速开始">快速开始</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a> · <a href="#致谢">致谢</a></p>
 
