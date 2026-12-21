@@ -2,15 +2,35 @@
   <img src="build/icon-512.png" width="112" height="112" alt="Clab logo">
 </p>
 <h1 align="center">Clab</h1>
-<p align="center">Chat with your Agents individually, or bring them together to divide the work.</p>
-<p align="center"><a href="https://www.clab.work/">Website</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">Download for Windows</a> · <a href="./README.md">简体中文</a></p>
-<p align="center"><a href="#what-it-is">What it is</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#quick-start">Quick start</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a> · <a href="#acknowledgments">Acknowledgments</a></p>
+<p align="center">Bring Codex, Claude Code and Gemini CLI into a local desktop group chat. Divide the work, compare replies and hand off context.</p>
+<p align="center"><a href="https://www.clab.work/">Website</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">Download for Windows</a> · <a href="./README.md">简体中文</a> · <strong>English</strong></p>
+<p align="center"><a href="#what-it-is">What it is</a> · <a href="#quick-start">Quick start</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a> · <a href="#acknowledgments">Acknowledgments</a></p>
 
 ![Codex, Claude Code, Gemini CLI, and WorkBuddy chats in the Clab conversation list](website/assets/product-inbox.webp)
 
 ## What it is
 
 Clab is a local desktop workspace for working with multiple Agents. Open Codex, Claude Code, Gemini CLI, and others from one conversation list, or add them to a group and @mention each Agent with a separate assignment. Their replies appear in the same chat.
+
+## Quick start
+
+Each provider manages its Agent's sign-in, usage, and charges. Available tools depend on the Agent's configuration. The paired host needs to be online for remote chat.
+
+1. Download and run the [Clab 0.1.0 installer for Windows x64](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe), then open Clab.
+2. Open Contacts and choose an Agent that is already signed in. Use Get Agents to see installation or sign-in options.
+3. Create a group and give each Agent one assignment. For example, have Codex draft a registration form, Claude Code check the flow, and Gemini CLI write an announcement.
+
+### Try a two-agent review
+
+Pick two signed-in agents and mention them from the group member list. Use a draft or an example that can be shared with both providers.
+
+```text
+@Codex Draft a five-field registration form for a seminar. Tell me why each field is needed.
+@Claude Code Check the form for unnecessary personal data and missing accessibility options.
+Keep your suggestions in this chat. Do not create files or publish a form.
+```
+
+Look for two separate replies in the same thread. Forward the review to the author for a revision, then compare the two versions.
 
 ## What you can do
 
@@ -23,13 +43,24 @@ Clab is a local desktop workspace for working with multiple Agents. Open Codex, 
 | Act on GitHub PR feedback | Review failed checks and comments, then send them back to the original task. |
 | Continue on a phone | Pair a browser with the host computer to view progress and send a follow-up. |
 
-## Quick start
+## Data & privacy
 
-1. Download and run the [Clab 0.1.0 installer for Windows x64](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe), then open Clab.
-2. Open Contacts and choose an Agent that is already signed in. Use Get Agents to see installation or sign-in options.
-3. Create a group and give each Agent one assignment. For example, have Codex draft a registration form, Claude Code check the flow, and Gemini CLI write an announcement.
+Clab stores its local runtime data in `data/`, **never committed** (blocked by `.gitignore`):
 
-Each provider manages its Agent's sign-in, usage, and charges. Available tools depend on the Agent's configuration. The paired host needs to be online for remote chat.
+| File | Contents |
+|---|---|
+| `chat.db` | Sessions and messages — real conversation content |
+| `agent-credentials.json` | API keys / access tokens per Agent |
+| `permission-rules.json` | Custom permission rules |
+| `images/` | Generated images |
+
+The app collects no statistics, no analytics, no crash reporting, and has no install ID — there is no telemetry module in the codebase. Keys are read from environment variables or local credential files only, never written into source.
+
+Each connected agent may send prompts and selected material to its provider. Review its data policy before sharing private files. Clab also prompts for permission when an operation exceeds its configured scope.
+
+![Permission gate](docs/screenshots/04-settings.png)
+
+*The server ships 23 dangerous-command classes + 14 confirmation classes built in; `rm -rf` and force-pushing main are rejected outright in any mode.*
 
 ## Further reading
 
@@ -63,6 +94,17 @@ Built-in integrations detect predefined commands and installation paths.
 ![Contacts](docs/screenshots/01-contacts.png)
 
 *The address book is a flat list with online Agents first; avatar badges and row-end status words are real probing results, not settings.*
+
+## Continue on another device
+
+Open Settings on the host and choose the multi-device connection option. Generate a one-time link from the conversation you want to resume. Scan it on your phone or open it on a second computer within ten minutes. The original host must stay online. Remove a paired device on the host when access is no longer needed.
+
+- **Local network**. Both devices must be reachable. Check the certificate fingerprint against the host settings before accepting a first connection.
+- **Remote browser**. Use a configured public entry point or a trusted, self-hosted relay. A paired browser uses the host session's permissions. The self-hosted relay terminates HTTPS, so use infrastructure you control. See the [host and relay instructions in Chinese](./README.md#跨电脑续聊).
+- **SSH workspace**. Add a host in multi-device settings. A remote development workspace needs Node.js 22.13 or later, npm and Git. Remote agents use the account and permissions on that host. Opening a workspace and forwarding an existing chat are separate actions.
+- **Workspace access**. Only enable editing and terminal access for a trusted device. The host account's permissions apply. Disconnecting a forwarding session does not stop a job on the host.
+
+While Deep Research runs, queue a follow-up or correct the current direction. A queued task can be resumed from the group after a stop or host restart.
 
 ## Tech stack
 
@@ -118,25 +160,6 @@ Currently **192** `verify:*` scripts (excluding `verify:ui` itself), with 139 se
 the stop chain and other regression-prone spots. Counts drift with versions — read `package.json` for current values.
 
 </details>
-
-## Data & privacy
-
-Runtime data lives entirely in `data/`, **never committed** (blocked by `.gitignore`):
-
-| File | Contents |
-|---|---|
-| `chat.db` | Sessions and messages — real conversation content |
-| `agent-credentials.json` | API keys / access tokens per Agent |
-| `permission-rules.json` | Custom permission rules |
-| `images/` | Generated images |
-
-The app collects no statistics, no analytics, no crash reporting, and has no install ID — there is no telemetry module in the codebase. Keys are read from environment variables or local credential files only, never written into source.
-
-Out-of-bounds operations get intercepted and asked:
-
-![Permission gate](docs/screenshots/04-settings.png)
-
-*The server ships 23 dangerous-command classes + 14 confirmation classes built in; `rm -rf` and force-pushing main are rejected outright in any mode.*
 
 ## Acknowledgments
 

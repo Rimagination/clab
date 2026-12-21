@@ -2,17 +2,36 @@
   <img src="build/icon-512.png" width="112" height="112" alt="Clab Logo">
 </p>
 <h1 align="center">Clab</h1>
-<p align="center">和不同 Agent 分别聊，需要协作时就拉个群。</p>
+<p align="center">在本地桌面把 Codex、Claude Code 和 Gemini CLI 拉进同一个群，分配任务、比较回复、交接上下文。</p>
 
-<p align="center">Bring Codex, Claude Code and Gemini CLI into a local multi-agent group chat. Assign separate tasks, compare replies and hand off a conversation without retyping the context.</p>
-<p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">下载 Windows 版</a> · <a href="./README.en.md">English</a></p>
-<p align="center"><a href="#这是什么">这是什么</a> · <a href="#能做什么">能做什么</a> · <a href="#快速开始">快速开始</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a> · <a href="#致谢">致谢</a></p>
+<p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">下载 Windows 版</a> · <strong>简体中文</strong> · <a href="./README.en.md">English</a></p>
+<p align="center"><a href="#这是什么">这是什么</a> · <a href="#快速开始">快速开始</a> · <a href="#能做什么">能做什么</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a> · <a href="#致谢">致谢</a></p>
 
 ![Clab 中的 Codex、Claude Code、Gemini CLI 和 WorkBuddy 会话列表](website/assets/product-inbox.webp)
 
 ## 这是什么
 
 Clab 是一款本地多 Agent 协作桌面应用。Codex、Claude Code、Gemini CLI 等 Agent 都能出现在同一份通讯录里。打开任意一段会话就能接着聊，也可以把多个 Agent 拉进一个群，用一条消息分别 @ 他们安排任务。每个 Agent 的回复都会回到群里。
+
+## 快速开始
+
+Agent 的登录、额度和费用由各自的服务管理。可用的工具取决于 Agent 的配置。跨设备续聊时，已配对的原主机需要在线。
+
+1. 下载 [Clab 0.1.0 Windows x64 安装包](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe)，安装并打开 Clab。
+2. 打开「通讯录」，选择已经登录的 Agent。需要新增时，从「获取 Agent」进入对应的安装或授权流程。
+3. 试着拉一个群，给每位成员分一项任务。例如让 Codex 整理报名页、Claude Code 核对报名流程、Gemini CLI 起草活动通知。
+
+### 第一次群聊可以这样试
+
+从成员列表选择两个已经登录的 Agent。先用可以交给这两家服务处理的示例材料。
+
+```text
+@Codex 为一场学术讲座拟一张五项报名表，说明为什么需要每一项。
+@Claude Code 检查是否收集了多余的个人信息，是否遗漏无障碍需求。
+先在群里回复，不创建文件，也不发布表单。
+```
+
+检查同一条会话里是否出现两位成员各自的回复。再把审查意见转给起草者，对照两版表单。
 
 ## 能做什么
 
@@ -25,13 +44,24 @@ Clab 是一款本地多 Agent 协作桌面应用。Codex、Claude Code、Gemini 
 | 处理 GitHub PR 反馈 | 查看失败的检查和审查评论，把反馈带回原任务继续修改。 |
 | 在手机上接着聊 | 用浏览器连接已配对的原主机，查看进度并发送后续指令。 |
 
-## 快速开始
+## 数据与隐私
 
-1. 下载 [Clab 0.1.0 Windows x64 安装包](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe)，安装并打开 Clab。
-2. 打开「通讯录」，选择已经登录的 Agent。需要新增时，从「获取 Agent」进入对应的安装或授权流程。
-3. 试着拉一个群，给每位成员分一项任务。例如让 Codex 整理报名页、Claude Code 核对报名流程、Gemini CLI 起草活动通知。
+运行时数据全部落在 `data/` 目录，**不进版本库**（`.gitignore` 已挡）：
 
-Agent 的登录、额度和费用由各自的服务管理。可用的工具取决于 Agent 的配置。跨设备续聊时，已配对的原主机需要在线。
+| 文件 | 内容 |
+|---|---|
+| `chat.db` | 会话与消息，真实对话内容 |
+| `agent-credentials.json` | 各 Agent 的 API Key / 访问令牌 |
+| `permission-rules.json` | 自定义权限规则 |
+| `images/` | 生成的图片 |
+
+应用内不收集统计、不埋点、不做崩溃上报，也没有安装 ID —— 代码里不存在遥测模块。密钥一律从环境变量或本地凭据文件读取，不写进源码。
+
+已连接的 Agent 可能把提示词和选中的材料发给各自的服务商。提交敏感文件前先核对数据政策。操作超出已配置权限时，Clab 会请求确认。
+
+![权限门禁](docs/screenshots/04-settings.png)
+
+*服务端内置 23 类危险命令 + 14 条需确认，`rm -rf`、强推主分支这类直接拒绝，任何模式都放不过去。*
 
 ## 进阶参考
 
@@ -154,25 +184,6 @@ npm run verify:package # 打包产物逐字节核对
 易回归点。条数与段数会随版本变化，改动前先看 `package.json` 的实际值。
 
 </details>
-
-## 数据与隐私
-
-运行时数据全部落在 `data/` 目录，**不进版本库**（`.gitignore` 已挡）：
-
-| 文件 | 内容 |
-|---|---|
-| `chat.db` | 会话与消息，真实对话内容 |
-| `agent-credentials.json` | 各 Agent 的 API Key / 访问令牌 |
-| `permission-rules.json` | 自定义权限规则 |
-| `images/` | 生成的图片 |
-
-应用内不收集统计、不埋点、不做崩溃上报，也没有安装 ID —— 代码里不存在遥测模块。密钥一律从环境变量或本地凭据文件读取，不写进源码。
-
-越权的操作会被拦下来问你：
-
-![权限门禁](docs/screenshots/04-settings.png)
-
-*服务端内置 23 类危险命令 + 14 条需确认，`rm -rf`、强推主分支这类直接拒绝，任何模式都放不过去。*
 
 ## 致谢
 
