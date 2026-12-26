@@ -1,66 +1,55 @@
 <p align="center">
-  <img src="build/icon-512.png" width="112" height="112" alt="Clab logo">
+  <img src="build/icon-512.png" width="80" height="80" alt="Clab logo">
 </p>
 <h1 align="center">Clab</h1>
-<p align="center">Bring Codex, Claude Code and Gemini CLI into a local desktop group chat. Divide the work, compare replies and hand off context.</p>
-<p align="center"><a href="https://www.clab.work/">Website</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">Download for Windows</a> · <a href="./README.md">简体中文</a> · <strong>English</strong></p>
-<p align="center"><a href="#what-it-is">What it is</a> · <a href="#quick-start">Quick start</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a> · <a href="#acknowledgments">Acknowledgments</a></p>
+<p align="center">Chat with one agent, bring a team together, and review their work in one desktop app.</p>
+<p align="center"><a href="https://www.clab.work/">Website</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">Windows</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS preview</a> · <a href="./README.md">简体中文</a></p>
+<p align="center"><a href="#what-it-is">What it is</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#quick-start">Quick start</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a> · <a href="#acknowledgments">Acknowledgments</a></p>
 
-![Codex, Claude Code, Gemini CLI, and WorkBuddy chats in the Clab conversation list](website/assets/product-inbox.webp)
+[![Clab group chat showing how to select Codex and Claude Code, change one model and receive two replies](docs/screenshots/clab-team.gif)](website/assets/product-team.mp4)
+
+<sub>Recorded with sample data in the current development build. <a href="docs/screenshots/03-group.png">Group chat</a> · <a href="website/assets/product-members.webp">Members and models</a> · <a href="website/assets/product-modes.webp">Collaboration modes</a></sub>
 
 ## What it is
 
-Clab is a local desktop workspace for working with multiple Agents. Open Codex, Claude Code, Gemini CLI, and others from one conversation list, or add them to a group and @mention each Agent with a separate assignment. Their replies appear in the same chat.
+Clab brings Codex, Claude Code, Gemini CLI and other agents into a local desktop workspace. Ask one agent to fix a bug, or start a group and work on the same task together.
 
-## Quick start
+**Switch agents without starting over.** ZCode finds 32 duplicate rows in November’s orders. Switch to Pi and ask “What’s the total after deduplication?” Then ask Codex to turn those rules into a script for next month. [Watch the handoff](website/assets/product-switch.mp4) · [View the screenshot](website/assets/product-switch.webp)
 
-Each provider manages its Agent's sign-in, usage, and charges. Available tools depend on the Agent's configuration. The paired host needs to be online for remote chat.
+For a group discussion, try a service update. Report exports will be unavailable for half an hour on Friday evening. How should you tell customers?
 
-1. Download and run the [Clab 0.1.0 installer for Windows x64](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe), then open Clab.
-2. Open Contacts and choose an Agent that is already signed in. Use Get Agents to see installation or sign-in options.
-3. Create a group and give each Agent one assignment. For example, have Codex draft a registration form, Claude Code check the flow, and Gemini CLI write an announcement.
-
-### Try a two-agent review
-
-Pick two signed-in agents and mention them from the group member list. Use a draft or an example that can be shared with both providers.
-
-```text
-@Codex Draft a five-field registration form for a seminar. Tell me why each field is needed.
-@Claude Code Check the form for unnecessary personal data and missing accessibility options.
-Keep your suggestions in this chat. Do not create files or publish a form.
-```
-
-Look for two separate replies in the same thread. Forward the review to the author for a revision, then compare the two versions.
+- **Get two opinions.** Type `@` or select two members in the composer. Pick a model for each. Both receive the same question and answer separately. These choices apply to this message only.
+- **Produce a single deliverable.** Select **Task execution → Divide work** when creating the group or in its collaboration settings. Enable independent verification to require a member who didn't perform the work to check it.
+- **Let Clab choose.** Smart collaboration is the default. You can also set the group to team discussion, independent review or deep research.
 
 ## What you can do
 
+![Codex returns a PDF customer interview guide and an Excel worksheet for notes](docs/screenshots/02-chat.png)
+
+Direct and group chats use the same cards for documents, spreadsheets, web pages and videos. Play audio inline. Hover over a reply to copy or forward it and see usage when available.
+
 | Task | How it works |
 | --- | --- |
-| Switch between Agents | Open each conversation from one list and pick up where you left off. |
-| Divide a task | Add Agents to a group, @mention them with assignments, and read their individual replies. |
-| Investigate a research question | Use Deep Research to split up source checks and review the evidence in the report. |
-| Hand off context | Forward a message or conversation to another Agent and add the next instruction. |
-| Act on GitHub PR feedback | Review failed checks and comments, then send them back to the original task. |
-| Continue on a phone | Pair a browser with the host computer to view progress and send a follow-up. |
+| Reuse prompts | Type `/template` to find, insert or manage templates. In a direct chat, press `Tab` to turn a suggested follow-up into an editable draft. |
+| Track delegated work | Open the assistant's task list to clarify, pause, retry or reassign work. Handle approvals and questions in the inbox. |
+| Schedule a task | Open scheduling from the **+** menu. A recurring direct chat can reuse the conversation or start fresh each time. Keep Clab running for local schedules. |
+| Compare approaches | Use `/compare` to run 2–4 independent sessions and review answers, file changes and checks. For replies in the group itself, choose **Task execution → Separate answers**. |
+| Search and cite | Use `Ctrl+K` to find messages, files, agents and actions. Preview another conversation's messages or summary with `/reference`. |
+| Save a draft | Use `/stash` to save, `/drafts` to restore and `/context` to check context usage when available. |
+| Investigate a question | Run Deep Research to divide source checks and trace findings to the evidence. [Sample report](website/assets/product-research.webp) |
+| Hand off context | Right-click a conversation to forward it, or hover over a single reply to forward just that message. Add the next instruction. [Handoff dialog](website/assets/product-handoff.webp) |
+| Work in parallel | Create a Git worktree from the workspace's changes panel to give a conversation its own branch. |
+| Review a GitHub PR | Check failing tests, comments and changed files. Return feedback to the original conversation as a draft. |
+| Queue follow-ups | Edit, remove or pause queued messages. Review pending items before resuming after a restart. |
+| Continue on a phone | Open a paired browser to check progress, handle requests and follow up while the host stays online. [Phone view](website/assets/product-remote.webp) |
 
-## Data & privacy
+## Quick start
 
-Clab stores its local runtime data in `data/`, **never committed** (blocked by `.gitignore`):
+1. Download the [Windows x64 installer](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe) or the [Apple Silicon preview](https://www.clab.work/download/Clab-0.1.0-arm64.dmg). Apple hasn't notarized the preview, so macOS may block it on first launch.
+2. Open Contacts and pick an agent that's signed in. To add one, click **+** and follow the setup instructions on its profile.
+3. Use **+** in the conversation list to start a group. Choose the members, keep Smart collaboration and ask, “Customers can still view reports while exports are paused on Friday from 8 to 8:30 pm. Write an email and a short in-app notice.”
 
-| File | Contents |
-|---|---|
-| `chat.db` | Sessions and messages — real conversation content |
-| `agent-credentials.json` | API keys / access tokens per Agent |
-| `permission-rules.json` | Custom permission rules |
-| `images/` | Generated images |
-
-The app collects no statistics, no analytics, no crash reporting, and has no install ID — there is no telemetry module in the codebase. Keys are read from environment variables or local credential files only, never written into source.
-
-Each connected agent may send prompts and selected material to its provider. Review its data policy before sharing private files. Clab also prompts for permission when an operation exceeds its configured scope.
-
-![Permission gate](docs/screenshots/04-settings.png)
-
-*The server ships 23 dangerous-command classes + 14 confirmation classes built in; `rm -rf` and force-pushing main are rejected outright in any mode.*
+The downloads are for 0.1.0. The demos preview features that may not yet be in the public source or installers. See the [release notes](https://github.com/Rimagination/clab/releases) for availability. Sign-in, quotas and charges depend on each provider. Tools and models depend on the agent's configuration.
 
 ## Further reading
 
@@ -73,38 +62,28 @@ Each connected agent may send prompts and selected material to its provider. Rev
 
 ## Built-in Agents
 
-16 integration definitions:
+Common integrations are listed below. See the [built-in definitions](server/agents/definitions.ts) and [provider contacts](server/agents/provider-contacts.ts) for the full list. Check Contacts for availability on your machine.
 
 | Agent | Agent | Agent | Agent |
 |---|---|---|---|
 | WorkBuddy | Codex | Gemini | OpenCode |
 | Claude Code | Hermes | Cursor | Qoder |
 | Qoder CN | Doubao | ZCode | Kimi |
-| Pi | Antigravity CLI | Kimi Code CLI | Trae (retired) |
+| Pi | Antigravity CLI | Kimi Code CLI | DeepSeek Harness |
+| MiMo Code | Qwen Code | Devin CLI | CodeBuddy Code |
 
-**Antigravity CLI** uses Google's ACP transport. On Windows, download and verify the managed runtime from Get Agents or the Antigravity details pane. Clab also supports an existing `agy` installation (1.5.0 or later). Open the sign-in terminal in the details pane to authorize with Google. [Google ACP docs](https://antigravity.google/docs/cli/acp)
+**Antigravity CLI** uses Google's ACP transport. On Windows, select Antigravity CLI in **Contacts → +** to install and verify the managed runtime from its profile. Clab also supports an existing `agy` installation (1.5.0 or later). Open the sign-in terminal in the details pane to authorize with Google. [Google ACP docs](https://antigravity.google/docs/cli/acp)
 
 Built-in integrations detect predefined commands and installation paths.
 
 - **CLI and ACP**: Clab looks for known agent commands in `PATH` and per-agent installation directories. ACP agents exchange messages and permission requests over the standard protocol.
 - **Official SDK integrations.** WorkBuddy components come with Clab, Codex runtime components download on demand, and the Claude Code details page shows how to install its SDK separately. See [THIRD-PARTY.md](./THIRD-PARTY.md) for licensing.
 
-> Trae is currently retired: it only recognizes `traecli` (enterprise edition); the IDE-bundled `trae-cn` is a VS Code shim that would be treated as an executable path and open a graphical window. The definition is kept — restoring it only requires removing the id from `RETIRED_AGENT_IDS`.
+> The Trae integration is currently unavailable. It requires the enterprise `traecli` executable. The `trae-cn` shim included with the IDE cannot run it.
 
 ![Contacts](docs/screenshots/01-contacts.png)
 
-*The address book is a flat list with online Agents first; avatar badges and row-end status words are real probing results, not settings.*
-
-## Continue on another device
-
-Open Settings on the host and choose the multi-device connection option. Generate a one-time link from the conversation you want to resume. Scan it on your phone or open it on a second computer within ten minutes. The original host must stay online. Remove a paired device on the host when access is no longer needed.
-
-- **Local network**. Both devices must be reachable. Check the certificate fingerprint against the host settings before accepting a first connection.
-- **Remote browser**. Use a configured public entry point or a trusted, self-hosted relay. A paired browser uses the host session's permissions. The self-hosted relay terminates HTTPS, so use infrastructure you control. See the [host and relay instructions in Chinese](./README.md#跨电脑续聊).
-- **SSH workspace**. Add a host in multi-device settings. A remote development workspace needs Node.js 22.13 or later, npm and Git. Remote agents use the account and permissions on that host. Opening a workspace and forwarding an existing chat are separate actions.
-- **Workspace access**. Only enable editing and terminal access for a trusted device. The host account's permissions apply. Disconnecting a forwarding session does not stop a job on the host.
-
-While Deep Research runs, queue a follow-up or correct the current direction. A queued task can be resumed from the group after a stop or host restart.
+*Open a profile to see connection status, the default model and recent conversations. The chats, completed turns, average duration over the last 20 turns and tasks delivered this week are all sample data.*
 
 ## Tech stack
 
@@ -113,8 +92,8 @@ While Deep Research runs, queue a follow-up or correct the current direction. A 
 | Desktop shell | Electron |
 | Frontend | React 18 + TypeScript + Vite + TDesign |
 | Backend | Express, inlined into the main process at build time |
-| Database | `node:sqlite` (Node 22 built-in, **not** better-sqlite3) |
-| Agent access | Vendor SDKs (`@tencent-ai/agent-sdk` / `@anthropic-ai/claude-agent-sdk` / `@openai/codex-sdk`) and each Agent's own CLI, two channels |
+| Database | `node:sqlite` (built into Node.js) |
+| Agent access | Vendor SDKs (`@tencent-ai/agent-sdk` / `@anthropic-ai/claude-agent-sdk` / `@openai/codex-sdk`), CLI and ACP |
 | Terminal | `node-pty` |
 
 ## Project layout
@@ -123,7 +102,7 @@ While Deep Research runs, queue a follow-up or correct the current direction. A 
 clab/
 ├── electron/          Main process: window, tray, CDP, terminal, updates
 ├── server/            Inlined backend: routes, Agent registry, database, run hub
-│   └── agents/        16 Agent definitions and probing logic
+│   └── agents/        Agent definitions and detection
 ├── shared/            Types and event protocols shared between frontend and backend
 ├── src/               Renderer (React)
 │   ├── components/    UI components
@@ -139,27 +118,41 @@ clab/
 ```bash
 npm run build          # Build frontend and main process into dist/ and dist-electron/
 npm run dev            # Hot-reload dev mode (frontend 5173 + backend 3000)
-npm run screenshots    # Regenerate README screenshots (offline fixtures, no real data touched)
+npm run screenshots    # Render the four README screenshots with offline fixtures
 ```
 
 Finer build, packaging and verification details in [DEVELOPMENT.md](./DEVELOPMENT.md).
 
 ## Verification
 
-The repo ships a self-built verification chain — not unit tests, but **assertions of observable behavior inside the real UI**: Playwright drives the local Chrome against real pages, clicking with real mouse coordinates where needed and self-verifying the hit.
+The UI checks use Playwright and a local Chrome installation to test visible behavior in the app.
 
 ```bash
-npm run verify:ui      # Main chain, currently 139 segments serial (count per package.json)
+npm run verify:ui      # Run the UI checks in sequence
 npm run verify:logo    # Icon assets vs in-app markers consistency
 npm run verify:package # Byte-level checks of packaged artifacts
 ```
 
-Currently **192** `verify:*` scripts (excluding `verify:ui` itself), with 139 segments mounted on `verify:ui` and
-4 in CI; the rest are registered per `scripts/gate-registry.json` with reasons for staying off-chain, guarded by
-`verify:gate-registry` (new scripts must not skip registration). Coverage: concurrency, themes, density, deep links,
-the stop chain and other regression-prone spots. Counts drift with versions — read `package.json` for current values.
+The checks cover concurrency, themes, display density, deep links and cancellation. See [package.json](package.json) for commands and the [registry](scripts/gate-registry.json) for checks outside the main suite.
 
 </details>
+
+## Data & privacy
+
+Runtime data lives entirely in `data/`, **never committed** (blocked by `.gitignore`):
+
+| File | Contents |
+|---|---|
+| `chat.db` | Sessions and messages — real conversation content |
+| `agent-credentials.json` | API keys / access tokens per Agent |
+| `permission-rules.json` | Custom permission rules |
+| `images/` | Generated images |
+
+The app collects no statistics, no analytics, no crash reporting, and has no install ID — there is no telemetry module in the codebase. Keys are read from environment variables or local credential files only, never written into source.
+
+Open the permissions section in Settings to review custom rules, persistent grants and notification channels. The rules, grants and notification address shown below are examples.
+
+![Clab settings showing permissions, approvals and notification channels](docs/screenshots/04-settings.png)
 
 ## Acknowledgments
 

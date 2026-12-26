@@ -4,13 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clab · 让你的 Agent 组成一支队伍</title>
-  <meta name="description" content="Clab 把 Codex、Claude Code 和 Gemini 等 Agent 放在同一个会话列表里。可以单独调用，也可以拉群分工。">
+  <meta name="description" content="Clab 是本地多 Agent 桌面工作区。在同一段对话里切换 Agent 接着做，也能在群聊里点名、分工、独立评审和查证资料。">
   <meta name="theme-color" content="#ffffff">
   <link rel="canonical" href="https://clab.work/">
   <meta property="og:locale" content="zh_CN">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Clab · 让你的 Agent 组成一支队伍">
-  <meta property="og:description" content="在一份会话列表里切换不同的 Agent，也可以把它们拉到一个群里，分别交代任务。">
+  <meta property="og:description" content="单聊里换一位 Agent 接手，群聊里让多位成员分工、复核，结果都留在会话里。">
+  <meta property="og:image" content="https://clab.work/assets/product-team.webp">
+  <meta property="og:image:alt" content="Clab 群聊中的报表服务升级讨论">
   <meta property="og:url" content="https://clab.work/">
   <link rel="icon" href="assets/clab-icon.png" type="image/png">
   <link rel="stylesheet" href="site.css">
@@ -25,8 +27,8 @@
       <a class="wordmark" href="#top" aria-label="Clab 首页"><img src="assets/clab-icon.png" width="34" height="34" alt="">Clab<span>.</span></a>
       <nav class="main-nav" aria-label="主导航">
         <a href="#showcase">产品展示</a>
-        <a href="#demo">互动演示</a>
-        <a href="#features">产品功能</a>
+        <a href="#demo">工作场景</a>
+        <a href="#features">更多功能</a>
         <a href="#faq">常见问题</a>
       </nav>
       <a class="button button-small button-outline" href="#start">下载 Clab</a>
@@ -38,10 +40,10 @@
       <div class="hero-copy">
         <p class="hero-label"><span aria-hidden="true"></span>本地多 Agent 协作桌面应用</p>
         <h1 id="hero-title">让你的 <span lang="en">Agent</span><br>组成<span class="hero-accent">一支队伍</span>。</h1>
-        <p class="hero-description">在 Clab 里和 Codex、Claude Code、Gemini 分别聊天。需要一起做事时，把它们拉到一个群里，@ 谁就把任务交给谁。</p>
+        <p class="hero-description">在同一段对话里，让 ZCode 找出重复订单，换 Pi 核对金额，再让 Codex 写成脚本。也可以建群，让几位 Agent 分工、复核。</p>
         <div class="hero-actions">
           <a class="button button-primary" href="#showcase"><span class="play-mark" aria-hidden="true"></span>看产品演示</a>
-          <a class="button button-outline" href="#demo">试试互动</a>
+          <a class="button button-outline" href="#demo">看工作场景</a>
         </div>
       </div>
       <div class="hero-art">
@@ -56,211 +58,157 @@
         </div>
         <span class="hero-spark hero-spark-top" aria-hidden="true"></span>
         <span class="hero-spark hero-spark-side" aria-hidden="true"></span>
-        <ul class="paper-tasks" id="paper-tasks" aria-label="开放日分工示例">
-          <li class="paper-task"><strong>Codex</strong><span>整理报名页</span></li>
-          <li class="paper-task"><strong>Claude Code</strong><span>核对候补流程</span></li>
-          <li class="paper-task"><strong>Gemini CLI</strong><span>起草活动通知</span></li>
+        <ul class="paper-tasks" id="paper-tasks" aria-label="产品升级分工示例">
+          <li class="paper-task"><strong>Codex</strong><span>核对变更</span></li>
+          <li class="paper-task"><strong>Claude Code</strong><span>复核影响范围</span></li>
+          <li class="paper-task"><strong>Gemini CLI</strong><span>起草客户通知</span></li>
         </ul>
         <button class="paper-dispatch" type="button" aria-controls="paper-tasks" data-paper-dispatch hidden><span>演示分工</span><i aria-hidden="true"></i></button>
         <span class="visually-hidden" role="status" data-paper-status></span>
       </div>
     </section>
 
-    <section class="wrap showcase" id="showcase" aria-labelledby="showcase-title">
-      <h2 id="showcase-title" data-reveal>看 Clab 怎么协作</h2>
-      <nav class="showcase-nav" aria-label="产品演示导航">
-        <a href="#product-inbox">会话列表</a>
-        <a href="#product-team">群聊分工</a>
-        <a href="#product-research">深度研究</a>
-        <a href="#product-handoff">会话交接</a>
-        <a href="#product-review">PR 审查</a>
-        <a href="#product-remote">跨设备续聊</a>
-      </nav>
-      <div class="product-demos">
-        <article class="product-demo product-demo--inbox" id="product-inbox" aria-labelledby="product-inbox-title">
-          <div class="product-copy">
-            <h3 id="product-inbox-title">一份会话列表，多个 Agent</h3>
-            <p>用 Codex 做报名页，找 Claude Code 核对流程，再让 Gemini 写活动通知。三段对话都在同一个列表里，点开就能接着问。</p>
+    <section class="wrap tour" id="showcase" aria-labelledby="showcase-title">
+      <h2 id="showcase-title">看看 Clab 怎么用</h2>
+      <p class="tour-intro">演示会按顺序播放，也可以直接点选想看的功能。</p>
+      <div class="tour-content">
+        <nav class="tour-index" aria-label="看看 Clab 怎么用">
+          <a href="#product-team" id="label-team"><span class="tour-number" aria-hidden="true">01</span><span class="compact-label" aria-hidden="true">本轮点名</span><span class="full-label">这次只问两个人</span></a>
+          <a href="#product-group" id="label-group"><span class="tour-number" aria-hidden="true">02</span><span class="compact-label" aria-hidden="true">群聊分工</span><span class="full-label">给群里定个分工</span></a>
+          <a href="#product-inbox" id="label-inbox"><span class="tour-number" aria-hidden="true">03</span><span class="compact-label" aria-hidden="true">文件卡片</span><span class="full-label">在对话里拿到文件</span></a>
+          <a href="#product-trace" id="label-trace"><span class="tour-number" aria-hidden="true">04</span><span class="compact-label" aria-hidden="true">提示模板</span><span class="full-label">复用常写的提示词</span></a>
+          <a href="#product-contacts" id="label-contacts"><span class="tour-number" aria-hidden="true">05</span><span class="compact-label" aria-hidden="true">通讯录</span><span class="full-label">找到可用的 Agent</span></a>
+        </nav>
+        <div class="tour-panels">
+          <article class="scene" id="product-team" aria-labelledby="label-team">
+            <div class="product-stage">
+              <img src="assets/product-team.webp" width="2304" height="1632" alt="Codex、Claude Code 和 Gemini CLI 在群聊中讨论报表服务升级对客户的影响" loading="lazy" decoding="async">
+              <video data-clip="assets/product-team.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>在群里输入 @，勾选 Codex 和 Claude Code，再单独给 Claude Code 换个模型。两人各写一版升级通知，下一条消息恢复群默认设置。</p>
+          </article>
+          <article class="scene" id="product-group" aria-labelledby="label-group">
+            <div class="product-stage">
+              <img src="assets/product-group.webp" width="2304" height="1632" alt="深色模式下的智能体协作设置，已选择任务执行、分工完成和强制独立验收" loading="lazy" decoding="async">
+              <video data-clip="assets/product-group.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>建群或打开「智能体协作」，从五类模式里选择。这里选「任务执行 → 分工完成」，再勾选「强制独立验收」，让其他成员检查交付。</p>
+          </article>
+          <article class="scene" id="product-inbox" aria-labelledby="label-inbox">
+            <div class="product-stage">
+              <img src="assets/product-inbox.webp" width="2304" height="1632" alt="同一会话列表中的多位 Agent，以及 Codex 回复里的 PDF 客户访谈提纲和 Excel 记录表" loading="lazy" decoding="async">
+              <video data-clip="assets/product-inbox.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>在回复里直接拿到访谈提纲和记录表。单聊和群聊都能识别 PDF、表格、网页和视频链接，音频可以直接播放。</p>
+          </article>
+          <article class="scene" id="product-trace" aria-labelledby="label-trace">
+            <div class="product-stage">
+              <img src="assets/product-trace.webp" width="2304" height="1632" alt="输入框上方展开提示词模板菜单，支持搜索、选择和新建模板" loading="lazy" decoding="async">
+              <video data-clip="assets/product-trace.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>在输入框键入 /，打开「提示词模板」。选中周报模板后，文字先填入草稿，修改好再发送。</p>
+          </article>
+          <article class="scene" id="product-contacts" aria-labelledby="label-contacts">
+            <div class="product-stage">
+              <img src="assets/product-contacts.webp" width="2304" height="1632" alt="通讯录中的 Codex 名片，展示已完成对话轮次、近 20 轮平均耗时和本周交付任务的模拟数据" loading="lazy" decoding="async">
+              <video data-clip="assets/product-contacts.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>在通讯录里查看连接状态、默认模型和最近协作，点「＋」添加 Agent。演示中的对话轮次、平均耗时和本周交付数均为模拟数据。</p>
+          </article>
+          <div class="product-bar">
+            <span>开发版界面实录，回复和数据均为示例</span>
+            <div class="player-actions" hidden>
+              <button type="button" data-play><i class="play-mark" aria-hidden="true"></i><span>播放</span></button>
+              <button type="button" data-zoom>放大演示</button>
+              <a data-original target="_blank" rel="noopener">原图</a>
+            </div>
           </div>
-          <div class="product-visual">
-            <figure class="product-window">
-              <div class="product-stage">
-                <img src="assets/product-inbox.webp" width="1152" height="720" alt="Clab 会话列表同时显示 Codex、Claude Code、Gemini CLI 和 WorkBuddy 的不同会话" decoding="async">
-                <video id="motion-inbox" class="product-motion" data-clip="assets/product-inbox.mp4" width="1152" height="720" muted loop playsinline preload="none" aria-hidden="true"></video>
-              </div>
-              <figcaption class="product-bar"><span>Clab 实录 · 演示数据</span><div class="product-bar-actions">
-                <button type="button" class="product-control" data-motion-toggle aria-controls="motion-inbox" hidden>播放动图</button>
-                <button type="button" class="product-control" data-product-zoom hidden>查看大图</button>
-              </div></figcaption>
-            </figure>
-          </div>
-        </article>
-        <article class="product-demo product-demo--team" id="product-team" aria-labelledby="product-team-title">
-          <div class="product-copy">
-            <h3 id="product-team-title">三个 Agent，一个群</h3>
-            <p>为校园开放日建个群，在一条消息里 @ 三位成员，分别交代报名页、流程核对和活动通知。各自的回复都回到群里。</p>
-          </div>
-          <div class="product-visual">
-            <figure class="product-window">
-              <div class="product-stage">
-                <img src="assets/product-team.webp" width="960" height="720" alt="Clab 校园开放日筹备群里，一条消息分别 @ Codex 做报名页、@ Claude Code 核对报名流程、@ Gemini CLI 起草通知，三个回复紧接在下方" loading="lazy" decoding="async">
-                <video id="motion-team" class="product-motion" data-clip="assets/product-team.mp4" width="960" height="720" muted loop playsinline preload="none" aria-hidden="true"></video>
-              </div>
-              <figcaption class="product-bar"><span>Clab 实录 · 演示数据</span><div class="product-bar-actions">
-                <button type="button" class="product-control" data-motion-toggle aria-controls="motion-team" hidden>播放动图</button>
-                <button type="button" class="product-control" data-product-zoom hidden>查看大图</button>
-              </div></figcaption>
-            </figure>
-          </div>
-        </article>
-        <article class="product-demo product-demo--research" id="product-research" aria-labelledby="product-research-title">
-          <div class="product-copy">
-            <h3 id="product-research-title">分头查证，汇成一份报告</h3>
-            <p>多个 Agent 分工查证，报告保留来源。数据更新后，只重跑受影响的 R 或 Python 步骤。</p>
-          </div>
-          <div class="product-visual">
-            <figure class="product-window">
-              <div class="product-stage">
-                <img src="assets/product-research.webp" width="792" height="552" alt="Clab 的示例研究报告对照三个点位的午后温度并附上资料来源" loading="lazy" decoding="async">
-                <video id="motion-research" class="product-motion" data-clip="assets/product-research.mp4" width="792" height="552" muted loop playsinline preload="none" aria-hidden="true"></video>
-              </div>
-              <figcaption class="product-bar"><span>Clab 实录 · 演示数据</span><div class="product-bar-actions">
-                <button type="button" class="product-control" data-motion-toggle aria-controls="motion-research" hidden>播放动图</button>
-                <button type="button" class="product-control" data-product-zoom hidden>查看大图</button>
-              </div></figcaption>
-            </figure>
-          </div>
-        </article>
-        <article class="product-demo product-demo--handoff" id="product-handoff" aria-labelledby="product-handoff-title">
-          <div class="product-copy">
-            <h3 id="product-handoff-title">把上下文一起交接</h3>
-            <p>把一条消息或整段会话转给另一个 Agent，也可以发到已有会话，再补一句接下来要做的事。</p>
-          </div>
-          <div class="product-visual">
-            <figure class="product-window">
-              <div class="product-stage">
-                <img src="assets/product-handoff.webp" width="684" height="518" alt="Clab 的会话转发窗口分区显示转发来源、接收人和补充要求" loading="lazy" decoding="async">
-                <video id="motion-handoff" class="product-motion" data-clip="assets/product-handoff.mp4" width="684" height="518" muted loop playsinline preload="none" aria-hidden="true"></video>
-              </div>
-              <figcaption class="product-bar"><span>Clab 实录 · 演示数据</span><div class="product-bar-actions">
-                <button type="button" class="product-control" data-motion-toggle aria-controls="motion-handoff" hidden>播放动图</button>
-                <button type="button" class="product-control" data-product-zoom hidden>查看大图</button>
-              </div></figcaption>
-            </figure>
-          </div>
-        </article>
-        <article class="product-demo product-demo--review" id="product-review" aria-labelledby="product-review-title">
-          <div class="product-copy">
-            <h3 id="product-review-title">把 PR 反馈带回原任务</h3>
-            <p>打开 PR 就能看到失败检查和审查评论，一键附上反馈，让 Agent 在原工作树继续修改。</p>
-          </div>
-          <div class="product-visual">
-            <figure class="product-window">
-              <div class="product-stage">
-                <img src="assets/product-review.webp" width="876" height="666" alt="Clab 的 PR 审查面板并排显示失败检查与审查评论，底部显示将交回原任务的反馈数量" loading="lazy" decoding="async">
-                <video id="motion-review" class="product-motion" data-clip="assets/product-review.mp4" width="876" height="666" muted loop playsinline preload="none" aria-hidden="true"></video>
-              </div>
-              <figcaption class="product-bar"><span>Clab 实录 · 演示数据</span><div class="product-bar-actions">
-                <button type="button" class="product-control" data-motion-toggle aria-controls="motion-review" hidden>播放动图</button>
-                <button type="button" class="product-control" data-product-zoom hidden>查看大图</button>
-              </div></figcaption>
-            </figure>
-          </div>
-        </article>
-        <article class="product-demo product-demo--remote" id="product-remote" aria-labelledby="product-remote-title">
-          <div class="product-copy">
-            <h3 id="product-remote-title">离开电脑，接着聊</h3>
-            <p>在已配对的手机上打开原会话，查看任务进度，再发一条消息让 Agent 接着做。</p>
-          </div>
-          <div class="product-visual">
-            <figure class="product-window">
-              <div class="product-stage">
-                <img src="assets/product-remote.webp" width="420" height="720" alt="手机上的 Clab 打开原主机会话，可查看 Agent 回复并编辑续聊消息" loading="lazy" decoding="async">
-                <video id="motion-remote" class="product-motion" data-clip="assets/product-remote.mp4" width="420" height="720" muted loop playsinline preload="none" aria-hidden="true"></video>
-              </div>
-              <figcaption class="product-bar"><span>Clab 实录 · 演示数据</span><div class="product-bar-actions">
-                <button type="button" class="product-control" data-motion-toggle aria-controls="motion-remote" hidden>播放动图</button>
-                <button type="button" class="product-control" data-product-zoom hidden>查看大图</button>
-              </div></figcaption>
-            </figure>
-          </div>
-        </article>
+        </div>
       </div>
-      <dialog class="product-dialog" id="product-dialog" aria-labelledby="product-dialog-title">
-        <div class="product-dialog-bar"><strong id="product-dialog-title">Clab 桌面端</strong><form method="dialog"><button class="button button-small button-outline" type="submit" autofocus>关闭大图</button></form></div>
-        <div class="product-dialog-view" tabindex="0" aria-label="截图，可滚动查看"><img id="product-large" alt=""></div>
-      </dialog>
     </section>
 
-    <section class="wrap demo" id="demo" aria-labelledby="demo-title" data-reveal>
-      <div class="demo-intro">
-        <h2 id="demo-title">体验协作</h2>
-        <button type="button" class="button button-small button-outline tour-button" id="demo-play" hidden><span class="play-mark" aria-hidden="true"></span><span>自动演示</span></button>
-      </div>
-      <div class="workspace">
-        <div class="workspace-bar">
-          <span class="workspace-name"><img src="assets/clab-icon.png" width="22" height="22" alt="">Clab 工作台</span>
-          <div class="scenario-tabs" role="tablist" aria-label="演示场景">
-            <button type="button" role="tab" id="tab-group" aria-controls="demo-panel" aria-selected="true" data-scenario="group">群聊分工</button>
-            <button type="button" role="tab" id="tab-research" aria-controls="demo-panel" aria-selected="false" tabindex="-1" data-scenario="research">深度研究</button>
-            <button type="button" role="tab" id="tab-device" aria-controls="demo-panel" aria-selected="false" tabindex="-1" data-scenario="device">跨设备续聊</button>
+    <section class="wrap tour" id="demo" aria-labelledby="demo-title">
+      <h2 id="demo-title">从对账到产品发布</h2>
+      <p class="tour-intro">在原对话里换个 Agent 接着做，或把资料转到另一段会话单独复核。</p>
+      <div class="tour-content">
+        <nav class="tour-index" aria-label="从一条消息，接着往下做">
+          <a href="#product-switch" id="label-switch"><span class="tour-number" aria-hidden="true">01</span><span class="compact-label" aria-hidden="true">换人续聊</span><span class="full-label">换个 Agent 接着聊</span></a>
+          <a href="#product-handoff" id="label-handoff"><span class="tour-number" aria-hidden="true">02</span><span class="compact-label" aria-hidden="true">转发会话</span><span class="full-label">转到另一段会话</span></a>
+          <a href="#product-research" id="label-research"><span class="tour-number" aria-hidden="true">03</span><span class="compact-label" aria-hidden="true">深度研究</span><span class="full-label">追溯研究结论</span></a>
+          <a href="#product-review" id="label-review"><span class="tour-number" aria-hidden="true">04</span><span class="compact-label" aria-hidden="true">PR 审查</span><span class="full-label">把 PR 反馈带回来</span></a>
+          <a href="#product-remote" id="label-remote"><span class="tour-number" aria-hidden="true">05</span><span class="compact-label" aria-hidden="true">手机续聊</span><span class="full-label">用手机接着聊</span></a>
+        </nav>
+        <div class="tour-panels">
+          <article class="scene" id="product-switch" aria-labelledby="label-switch">
+            <div class="product-stage">
+              <img src="assets/product-switch.webp" width="2304" height="1632" alt="订单核对对话从 Pi 切换到 Codex，脚本复核结果与上轮相同，都是 1,248 笔、187,200 元" loading="lazy" decoding="async">
+              <video data-clip="assets/product-switch.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>ZCode 找到 32 行重复记录。切到 Pi，只问「去重后是多少？」再换 Codex 把规则写成脚本。Clab 自动带上前文，点开切换记录还能查看交接摘要。</p>
+          </article>
+          <article class="scene" id="product-handoff" aria-labelledby="label-handoff">
+            <div class="product-stage">
+              <img src="assets/product-handoff.webp" width="2304" height="1632" alt="会话转发窗口中选中了已有会话，并附上需要复核的事项" loading="lazy" decoding="async">
+              <video data-clip="assets/product-handoff.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>想让另一段对话单独复核访谈提纲？右键点「转发会话」，选中「检查访谈问题」，再写下复核要求。</p>
+          </article>
+          <article class="scene" id="product-research" aria-labelledby="label-research">
+            <div class="product-stage">
+              <img src="assets/product-research.webp" width="2304" height="1632" alt="城市步道遮荫调查的示例报告，包含点位温度对照表和两份来源" loading="lazy" decoding="async">
+              <video data-clip="assets/product-research.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>树荫下的地面凉了多少？打开深度研究报告，查看三个点位的对照数据，再展开来源和实验记录，核对结论的依据。</p>
+          </article>
+          <article class="scene" id="product-review" aria-labelledby="label-review">
+            <div class="product-stage">
+              <img src="assets/product-review.webp" width="2304" height="1632" alt="GitHub PR 审查窗口展示键盘导航测试和审查评论，底部可将反馈交回原任务" loading="lazy" decoding="async">
+              <video data-clip="assets/product-review.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>在「工作区 → 改动」里审查 GitHub PR。对照失败检查、评论和文件改动，点「交回原任务」，反馈进入原会话草稿，等你确认。</p>
+          </article>
+          <article class="scene" id="product-remote" aria-labelledby="label-remote">
+            <div class="product-stage">
+              <img src="assets/product-remote.webp" width="840" height="1500" alt="手机浏览器中查看原主机的菜单复核结果并起草后续要求" loading="lazy" decoding="async">
+              <video data-clip="assets/product-remote.mp4" muted playsinline preload="none" aria-hidden="true"></video>
+            </div>
+            <p>离开电脑后，在已配对的手机浏览器里打开同一段会话。看看测试结果，再补一句发布要求。运行 Clab 的电脑需要保持在线。</p>
+          </article>
+          <div class="product-bar">
+            <span>开发版界面实录，回复和数据均为示例</span>
+            <div class="player-actions" hidden>
+              <button type="button" data-play><i class="play-mark" aria-hidden="true"></i><span>播放</span></button>
+              <button type="button" data-zoom>放大演示</button>
+              <a data-original target="_blank" rel="noopener">原图</a>
+            </div>
           </div>
-          <span class="demo-label">示例数据</span>
-        </div>
-        <div class="workspace-body" id="demo-panel" role="tabpanel" aria-labelledby="tab-group">
-          <aside class="demo-sidebar" aria-label="会话信息">
-            <p class="pane-label" id="sidebar-label">项目会话</p>
-            <div class="demo-room">
-              <span class="room-icon room-icon--group" id="room-icon" aria-hidden="true">
-                <img src="assets/agent-logos/codex.svg" width="13" height="13" alt="">
-                <img src="assets/agent-logos/claude.svg" width="13" height="13" alt="">
-                <img src="assets/agent-logos/gemini.svg" width="13" height="13" alt="">
-              </span>
-              <div><strong id="room-name">校园开放日筹备组</strong><small id="room-detail">3 位 Agent</small></div>
-            </div>
-            <p class="pane-label member-label" id="member-label">群聊成员</p>
-            <ul class="demo-members" id="demo-members">
-              <li><img class="mini-avatar avatar-brand" src="assets/agent-logos/codex.svg" width="23" height="23" alt="">Codex</li>
-              <li><img class="mini-avatar avatar-brand" src="assets/agent-logos/claude.svg" width="23" height="23" alt="">Claude Code</li>
-              <li><img class="mini-avatar avatar-brand" src="assets/agent-logos/gemini.svg" width="23" height="23" alt="">Gemini</li>
-            </ul>
-          </aside>
-          <div class="demo-chat">
-            <div class="demo-progress" aria-hidden="true"><span></span><span></span><span></span></div>
-            <div class="chat-scroll" id="chat-scroll" tabindex="0" aria-label="演示对话">
-              <div class="chat-date"><span id="chat-date">准备开放日</span></div>
-              <div class="message message-user"><div><span id="demo-prompt">@Codex 整理报名页。@Claude Code 核对报名流程。@Gemini 写活动通知。</span></div><span class="mini-avatar avatar-you" aria-hidden="true">我</span></div>
-              <div class="message message-clab"><img class="message-icon" src="assets/clab-icon.png" width="25" height="25" alt=""><div><strong>Clab</strong><p id="chat-intro">在同一条群消息里，分别把任务交给三位成员。</p></div></div>
-              <ol class="demo-events" id="demo-events" aria-live="polite" aria-relevant="additions"></ol>
-            </div>
-            <div class="demo-controls">
-              <span class="demo-status" id="demo-status" role="status">等你发送群消息</span>
-              <button type="button" class="demo-reset" id="demo-reset" hidden>重置</button>
-              <button type="button" class="button button-primary demo-action" id="demo-action" disabled>发送分工</button>
-            </div>
-          </div>
-          <aside class="demo-tasks" aria-labelledby="tasks-title">
-            <p class="pane-label" id="tasks-title">任务看板</p>
-            <ul class="task-list" id="task-list">
-              <li><span class="task-status" data-state="pending" aria-label="待分派"></span><div><strong>整理报名页</strong><small>Codex</small></div></li>
-              <li><span class="task-status" data-state="pending" aria-label="待分派"></span><div><strong>核对报名流程</strong><small>Claude Code</small></div></li>
-              <li><span class="task-status" data-state="pending" aria-label="待分派"></span><div><strong>起草活动通知</strong><small>Gemini</small></div></li>
-            </ul>
-          </aside>
         </div>
       </div>
-      <noscript><p class="no-script">启用 JavaScript 即可操作上方演示。</p></noscript>
     </section>
+
+    <dialog id="product-dialog" aria-labelledby="product-dialog-title">
+      <div class="dialog-bar"><strong id="product-dialog-title">Clab</strong><form method="dialog"><button class="button button-small button-outline" autofocus>关闭</button></form></div>
+      <video muted playsinline controls preload="none"></video>
+    </dialog>
 
     <section class="wrap features" id="features" aria-labelledby="features-title">
-      <h2 id="features-title">更多协作能力</h2>
+      <h2 id="features-title">日常工作也能接上</h2>
       <div class="feature-grid">
         <article class="feature">
-          <h3>查看执行记录</h3>
-          <p>展开工具调用、文件改动和验证结果。</p>
+          <h3>把待办留在「需要我」</h3>
+          <p>在「我的助理」跟踪派出的任务。遇到审批、提问或需要确认的结果，集中处理，再从活动地图回看近期工作。</p>
         </article>
         <article class="feature">
-          <h3>找回原对话</h3><p>按会话、工作区或项目查历史，从来源卡片返回原对话。</p>
+          <h3>让例行工作按时开始</h3>
+          <p>把日报或巡检设为定时任务。普通单聊可以沿用上下文，也能每次新开一段会话。本机任务需要 Clab 保持运行。</p>
+        </article>
+        <article class="feature">
+          <h3>让几种方案各试一次</h3>
+          <p>输入 <code>/compare</code>，在 2 到 4 个独立会话中尝试同一个任务。对照答案、文件改动和验证结果，再决定采纳哪一版。</p>
+        </article>
+        <article class="feature">
+          <h3>找到之前做过的工作</h3>
+          <p>按 <kbd>Ctrl</kbd> + <kbd>K</kbd> 搜索消息、文件和操作。输入 <code>/reference</code>，预览其他会话中的消息或摘要，再加进当前草稿。</p>
         </article>
       </div>
     </section>
@@ -268,7 +216,8 @@
     <section class="wrap faq" id="faq" aria-labelledby="faq-title">
       <h2 id="faq-title">常见问题</h2>
       <div class="faq-list">
-        <details><summary>Clab 能接入哪些 Agent？<span aria-hidden="true"></span></summary><p>可接入 Codex、Claude Code、Gemini、Cursor、OpenCode 等。登录和用量由各服务管理。</p></details>
+        <details><summary>Clab 能接入哪些 Agent？<span aria-hidden="true"></span></summary><p>可接入 Codex、Claude Code、Gemini CLI、Pi、ZCode、OpenCode 等。通讯录也支持手动添加本地命令行 Agent 或搜索 ACP 目录。登录、费用和可用模型由各服务决定。</p></details>
+        <details><summary>点名会改掉群里的分工吗？<span aria-hidden="true"></span></summary><p>只影响当前消息。点名多人时，他们分别收到同一条消息，可以各用一个模型。下一条不点名，群里就继续按原来的协作方式工作。</p></details>
         <details><summary>我的会话存在哪里？<span aria-hidden="true"></span></summary><p>会话和项目数据保存在运行 Clab 的电脑上。发给模型服务的内容取决于所用的 Agent 和配置。</p></details>
         <details><summary>手机端怎么用？<span aria-hidden="true"></span></summary><p>用手机浏览器连接已配对的电脑。查看进度和续聊时，原主机需要在线。</p></details>
       </div>
@@ -276,7 +225,7 @@
 
     <section class="wrap start" id="start" aria-labelledby="start-title">
       <div class="start-card">
-        <div><h2 id="start-title">下载 Clab</h2><p>安装后打开通讯录，选择 Agent 开始单聊，或拉几个 Agent 进群。</p></div>
+        <div><h2 id="start-title">下载 Clab</h2><p>从通讯录开始单聊，或在会话列表点「＋」发起群聊。<br>上方演示来自当前开发版，下载版功能以发布说明为准。</p></div>
         <div class="start-actions">
           <div class="start-downloads">
             <div class="start-download">

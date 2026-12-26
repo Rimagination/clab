@@ -1,173 +1,141 @@
 (() => {
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
-  const canObserve = 'IntersectionObserver' in window;
-  const visibleRatio = .45;
   const dialog = document.querySelector('#product-dialog');
-  const dialogTitle = document.querySelector('#product-dialog-title');
-  const dialogImage = document.querySelector('#product-large');
-  const story = document.querySelector('#showcase');
-  const chapterNav = story.querySelector('.showcase-nav');
-  const chapterLinks = [...chapterNav.querySelectorAll('a')];
-  const players = [...document.querySelectorAll('.product-demo')].map(section => ({
-    section,
-    title: section.querySelector('h3').textContent,
-    stage: section.querySelector('.product-stage'),
-    video: section.querySelector('.product-motion'),
-    image: section.querySelector('.product-stage img'),
-    toggle: section.querySelector('[data-motion-toggle]'),
-    zoom: section.querySelector('[data-product-zoom]'),
-    visible: !canObserve,
-    preference: undefined,
-  }));
-  let scrollFrame = 0;
-  let currentChapter;
+  const large = dialog.querySelector('video');
+  const tours = [...document.querySelectorAll('.tour')];
+  const auto = () => !motion.matches && !navigator.connection?.saveData && 'IntersectionObserver' in window;
 
-  const clamp = value => Math.max(0, Math.min(1, value));
+  for (const tour of tours) {
+    const panel = tour.querySelector('.tour-panels');
+    const bar = panel.querySelector('.player-actions');
+    const play = bar.querySelector('[data-play]');
+    const original = bar.querySelector('a');
+    const zoom = bar.querySelector('[data-zoom]');
+    let visible = !('IntersectionObserver' in window);
+    let video;
+    let preference;
+    let activeLink;
+    let expanded = false;
+    const enabled = () => preference ?? auto();
+    const next = () => tour.dispatchEvent(new Event('nextscene'));
 
-  function revealAt(top, viewport, start, end) {
-    const progress = clamp((start - top / viewport) / (start - end));
-    return progress * (2 - progress);
-  }
-
-  function syncStory() {
-    const viewport = window.innerHeight;
-    const readingLine = viewport * .42;
-    const panels = players.map(player => player.section.getBoundingClientRect());
-    const first = panels[0];
-    const last = panels.at(-1);
-    const active = Math.max(0, panels.findLastIndex(panel => panel.top <= readingLine));
-    const rowTop = panels[active].top;
-    const selected = chapterLinks.find((link, index) => panels[index].top === rowTop && link.hash === location.hash);
-    const chapter = last.bottom < chapterNav.offsetHeight || first.top >= viewport
-      ? undefined
-      : selected ?? chapterLinks[panels.findIndex(panel => panel.top === rowTop)];
-
-    if (chapter !== currentChapter) {
-      currentChapter?.removeAttribute('aria-current');
-      chapter?.setAttribute('aria-current', 'step');
-      currentChapter = chapter;
-    }
-    const progress = clamp((readingLine - first.top) / (last.bottom - first.top));
-    chapterNav.style.setProperty('--story-progress', progress.toFixed(3));
-
-    if (motion.matches) return;
-    panels.forEach(({ top }, index) => {
-      const { style } = players[index].section;
-      style.setProperty('--title-in', revealAt(top, viewport, 1.03, .68).toFixed(3));
-      style.setProperty('--copy-in', revealAt(top, viewport, .96, .57).toFixed(3));
-      style.setProperty('--media-in', revealAt(top, viewport, .9, .47).toFixed(3));
-    });
-  }
-
-  function playbackEnabled(player) {
-    return player.preference ?? (canObserve && !motion.matches);
-  }
-
-  function updateButton(player) {
-    const label = playbackEnabled(player) && !player.video.error ? '暂停动图' : '播放动图';
-    if (player.toggle.textContent !== label) player.toggle.textContent = label;
-  }
-
-  function syncPlayer(player, active) {
-    const { video } = player;
-    updateButton(player);
-    if (!active) {
-      if (!video.paused) video.pause();
-      return;
+    function progress(clip) {
+      if (clip.duration > 0) activeLink.style.setProperty('--progress', clip.currentTime / clip.duration);
     }
 
-    if (!video.hasAttribute('src')) video.src = video.dataset.clip;
-    if (video.paused && !video.error) {
-      video.play().catch(error => {
-        if (error.name !== 'NotAllowedError') return;
-        player.preference = false;
-        syncPlayers();
+    function showLarge(start, resume) {
+      dialog.querySelector('strong').textContent = activeLink.lastElementChild.textContent;
+      large.poster = original.href;
+      large.src = video.dataset.clip;
+      large.currentTime = start;
+      if (resume) large.play().catch(() => {});
+    }
+
+    function update() {
+      const playing = enabled() && !video.error;
+      play.toggleAttribute('data-playing', playing);
+      play.querySelector('span').textContent = playing ? '暂停' : '播放';
+      if (!playing || !visible || document.hidden || dialog.open) {
+        video.pause();
+        return;
+      }
+      if (video.ended) return next();
+      if (!video.hasAttribute('src')) video.src = video.dataset.clip;
+      if (video.paused) {
+        const current = video;
+        video.play().catch(error => {
+          if (error.name === 'AbortError' || current !== video) return;
+          preference = false;
+          update();
+        });
+      }
+    }
+
+    function change() {
+      const scene = panel.querySelector('.scene:not([hidden])');
+      if (video === scene.querySelector('video')) return;
+      if (video) {
+        video.pause();
+        video.classList.remove('has-frame');
+        activeLink.style.removeProperty('--progress');
+      }
+      video = scene.querySelector('video');
+      if (video.hasAttribute('src')) video.currentTime = 0;
+      original.href = scene.querySelector('img').src;
+      activeLink = tour.querySelector('[aria-current]');
+      const title = activeLink.lastElementChild.textContent;
+      original.setAttribute('aria-label', '查看原图，' + title);
+      zoom.setAttribute('aria-label', '放大演示，' + title);
+      if (expanded) showLarge(0, true);
+      update();
+    }
+    for (const clip of panel.querySelectorAll('video')) {
+      clip.addEventListener('playing', () => {
+        if (clip === video) clip.classList.add('has-frame');
+      });
+      clip.addEventListener('timeupdate', () => {
+        if (clip === video && !expanded) progress(clip);
+      });
+      clip.addEventListener('ended', () => {
+        if (clip === video && enabled() && visible && !document.hidden && !dialog.open) next();
+      });
+      clip.addEventListener('error', () => {
+        clip.classList.remove('has-frame');
+        if (clip === video) update();
       });
     }
-  }
-
-  function syncPlayers() {
-    const pageVisible = !document.hidden && !dialog.open;
-    for (const player of players) {
-      syncPlayer(player, pageVisible && player.visible && playbackEnabled(player) && !player.video.error);
+    play.addEventListener('click', () => {
+      preference = !enabled() || !!video.error;
+      if (video.error) video.load();
+      update();
+    });
+    zoom.addEventListener('click', () => {
+      expanded = true;
+      dialog.showModal();
+      update();
+      showLarge(video.currentTime, enabled());
+    });
+    large.addEventListener('timeupdate', () => { if (expanded) progress(large); });
+    large.addEventListener('ended', () => { if (expanded && dialog.open) next(); });
+    dialog.addEventListener('close', () => {
+      if (expanded) {
+        expanded = false;
+        if (large.readyState && !large.error) {
+          const playing = !large.paused;
+          if (playing !== enabled()) preference = playing;
+          if (!video.hasAttribute('src')) video.src = video.dataset.clip;
+          video.currentTime = large.currentTime;
+          video.classList.add('has-frame');
+        }
+      }
+      update();
+    });
+    document.addEventListener('visibilitychange', update);
+    tour.addEventListener('scenechange', change);
+    motion.addEventListener('change', () => {
+      preference = undefined;
+      if (motion.matches) {
+        large.pause();
+        panel.querySelectorAll('video').forEach(clip => clip.classList.remove('has-frame'));
+      }
+      update();
+    });
+    change();
+    bar.hidden = false;
+    if ('IntersectionObserver' in window) {
+      const observer = new IntersectionObserver(([entry]) => {
+        visible = entry.isIntersecting && entry.intersectionRatio >= .3;
+        update();
+      }, { threshold: [0, .3] });
+      observer.observe(panel);
     }
   }
-
-  for (const player of players) {
-    const { video, image, toggle, zoom } = player;
-    toggle.hidden = false;
-    toggle.addEventListener('click', () => {
-      player.preference = !playbackEnabled(player) || !!video.error;
-      if (video.error) video.load();
-      syncPlayers();
-    });
-    video.addEventListener('playing', () => video.classList.add('has-frame'));
-    video.addEventListener('error', () => {
-      video.classList.remove('has-frame');
-      syncPlayers();
-    });
-
-    zoom.hidden = false;
-    zoom.addEventListener('click', () => {
-      dialogTitle.textContent = player.title;
-      dialog.style.setProperty('--product-zoom-width', `${image.getAttribute('width')}px`);
-      dialogImage.src = image.src;
-      dialogImage.alt = image.alt;
-      dialog.showModal();
-      dialogImage.parentElement.scrollTo(0, 0);
-      syncPlayers();
-    });
-    updateButton(player);
-  }
-
+  dialog.addEventListener('close', () => {
+    large.pause();
+    large.removeAttribute('src');
+    large.load();
+  });
   dialog.addEventListener('click', event => {
     if (event.target === dialog) dialog.close();
   });
-  dialog.addEventListener('close', syncPlayers);
-  document.addEventListener('visibilitychange', syncPlayers);
-  motion.addEventListener('change', () => {
-    if (motion.matches) {
-      for (const player of players) {
-        if (player.preference === true) player.preference = undefined;
-        player.video.classList.remove('has-frame');
-      }
-    }
-    syncStory();
-    syncPlayers();
-  });
-
-  function scheduleScrollUpdate() {
-    if (scrollFrame) return;
-    scrollFrame = requestAnimationFrame(() => {
-      scrollFrame = 0;
-      syncStory();
-    });
-  }
-
-  window.addEventListener('scroll', scheduleScrollUpdate, { passive: true });
-  window.addEventListener('resize', scheduleScrollUpdate);
-  window.addEventListener('hashchange', scheduleScrollUpdate);
-  syncStory();
-  story.classList.add('story-ready');
-
-  if (!canObserve) return;
-  const stages = new Map(players.map(player => [player.stage, player]));
-  const visibility = new IntersectionObserver(entries => {
-    for (const entry of entries) {
-      const player = stages.get(entry.target);
-      player.visible = entry.isIntersecting && entry.intersectionRatio >= visibleRatio;
-    }
-    syncPlayers();
-  }, { threshold: visibleRatio });
-  players.forEach(player => visibility.observe(player.stage));
-  if (!motion.matches) {
-    const reveal = new IntersectionObserver(entries => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        entry.target.classList.add('is-inview');
-        reveal.unobserve(entry.target);
-      }
-    }, { threshold: .12 });
-    document.querySelectorAll('[data-reveal]').forEach(section => reveal.observe(section));
-  }
 })();

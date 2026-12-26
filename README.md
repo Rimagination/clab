@@ -1,67 +1,55 @@
 <p align="center">
-  <img src="build/icon-512.png" width="112" height="112" alt="Clab Logo">
+  <img src="build/icon-512.png" width="80" height="80" alt="Clab Logo">
 </p>
 <h1 align="center">Clab</h1>
-<p align="center">在本地桌面把 Codex、Claude Code 和 Gemini CLI 拉进同一个群，分配任务、比较回复、交接上下文。</p>
+<p align="center">和不同 Agent 单聊，或把它们拉进同一个群里分工。</p>
+<p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">下载 Windows 版</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS 预览版</a> · <a href="./README.en.md">English</a></p>
+<p align="center"><a href="#这是什么">这是什么</a> · <a href="#能做什么">能做什么</a> · <a href="#快速开始">快速开始</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a> · <a href="#致谢">致谢</a></p>
 
-<p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">下载 Windows 版</a> · <strong>简体中文</strong> · <a href="./README.en.md">English</a></p>
-<p align="center"><a href="#这是什么">这是什么</a> · <a href="#快速开始">快速开始</a> · <a href="#能做什么">能做什么</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a> · <a href="#致谢">致谢</a></p>
+[![Clab 群聊实录，点名 Codex 和 Claude Code，为其中一位选择模型，两位成员各写一版客户通知](docs/screenshots/clab-team.gif)](website/assets/product-team.mp4)
 
-![Clab 中的 Codex、Claude Code、Gemini CLI 和 WorkBuddy 会话列表](website/assets/product-inbox.webp)
+<sub>开发版界面实录，回复和数据均为示例。<a href="docs/screenshots/03-group.png">群聊原图</a> · <a href="website/assets/product-members.webp">成员和模型</a> · <a href="website/assets/product-modes.webp">协作模式</a></sub>
 
 ## 这是什么
 
-Clab 是一款本地多 Agent 协作桌面应用。Codex、Claude Code、Gemini CLI 等 Agent 都能出现在同一份通讯录里。打开任意一段会话就能接着聊，也可以把多个 Agent 拉进一个群，用一条消息分别 @ 他们安排任务。每个 Agent 的回复都会回到群里。
+Clab 把 Codex、Claude Code、Gemini CLI 等 Agent 放进同一个本地桌面工作区。你可以单独找一个 Agent 改代码，也可以建群，让几位成员一起完成一件事。
 
-## 快速开始
+**同一段对话可以换人接着做。** 月末对账时，ZCode 找出 32 行重复记录。换到 Pi，只问「去重后是多少？」就能接着核算。再切到 Codex，让它按同一套规则写成脚本，下个月继续用。[看切换演示](website/assets/product-switch.mp4) · [查看截图](website/assets/product-switch.webp)
 
-Agent 的登录、额度和费用由各自的服务管理。可用的工具取决于 Agent 的配置。跨设备续聊时，已配对的原主机需要在线。
+需要几位成员一起做时，可以建群。比如周五晚上报表服务升级，导出会停半小时，怎么向客户说明影响？
 
-1. 下载 [Clab 0.1.0 Windows x64 安装包](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe)，安装并打开 Clab。
-2. 打开「通讯录」，选择已经登录的 Agent。需要新增时，从「获取 Agent」进入对应的安装或授权流程。
-3. 试着拉一个群，给每位成员分一项任务。例如让 Codex 整理报名页、Claude Code 核对报名流程、Gemini CLI 起草活动通知。
-
-### 第一次群聊可以这样试
-
-从成员列表选择两个已经登录的 Agent。先用可以交给这两家服务处理的示例材料。
-
-```text
-@Codex 为一场学术讲座拟一张五项报名表，说明为什么需要每一项。
-@Claude Code 检查是否收集了多余的个人信息，是否遗漏无障碍需求。
-先在群里回复，不创建文件，也不发布表单。
-```
-
-检查同一条会话里是否出现两位成员各自的回复。再把审查意见转给起草者，对照两版表单。
+- **听听不同意见**。输入 `@` 或打开输入框下方的成员菜单，选两位成员，给每人选好模型。两位分别回答同一个问题。点名和选模型只对这一条消息生效。
+- **一起完成交付**。建群或打开「智能体协作」，选择「任务执行 → 分工完成」。需要有人把关时勾选「强制独立验收」，让未参与执行的成员复核。
+- **让 Clab 决定谁来做**。保留默认的「智能协作」，由 Clab 根据问题安排。需要固定流程时，还可以选择团队讨论、独立评审或深度研究。
 
 ## 能做什么
 
+![Codex 返回客户访谈提纲和记录表，PDF 与 Excel 各有对应的文件卡片](docs/screenshots/02-chat.png)
+
+单聊和群聊用同一套文件卡片。报告、表格、网页和视频链接各有对应的展示方式，音频可在消息里直接播放。鼠标移到回复上，就能看到复制、转发和用量等操作与信息。
+
 | 想做什么 | 在 Clab 里怎么做 |
 | --- | --- |
-| 在多个 Agent 之间切换 | 在一个列表里打开各自的会话，从原来的进度接着问。 |
-| 让几个 Agent 一起做事 | 拉群，分别 @ 成员并交代任务，在群里查看回复。 |
-| 调查一个研究问题 | 用「深度研究」让成员分头查证，在报告里查看原文和出处。 |
-| 交接任务 | 把一条消息或整段会话转给另一个 Agent，附上接下来要做的事。 |
-| 处理 GitHub PR 反馈 | 查看失败的检查和审查评论，把反馈带回原任务继续修改。 |
-| 在手机上接着聊 | 用浏览器连接已配对的原主机，查看进度并发送后续指令。 |
+| 复用提示词 | 输入 `/template` 搜索、插入或管理模板。单聊出现下一句建议时，按 `Tab` 填入草稿，修改后再发送。 |
+| 跟进助理派出的任务 | 在「我的助理」点「查看全部」，补充要求、暂停、重试或改派。在「需要我」处理审批和提问、忽略提醒或清理历史。 |
+| 安排周期任务 | 从会话列表的「＋」打开定时任务。普通单聊能沿用原会话，也能每次新建。Clab 运行时按计划执行。 |
+| 比较不同做法 | 输入 `/compare`，让 2 到 4 个独立会话执行同一任务，比较回答、文件改动和验证结果。只想在群里看不同答案时，选「任务执行 → 各自作答」。 |
+| 搜索与引用 | 按 `Ctrl+K` 搜索正文、文件、Agent 和操作。用 `/reference` 选择其他会话的消息或摘要，预览后加入草稿。 |
+| 暂存提示词 | 输入 `/stash` 暂存草稿，`/drafts` 恢复，`/context` 查看可用的上下文用量。 |
+| 调查一个研究问题 | 用「深度研究」让成员分头查证，在报告里查看原文和出处。[查看报告示例](website/assets/product-research.webp) |
+| 交接任务 | 右键会话列表选择「转发会话」，或悬停在某条回复上单独转发，附上下一步要求。[查看交接窗口](website/assets/product-handoff.webp) |
+| 并行改代码 | 在普通会话打开「工作区 → 改动 → 新建独立工作树」，让各会话在各自的分支上工作。 |
+| 处理 GitHub PR 反馈 | 在「审查 GitHub PR」核对检查、评论和改动，点「交回原任务」把反馈加入原会话草稿。 |
+| 追加多条消息 | 任务执行时逐条排队，可编辑、移除和暂停。服务重启后，核对待发送内容再继续队列。 |
+| 在手机上接着聊 | 配对后用浏览器查看进度、处理待办和追加要求。运行 Clab 的电脑需要在线。[查看手机界面](website/assets/product-remote.webp) |
 
-## 数据与隐私
+## 快速开始
 
-运行时数据全部落在 `data/` 目录，**不进版本库**（`.gitignore` 已挡）：
+1. 下载 [Windows x64 安装包](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe) 或 [Apple Silicon 预览版](https://www.clab.work/download/Clab-0.1.0-arm64.dmg)。macOS 预览版未经 Apple 公证，首次打开可能被系统拦截。
+2. 打开「通讯录」，选一位已登录的 Agent 开始单聊。点「＋」可以添加 Agent，在名片里完成安装或配置。
+3. 在会话列表点「＋ → 发起群聊」，选好成员，保留「智能协作」。试着问「周五 20:00 到 20:30 暂停导出，报表仍可查看。请分别写一版邮件通知和一条页面提示。」
 
-| 文件 | 内容 |
-|---|---|
-| `chat.db` | 会话与消息，真实对话内容 |
-| `agent-credentials.json` | 各 Agent 的 API Key / 访问令牌 |
-| `permission-rules.json` | 自定义权限规则 |
-| `images/` | 生成的图片 |
-
-应用内不收集统计、不埋点、不做崩溃上报，也没有安装 ID —— 代码里不存在遥测模块。密钥一律从环境变量或本地凭据文件读取，不写进源码。
-
-已连接的 Agent 可能把提示词和选中的材料发给各自的服务商。提交敏感文件前先核对数据政策。操作超出已配置权限时，Clab 会请求确认。
-
-![权限门禁](docs/screenshots/04-settings.png)
-
-*服务端内置 23 类危险命令 + 14 条需确认，`rm -rf`、强推主分支这类直接拒绝，任何模式都放不过去。*
+安装包为 0.1.0，功能以[发布说明](https://github.com/Rimagination/clab/releases)为准。上图展示开发中的功能，部分界面可能还未进入公开源码或安装包。登录、额度和费用由各服务管理，工具和模型取决于 Agent 的配置。
 
 ## 进阶参考
 
@@ -74,31 +62,32 @@ Agent 的登录、额度和费用由各自的服务管理。可用的工具取�
 
 ## 内置 Agent
 
-共 16 条接入定义：
+常用接入如下。完整列表见[内置定义](server/agents/definitions.ts)和[模型服务联系人](server/agents/provider-contacts.ts)，实际可用状态以通讯录为准。
 
 | Agent | Agent | Agent | Agent |
 |---|---|---|---|
 | WorkBuddy | Codex | Gemini | OpenCode |
 | Claude Code | Hermes | Cursor | Qoder |
 | Qoder CN | 豆包 | ZCode | Kimi |
-| Pi | Antigravity CLI | Kimi Code CLI | Trae（暂时下架） |
+| Pi | Antigravity CLI | Kimi Code CLI | DeepSeek Harness |
+| MiMo Code | Qwen Code | Devin CLI | CodeBuddy Code |
 
-**Antigravity CLI** 通过 Google 官方 ACP 接入。在 Windows 的「获取 Agent」或 Antigravity 资料页点击「下载」，Clab 会安装并校验运行组件。也可直接使用本机已安装的 `agy`（1.5.0 或更新版本）。完成探测后，使用资料页的登录入口按 Google 提示授权。 [Google ACP 文档](https://antigravity.google/docs/cli/acp)
+**Antigravity CLI** 通过 Google 官方 ACP 接入。在 Windows 上，从「通讯录 → ＋」选择 Antigravity CLI，在名片中安装并校验运行组件。也可直接使用本机已安装的 `agy`（1.5.0 或更新版本）。完成探测后，使用资料页的登录入口按 Google 提示授权。 [Google ACP 文档](https://antigravity.google/docs/cli/acp)
 
 内置接入按预设命令和安装目录探测。
 
 - **CLI 与 ACP**：按定义中的命令名，从 `PATH` 和约定目录查找 Agent 运行时。ACP Agent 通过标准协议交换消息和权限请求。
 - **官方 SDK 接入**。WorkBuddy 组件随包安装，Codex 运行组件按需下载，Claude SDK 通过 Agent 详情页的说明自行安装。许可说明见 [THIRD-PARTY.md](./THIRD-PARTY.md)。
 
-> Trae 目前下架：只认 `traecli`（企业版），IDE 自带的 `trae-cn` 是 VS Code 垫片，接进去会被当成可执行路径、拉起图形窗口。定义保留，恢复只需从 `RETIRED_AGENT_IDS` 里删掉 id。
+> Trae 接入暂时下架。当前集成需要企业版 `traecli`，无法使用 IDE 自带的 `trae-cn` 替代。
 
 ![通讯录](docs/screenshots/01-contacts.png)
 
-*通讯录是一条平铺名单，在线的排在最前；头像角标与行尾状态词都是探测出来的真实结果，不是配置项。*
+*点开通讯录里的名片，查看连接状态、默认模型和最近协作。截图中的会话、对话轮次、近 20 轮平均耗时与本周交付数均为示例数据。*
 
 ## 跨电脑续聊
 
-配置了 Clab 公网入口的主机在「设置 → 多机协作」显示「连接手机」。用系统相机扫码即可打开已有会话，查看任务进度、耗时和 Token，并向 Research 追加任务或纠正方向。手机可使用移动网络，原主机需保持在线。浏览器保存配对信息，电脑上可以随时移除设备。
+配置了 Clab 公网入口的主机在「设置 → 远程访问」显示「连接手机」。用系统相机扫码即可打开已有会话，查看任务进度、耗时和 Token，并向深度研究任务补充要求。手机可使用移动网络，原主机需保持在线。浏览器保存配对信息，电脑上可以随时移除设备。
 
 公网入口支持 Cloudflare Tunnel 或 Workers 中继。会话内容在设备端加密，公网入口只转发加密数据。该入口面向单台原主机，连接的设备复用原主机的会话权限。
 
@@ -106,7 +95,7 @@ Agent 的登录、额度和费用由各自的服务管理。可用的工具取�
 
 ### 局域网和自托管
 
-在原主机打开「设置 → 多机协作 → 跨设备」，点「连接设备」。手机扫码，另一台电脑可打开同一个一次性链接。原主机在线时，发出的消息和回复会继续写入原会话。生成链接前从目标会话打开设置，配对后会直接进入该会话。
+在运行任务的电脑打开「设置 → 远程访问 → 跨设备连接」，点「生成配对链接」。手机扫码，另一台电脑可打开同一个一次性链接。原主机在线时，发出的消息和回复会继续写入原会话。生成链接前从目标会话打开设置，配对后会直接进入该会话。
 
 Clab 优先沿用已启用或保存的连接。初次连接时会使用已配置的中继，或在局域网生成配对链接。局域网模式需要两台设备可以互访。首次连接遇到证书提示时，核对浏览器里的 SHA-256 指纹与原主机设置页一致后继续。配对后可在网页的「正在执行」列表查看原主机任务。需要选另一张网卡时，展开「连接设置」。
 
@@ -119,14 +108,14 @@ Clab 优先沿用已启用或保存的连接。初次连接时会使用已配置
 也可使用已有的网络入口：
 
 - **Tailscale HTTPS**。在原主机运行 `tailscale serve --bg http://127.0.0.1:43112`，把输出的 HTTPS 地址填入 Clab，再启用续聊。两台电脑须能够在同一 tailnet 内访问。详见 [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)。
-- **SSH 开发工作区**。在「设置 → 多机协作 → SSH 主机」添加主机，点「连接」，再点「打开工作区」。首次连接会在主机的 `~/.clab-ssh` 安装并启动 Clab 服务。SSH 登录环境需要 Node.js 22.13+、npm 和 Git。打开后从「项目」添加远程目录，也可以粘贴 Git 仓库地址让主机克隆。Agent 和 GitHub CLI 使用主机自己的登录状态。在项目任务卡的「工作树 → 审查 GitHub PR」可以把评论和失败检查交回原任务，并在 GitHub 检查通过后确认合并。
-- **SSH 转发已有会话**。在原主机的「跨设备 → 连接设置」留空 HTTPS 地址，点「使用 SSH 转发」并生成配对链接。在另一台电脑的「设置 → 多机协作 → SSH 主机」选择「连接已有会话」，再粘贴一次性配对链接。两种连接都使用系统 OpenSSH，沿用本机已配置的密钥和可信主机记录。
+- **SSH 开发工作区**。在「设置 → 远程访问 → 用 SSH 打开远程工作区」添加主机，点「连接」，再点「打开工作区」。首次连接会在主机的 `~/.clab-ssh` 安装并启动 Clab 服务。SSH 登录环境需要 Node.js 22.13+、npm 和 Git。打开后为会话选择主机上的工作目录。Agent 和 GitHub CLI 使用主机自己的登录状态。
+- **SSH 转发已有会话**。在原主机的「跨设备 → 连接设置」留空 HTTPS 地址，点「使用 SSH 转发」并生成配对链接。在另一台电脑的「设置 → 远程访问 → 用 SSH 打开远程工作区」选择「连接已有会话」，再粘贴一次性配对链接。两种连接都使用系统 OpenSSH，沿用本机已配置的密钥和可信主机记录。
 
 在原主机生成一次性配对链接并在另一台电脑打开。配对链接 10 分钟内有效，配对后可收藏会话地址。原主机可以关闭续聊或移除指定设备。
 
 SSH 主机名称、地址和端口保存在 Clab 的用户数据目录。更新后可从原列表重新连接。「断开」关闭转发，SSH 开发任务继续在主机上运行。「移除主机」删除本机保存的记录。
 
-要让指定设备操作开发现场，在原主机生成链接前勾选「允许操作开发工作区」，并选择已绑定目录的会话。配对后从「开发工作区」查看和保存文本文件、看 Git 差异、打开主机终端。终端使用主机账户的权限。填写开发服务端口还可以在浏览器中点击和输入测试，原主机需装有 Chrome 或 Edge。
+要让指定设备操作开发现场，在原主机生成链接前勾选「允许另一台设备操作项目文件和终端」，并选择已绑定目录的会话。配对后从「开发工作区」查看和保存文本文件、看 Git 差异、打开主机终端。终端使用主机账户的权限。填写开发服务端口还可以在浏览器中点击和输入测试，原主机需装有 Chrome 或 Edge。
 
 深度研究进行中，可以输入新指令后选择「排队下一项」或「纠正当前方向」。待办由主机保存。纠正会停止当前步骤，并用原问题和修正要求重新规划。主动停止或主机重启后，可在群里点击「继续队列」。
 
@@ -137,8 +126,8 @@ SSH 主机名称、地址和端口保存在 Clab 的用户数据目录。更新�
 | 桌面壳 | Electron |
 | 前端 | React 18 + TypeScript + Vite + TDesign |
 | 后端 | Express，构建时内联进主进程 |
-| 数据库 | `node:sqlite`（Node 22 内置模块，**不是** better-sqlite3） |
-| Agent 接入 | 厂商 SDK（`@tencent-ai/agent-sdk` / `@anthropic-ai/claude-agent-sdk` / `@openai/codex-sdk`）与各 Agent 自有 CLI 两条通道 |
+| 数据库 | `node:sqlite`（Node.js 内置模块） |
+| Agent 接入 | 厂商 SDK（`@tencent-ai/agent-sdk` / `@anthropic-ai/claude-agent-sdk` / `@openai/codex-sdk`）、CLI 和 ACP |
 | 终端 | `node-pty` |
 
 ## 目录结构
@@ -147,7 +136,7 @@ SSH 主机名称、地址和端口保存在 Clab 的用户数据目录。更新�
 clab/
 ├── electron/          主进程：窗口、托盘、CDP、终端、更新
 ├── server/            内联后端：路由、Agent 注册表、数据库、运行中枢
-│   └── agents/        16 条 Agent 定义与探测逻辑
+│   └── agents/        Agent 接入定义与探测逻辑
 ├── shared/            前后端共用的类型与事件协议
 ├── src/               渲染进程（React）
 │   ├── components/    界面组件
@@ -163,27 +152,41 @@ clab/
 ```bash
 npm run build          # 构建前端与主进程，产物在 dist/ 与 dist-electron/
 npm run dev            # 热重载开发态（同时起前端 5173 与后端 3000）
-npm run screenshots    # 重新生成 README 里的截图（离线夹具，不碰真实数据）
+npm run screenshots    # 用本地示例数据重新渲染四张 README 截图
 ```
 
 更细的构建、打包与验证说明见 [DEVELOPMENT.md](./DEVELOPMENT.md)。
 
 ## 验证
 
-仓库里有一套自建的验证链，不是单元测试，而是**在真实界面里断言可观测行为**：用 Playwright 驱动本机 Chrome 打开真实页面，必要时用真实鼠标坐标点击并自证命中。
+界面检查用 Playwright 驱动本机 Chrome，在实际页面中验证用户可以看到和操作的行为。
 
 ```bash
-npm run verify:ui      # 主链，当前 139 段串行（段数以 package.json 为准）
+npm run verify:ui      # 串行运行界面验证主链
 npm run verify:logo    # 图标资产与界面标记的一致性
 npm run verify:package # 打包产物逐字节核对
 ```
 
-当前 **192 条** `verify:*` 脚本（不含 `verify:ui` 自身），其中 139 段挂在 `verify:ui`、
-4 条进 CI；其余按 `scripts/gate-registry.json` 逐条登记链外原因，由
-`verify:gate-registry` 守着「新增脚本不许漏挂」。覆盖并发、主题、密度、深链、停止链路等
-易回归点。条数与段数会随版本变化，改动前先看 `package.json` 的实际值。
+验证覆盖并发、主题、密度、深链和任务停止等行为。完整命令见 [package.json](package.json)，主链外的检查见[验证清单](scripts/gate-registry.json)。
 
 </details>
+
+## 数据与隐私
+
+运行时数据全部落在 `data/` 目录，**不进版本库**（`.gitignore` 已挡）：
+
+| 文件 | 内容 |
+|---|---|
+| `chat.db` | 会话与消息，真实对话内容 |
+| `agent-credentials.json` | 各 Agent 的 API Key / 访问令牌 |
+| `permission-rules.json` | 自定义权限规则 |
+| `images/` | 生成的图片 |
+
+应用内不收集统计、不埋点、不做崩溃上报，也没有安装 ID —— 代码里不存在遥测模块。密钥一律从环境变量或本地凭据文件读取，不写进源码。
+
+在「设置 → 权限与审批」查看自定义规则、持久授权和通知设置。下图的规则、授权记录和通知地址均为演示数据。
+
+![Clab 权限与审批设置，展示自定义规则、持久授权和通知渠道](docs/screenshots/04-settings.png)
 
 ## 致谢
 
