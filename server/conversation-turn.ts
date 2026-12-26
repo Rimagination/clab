@@ -7,6 +7,17 @@ export interface TurnServer {
   host?: string;
 }
 
+/** Internal requests use the configured host and the same local token as the composer. */
+export function postToTurnServer(server: TurnServer, endpoint: string, body: unknown, signal?: AbortSignal) {
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  const token = process.env[CLAB_LOCAL_TOKEN_ENV];
+  if (token) headers.set(CLAB_TOKEN_HEADER, token);
+  const host = !server.host || ['0.0.0.0', '::'].includes(server.host) ? '127.0.0.1' : server.host;
+  return fetch(`http://${host.includes(':') ? '[' + host + ']' : host}:${server.port}${endpoint}`, {
+    method: 'POST', headers, body: JSON.stringify(body), signal, redirect: 'error',
+  });
+}
+
 export interface ConversationTurnTarget {
   agentId?: string;
   agentIds?: string[];
@@ -35,6 +46,7 @@ export function conversationOutcome(group: boolean, onMessage?: (id: string) => 
       if (group && event.type === 'done') {
         ended = true;
         if (event.researchCompleted === false) failure ??= '研究任务尚未完成，请查看会话';
+        if (event.teamCompleted === false) failure ??= '群聊任务尚未完成或通过验收，请查看会话';
         successful ||= event.researchCompleted === true;
       }
     },
@@ -53,6 +65,8 @@ export async function deliverConversationTurn(
   message: string,
   options: ConversationTurnTarget & {
     resume?: boolean;
+    resumePausedMessageId?: string;
+    queued?: boolean;
     clientMessageId?: string;
     scheduleWorkspaceRun?: string;
     onMessage?: (id: string) => void;
@@ -60,24 +74,17 @@ export async function deliverConversationTurn(
   } = {},
 ) {
   const group = session.kind === 'group';
-  const headers = new Headers({ 'Content-Type': 'application/json' });
-  const token = process.env[CLAB_LOCAL_TOKEN_ENV];
-  if (token) headers.set(CLAB_TOKEN_HEADER, token);
-  const host = !server.host || ['0.0.0.0', '::'].includes(server.host) ? '127.0.0.1' : server.host;
-  const response = await fetch(`http://${host.includes(':') ? '[' + host + ']' : host}:${server.port}${group ? '/api/group-chat' : '/api/chat'}`, {
-    method: 'POST',
-    headers,
-    signal: AbortSignal.timeout(30 * 60 * 1000),
-    body: JSON.stringify({
-      sessionId: session.id, requireExistingSession: true, message, backgroundTurn: true, clientMessageId: options.clientMessageId,
+  const response = await postToTurnServer(server, group ? '/api/group-chat' : '/api/chat', {
+      sessionId: session.id, requireExistingSession: true, message, backgroundTurn: !options.queued && !options.resumePausedMessageId,
+      clientMessageId: options.clientMessageId, resumePausedMessageId: options.resumePausedMessageId,
+      ...(options.queued && { queueItemId: options.clientMessageId }),
       ...(group ? {
         agentIds: options.agentIds ?? JSON.parse(session.agent_ids ?? '[]'),
         orchestration: options.orchestration ?? session.orchestration ?? 'dispatch',
         scheduleWorkspaceRun: options.scheduleWorkspaceRun,
       } : { agentId: options.agentId ?? session.agent_id ?? undefined, model: options.model,
         ...(options.resume ? { resumeChoice: 'fresh' } : {}) }),
-    }),
-  });
+  }, options.queued ? undefined : AbortSignal.timeout(30 * 60 * 1000));
   if (!response.ok) {
     const data = await response.json().catch(() => null) as { error?: unknown; confirm?: { title?: string } } | null;
     throw new Error(typeof data?.error === 'string' ? data.error : data?.confirm?.title ?? `发送失败（HTTP ${response.status}）`);

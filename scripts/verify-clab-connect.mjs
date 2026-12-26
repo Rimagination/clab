@@ -236,6 +236,7 @@ try {
     socket.on('framesent', frame => frames.push(String(frame.payload)));
     socket.on('framereceived', frame => frames.push(String(frame.payload)));
   });
+  page.setDefaultTimeout(9000);
   await page.goto(invite.url);
   await page.getByRole('heading', { name: '正在执行' }).waitFor({ timeout: 12000 });
   await page.getByRole('heading', { name: '文献复核' }).waitFor();
@@ -257,8 +258,13 @@ try {
   assert.equal(paired.lastPairing.id, invite.id);
   assert.equal(paired.devices.length, 1);
   assert.ok(!JSON.stringify(paired).includes('secret'));
-  await page.getByRole('button', { name: /待处理/ }).click();
-  await page.getByRole('dialog', { name: '待处理' }).getByRole('button', { name: '查看原任务' }).click();
+  const nav = page.getByRole('navigation', { name: '手机工作区' });
+  await nav.getByRole('button',{name:'任务'}).click();
+  await page.locator('#desk').getByText('报告与交付物').waitFor();
+  await nav.getByRole('button',{name:'我的'}).click();
+  await page.getByText('查看或切换主机').waitFor();
+  await nav.getByRole('button',{name:'需要我'}).click();
+  await page.locator('#desk').getByRole('button',{ name:'查看原任务' }).click();
   const taskSheet = page.getByRole('dialog', { name: '项目任务' });
   await taskSheet.getByText('第一次执行失败').waitFor();
   await taskSheet.getByRole('textbox', { name: '补充要求' }).fill('补充验收材料');
@@ -272,8 +278,8 @@ try {
   await taskSheet.getByRole('button', { name: '确认验收' }).click();
   await taskSheet.getByText(/已验收/).waitFor();
   await taskSheet.getByRole('button', { name: '关闭', exact: true }).click();
-  await page.getByRole('button', { name: /待处理/ }).click();
-  const inbox = page.getByRole('dialog', { name: '待处理' });
+  await nav.getByRole('button',{name:'需要我'}).click();
+  const inbox = page.locator('#desk');
   await inbox.getByText('保留哪个来源？').waitFor();
   await inbox.getByText('采用哪版图？').waitFor();
   assert.ok(!await inbox.getByText(/研究问答|书稿决策|始终允许/).count());
@@ -287,11 +293,17 @@ try {
   }
   assert.deepEqual(questionReplies, ['保留原文', '采用新版']);
   await inbox.getByText('没有待处理事项。').waitFor();
-  await inbox.getByRole('button', { name: '关闭', exact: true }).click();
+  await nav.getByRole('button',{name:'会话'}).click();
   assert.equal((await fetch(worker + '/sw.js')).status, 200);
   assert.equal((await (await fetch(worker + '/manifest.webmanifest')).json()).display, 'standalone');
   await page.getByRole('button', { name: new RegExp(title) }).click();
   await page.getByText(body).waitFor();
+  await page.locator('#text').fill('尚未发送的研究要求');
+  await page.getByRole('button',{name:'返回会话'}).click();
+  await page.getByRole('button',{name:new RegExp(title)}).click();
+  await page.getByText(body).waitFor();
+  assert.equal(await page.locator('#text').inputValue(),'尚未发送的研究要求');
+  await page.locator('#text').fill('');
   const threadToolbar = page.locator('#thread-bar');
   const threadTools = page.getByRole('button', { name: '会话功能', exact: true });
   const threadMenu = page.getByRole('group', { name: '会话功能', exact: true });
@@ -316,7 +328,10 @@ try {
   userProfile = { nickname: nextNickname, avatar: 'panda', avatarImage: '' };
   await sender.getByText(nextNickname, { exact: true }).waitFor();
   await uploadedAvatar.waitFor({ state: 'detached' });
-  assert.ok(await sender.locator('.message-user-avatar img').evaluate(image => image.src.startsWith('data:image/svg+xml')));
+  const presetAvatar = sender.locator('.message-user-avatar img');
+  await presetAvatar.evaluate(image => image.decode());
+  const panda = readFileSync(new URL('../src/assets/user-avatars/panda.webp', import.meta.url));
+  assert.equal(await presetAvatar.getAttribute('src'), 'data:image/webp;base64,' + panda.toString('base64'));
   await page.getByRole('button', { name: '查看会话位置' }).click();
   await page.getByRole('dialog').getByText(session.cwd, { exact: true }).waitFor();
   await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
@@ -356,7 +371,7 @@ try {
   await mediaSheet.locator('video[controls][playsinline]').waitFor();
   await page.waitForFunction(() => (document.querySelector('video')?.duration ?? 0) > 0);
   await mediaSheet.getByRole('button', { name: '关闭', exact: true }).click();
-  await page.getByText('1.5 秒 · 127 Token', { exact: false }).waitFor();
+  await page.getByText('1.5 秒，127 Token', { exact: false }).waitFor();
   if (screenshot) await page.screenshot({ path: join(screenshot, 'conversation.png') });
   const preview = page.getByRole('region', { name: '待确认的分工' });
   await preview.getByText('Gemini → Codex').waitFor();
@@ -440,7 +455,9 @@ try {
   await newChat.getByLabel('Agent', { exact: true }).selectOption('workbuddy');
   await newChat.getByLabel('第一条消息').fill(firstMessage);
   await newChat.getByRole('button', { name: '发送', exact: true }).click();
-  await newChat.getByText('主机忙，请重试。').waitFor();
+  // The host deliberately masks 5xx details, including the fixture's raw error.
+  await newChat.getByText('原主机暂时无法执行这项操作。').waitFor();
+  assert.equal(newChatRequests.length, 1);
   assert.equal(await newChat.getByLabel('第一条消息').inputValue(), firstMessage);
   await newChat.getByRole('button', { name: '发送', exact: true }).click();
   await page.getByRole('heading', { name: firstMessage, exact: true }).waitFor();
@@ -486,6 +503,7 @@ try {
   server.closeAllConnections();
   server.close();
   rmSync(join(dataDirectory, 'clab-connect-devices.json'), { force: true });
+  rmSync(join(dataDirectory, 'clab-connect-vapid.json'), { force: true });
   rmSync(join(dataDirectory, 'outside.png'), { force: true });
   rmSync(join(avatarDirectory, profileFile), { force: true });
   rmdirSync(avatarDirectory);

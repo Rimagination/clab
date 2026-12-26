@@ -1,7 +1,9 @@
 import { useEffect, useRef } from 'react';
 import { encode } from 'uqr';
+import { useTranslation } from '../i18n';
 
-export function PairingQr({ url, label = '设备配对二维码' }: { url: string; label?: string }) {
+export function PairingQr({ url, label }: { url: string; label?: string }) {
+  const { t } = useTranslation();
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const node = canvas.current;
@@ -17,6 +19,6 @@ export function PairingQr({ url, label = '设备配对二维码' }: { url: strin
       if (dark) context.fillRect(x * scale, y * scale, scale, scale);
     }));
   }, [url]);
-  return <canvas ref={canvas} role="img" aria-label={label}
+  return <canvas ref={canvas} role="img" aria-label={label ?? t('remoteAccess.pairingQr')}
     className="size-40 shrink-0 rounded-lg bg-white [image-rendering:pixelated]" />;
 }

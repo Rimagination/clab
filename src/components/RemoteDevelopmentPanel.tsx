@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { AppWindow, ChevronUp, FileCode2, Folder, GitCompareArrows, RefreshCw, Terminal as TerminalIcon } from 'lucide-react';
+import { AppWindow, ArrowLeft, ArrowRight, ChevronUp, FileCode2, Folder, GitCompareArrows, RefreshCw, Terminal as TerminalIcon } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -8,6 +8,8 @@ import { api } from '../api';
 import { terminalTypography } from '../terminalPanel';
 import { DetailEmptyState } from './DetailEmptyState';
 import { WorkspaceGit } from './WorkspaceGit';
+import { BrowserTabs, PageRecorder } from './BrowserTools';
+import { STREAM_TAB_LIMIT, type StreamState } from '../../shared/browser-tabs';
 
 const BASE = '/api/remote/workspace';
 type Tab = 'files' | 'git' | 'terminal' | 'preview';
@@ -23,7 +25,7 @@ async function request<T>(path: string, method: 'get' | 'post' | 'put' = 'get', 
   return response.json();
 }
 
-export function RemoteDevelopmentPanel({ workspace }: { workspace: RemoteWorkspaceGrant }) {
+export function RemoteDevelopmentPanel({ workspace, visible }: { workspace: RemoteWorkspaceGrant; visible: boolean }) {
   const [tab, setTab] = useState<Tab>('files');
   const [fileDraft, setFileDraft] = useState(false);
   const [fileVersion, setFileVersion] = useState(0);
@@ -46,7 +48,9 @@ export function RemoteDevelopmentPanel({ workspace }: { workspace: RemoteWorkspa
       <div hidden={tab !== 'files'} className={tab === 'files' ? 'flex min-h-0 flex-1' : ''}><RemoteFiles key={fileVersion} onDirtyChange={setFileDraft} /></div>
       {tab === 'git' && <WorkspaceGit base={BASE + '/git'} legacy fileDraft={fileDraft} onBranchChanged={() => setFileVersion(value => value + 1)} />}
       {tab === 'terminal' && <RemoteTerminal />}
-      {tab === 'preview' && <RemotePreview port={workspace.previewPort!} />}
+      {workspace.previewPort && <div hidden={tab!=='preview'} className={tab==='preview'?'flex min-h-0 flex-1':''}>
+        <RemotePreview port={workspace.previewPort} visible={visible && tab==='preview'} />
+      </div>}
     </div>
   );
 }
@@ -107,10 +111,10 @@ function RemoteFiles({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => voi
       <div className="flex min-h-0 shrink-0 flex-col border-b border-[var(--tc-edge)] sm:w-44 sm:border-b-0 sm:border-r">
         <div className="flex items-center gap-1 border-b border-[var(--tc-edge)] px-2 py-1.5">
           <button type="button" aria-label="上一级" disabled={!directory}
-            className="tc-icon-btn grid size-7 shrink-0 place-items-center" onClick={() => setDirectory(directory.split('/').slice(0, -1).join('/'))}><ChevronUp size={14} /></button>
+            className="tc-icon-btn grid size-8 shrink-0 place-items-center" onClick={() => setDirectory(directory.split('/').slice(0, -1).join('/'))}><ChevronUp size={14} /></button>
           <span className="min-w-0 flex-1 truncate text-caption" title={directory}>{directory || '项目根目录'}</span>
-          <button type="button" aria-label="刷新文件" className="tc-icon-btn grid size-7 shrink-0 place-items-center"
-            onClick={() => setReload(n => n + 1)}><RefreshCw size={13} /></button>
+          <button type="button" aria-label="刷新文件" className="tc-icon-btn grid size-8 shrink-0 place-items-center"
+            onClick={() => setReload(n => n + 1)}><RefreshCw size={14} /></button>
         </div>
         <ul className="max-h-40 flex-1 overflow-y-auto px-1 py-1 text-caption sm:max-h-none">
           {listing?.entries.map(entry => <li key={entry.path}>
@@ -227,82 +231,117 @@ function RemoteTerminal() {
   );
 }
 
-function RemotePreview({ port }: { port: number }) {
-  const [open, setOpen] = useState(false);
+export function RemotePreview({ port, visible = true }: { port: number; visible?: boolean }) {
+  const [state, setState] = useState<StreamState>();
+  const [foreground, setForeground] = useState(!document.hidden);
+  const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [image, setImage] = useState('');
   const [input, setInput] = useState('');
+  const [path, setPath] = useState('/');
   const [error, setError] = useState('');
+  const image = useRef<HTMLImageElement>(null);
   const lastWheel = useRef(0);
+  const active = state?.tab;
+  const streaming = visible && foreground && !!active;
 
   useEffect(() => {
-    if (!open) return;
-    const abort = new AbortController();
-    let url = '';
-    let timer: ReturnType<typeof setTimeout>;
-    async function frame() {
+    const update = () => setForeground(!document.hidden);
+    document.addEventListener('visibilitychange', update);
+    return () => document.removeEventListener('visibilitychange', update);
+  }, []);
+
+  useEffect(() => {
+    setReady(false);
+    const target = image.current;
+    if (!streaming || !target) return;
+    const source = new EventSource(BASE + '/preview/stream');
+    const disconnect = () => {
+      source.close();
+      setState(undefined);
+      setInput('');
+      setError('串流已断开。请检查配对和开发服务，再重新打开。');
+    };
+    source.onmessage = event => {
       try {
-        const response = await api.get(BASE + '/preview/frame', { signal: abort.signal });
-        if (!response.ok) throw new Error('无法取得原主机画面。');
-        if (response.status !== 204) {
-          const blob = await response.blob();
-          if (!abort.signal.aborted) {
-            if (url) URL.revokeObjectURL(url);
-            url = URL.createObjectURL(blob);
-            setImage(url);
-          }
-        }
-      } catch (err) { if (!abort.signal.aborted) setError((err as Error).message); }
-      if (!abort.signal.aborted) timer = setTimeout(frame, 900);
-    }
-    void frame();
-    return () => { abort.abort(); clearTimeout(timer); if (url) URL.revokeObjectURL(url); };
-  }, [open]);
+        const frame = JSON.parse(event.data);
+        if (frame.tab !== active || typeof frame.jpeg !== 'string') return;
+        target.src = 'data:image/jpeg;base64,' + frame.jpeg;
+      } catch { disconnect(); }
+    };
+    source.onerror = disconnect;
+    return () => {
+      source.onmessage = source.onerror = null;
+      source.close();
+      target.removeAttribute('src');
+    };
+  }, [streaming, active]);
 
   async function act(action: string, data?: object) {
+    if (busy) return;
+    setBusy(true);
     setError('');
     try {
-      await request('/preview/action', 'post', { action, ...data });
-      if (action === 'open') setOpen(true);
-      if (action === 'close') { setOpen(false); setImage(''); }
-      if (action === 'text') setInput('');
+      const next = await request<StreamState>('/preview/action', 'post', { action, tab: active, ...data });
+      if (action === 'close') {
+        setState(undefined);
+        setInput('');
+        return;
+      }
+      if (next.tab !== active || action === 'text') setInput('');
+      if (next.tab !== active || state?.path !== next.path || action === 'navigate') setPath(next.path);
+      setState(next);
     } catch (err) { setError((err as Error).message); }
-  }
-  async function toggle() {
-    setBusy(true);
-    try { await act(open ? 'close' : 'open'); }
     finally { setBusy(false); }
   }
+
   return (
-    <div className="min-h-0 flex-1 overflow-auto p-3">
-      <div className="flex flex-wrap gap-2">
-        <button type="button" className="tc-btn-secondary" disabled={busy} onClick={() => void toggle()}>
-          {open ? '关闭预览' : `打开原主机端口 ${port}`}
+    <div className="min-h-0 min-w-0 flex-1 overflow-auto p-3">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <button type="button" className="tc-btn-secondary" disabled={busy} onClick={() => void act(state ? 'close' : 'open')}>
+          {state ? '关闭预览' : `打开原主机端口 ${port}`}
         </button>
-        {open && <button type="button" className="tc-btn-secondary" onClick={() => void act('reload')}><RefreshCw size={14} />刷新网页</button>}
+        <span role="status" className="text-caption text-[var(--td-text-color-secondary)]">
+          {state ? (ready ? '串流中' : '正在连接…') : '使用独立浏览器，仅允许访问已授权的开发服务。'}
+        </span>
       </div>
-      {error && <p role="alert" className="mt-2 text-caption text-[var(--td-error-color)]">{error}</p>}
-      {open && image && <button type="button" aria-label="原主机网页画面" className="mt-3 block w-full overflow-hidden rounded-lg border border-[var(--tc-edge)]"
-        onClick={event => {
-          const box = event.currentTarget.getBoundingClientRect();
-          if (event.detail) void act('click', { x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height });
-        }}
-        onWheel={event => {
-          if (Date.now() - lastWheel.current < 120) return;
-          lastWheel.current = Date.now();
-          void act('scroll', { delta: event.deltaY });
-        }}
-        onKeyDown={event => {
-          if (['Enter', 'Escape', 'Backspace', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
-            event.preventDefault();
-            void act('key', { key: event.key });
-          }
-        }}><img src={image} alt="" draggable={false} className="block w-full" /></button>}
-      {open && <form className="mt-3 flex gap-2" onSubmit={event => { event.preventDefault(); if (input) void act('text', { text: input }); }}>
-        <input aria-label="输入到预览网页" value={input} onChange={event => setInput(event.target.value)} maxLength={4096}
-          className="tc-input min-w-0 flex-1 px-2 py-1 text-body" placeholder="先点选网页中的输入框" />
-        <button type="submit" className="tc-btn-secondary" disabled={!input}>输入到网页</button>
-      </form>}
+      {error && <p role="alert" className="my-2 text-caption text-[var(--td-error-color)]">{error}</p>}
+      {state && streaming && <>
+        <BrowserTabs nav={{ activeTab: active, tabs: state.tabs.map(t => ({ ...t, url: '127.0.0.1:' + port })) }} limit={STREAM_TAB_LIMIT}
+          onTab={(action, tab) => void act(action === 'close' ? (state.tabs.length === 1 ? 'close' : 'remove') : action, { tab })}>
+          <PageRecorder key={active} id={state.tab} image={image} disabled={!ready} />
+        </BrowserTabs>
+        <form className="my-2 flex items-center gap-1" onSubmit={event => { event.preventDefault(); void act('navigate', { path }); }}>
+          <button type="button" className="tc-icon-btn" aria-label="后退" onClick={() => void act('back')}><ArrowLeft size={14} /></button>
+          <button type="button" className="tc-icon-btn" aria-label="前进" onClick={() => void act('forward')}><ArrowRight size={14} /></button>
+          <button type="button" className="tc-icon-btn" aria-label="刷新网页" onClick={() => void act('reload')}><RefreshCw size={14} /></button>
+          <span className="text-caption">127.0.0.1:{port}</span>
+          <input aria-label="网页路径" className="tc-input min-w-0 flex-1 px-2 py-1 text-body" maxLength={2048} value={path}
+            onChange={event => setPath(event.target.value)} />
+          <button type="submit" className="tc-btn-secondary" disabled={busy}>前往</button>
+        </form>
+        <button type="button" aria-label="原主机网页画面" hidden={!ready}
+          className="w-full overflow-hidden rounded-lg border border-[var(--tc-edge)]"
+          onClick={event => {
+            const box = image.current!.getBoundingClientRect();
+            if (event.detail) void act('click', { x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height });
+          }}
+          onWheel={event => {
+            if (Date.now() - lastWheel.current < 120) return;
+            lastWheel.current = Date.now();
+            void act('scroll', { delta: event.deltaY });
+          }}
+          onKeyDown={event => {
+            if (['Enter', 'Escape', 'Backspace', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) {
+              event.preventDefault();
+              void act('key', { key: event.key });
+            }
+          }}><img key={active} ref={image} onLoad={() => setReady(true)} alt="" draggable={false} className="block w-full" /></button>
+        <form className="mt-3 flex gap-2" onSubmit={event => { event.preventDefault(); if (input) void act('text', { text: input }); }}>
+          <input aria-label="输入到预览网页" autoComplete="off" value={input} onChange={event => setInput(event.target.value)} maxLength={4096}
+            className="tc-input min-w-0 flex-1 px-2 py-1 text-body" placeholder="先点选网页中的输入框" />
+          <button type="submit" className="tc-btn-secondary" disabled={busy || !input || !ready}>输入到网页</button>
+        </form>
+      </>}
     </div>
   );
 }

@@ -23,6 +23,8 @@
  *     与每个影子根（hover 重建按钮）各一路。
  */
 
+import { t } from '../i18n';
+
 /**
  * lucide「复制」图标的 SVG（尺寸与操作行的 15px 图标视觉对齐）。
  *
@@ -47,6 +49,8 @@ function patchButton(btn: Element): void {
   // 展开 / 编辑按钮保持原样。放在早退分支之前：老会话里已经打过图标标记
   // 的按钮也要补上，不能因为换过图标就漏掉背景。
   (btn as HTMLElement).style.backgroundColor = 'transparent';
+  // 标题随语言切换更新，已打过标记的按钮也要补
+  btn.setAttribute('title', t('chat.answer.copyCode'));
 
   if (btn.hasAttribute('data-a56-icon')) return;
   const icon = btn.querySelector('i.ch-icon');
@@ -56,7 +60,6 @@ function patchButton(btn: Element): void {
   span.innerHTML = COPY_SVG;
   icon.replaceWith(span);
   // 原字体图标没有可读名称，补上 title，键盘 / 读屏用户也知道这是干嘛的
-  btn.setAttribute('title', '复制代码');
   btn.setAttribute('data-a56-icon', '1');
 }
 
@@ -71,21 +74,25 @@ function patchIn(root: Document | ShadowRoot | Element): void {
  * `root` 是聊天消息列表的容器（`.chat-markdown` 们的共同祖先）。
  */
 export function installCherryCodeIconFix(root: HTMLElement): () => void {
-  const observedShadows = new Set<ShadowRoot>();
-  const observers: MutationObserver[] = [];
+  const observers = new Map<ShadowRoot, MutationObserver>();
   /** scan 可能被流式输出高频触发，用 rAF 合帧，避免每个 token 都全量扫一遍 */
   let raf = 0;
 
   const observeShadow = (sr: ShadowRoot) => {
-    if (observedShadows.has(sr)) return;
-    observedShadows.add(sr);
+    if (observers.has(sr)) return;
     patchIn(sr);
     const mo = new MutationObserver(() => patchIn(sr));
     mo.observe(sr, { childList: true, subtree: true });
-    observers.push(mo);
+    observers.set(sr, mo);
   };
 
   const scan = () => {
+    // The message list stays mounted across session switches and history-window changes.
+    for (const [shadow, observer] of observers) {
+      if (root.contains(shadow.host)) continue;
+      observer.disconnect();
+      observers.delete(shadow);
+    }
     patchIn(root);
     root.querySelectorAll('t-chat-md-content').forEach(host => {
       const sr = (host as HTMLElement).shadowRoot;

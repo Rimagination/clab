@@ -59,10 +59,12 @@ async function main() {
 
   console.log('1) 资料页连接信息');
 
-  await check('已安装且探测超时仍可聊天，资料页不显示手动检测入口', () => {
+  await check('已安装但未确认仍可聊天，资料页提供单 Agent 连接检查入口', () => {
     const detail = readFileSync('src/components/AgentDetailSections.tsx', 'utf8');
     assert.equal(agentEntryAction(baseAgent()), 'chat');
-    assert.match(detail, /data-agent-connection/);
+    assert.match(detail, /data-agent-connection-check/);
+    assert.match(detail, /<GroupAgentCheck/);
+    assert.match(detail, /onReprobe=\{onReprobe\}/);
     assert.doesNotMatch(detail, /data-agent-reprobe|data-agent-probe-state/);
   });
 

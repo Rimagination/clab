@@ -1,9 +1,11 @@
-import { useState, useCallback, useRef } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import { MessagePlugin } from 'tdesign-react';
 import { v4 as uuidv4 } from 'uuid';
 import { Message, type MessageDelivery, OrchestrationMode } from '../types';
-import { isOrchestrationMode } from '../../shared/orchestration';
+import { parseOrchestrationMode } from '../../shared/orchestration';
 import type { GroupReplyTarget } from '../../shared/group-addressing';
+import type { GroupProgressEvent } from '../../shared/group-progress';
+import type { WorkflowRecovery } from '../../shared/workflow-runs';
 import { groupWorktreeState } from '../sessionFlags';
 // A132：与单聊共用同一个待授权队列与唯一答复出口
 import { push as pushPermission, markSessionEnded } from '../permissions/permissionStore';
@@ -33,6 +35,7 @@ import { readSseStream } from '../lib/sse-parse';
  *   block_open / block_delta / block_patch / block_close / snapshot
  *   turn_done   { agentId, messageId, runId, duration?, cost?, tokens? }
  *   group_note  { text }
+ *   group_progress  { roundId, mode, taskId, agentId, name, task, status, detail? }
  *   done
  *
  * 每一棒（turn）是一个独立的 run：broadcast 模式下多路并发时，
@@ -49,12 +52,109 @@ import { readSseStream } from '../lib/sse-parse';
  * 如果将来加第三种「往会话里灌事件」的入口，也应该复用它而不是再抄一遍。
  */
 
+export interface GroupProgressState {
+  roundId: string;
+  mode: string;
+  status: 'running' | 'done' | 'failed' | 'stopped' | 'pending' | 'interrupted';
+  steps: GroupProgressEvent[];
+  total: number;
+  completed: number;
+  members: number;
+}
+
+type GroupActivity = { stop?: () => void; progress?: GroupProgressState };
+const idle: GroupActivity = {};
+const activities = new Map<string, GroupActivity>();
+const listeners = new Set<() => void>();
+const storageKey = (id: string) => 'clab:group-progress:1:' + id;
+function subscribe(notify: () => void) {
+  listeners.add(notify);
+  return () => { listeners.delete(notify); };
+}
+
+// The SSE stream belongs to the originating session even when ChatPage switches
+// sessions or temporarily unmounts. Only statistics survive a browser reload.
+function activity(id: string | null): GroupActivity {
+  if (!id) return idle;
+  const existing = activities.get(id);
+  if (existing) return existing;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(storageKey(id)) || 'null');
+    if (!saved) return idle;
+    const { total, completed, members, status } = saved;
+    if (![total, completed, members].every(n => Number.isInteger(n) && n >= 0 && n <= 128) ||
+        !total || completed > total || members > total) return idle;
+    const restored: GroupActivity = { progress: {
+      mode: '', roundId: 'restored-' + id, steps: [], total, completed, members,
+      status: ['done', 'failed', 'stopped', 'pending'].includes(status) ? status : 'interrupted',
+    } };
+    activities.set(id, restored);
+    return restored;
+  } catch { return idle; }
+}
+
+function publish(id: string, next: GroupActivity) {
+  activities.delete(id);
+  if (next.stop || next.progress) activities.set(id, next);
+  // Keep recent details in memory only, and never evict a live stop handle.
+  if (activities.size > 24) {
+    for (const [key, item] of activities) {
+      if (!item.stop && key !== id) activities.delete(key);
+      if (activities.size <= 24) break;
+    }
+  }
+  try {
+    if (next.progress) {
+      const { status, total, completed, members } = next.progress;
+      sessionStorage.setItem(storageKey(id), JSON.stringify({ status, total, completed, members }));
+    } else sessionStorage.removeItem(storageKey(id));
+  } catch { /* A blocked storage area must not interrupt the stream. */ }
+  for (const notify of listeners) notify();
+}
+
+function progressText(input: unknown, limit: number) {
+  if (typeof input !== 'string' || input.length > 8192) return '';
+  // Treat progress as plain labels and short contributions. Never use a raw
+  // run transcript, planner payload, thinking block or tool call as a fallback.
+  if (/[{}]|CLAB_TEAM|["'](?:assignments|agentId|tool_calls|subtask|recipients)["']\s*:|<\s*\/?(?:think|reasoning|analysis)\b|(?:api[-_ ]?key|password|token|secret|密钥|密码)\s*[:=]|Bearer\s+\S+|sk-[\w-]{8,}/i.test(input)) return '';
+  const text = input.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim();
+  return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
+}
+
+function appendProgress(previous: GroupProgressState | undefined, event: GroupProgressEvent): GroupProgressState | undefined {
+  if (![event.roundId, event.taskId].every(value => typeof value === 'string' && value.length > 0 && value.length <= 160)
+    || typeof event.agentId !== 'string' || event.agentId.length > 160
+    || !['waiting', 'running', 'done', 'failed', 'stopped', 'pending'].includes(event.status)
+    || (previous && event.roundId !== previous.roundId)) return previous;
+  const steps = previous?.steps.slice() ?? [];
+  const index = steps.findIndex(item => item.taskId === event.taskId);
+  if (index < 0 && steps.length >= 128) return previous;
+  const old = steps[index];
+  const sameMember = old?.agentId === event.agentId ? old : undefined;
+  const next: GroupProgressEvent = {
+    type: 'group_progress', taskId: event.taskId, roundId: event.roundId, agentId: event.agentId,
+    name: progressText(event.name, 60) || sameMember?.name || '',
+    task: progressText(event.task, 180) || old?.task || '',
+    mode: progressText(event.mode, 40) || old?.mode || '',
+    status: event.status,
+    detail: progressText(event.detail, 500) || undefined,
+  };
+  if (index < 0) steps.push(next);
+  else steps[index] = next;
+  return {
+    roundId: event.roundId, mode: next.mode || previous?.mode || '', steps, status: 'running',
+    total: steps.length, completed: steps.filter(item => item.status === 'done').length,
+    members: new Set(steps.map(step => step.agentId).filter(Boolean)).size,
+  };
+}
+
 interface RunState {
   providerReceipt?: Message['providerReceipt'];
   runId: string;
   messageId: string;
   agentId: string;
   phase?: string;
+  assistantName?: string;
   blocks: Block[];
   streaming: boolean;
   error?: string;
@@ -71,7 +171,6 @@ interface UseGroupChatOptions {
   title?: string;
   /** 追加或合并一条消息到当前会话（按 id 匹配，命中则合并字段） */
   upsertMessage: (message: Message) => void;
-  onOrchestrationSync?: (mode: OrchestrationMode) => void;
   onInviteSync?: (sessionId: string, members: string[], mode: OrchestrationMode) => void;
   onDelivery?: (event: MessageDelivery) => void;
 }
@@ -85,7 +184,6 @@ interface UseGroupChatOptions {
 function createEventStreamSession(opts: {
   upsertMessage: (message: Message) => void;
   currentSessionId: string | null;
-  onOrchestrationSync?: (mode: OrchestrationMode) => void;
   onInviteAccepted?: (sessionId: string, members: string[], mode: OrchestrationMode, userMessageId: string) => void;
   onGroupInit?: (sessionId: string, userMessageId: string, knowledgePicksAccepted: boolean) => void;
 }) {
@@ -105,6 +203,10 @@ function createEventStreamSession(opts: {
    */
   const controller = new AbortController();
   let stopped = false;
+  let progress: GroupProgressState | undefined;
+  let receivedDone = false;
+  let failed = false;
+  const sessionId = opts.currentSessionId;
   let rafId: number | null = null;
   /**
    * rAF 兜底定时器，与 useChat 同一套道理：Electron 的
@@ -120,6 +222,7 @@ function createEventStreamSession(opts: {
       role: 'assistant',
       agentId: r.agentId,
       groupPhase: r.phase,
+      assistantName: r.assistantName,
       timestamp: new Date(),
       isStreaming: r.streaming,
       blocks: [...r.blocks],
@@ -167,6 +270,7 @@ function createEventStreamSession(opts: {
       messageId: data.messageId || uuidv4(),
       agentId: data.agentId || 'assistant',
       phase: data.phase,
+      assistantName: typeof data.assistantName === 'string' ? data.assistantName : undefined,
       blocks: [],
       streaming: true,
     };
@@ -177,19 +281,25 @@ function createEventStreamSession(opts: {
   };
 
   const handleEvent = (data: any) => {
+    if (stopped) return;
     switch (data.type) {
+      case 'group_progress': {
+        if (!sessionId || (data.sessionId && data.sessionId !== sessionId) || activities.get(sessionId)?.stop !== stop) break;
+        const next = appendProgress(progress, data);
+        if (next && next !== progress) {
+          progress = next;
+          publish(sessionId, { stop, progress });
+        }
+        break;
+      }
       case 'group_init':
         if (data.sessionId === opts.currentSessionId && typeof data.userMessageId === 'string') {
           opts.onGroupInit?.(data.sessionId, data.userMessageId, data.knowledgePicksAccepted === true);
         }
-        // 工作流的 group_init 带的是 'workflow'（不在群聊模式里）——
-        // 只有合法模式才回写，否则会用脏值覆盖用户的模式选择
-        if (isOrchestrationMode(data.orchestration)) {
-          if (data.invited && data.sessionId === opts.currentSessionId && Array.isArray(data.members)) {
-            opts.onInviteAccepted?.(data.sessionId, data.members, data.orchestration, data.userMessageId);
-          } else {
-            opts.onOrchestrationSync?.(data.orchestration);
-          }
+        // 普通回合的模式只描述本次请求，不能用响应覆盖用户刚改过的群设置。
+        if (data.invited && data.sessionId === opts.currentSessionId && Array.isArray(data.members)) {
+          const mode = parseOrchestrationMode(data.orchestration);
+          if (mode) opts.onInviteAccepted?.(data.sessionId, data.members, mode, data.userMessageId);
         }
         break;
 
@@ -252,6 +362,7 @@ function createEventStreamSession(opts: {
       }
 
       case 'error': {
+        if (!data.runId) failed = true;
         // 有归属的错误挂到当前 run；没有归属的（编排层整体失败）单独一条
         const r = data.runId ? runs.get(data.runId) : undefined;
         if (r) {
@@ -281,7 +392,8 @@ function createEventStreamSession(opts: {
           timestamp: new Date(),
           note: true,
           blocks: [{ id: uuidv4(), type: 'note', text: data.text || '', level: 'info',
-            speaker: data.speaker === 'clab' ? 'clab' : undefined }],
+            speaker: data.speaker === 'clab' ? 'clab' : undefined,
+            diagnosticAgentId: typeof data.diagnosticAgentId === 'string' ? data.diagnosticAgentId : undefined }],
         });
         break;
 
@@ -308,6 +420,9 @@ function createEventStreamSession(opts: {
         break;
 
       case 'done':
+        receivedDone = true;
+        // All dispatched calls may finish while the round still lacks a required step.
+        if (data.teamCompleted === false && !data.pendingHumanReview) failed = true;
         // 流结束 = 这一轮彻底收尾（群聊每条 run 结束只发 turn_done，
         // done 才是整条流的终点）。此刻还挂着的待答复项已被服务端按 cancelled
         // 兑现，前端留着就是永远批不掉的僵尸卡。
@@ -337,7 +452,7 @@ function createEventStreamSession(opts: {
       for (const r of active) {
         const after = lastSeq.get(r.runId) ?? 0;
         if (after <= 0) continue;
-        const resumed = await api.stream(`/api/runs/${r.runId}/stream?after=${after}`);
+        const resumed = await api.stream(`/api/runs/${r.runId}/stream?after=${after}`, { signal: controller.signal });
         if (resumed.ok) await consume(resumed);
       }
     }
@@ -352,10 +467,29 @@ function createEventStreamSession(opts: {
     }
   };
 
+  function settle() {
+    if (!sessionId || activities.get(sessionId)?.stop !== stop) return;
+    if (progress) {
+      const status = stopped ? 'stopped' : failed ? 'failed' : !receivedDone ? 'interrupted' :
+        progress.steps.some(step => step.status === 'failed') ? 'failed' :
+        progress.steps.some(step => step.status === 'stopped') ? 'stopped' :
+        progress.steps.some(step => step.status === 'pending') ? 'pending' :
+        progress.completed === progress.total ? 'done' : 'interrupted';
+      const steps = progress.steps.map(step => {
+        if (step.status !== 'waiting' && step.status !== 'running') return step;
+        if (status !== 'stopped' && status !== 'failed') return step;
+        return { ...step, status } as GroupProgressEvent;
+      });
+      progress = { ...progress, status, steps };
+    }
+    publish(sessionId, { progress });
+  }
+
   /** 收尾：取消还没执行的合并帧（必须在 finally 里调，见 hook） */
   const dispose = () => {
     if (rafId != null) cancelAnimationFrame(rafId);
     if (fallbackTimer != null) clearTimeout(fallbackTimer);
+    settle();
   };
 
   /**
@@ -374,6 +508,7 @@ function createEventStreamSession(opts: {
     }
     controller.abort();
     drain();
+    settle();
   };
 
   return {
@@ -397,31 +532,18 @@ export function useGroupChat(options: UseGroupChatOptions) {
     orchestration,
     title,
     upsertMessage,
-    onOrchestrationSync,
     onInviteSync,
     onDelivery,
   } = options;
 
-  const [isLoading, setIsLoading] = useState(false);
-
-  /**
-   * 当前这条流。群聊发言与工作流脚本共用一个槽位 —— 同一时刻只有一轮在发
-   * （`isLoading` 已经把并发挡住了），所以不需要按 runId 建表。
-   */
-  const streamRef = useRef<ReturnType<typeof createEventStreamSession> | null>(null);
-
-  /** 新开一条流会话（群聊发言与工作流共用同一套状态机） */
-  const newSession = () =>
-    createEventStreamSession({
-      upsertMessage,
-      currentSessionId,
-      onOrchestrationSync,
-    });
+  const current = useSyncExternalStore(subscribe, () => activity(currentSessionId));
+  const isLoading = !!current.stop;
 
   const sendGroupMessage = useCallback(
-    async (messageContent: string, options?: { invite?: boolean; onAccepted?: () => void; replyTarget?: GroupReplyTarget; knowledgePicks?: string[] }) => {
+    async (messageContent: string, options?: { invite?: boolean; onAccepted?: () => void; replyTargets?: GroupReplyTarget[]; knowledgePicks?: string[]; expectedReplyOwner?: string }) => {
       if (!messageContent.trim() || isLoading) return;
       if (!currentSessionId || (!options?.invite && agentIds.length === 0)) return;
+      if (activities.get(currentSessionId)?.stop) return;
 
       const clientMessageId = uuidv4();
       let deliveryPending = !!onDelivery && !options?.invite;
@@ -438,12 +560,10 @@ export function useGroupChat(options: UseGroupChatOptions) {
       if (deliveryPending) reportDelivery('pending');
       else if (!options?.invite) addUserMessage(clientMessageId);
 
-      setIsLoading(true);
       let inviteAccepted = false;
       const stream = createEventStreamSession({
         upsertMessage,
         currentSessionId,
-        onOrchestrationSync,
         onGroupInit: (_id, userMessageId, knowledgePicksAccepted) => {
           if (knowledgePicksAccepted && !options?.invite) options?.onAccepted?.();
           if (!deliveryPending) return;
@@ -458,9 +578,12 @@ export function useGroupChat(options: UseGroupChatOptions) {
           options?.onAccepted?.();
         },
       });
-      streamRef.current = stream;
+      publish(currentSessionId, { stop: stream.stop });
 
       try {
+        const targets = options?.replyTargets ?? [];
+        // 多人仍由正文里的 @ 决定，只传本轮明确指定的模型。
+        const overrides = targets.length > 1 ? targets.filter(target => target.modelId) : [];
         const response = await api.stream('/api/group-chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -473,7 +596,9 @@ export function useGroupChat(options: UseGroupChatOptions) {
             message: messageContent,
             knowledgePicks: options?.knowledgePicks,
             inviteFromMessage: options?.invite,
-            replyTarget: options?.replyTarget,
+            replyTarget: targets.length === 1 ? targets[0] : undefined,
+            replyModels: overrides.length ? Object.fromEntries(overrides.map(t => [t.agentId, t.modelId])) : undefined,
+            expectedReplyOwner: options?.expectedReplyOwner,
             agentIds,
             orchestration,
             title,
@@ -521,10 +646,9 @@ export function useGroupChat(options: UseGroupChatOptions) {
       } finally {
         if (deliveryPending) reportDelivery('unknown');
         stream.dispose();
-        setIsLoading(false);
       }
     },
-    [currentSessionId, agentIds, orchestration, title, isLoading, upsertMessage, onOrchestrationSync, onInviteSync, onDelivery]
+    [currentSessionId, agentIds, orchestration, title, isLoading, upsertMessage, onInviteSync, onDelivery]
   );
 
   /**
@@ -535,13 +659,13 @@ export function useGroupChat(options: UseGroupChatOptions) {
    * 脚本里每一次 assign/broadcast 都会以正常的气泡出现在会话里。
    */
   const runWorkflowScript = useCallback(
-    async (source: string) => {
+    async (source: string, recovery?: WorkflowRecovery) => {
       if (!source.trim() || isLoading) return;
       if (!currentSessionId || agentIds.length === 0) return;
 
-      setIsLoading(true);
-      const stream = newSession();
-      streamRef.current = stream;
+      if (activities.get(currentSessionId)?.stop) return;
+      const stream = createEventStreamSession({ upsertMessage, currentSessionId });
+      publish(currentSessionId, { stop: stream.stop });
 
       try {
         const response = await api.stream('/api/workflow/run', {
@@ -551,7 +675,8 @@ export function useGroupChat(options: UseGroupChatOptions) {
           signal: stream.signal,
           body: JSON.stringify({
             sessionId: currentSessionId,
-            source,
+            source: recovery ? undefined : source,
+            recovery,
             agentIds,
             orchestration,
             title,
@@ -559,8 +684,8 @@ export function useGroupChat(options: UseGroupChatOptions) {
         });
 
         if (!response.ok) {
-          const text = await response.text().catch(() => '');
-          throw new Error(`HTTP ${response.status} ${text.slice(0, 200)}`);
+          const detail = await response.json().catch(() => null);
+          throw new Error(detail?.error || `HTTP ${response.status}`);
         }
 
         await stream.consumeWithReconnect(response);
@@ -577,10 +702,9 @@ export function useGroupChat(options: UseGroupChatOptions) {
         });
       } finally {
         stream.dispose();
-        setIsLoading(false);
       }
     },
-    [currentSessionId, agentIds, orchestration, title, isLoading, upsertMessage, onOrchestrationSync]
+    [currentSessionId, agentIds, orchestration, title, isLoading, upsertMessage]
   );
 
   /**
@@ -590,9 +714,8 @@ export function useGroupChat(options: UseGroupChatOptions) {
    * 那一刻点下去不该发出一个必然 404 的请求，更不该报错。
    */
   const stopRun = useCallback(() => {
-    setIsLoading(false);
-    streamRef.current?.stop();
-  }, []);
+    if (currentSessionId && current.stop === activities.get(currentSessionId)?.stop) current.stop?.();
+  }, [currentSessionId, current.stop]);
 
   /**
    * 群聊审批的答复口**已删除**（A132）。
@@ -603,6 +726,7 @@ export function useGroupChat(options: UseGroupChatOptions) {
    */
   return {
     isLoading,
+    progress: current.progress,
     sendGroupMessage,
     runWorkflowScript,
     stopRun,

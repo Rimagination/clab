@@ -29,15 +29,15 @@
     "pi": {
       "fixture-pi-a/fixture-pi-a-1": {
         "name": "fixture-pi-a-1",
-        "description": "上下文 1M · 输出 384K · 支持思考"
+        "description": "上下文 1M，输出 384K，支持思考"
       },
       "fixture-pi-b/fixture-pi-b-1": {
         "name": "fixture-pi-b-1",
-        "description": "上下文 200K · 输出 64K"
+        "description": "上下文 200K，输出 64K"
       },
       "fixture-pi-b/fixture-pi-b-2": {
         "name": "fixture-pi-b-2",
-        "description": "上下文 200K · 输出 64K · 支持思考"
+        "description": "上下文 200K，输出 64K，支持思考"
       }
     },
     "cursor": {

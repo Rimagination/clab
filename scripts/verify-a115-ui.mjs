@@ -20,7 +20,7 @@
  *   [5] 群头像联动    —— 第 2 条「为群聊增加更换头像的功能」。
  *       会话列表和群聊头部读同一个 sessionFlags.avatar。
  *   [6] 用户资料保存      —— 第 3 条「更换自己头像和昵称」。
- *       失焦即存（PUT）、失败回滚、字段只认 nickname/avatar。
+ *       保存按钮、回车与失焦触发 PUT，并验证失败回滚。
  *
  * 运行：node scripts/verify-a115-ui.mjs（需先 npm run build）
  */
@@ -116,6 +116,7 @@ const browser = await chromium.launch({ executablePath: CHROME, headless: true }
  * 在一帧内完成，采样看到的所有情况都是「正常」）。
  */
 async function newPage({ dark = false, delay = 0, groupFlags = null, profilePut = null } = {}) {
+  let profile = { nickname: '', avatar: '', avatarImage: '' };
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
   await ctx.addInitScript(({ d, flags }) => {
     try {
@@ -144,13 +145,10 @@ async function newPage({ dark = false, delay = 0, groupFlags = null, profilePut 
         }
         // 回包形状必须与真实接口一致：客户端读的是**顶层**字段
         // （`{ok:true, profile:{...}}` 会让界面把刚保存的值又清空）。
-        return json({
-          nickname: body.nickname ?? '',
-          avatar: body.avatar ?? '',
-          avatarImage: body.avatarImage ?? '',
-        });
+        profile = { ...profile, ...body };
+        return json(profile);
       }
-      return json({ nickname: '', avatar: '', avatarImage: '' });
+      return json(profile);
     }
     if (/\/api\/sessions\/[^/]+$/.test(url)) {
       const id = url.split('/').pop().split('?')[0];
@@ -530,14 +528,24 @@ console.log('\n[6] 我的资料：PUT 落库、字段收敛、失败回滚');
   ok(await page.locator('[data-user-nickname-input]').count() === 1, '昵称输入框在');
   ok(await page.locator('[data-avatar-picker]').count() === 1, '头像选择器在');
 
-  // 失焦即存：没有「保存」按钮，改完 blur 就该发 PUT
-  await page.locator('[data-user-nickname-input]').fill('测试昵称');
-  await page.locator('[data-user-nickname-input]').blur();
-  await page.waitForTimeout(500);
-  const nickPut = puts.find(p => 'nickname' in p);
-  ok(!!nickPut && nickPut.nickname === '测试昵称', '失焦即发出 PUT（无保存按钮）', JSON.stringify(nickPut));
+  const nickname = page.locator('[data-user-nickname-input]');
+  await nickname.fill('测试昵称');
+  await page.getByRole('button', { name: '保存昵称', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: '已保存' }).waitFor();
+  ok(puts.filter(p => 'nickname' in p).length === 1 && puts[0]?.nickname === '测试昵称', '点击保存只发一次 PUT，并显示已保存');
+
+  await nickname.fill('回车保存');
+  await nickname.press('Enter');
+  await page.getByRole('status').filter({ hasText: '已保存' }).waitFor();
+  ok(puts.filter(p => 'nickname' in p).length === 2 && puts[1]?.nickname === '回车保存', '回车也只保存一次');
+
+  await nickname.fill('失焦保存');
+  await nickname.blur();
+  await page.getByRole('status').filter({ hasText: '已保存' }).waitFor();
+  ok(puts.filter(p => 'nickname' in p).length === 3 && puts[2]?.nickname === '失焦保存', '离开编辑区仍会自动保存');
 
   // 点头像也要存
+  await page.locator('[data-profile] summary').click();
   await page.locator('[data-avatar-option="cat"]').click();
   await page.waitForTimeout(500);
   const avPut = puts.find(p => 'avatar' in p);

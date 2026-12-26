@@ -16,10 +16,11 @@ const { registry } = await import('../server/agents/registry.ts');
 const { startServer } = await import('../server/index.ts');
 const id = 'pause-fixture';
 const acpId = 'pause-acp-fixture';
+const queueId = 'followups-fixture';
 const cwd = join(process.env.CLAB_DATA_DIR, 'project');
 await mkdir(cwd);
 const date = new Date().toISOString();
-for (const sessionId of [id, acpId]) {
+for (const sessionId of [id, acpId, queueId]) {
   db.createSession({ id: sessionId, title: `暂停联测 ${sessionId}`, agent_id: 'antigravity', model: 'gemini-4-neon',
     sdk_session_id: null, kind: 'direct', agent_ids: null, orchestration: null, cwd,
     reasoning_effort: null, scenario_id: null, system_prompt: null, created_at: date, updated_at: date });
@@ -28,6 +29,8 @@ for (const sessionId of [id, acpId]) {
 }
 
 const calls = [];
+const queueCalls = [];
+let releaseQueue;
 const partials = ['已保存动画脚本的第一段。', '已在原目录里完成分镜。'];
 const guidance = '结尾增加可编辑的字幕轨。';
 const task = '完成动画并保留可编辑源文件。';
@@ -39,6 +42,22 @@ registry.prewarm = () => {};
 registry.probeAll = async () => agents;
 registry.needsProbe = () => false;
 registry.stream = async function* (agentId, context) {
+  if (context.sessionId === queueId) {
+    const turn = queueCalls.push(context.prompt);
+    yield { type: 'init', resumeToken: `queue-${turn}` };
+    if (turn === 1 || turn === 2 || turn === 4) {
+      const wait = new Promise(resolve => { releaseQueue = resolve; });
+      yield { type: 'text', content: `队列联测第${turn}轮。` };
+      await wait;
+    } else if (turn === 3) {
+      yield { type: 'text', content: '快速回合已完成。' };
+    } else if (turn === 5) {
+      yield { type: 'error', message: '队列联测失败。' };
+      return;
+    } else yield { type: 'text', content: '队列已全部执行。' };
+    yield { type: 'done' };
+    return;
+  }
   const index = calls.length;
   const call = { agentId, model: context.model, permission: context.permissionMode,
     prompt: context.prompt, token: context.resumeToken, cwd: context.cwd, aborted: false };
@@ -87,6 +106,7 @@ try {
     return route.fulfill({ json: { models: ids.map(modelId => ({ modelId, name: modelId })), defaultModel: ids[0] } });
   });
   const textarea = page.locator('t-chat-sender textarea');
+  const replies = page.locator('[data-message-id]');
   const composerActions = page.locator('t-chat-sender [slot="actions"]');
   const pause = composerActions.getByRole('button', { name: '暂停任务', exact: true });
   const resume = composerActions.getByRole('button', { name: '继续任务', exact: true });
@@ -97,9 +117,9 @@ try {
   };
 
   await page.goto(`${base}/chat/${id}`);
-  await page.getByText('可以开始准备动画。', { exact: true }).waitFor();
+  await replies.getByText('可以开始准备动画。', { exact: true }).waitFor();
   await enter(task);
-  await page.getByText(partials[0], { exact: true }).waitFor();
+  await replies.getByText(partials[0], { exact: true }).waitFor();
   await enter('这条补充说明稍后移除。');
   await queued.getByRole('button', { name: '引导', exact: true }).waitFor();
   assert.equal(calls.length, 1);
@@ -113,7 +133,7 @@ try {
   assert.equal(calls[0].aborted, false);
   await pause.click();
   await resume.waitFor();
-  assert.equal(await resume.getAttribute('title'), '任务已暂停 · 继续任务');
+  assert.equal(await resume.getAttribute('title'), '任务已暂停，继续任务');
   assert.equal(await page.getByText('任务已暂停', { exact: true }).count(), 0);
   await textarea.fill('未发送的草稿');
   await page.locator('[data-send-ready] t-chat-sender').waitFor();
@@ -125,7 +145,7 @@ try {
   assert.equal(await readFile(join(cwd, 'progress.txt'), 'utf8'), partials[0]);
   await page.reload();
   await resume.waitFor();
-  await page.getByText(partials[0], { exact: true }).waitFor();
+  await replies.getByText(partials[0], { exact: true }).waitFor();
   console.log('Pause failure and retry, saved output, and reload passed');
 
   await page.locator('[data-chat-agent-switch]').click();
@@ -136,7 +156,7 @@ try {
   await page.locator('[data-permission-mode-select] .t-select__wrap').click();
   await page.locator('.permission-select-popup').getByText('只读', { exact: true }).click();
   await resume.click();
-  await page.getByText(partials[1], { exact: true }).waitFor();
+  await replies.getByText(partials[1], { exact: true }).waitFor();
   assert.deepEqual([calls[1].agentId, calls[1].model, calls[1].permission, calls[1].token, calls[1].cwd],
     ['codex', 'gpt-5.3-codex', 'plan', null, cwd]);
   for (const value of [task, partials[0], 'progress.txt']) assert.ok(calls[1].prompt.includes(value));
@@ -144,7 +164,7 @@ try {
 
   await textarea.fill(guidance);
   await page.getByRole('button', { name: '加入待发送' }).click();
-  assert.equal(await queued.getByText(guidance, { exact: true }).count(), 1);
+  await queued.getByText(guidance, { exact: true }).waitFor();
   assert.equal(calls[1].aborted, false);
   await queued.getByRole('button', { name: '引导', exact: true }).click();
   await page.getByText('联测：Agent 暂时不可用', { exact: true }).first().waitFor({ state: 'attached' });
@@ -154,7 +174,7 @@ try {
   assert.equal(calls[2].token, 'fixture-token-1');
   for (const value of [task, partials[1], guidance]) assert.ok(calls[2].prompt.includes(value));
   await resume.click();
-  await page.getByText('正在制作可编辑字幕。', { exact: true }).waitFor();
+  await replies.getByText('正在制作可编辑字幕。', { exact: true }).waitFor();
   assert.ok(calls[3].prompt.includes(guidance));
   console.log('Guidance only interrupted on demand and was retained through a failed resume');
 
@@ -163,7 +183,7 @@ try {
   await page.locator('[data-permission-mode-select] .t-select__wrap').click();
   await page.locator('.permission-select-popup').getByText('默认模式', { exact: true }).click();
   await resume.click();
-  await page.getByText('动画与可编辑字幕已完成。', { exact: true }).waitFor();
+  await replies.getByText('动画与可编辑字幕已完成。', { exact: true }).waitFor();
   await pause.waitFor({ state: 'hidden' });
   assert.deepEqual([calls[4].agentId, calls[4].model, calls[4].permission, calls[4].token],
     ['codex', 'gpt-5.3-codex', 'default', null]);
@@ -172,9 +192,9 @@ try {
   console.log('Changing only permission discarded the old native thread and preserved the task');
 
   await page.goto(`${base}/chat/${acpId}`);
-  await page.getByText('可以开始准备动画。', { exact: true }).waitFor();
+  await replies.getByText('可以开始准备动画。', { exact: true }).waitFor();
   await enter('继续整理原始场景。');
-  await page.getByText('ACP 已保存场景草稿。', { exact: true }).waitFor();
+  await replies.getByText('ACP 已保存场景草稿。', { exact: true }).waitFor();
   await pause.click();
   await resume.waitFor();
   const [resumedAcp] = await Promise.all([
@@ -186,11 +206,53 @@ try {
   assert.equal(calls[6].token, null);
   assert.ok(calls[6].prompt.includes('ACP 已保存场景草稿。'));
   await enter('继续');
-  await page.getByText('ACP 场景已接续完成。', { exact: true }).waitFor();
+  await replies.getByText('ACP 场景已接续完成。', { exact: true }).waitFor();
   await pause.waitFor({ state: 'hidden' });
   assert.ok(calls[7].prompt.includes('继续整理原始场景。'));
   assert.equal(db.getSession(acpId).paused_message_id, null);
   console.log('Antigravity resumed in place, including a pause before output arrived');
+
+  await page.goto(`${base}/chat/${queueId}`);
+  await replies.getByText('可以开始准备动画。', { exact: true }).waitFor();
+  await enter('队列起点');
+  await replies.getByText('队列联测第1轮。').waitFor();
+  for (const item of ['补充第一条', '待移除', '快速消息', '慢速消息', '补充第二条', '补充第三条']) {
+    await enter(item);
+    await queued.getByText(item, { exact: true }).waitFor();
+  }
+  const row = text => queued.locator('[data-queue-id]').filter({ hasText: text });
+  await row('待移除').getByRole('button', { name: '移除待发送的补充说明' }).click();
+  await row('待移除').waitFor({ state: 'hidden' });
+  await row('补充第一条').getByRole('button', { name: '编辑待发送消息' }).click();
+  await queued.getByRole('textbox').fill('修改第一条');
+  await queued.getByRole('button', { name: '保存', exact: true }).click();
+  await row('修改第一条').waitFor();
+  assert.equal(queueCalls.length, 1);
+  await page.reload();
+  await row('修改第一条').waitFor();
+  await replies.getByText('队列联测第1轮。').waitFor();
+  releaseQueue();
+  await replies.getByText('队列联测第2轮。').waitFor();
+  assert.ok(queueCalls[1].includes('修改第一条'));
+  assert.equal(queueCalls.length, 2);
+  releaseQueue();
+  await replies.getByText('队列联测第4轮。').waitFor();
+  assert.equal(queueCalls.length, 4);
+  releaseQueue();
+  await queued.getByText(/上次执行失败/).waitFor();
+  await replies.getByText('快速回合已完成。').waitFor();
+  assert.equal(queueCalls.length, 5);
+  await page.reload();
+  await row('补充第三条').waitFor();
+  await queued.getByRole('button', { name: '继续队列' }).click();
+  await page.locator('[data-resume-notice]').getByRole('button', { name: '查看处理' }).click();
+  await page.locator('[data-resume-dialog]').getByRole('button', { name: /新建会话/ }).click();
+  await replies.getByText('队列已全部执行。').waitFor();
+  await queued.waitFor({ state: 'hidden' });
+  assert.equal(queueCalls.length, 6);
+  assert.deepEqual(db.getMessagesBySession(queueId).filter(m => m.role === 'user').map(m => m.content),
+    ['队列起点', '修改第一条', '快速消息', '慢速消息', '补充第二条', '补充第三条']);
+  console.log('Queue edit, remove, reattach, fast turns, automatic FIFO, failure pause and manual resume passed');
 } catch (error) {
   failed = true;
   console.error(error);

@@ -226,7 +226,10 @@ export function registerImageRoutes(app: Express): void {
       }
     } catch (dbError: any) {
       console.error(`[Image] 保存用户消息失败:`, dbError);
-      return res.status(500).json({ error: "保存消息失败", detail: dbError?.message });
+      return res.status(500).json({
+        error: db.isStorageFullError(dbError) ? '磁盘空间不足，消息未能保存' : '保存消息失败',
+        detail: dbError?.message,
+      });
     }
 
     res.setHeader("Content-Type", "text/event-stream");

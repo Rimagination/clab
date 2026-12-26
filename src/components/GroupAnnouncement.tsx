@@ -63,7 +63,7 @@ export function GroupAnnouncement({ memory, onSave }: {
       <p className="text-caption text-[var(--td-text-color-secondary)]">{t('groupAnnouncement.hint')}</p>
       <div role="group" aria-label="指令预设" className="flex flex-wrap gap-1.5">
         {INSTRUCTION_PRESETS.map(({ label, text }) => <button key={label} type="button"
-          disabled={saving} className="min-h-7 rounded-md border border-[var(--tc-edge)] px-2 text-caption hover:bg-[var(--tc-hover-chrome)]"
+          disabled={saving} className="min-h-8 rounded-md border border-[var(--tc-edge)] px-2 text-secondary hover:bg-[var(--tc-hover-chrome)]"
           onClick={() => insertPreset(text)}>{label}</button>)}
       </div>
       <textarea

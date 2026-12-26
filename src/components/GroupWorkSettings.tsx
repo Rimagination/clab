@@ -1,51 +1,61 @@
 import { useState } from 'react';
-import { CalendarClock, Wrench } from 'lucide-react';
+import { CalendarClock, Columns2, Quote, Wrench } from 'lucide-react';
+import { runQuickAction } from '../quickActions';
 import { isGroupReviewMode } from '../../shared/orchestration';
 import type { OrchestrationMode } from '../types';
 import { setGroupWorktree, useGroupWorktree } from '../sessionFlags';
+import { useTranslation } from '../i18n';
 import { GroupSettingDisclosure } from './GroupSettingDisclosure';
 import { GroupWorkspaceSetting } from './GroupWorkspaceSetting';
 import { ImReplyBinding } from './ImReplyBinding';
 import { EnumSelect } from './EnumSelect';
-import { KbScopeChip } from './kb/KbScopeChip';
 import './group-work-settings.css';
 
 interface GroupWorkSettingsProps {
   sessionId: string;
-  title: string;
   orchestration: OrchestrationMode;
   cwd?: string;
   onSaveCwd: (cwd: string) => Promise<void>;
   onOpenSchedules: () => void;
-  onOpenKnowledge?: () => void;
+  onDismiss?: () => void;
 }
 
 export function GroupWorkSettings({
-  sessionId, title, orchestration, cwd, onSaveCwd, onOpenSchedules, onOpenKnowledge,
+  sessionId, orchestration, cwd, onSaveCwd, onOpenSchedules, onDismiss,
 }: GroupWorkSettingsProps) {
+  const { t, locale } = useTranslation();
   const [moreOpen, setMoreOpen] = useState(false);
   const worktree = useGroupWorktree(sessionId);
+  // 研究和评审使用专用输入框，没有 / 快捷菜单。
+  const review = isGroupReviewMode(orchestration);
+  const research = orchestration === 'research';
 
   return <>
     <GroupWorkspaceSetting cwd={cwd} onSave={onSaveCwd}>
-      {orchestration !== 'research' && orchestration !== 'ai-cross' && !isGroupReviewMode(orchestration) && <div className="group-setting-content border-t border-[var(--tc-divider)]">
-        <p className="font-medium text-[var(--td-text-color-primary)]">并行写代码时分开目录</p>
-        <p className="mt-1">在 Git 项目里，每位并行工作的 Agent 可使用独立目录。</p>
+      {!research && orchestration !== 'ai-cross' && !review && <div className="group-setting-content border-t border-[var(--tc-divider)]">
+        <p className="font-medium text-[var(--td-text-color-primary)]">{t('groupSettings.worktreeTitle')}</p>
+        <p className="mt-1">{t('groupSettings.worktreeDescription')}</p>
         {cwd && <div className="mt-2 flex items-center justify-between gap-2">
-          <span>独立目录</span>
-          <EnumSelect label="并行写代码时分开目录" size="compact" triggerAttrs={{ 'data-chat-worktree': '' }}
+          <span>{t('groupSettings.worktrees')}</span>
+          <EnumSelect label={t('groupSettings.worktreeTitle')} size="compact" triggerAttrs={{ 'data-chat-worktree': '' }}
             value={worktree === undefined ? 'auto' : worktree ? 'on' : 'off'}
             onChange={value => setGroupWorktree(sessionId, value === 'auto' ? undefined : value === 'on')}
-            options={[{ value: 'auto', label: '自动' }, { value: 'on', label: '开启' }, { value: 'off', label: '关闭' }]} />
+            options={[{ value: 'auto', label: t('groupSettings.worktreeAuto') }, { value: 'on', label: t('groupSettings.worktreeOn') }, { value: 'off', label: t('groupSettings.worktreeOff') }]} />
         </div>}
       </div>}
     </GroupWorkspaceSetting>
-    <KbScopeChip sessionId={sessionId} sessionTitle={title} onBeforeOpen={onOpenKnowledge} settingsRow />
-    <GroupSettingDisclosure icon={Wrench} label="更多工具" open={moreOpen} onToggle={setMoreOpen}>
+    <GroupSettingDisclosure icon={Wrench} label={t('groupSettings.moreTools')} open={moreOpen} onToggle={setMoreOpen}>
+      {review && <button type="button" className="group-setting-row"
+        onClick={() => { onDismiss?.(); runQuickAction('compare'); }}>
+        <Columns2 size={16} aria-hidden="true" /><span>{locale === 'en' ? 'Compare solutions' : '多方案对比'}</span>
+      </button>}
+      {(review || research) && <button type="button" className="group-setting-row" onClick={() => { onDismiss?.(); runQuickAction('reference'); }}>
+        <Quote size={16} aria-hidden="true" /><span>{locale === 'en' ? 'Quote a chat' : '引用其他会话'}</span>
+      </button>}
       <button type="button" className="group-setting-row" onClick={onOpenSchedules} data-group-schedule>
-        <CalendarClock size={16} aria-hidden="true" /><span>本群定时任务</span>
+        <CalendarClock size={16} aria-hidden="true" /><span>{t('groupSettings.schedules')}</span>
       </button>
-      <ImReplyBinding owner="session" id={sessionId} label="接入群聊助理" />
+      <ImReplyBinding owner="session" id={sessionId} label={t('groupSettings.connectAssistant')} />
     </GroupSettingDisclosure>
   </>;
 }

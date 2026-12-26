@@ -55,15 +55,15 @@ export const COMING_SOON_STATUS_LABEL: Record<ComingSoonAgent['status'], string>
 };
 
 /**
- * 精选 9 家：全部来自 2026-11-12 生态调研中**有第一方证据**的条目。
- * 不含项目已接入的 17 条，不含「只有 IDE 插件 / 只有云 API / 无流式输出」
- * 的厂商（那些放进来等于承诺一个做不到的形态）。
+ * 尚未接入的占位清单（A210）。
+ * 已转正的条目按「同一个 id 转正」口径从这里移除（grok-build / qwen-code /
+ * codebuddy-code / mimo-code / minimax-code / devin-cli / deepseek-harness）。
  */
 export const COMING_SOON_AGENTS: readonly ComingSoonAgent[] = [
   {
     id: 'copilot-cli',
     name: 'GitHub Copilot CLI',
-    vendor: 'GitHub · Microsoft',
+    vendor: 'GitHub / Microsoft',
     tier: 'acp',
     status: 'soon',
     reason: '官方 public preview：copilot --acp --stdio，NDJSON 会话更新',
@@ -79,35 +79,6 @@ export const COMING_SOON_AGENTS: readonly ComingSoonAgent[] = [
     color: '#0F6E56',
   },
   {
-    id: 'grok-build',
-    name: 'Grok Build',
-    vendor: 'xAI',
-    tier: 'acp',
-    status: 'soon',
-    reason: '官方声明原生 ACP，另有 streaming-json 输出',
-    color: '#5F5E5A',
-  },
-  // deepseek-harness 已于 2026-11-24 转正（AGENT_DEFS，kind: 'acp'）——
-  // 按本文件「真接入时用同一个 id 转正」的口径从占位清单移除。
-  {
-    id: 'qwen-code',
-    name: 'Qwen Code',
-    vendor: '阿里巴巴',
-    tier: 'stream-json',
-    status: 'planned',
-    reason: 'qwen -p --output-format stream-json；ACP 入口是 qwen serve',
-    color: '#534AB7',
-  },
-  {
-    id: 'codebuddy-code',
-    name: 'CodeBuddy Code',
-    vendor: '腾讯',
-    tier: 'stream-json',
-    status: 'planned',
-    reason: 'CLI/ACP 形态，与现有 SDK 通道不同账号',
-    color: '#1D9E75',
-  },
-  {
     id: 'comate-cli',
     name: 'Comate CLI',
     vendor: '百度',
@@ -115,33 +86,6 @@ export const COMING_SOON_AGENTS: readonly ComingSoonAgent[] = [
     status: 'planned',
     reason: 'comatecli -d delta-stream|event-stream，需另写解析器',
     color: '#993C1D',
-  },
-  {
-    id: 'mimo-code',
-    name: 'MiMo Code',
-    vendor: '小米',
-    tier: 'acp',
-    status: 'planned',
-    reason: 'mimo acp；无 -p，流式格式与 Claude Code 不同构',
-    color: '#BA7517',
-  },
-  {
-    id: 'minimax-code',
-    name: 'MiniMax Code',
-    vendor: 'MiniMax',
-    tier: 'acp',
-    status: 'planned',
-    reason: 'mcode acp；另有官方 SDK 可 stream/resume',
-    color: '#993556',
-  },
-  {
-    id: 'devin-cli',
-    name: 'Devin CLI',
-    vendor: 'Cognition',
-    tier: 'evaluating',
-    status: 'planned',
-    reason: '已收录 ACP Registry，本机调用形态待验证',
-    color: '#444441',
   },
 ];
 

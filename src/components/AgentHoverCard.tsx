@@ -230,7 +230,7 @@ export function AgentHoverCard({ agent, onViewDetail, loginAction, children }: A
                   )}
                 </div>
                 <div className="mt-1 truncate text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                  {[agent.vendor, KIND_LABEL[agent.kind]].filter(Boolean).join(' · ')}
+                  {[agent.vendor, KIND_LABEL[agent.kind]].filter(Boolean).join(' ')}
                 </div>
               </div>
             </div>

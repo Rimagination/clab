@@ -1,7 +1,9 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { MessagePlugin } from 'tdesign-react';
 import {
   ChevronLeft,
   ChevronRight,
+  Copy,
   ExternalLink,
   File as FileIcon,
   Folder,
@@ -9,18 +11,21 @@ import {
   GitCompareArrows,
   Globe,
   Maximize2,
+  Minus,
   Minimize2,
-  PanelRightClose,
   RefreshCw,
-  TerminalSquare,
+  Square,
+  X,
 } from 'lucide-react';
 import { DetailEmptyState } from './DetailEmptyState';
 import { PanelHeader } from './PanelHeader';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
-import { loadUrl } from '../browserPanel';
+import { keepWorkspaceOpen } from '../sessionOrganizer';
+import { closeBrowserPage, hasBrowserView, openPreviewLink, selectBrowserWorkspace } from '../browserPanel';
+import { ProjectWorkspaceEditor, hasWorkspaceDraft } from './ProjectWorkspaceEditor';
+import { WorktreeReview } from './WorktreeReview';
 import { takePendingWorkspaceUrl, WORKSPACE_OPEN_URL_EVENT } from '../answer/linkRouter';
 import { WorkspaceResizer } from './WorkspaceResizer';
-import { WorkspaceTerminal } from './WorkspaceTerminal';
 import { WorkspaceGit } from './WorkspaceGit';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
@@ -57,9 +62,7 @@ import type { OfficePreview } from '../../shared/office-preview';
  *   · **单击 = 在面板里看**（`/api/fs/read`，只读、1 MB 上限、图片直出）；
  *   · **双击 / 预览页右上角按钮 = 用系统程序打开**（原来的 `openPath`）。
  *
- * 预览层**不做编辑**：没有保存、没有写回、没有冲突处理。写操作仍然只有
- * Agent 与外部编辑器两条路 —— 这条边界与 `server/fs.ts` 的「只读」口径一致，
- * 别在这里加 textarea。
+ * 普通会话沿用只读预览。项目任务的文本编辑通过独立的版本化保存接口。
  *
  * ## A172：html 在面板内做**沙箱预览**
  *
@@ -275,12 +278,22 @@ function WorkspaceMarkdown({ sessionId, path, content }: { sessionId: string; pa
 }
 
 interface WorkspacePanelProps {
+  browserOnly?: boolean;
   sessionId: string;
+  requestedFile?: FsEntry;
+  onFileOpened?: () => void;
+  projectTaskId?: string;
+  requestedReview?: { workspaceId?: string; number: number; repository: string };
+  onPullRequestFeedback?: (id: string, note: string) => Promise<void>;
+  onCreateWorktree?: () => void;
+  taskRunning?: boolean;
   /** 会话绑定的工作目录；null / undefined = 未绑定，面板给出指引而不是退回进程目录 */
   cwd?: string | null;
   onClose: () => void;
   focused?: boolean;
   onToggleFocus?: () => void;
+  onSendFeedback?: (prompt: string) => void | Promise<unknown>;
+  onInsertFeedback?: (prompt: string) => void;
   /**
    * C2：窄窗抽屉模式。
    *
@@ -307,34 +320,57 @@ function formatSize(bytes: number | undefined): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focused = false, onToggleFocus }: WorkspacePanelProps) {
+export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, requestedReview, requestedFile, onFileOpened, onPullRequestFeedback, onCreateWorktree,
+  taskRunning, cwd, onClose, drawer = false, focused = false, onToggleFocus, onSendFeedback, onInsertFeedback }: WorkspacePanelProps) {
   const { t } = useTranslation();
   const paneRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
-  const focusLabel = t(focused ? 'chat.restoreWorkspace' : 'chat.focusWorkspace');
-  const FocusIcon = focused ? Minimize2 : Maximize2;
   useEffect(() => {
     if (drawer && !paneRef.current?.contains(document.activeElement)) closeRef.current?.focus({ preventScroll: true });
   }, [drawer]);
   /** 相对 cwd 的路径，'' = 根目录 */
   const [rel, setRel] = useState('');
-  const [tab, setTab] = useState<'files' | 'browser' | 'terminal' | 'git'>(() => {
+  const [tab, setTab] = useState<'files' | 'browser' | 'git'>(() => {
+    if (browserOnly) return 'browser';
     try {
       const saved = localStorage.getItem(TAB_KEY);
-      return saved === 'browser' || saved === 'terminal' || saved === 'git' ? saved : 'files';
+      return saved === 'browser' || saved === 'git' ? saved : 'files';
     } catch {
       return 'files';
     }
   });
+  const browserPreview = tab === 'browser' && hasBrowserView();
+  useEffect(() => {
+    if (browserPreview) keepWorkspaceOpen(sessionId);
+  }, [sessionId, browserPreview]);
+  const focusLabel = browserPreview
+    ? t(focused ? 'chat.browserRestore' : 'chat.browserMaximize')
+    : t(focused ? 'chat.restoreWorkspace' : 'chat.focusWorkspace');
+  const FocusIcon = browserPreview ? (focused ? Copy : Square) : (focused ? Minimize2 : Maximize2);
+  const focusAction = onToggleFocus && (
+    <button ref={browserPreview ? undefined : closeRef} type="button" className="tc-pane-button" data-workspace-focus
+      aria-label={focusLabel} title={focusLabel} aria-pressed={focused} onClick={onToggleFocus}>
+      <FocusIcon size={15} strokeWidth={1.75} aria-hidden="true" />
+    </button>
+  );
   const [data, setData] = useState<FsListResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   /** A86：面板内预览。null = 正在看目录树 */
   const [preview, setPreview] = useState<PreviewState | null>(null);
+  const [editPath, setEditPath] = useState<string>();
   /** 每次请求的序号：慢请求回来时如果已经不是最新一次，直接丢弃 */
   const requestSeq = useRef(0);
   const previewSeq = useRef(0);
+
+  useLayoutEffect(() => {
+    selectBrowserWorkspace(sessionId);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (requestedReview) setTab('git');
+  }, [requestedReview]);
 
   /**
    * A174：正文外链「在应用内打开」的落地端。
@@ -353,7 +389,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
       setTab('browser');
       previewSeq.current++;
       setPreview(null);
-      void loadUrl(url);
+      void openPreviewLink(url).then(ok => { if (!ok) MessagePlugin.info('无法打开链接，请检查地址或关闭不用的标签页。'); });
     };
     window.addEventListener(WORKSPACE_OPEN_URL_EVENT, consume);
     consume();
@@ -365,18 +401,20 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
   // A86：换 cwd 同理 —— 预览的是上一个项目的文件，留在屏幕上就是错的。
   useEffect(() => {
     setRel('');
+    setEditPath(undefined);
     previewSeq.current++;
     setPreview(null);
   }, [sessionId, cwd]);
 
   // 标签选择落盘：读写都包 try（隐私模式下写不进去只影响下次默认值）
   useEffect(() => {
+    if (browserOnly) return;
     try {
       localStorage.setItem(TAB_KEY, tab);
     } catch {
       /* 见上 */
     }
-  }, [tab]);
+  }, [tab, browserOnly]);
 
   const load = useCallback(
     async (target: string) => {
@@ -411,8 +449,8 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
   );
 
   useEffect(() => {
-    void load(rel);
-  }, [load, rel]);
+    if (!browserOnly) void load(rel);
+  }, [load, rel, browserOnly]);
 
   // 提示条自己消失：它是「刚才那一下的结果」，不该常驻占一行
   useEffect(() => {
@@ -462,6 +500,14 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
       });
     }
   };
+
+  useEffect(() => {
+    if (!requestedFile) return;
+    setEditPath(undefined);
+    setTab('files');
+    void openPreview(requestedFile);
+    onFileOpened?.();
+  }, [requestedFile]);
 
   const closePreview = () => {
     previewSeq.current++;
@@ -525,7 +571,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
         // C2：抽屉浮在内容之上，需要投影把「层」讲清楚（与遮罩配套）。
         boxShadow: drawer ? 'var(--tc-shadow-drawer)' : undefined,
       }}
-      aria-label={t('chat.workspaceLabel')}
+      aria-label={t(browserOnly ? 'chat.browserPreview' : 'chat.workspaceLabel')}
       onKeyDown={event => {
         if (event.key !== 'Escape' || event.defaultPrevented || (!focused && !drawer)) return;
         if ((event.target as HTMLElement).closest('input, textarea, [contenteditable="true"], .xterm')) return;
@@ -542,7 +588,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
         compact
         level="column"
         surface="aside"
-        title={t('chat.workspaceLabel')}
+        title={t(browserPreview ? 'chat.browserPreview' : 'chat.workspaceLabel')}
         badge={tab === 'files' && cwd ? (
           <span className="shrink-0 text-caption text-[var(--td-text-color-placeholder)]">
             只读
@@ -566,24 +612,20 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
                 <RefreshCw size={15} strokeWidth={1.75} aria-hidden="true" className={refreshing ? 'motion-safe:animate-spin' : undefined} />
               </button>
             )}
-            {onToggleFocus && (
-              <button type="button" className="tc-pane-button" data-workspace-focus
-                aria-label={focusLabel} title={focusLabel} aria-pressed={focused} onClick={onToggleFocus}>
-                <FocusIcon size={15} strokeWidth={1.75} aria-hidden="true" />
+            {browserPreview && (
+              <button type="button" onClick={onClose} className="tc-pane-button"
+                title={t('chat.browserMinimize')} aria-label={t('chat.browserMinimize')}>
+                <Minus size={16} strokeWidth={1.75} aria-hidden="true" />
               </button>
             )}
-            <button
-              ref={closeRef}
-              type="button"
-              onClick={onClose}
-              title={t('chat.collapseWorkspace')}
-              aria-label={t('chat.collapseWorkspace')}
-              aria-expanded="true"
-              data-workspace-toggle="collapse"
-              className="tc-pane-button"
-            >
-              <PanelRightClose size={16} strokeWidth={1.75} aria-hidden="true" />
-            </button>
+            {focusAction}
+            {browserPreview && (
+              <button ref={closeRef} type="button" className="tc-pane-button"
+                aria-label={t('chat.browserClose')} title={t('chat.browserClose')}
+                onClick={() => { closeBrowserPage(true); onClose(); }}>
+                <X size={16} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
           </>
         }
       />
@@ -591,7 +633,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
       {/* 标签行。放在栏头**下面**而不是塞进 actions：栏头要与聊天栏头
           同高同线（PanelHeader compact 的 52px），往里加一排会把两栏的
           分隔线错开。 */}
-      <div
+      {!browserOnly && <div
         className="flex h-9 shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap px-2"
         style={{ borderBottom: '1px solid var(--tc-hairline)' }}
         role="tablist"
@@ -602,14 +644,14 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
           role="tab"
           aria-selected={tab === 'files'}
           onClick={() => setTab('files')}
-          className="flex h-7 items-center gap-1.5 rounded-md px-2.5 text-caption transition-colors"
+          className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-secondary transition-colors"
           style={{
             backgroundColor: tab === 'files' ? 'var(--tc-hover-chrome)' : 'transparent',
             color:
               tab === 'files' ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
           }}
         >
-          <Folder size={13} />
+          <Folder size={14} />
           文件
         </button>
         <button
@@ -617,13 +659,13 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
           role="tab"
           aria-selected={tab === 'git'}
           onClick={() => setTab('git')}
-          className="flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-caption transition-colors"
+          className="flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-secondary transition-colors"
           style={{
             backgroundColor: tab === 'git' ? 'var(--tc-hover-chrome)' : 'transparent',
             color: tab === 'git' ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
           }}
         >
-          <GitCompareArrows size={13} />
+          <GitCompareArrows size={14} />
           改动
         </button>
         <button
@@ -631,53 +673,51 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
           role="tab"
           aria-selected={tab === 'browser'}
           onClick={() => setTab('browser')}
-          className="flex h-7 items-center gap-1.5 rounded-md px-2.5 text-caption transition-colors"
+          className="flex h-8 items-center gap-1.5 rounded-md px-2.5 text-secondary transition-colors"
           style={{
             backgroundColor: tab === 'browser' ? 'var(--tc-hover-chrome)' : 'transparent',
             color:
               tab === 'browser' ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
           }}
         >
-          <Globe size={13} />
+          <Globe size={14} />
           浏览器
         </button>
-        {/*
-          P4：终端。**这一版是真的能敲命令的**（管道版 shell），所以摆得出来。
-          它没有 PTY —— 那件事在 WorkspaceTerminal 里常驻说明，不靠用户自己发现。
-        */}
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'terminal'}
-          onClick={() => setTab('terminal')}
-          className="flex h-7 items-center gap-1.5 rounded-md px-2.5 text-caption transition-colors"
-          style={{
-            backgroundColor: tab === 'terminal' ? 'var(--tc-hover-chrome)' : 'transparent',
-            color:
-              tab === 'terminal' ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
-          }}
-        >
-          <TerminalSquare size={13} />
-          终端
-        </button>
-      </div>
+      </div>}
 
       {tab === 'browser' ? (
-        <WorkspaceBrowser />
-      ) : tab === 'terminal' ? (
-        <WorkspaceTerminal cwd={cwd} />
+        <WorkspaceBrowser
+          isolated
+          onSendFeedback={onSendFeedback}
+          onInsertFeedback={onInsertFeedback}
+        />
       ) : !cwd ? (
         <DetailEmptyState
           message="这个会话还没绑定工作目录"
           description="用标题栏的工作区徽标选一个目录，再回来看"
         />
       ) : tab === 'git' ? (
-        <WorkspaceGit key={sessionId + cwd} base={`/api/sessions/${encodeURIComponent(sessionId)}/workspace-git`}
-          onBranchChanged={() => { closePreview(); setRel(''); void load(''); }} />
+        <div className="flex min-h-0 flex-1 flex-col overflow-auto">
+          <WorktreeReview owner={projectTaskId ? 'task' : 'session'} id={projectTaskId ?? sessionId} running={taskRunning}
+            requestedReview={requestedReview} onPullRequestFeedback={onPullRequestFeedback} />
+          <WorkspaceGit key={sessionId + cwd} base={`/api/sessions/${encodeURIComponent(sessionId)}/workspace-git`}
+            fileDraft={hasWorkspaceDraft(sessionId, cwd)}
+            onCreateWorktree={onCreateWorktree}
+            requestedReview={requestedReview?.workspaceId ? undefined : requestedReview}
+            onPullRequestFeedback={onPullRequestFeedback ? note => onPullRequestFeedback(sessionId, note) : undefined}
+            branchLocked={!!projectTaskId}
+            onBranchChanged={() => { closePreview(); setRel(''); void load(''); }}
+            onSendFeedback={onSendFeedback}
+            onInsertFeedback={onInsertFeedback} />
+        </div>
+      ) : editPath && preview?.entry.path === editPath ? (
+        <ProjectWorkspaceEditor key={editPath} taskId={projectTaskId} sessionId={sessionId} cwd={cwd} path={editPath}
+          onClose={() => { setEditPath(undefined); void openPreview(preview.entry); }} />
       ) : preview ? (
         <FilePreview
           sessionId={sessionId}
           state={preview}
+          onEdit={() => setEditPath(preview.entry.path)}
           onClose={closePreview}
           onOpenExternal={() => void openExternal(preview.entry)}
         />
@@ -737,7 +777,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
                 <button
                   type="button"
                   onClick={() => void load(rel)}
-                  className="self-start rounded-md px-2 py-1 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+                  className="inline-flex min-h-8 items-center self-start rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
                   style={{ border: '1px solid var(--tc-hairline)', color: 'var(--td-text-color-secondary)' }}
                 >
                   重试
@@ -770,7 +810,7 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
                       onDoubleClick={() => {
                         if (!isDir) void openExternal(entry);
                       }}
-                      title={isDir ? entry.name : `单击预览 · 双击用系统程序打开\n${entry.abs}`}
+                      title={isDir ? entry.name : `单击预览，双击用系统程序打开\n${entry.abs}`}
                       className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-[5px] text-left"
                     >
                       {isDir ? (
@@ -796,10 +836,10 @@ export function WorkspacePanel({ sessionId, cwd, onClose, drawer = false, focuse
                         onClick={() => bridge.revealInFolder?.(entry.abs)}
                         title="在文件夹中显示"
                         aria-label={`在文件夹中显示 ${entry.name}`}
-                        className="hidden h-6 w-6 shrink-0 items-center justify-center rounded group-hover:flex hover:bg-[var(--tc-active-chrome)]"
+                        className="hidden h-8 w-8 shrink-0 items-center justify-center rounded group-hover:flex hover:bg-[var(--tc-active-chrome)]"
                         style={{ color: 'var(--td-text-color-secondary)' }}
                       >
-                        <FolderOpen size={12} />
+                        <FolderOpen size={14} />
                       </button>
                     )}
                   </div>
@@ -871,11 +911,13 @@ function FilePreview({
   state,
   onClose,
   onOpenExternal,
+  onEdit,
 }: {
   sessionId: string;
   state: PreviewState;
   onClose: () => void;
   onOpenExternal: () => void;
+  onEdit?: () => void;
 }) {
   const { entry, data, loading, error } = state;
   const lines = data?.kind === 'text' && typeof data.content === 'string' ? data.content.split('\n') : [];
@@ -945,7 +987,7 @@ function FilePreview({
           onClick={onClose}
           title="返回目录"
           aria-label="返回目录"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="tc-icon-btn h-8 w-8 shrink-0"
           style={{ color: 'var(--td-text-color-secondary)' }}
           data-file-preview-close
         >
@@ -972,7 +1014,7 @@ function FilePreview({
                 type="button"
                 onClick={() => setHtmlView(v)}
                 aria-pressed={htmlView === v}
-                className="rounded px-1.5 py-0.5 text-caption transition-colors"
+                className="inline-flex h-8 items-center rounded px-2.5 text-secondary transition-colors"
                 style={{
                   color:
                     htmlView === v
@@ -987,6 +1029,7 @@ function FilePreview({
             ))}
           </div>
         )}
+        {data?.kind === 'text' && onEdit && <button type="button" className="tc-btn-secondary shrink-0" onClick={onEdit}>编辑</button>}
         <span
           className="shrink-0 text-caption"
           style={{ color: 'var(--td-text-color-placeholder)' }}
@@ -998,10 +1041,10 @@ function FilePreview({
           onClick={onOpenExternal}
           title="用系统程序打开"
           aria-label="用系统程序打开"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="tc-icon-btn h-8 w-8 shrink-0"
           style={{ color: 'var(--td-text-color-secondary)' }}
         >
-          <ExternalLink size={13} />
+          <ExternalLink size={14} />
         </button>
       </div>
 
@@ -1017,7 +1060,7 @@ function FilePreview({
           <button
             type="button"
             onClick={onOpenExternal}
-            className="self-start rounded-md px-2 py-1 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+            className="inline-flex min-h-8 items-center self-start rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
             style={{ border: '1px solid var(--tc-hairline)', color: 'var(--td-text-color-secondary)' }}
           >
             用系统程序打开
@@ -1132,7 +1175,7 @@ function FilePreview({
           <button
             type="button"
             onClick={onOpenExternal}
-            className="rounded-md px-2 py-1 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+            className="inline-flex min-h-8 items-center rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
             style={{ border: '1px solid var(--tc-hairline)', color: 'var(--td-text-color-secondary)' }}
           >
             用系统程序打开

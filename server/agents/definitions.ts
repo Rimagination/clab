@@ -14,8 +14,16 @@ import type { EventSource } from '../../shared/blocks.js';
 import { codexSandboxFor } from './permissions.js';
 import { mcpArgsFor, skillArgsFor } from '../extensions/distribute.js';
 import { kbMcpArgsFor, KB_MCP_ALLOWED_TOOL_IDS } from '../kb/tool.js';
+import { clabMcpArgsFor } from '../assistant-control.js';
+import { CLAB_MCP_ALLOWED_TOOL_IDS } from '../../shared/assistant-control.js';
 import { PROVIDER_CONTACT_DEFS, PROVIDER_CONTACT_HOSTS } from './provider-contacts.js';
 import { isOpenCodeFreeModel } from './opencode-free-limit.js';
+import { usageValue } from '../../shared/turn-usage.js';
+import {
+  createStreamTextState,
+  mapStreamTextEvent,
+  type StreamTextState,
+} from './adapters/streamText.js';
 
 /**
  * Claude Code 系（claude / cursor-agent）的 stream-json 行映射。
@@ -104,6 +112,11 @@ export interface CliSpec {
   /** 构造 argv（不含命令本身与垫片前缀参数） */
   buildArgs(prompt: string, ctx: SendContext): string[];
   /**
+   * 该 CLI 有**原生追加**系统提示的参数（如 grok 的 `--rules`）。
+   * `buildArgs` 消费 `ctx.systemPrompt`；不是整体覆盖，不抹掉 Agent 自己的提示。
+   */
+  appendSystemPrompt?: boolean;
+  /**
    * stdout 解析方式：
    *   - 'text'        原样当文本（会流式吐出来）
    *   - 'jsonl'       每行一个 JSON（流式事件）
@@ -137,7 +150,7 @@ export interface CliSpec {
    * 必须记住每个 item 上次发到第几个字符，才能算出真正的 delta。
    * 把状态放在定义表里的闭包中会在并发会话之间串味，所以每次调用新建一个。
    */
-  createMapper?(): (obj: unknown) => AgentEvent | AgentEvent[] | null;
+  createMapper?(ctx?: SendContext): (obj: unknown) => AgentEvent | AgentEvent[] | null;
   /** 从一行 JSON 中提取续接上下文的令牌 */
   extractResumeToken?(obj: unknown): string | null;
   /**
@@ -203,6 +216,9 @@ export interface CliSpec {
  * 而 url 里带路径，直接拿去连会连错。
  */
 export interface HttpSpec {
+  /** A contact backed by a model service resolves its key on demand, never through process.env. */
+  sharedProviderId?: string;
+  authType?: 'api-key' | 'bearer';
   dialect: 'openai' | 'anthropic' | 'gemini';
   /** 完整的请求地址（含路径与查询参数） */
   url: string;
@@ -375,6 +391,8 @@ export interface AgentDefinition {
     args?: string[];
     /** 通过 ACP 请求厂商在系统浏览器中完成授权。 */
     acpMethodId?: string;
+    /** 登录流程必须交互式终端（无 TTY 的管道模式无法显示菜单，不可降级） */
+    ptyRequired?: boolean;
     /** 装完/登完之后用户该知道什么（如实一句话） */
     note?: string;
     checkedAt: string;
@@ -387,6 +405,12 @@ export interface AgentDefinition {
   authEnvs?: string[];
   /** 凭据检查：相对 home 目录的凭据文件路径 */
   authFiles?: string[];
+  /** 凭据数据根可被环境变量覆盖（如 MiniMax 的 MINIMAX_DATA_DIR） */
+  authFileBaseEnv?: string;
+  /** 需要从相对路径中剥掉的数据根前缀（如 `.minimax`） */
+  authFileBaseDir?: string;
+  /** 凭据文件优先于环境变量判定（如本地 OAuth 登录态优先于 PAT） */
+  authFileFirst?: boolean;
   /**
    * 额外搜索目录（支持 `%LOCALAPPDATA%` 这类模板）。
    * 用于装在 PATH 之外的工具，例如 Hermes 的 bin 目录。
@@ -566,7 +590,10 @@ function makeQoderCliArgs(agentId: string) {
   return function qoderCliArgs(prompt: string, ctx: SendContext): string[] {
     // `--output-format stream-json` 不是为了「更好看」，而是**续接的前提**：
     // 纯文本模式拿不到 `session_id`，没有它下一轮就无从 `-r`。
-    const args = ['-p', '--output-format', 'stream-json'];
+    // `--include-partial-messages`（隐藏参数，1.2.1 实测接受）让 qodercli
+    // 先吐 `stream_event` 增量，长任务生成过程中也能持续看到进度；最终
+    // `assistant` 整条消息仍会到达，由 createQoderMapper 按流式块去重。
+    const args = ['-p', '--output-format', 'stream-json', '--include-partial-messages'];
     /* A163 续接。2026-11-01 本机 qodercli 1.1.78 实测三步：
      *   ① `-p --session-id <uuid> "记住 417"` → 建会话；
      *   ② `-p --session-id <同一个 uuid>` → 直接报
@@ -593,13 +620,105 @@ function makeQoderCliArgs(agentId: string) {
        但配置文件单独命名，避免两条线程互相覆盖；sessionId 由 CLI 子进程
        继承的环境变量注入，不落盘。 */
     if (ctx.historySearchTool) args.push(...kbMcpArgsFor(agentId));
-    /* P5-D：OPC 共享技能。同样零写入 —— 聚合 plugin 壳 + 把镜像**拷贝**进
-       `data/extensions/clab-skill-plugin/skills/`，经 `--plugin-dir` 传入。
-       qoder-cli 会自动扫描 plugin 内的 skills/ 子目录。 */
-    args.push(...skillArgsFor(agentId));
+    /* P5-D：OPC 共享技能。零写入 —— 技能只在共享库保存一份，
+       qoder 的 plugin view 用硬链接指向共享库，经 `--plugin-dir` 传入。
+       qoder-cli 会自动扫描 plugin 内的 skills/ 子目录。纯净模式不挂载。 */
+    if (!ctx.pureMode) args.push(...skillArgsFor(agentId));
     args.push(prompt);
     return args;
   };
+}
+
+/**
+ * 从当前 API 消息已经流式推出、尚未被整条消息认领的块里，取出 `full` 对应的正文。
+ *
+ * Qoder 会把一个多块 assistant 消息拆成多个「每个只含一个块」的 assistant
+ * 事件下发，content 数组下标永远从 0 开始，而 stream_event 的 index 是原始
+ * 下标（例如 thinking=0、text=1）。所以不能按 index 对位，按 kind + 正文匹配。
+ */
+function takeQoderStreamedBlock(
+  blocks: StreamTextState['blocks'],
+  kind: 'text' | 'thinking',
+  full: string
+): { emitted: string; matched: boolean } {
+  const candidates = [...blocks.entries()]
+    .filter(([, block]) => block.kind === kind)
+    .sort((a, b) => a[0] - b[0]);
+  for (const [index, block] of candidates) {
+    if (block.text === full) {
+      blocks.delete(index);
+      return { emitted: '', matched: true };
+    }
+  }
+  for (const [index, block] of candidates) {
+    if (full.startsWith(block.text)) {
+      blocks.delete(index);
+      return { emitted: full.slice(block.text.length), matched: true };
+    }
+  }
+  for (const [index, block] of candidates) {
+    if (block.text.startsWith(full)) {
+      blocks.delete(index);
+      return { emitted: '', matched: true };
+    }
+  }
+  return { emitted: full, matched: false };
+}
+
+/** 去掉已经由 stream_event 增量推过的正文/思考，只留下整条消息里还没显示的部分。 */
+function dedupeQoderAssistant(
+  o: Record<string, unknown>,
+  stream: StreamTextState,
+  settled: Set<string>
+): { payload: Record<string, unknown>; droppedAny: boolean } {
+  const message = o.message;
+  if (!message || typeof message !== 'object') return { payload: o, droppedAny: false };
+  const msg = message as Record<string, unknown>;
+  const content = msg.content;
+  if (!Array.isArray(content)) return { payload: o, droppedAny: false };
+
+  let changed = false;
+  let droppedAny = false;
+  const next: unknown[] = [];
+  for (const raw of content) {
+    if (!raw || typeof raw !== 'object') {
+      next.push(raw);
+      continue;
+    }
+    const block = raw as Record<string, unknown>;
+    const kind = block.type === 'text' ? 'text' : block.type === 'thinking' ? 'thinking' : null;
+    if (!kind) {
+      next.push(block);
+      continue;
+    }
+    const full = kind === 'text' ? block.text : block.thinking;
+    if (typeof full !== 'string' || !full) {
+      next.push(block);
+      continue;
+    }
+    const signature = `${kind}:${full}`;
+    if (settled.has(signature)) {
+      changed = true;
+      droppedAny = true;
+      continue;
+    }
+    settled.add(signature);
+    const { emitted, matched } = takeQoderStreamedBlock(stream.blocks, kind, full);
+    if (matched) changed = true;
+    if (!emitted) {
+      changed = true;
+      droppedAny = true;
+      continue;
+    }
+    if (emitted !== full) {
+      changed = true;
+      next.push(kind === 'text' ? { ...block, text: emitted } : { ...block, thinking: emitted });
+    } else {
+      next.push(block);
+    }
+  }
+  if (!changed) return { payload: o, droppedAny: false };
+  return { payload: { ...o, message: { ...msg, content: next } }, droppedAny };
 }
 
 /**
@@ -607,7 +726,10 @@ function makeQoderCliArgs(agentId: string) {
  *
  * 事件形状与 Claude Code **同构**（实测 1.1.78：`system/init`、
  * `assistant.message.content[]` 带 text/thinking/tool_use、`result`），
- * 所以主体直接复用 `mapClaudeCodeLine`，只多剥一层钩子噪音。
+ * 正文和工具事件复用 `mapClaudeCodeLine`，Qoder 的 Credits 单独解析。
+ * 开启 `--include-partial-messages` 后，正文/思考会先以 `stream_event`
+ * 的 text_delta / thinking_delta 到达，后续整条 `assistant` 事件再按块去重，
+ * 只补未显示的部分（见 dedupeQoderAssistant）。
  *
  * 为什么必须剥：qoder 每轮开头会吐 3~5 行 `system/hook_*`（SessionStart 的
  * skill 注入，单条 `additionalContext` 就有几 KB）。这些行喂给 Claude 映射器
@@ -615,12 +737,61 @@ function makeQoderCliArgs(agentId: string) {
  * 真正的错误反而挤不进去。返回**空数组**表示「认识这一行、且它没有可渲染
  * 内容」，比 null 更准确（适配器见到空数组既不产事件也不落 raw）。
  */
-function mapQoderLine(obj: unknown): AgentEvent | AgentEvent[] | null {
-  const o = obj as { type?: string; subtype?: unknown };
-  if (o?.type === 'system' && typeof o.subtype === 'string' && o.subtype.startsWith('hook_')) {
-    return [];
-  }
-  return mapClaudeCodeLine(obj);
+function createQoderMapper(ctx?: SendContext) {
+  const requests = new Map<string, number | null>();
+  const stream = createStreamTextState();
+  const settled = new Set<string>();
+  let partialStream = false;
+  return (obj: unknown): AgentEvent | AgentEvent[] | null => {
+    const o = obj as {
+      type?: string;
+      subtype?: string;
+      parent_tool_use_id?: string | null;
+      is_error?: boolean;
+      total_credits?: number;
+      total_cost_usd?: number;
+      usage?: { input_tokens?: number; output_tokens?: number; inputTokens?: number; outputTokens?: number };
+      event?: { type?: unknown };
+      message?: { id?: string; content?: unknown; usage?: { request_id?: string; credits?: number } };
+    } | null;
+    if (o?.type === 'system' && typeof o.subtype === 'string' && o.subtype.startsWith('hook_')) return [];
+    if (o?.type === 'stream_event') {
+      if (o.parent_tool_use_id) return [];
+      partialStream = true;
+      if (o.event?.type === 'message_start') settled.clear();
+      return mapStreamTextEvent(obj, stream);
+    }
+    if (o?.type === 'assistant' && ctx?.resumeToken) {
+      const usage = o.message?.usage;
+      const id = usage?.request_id || o.message?.id;
+      if (id) requests.set(id, usageValue(usage?.credits) ?? requests.get(id) ?? null);
+    }
+    if (o?.type === 'assistant' && partialStream && !o.parent_tool_use_id) {
+      const { payload, droppedAny } = dedupeQoderAssistant(o as Record<string, unknown>, stream, settled);
+      const mapped = mapClaudeCodeLine(payload);
+      if (mapped) return mapped;
+      return droppedAny ? [] : null;
+    }
+    if (o?.type !== 'result' || o.is_error) return mapClaudeCodeLine(obj);
+
+    // Qoder reports a session-wide total. Keep it separate when the session is resumed.
+    const sessionCredits = usageValue(o.total_credits);
+    const charges = [...requests.values()];
+    let credits = ctx?.resumeToken ? null : sessionCredits;
+    if (charges.length > 0 && charges.every(charge => charge !== null)) {
+      credits = charges.reduce((sum, charge) => sum + charge, 0);
+    }
+    const input = usageValue(o.usage?.input_tokens ?? o.usage?.inputTokens);
+    const generated = usageValue(o.usage?.output_tokens ?? o.usage?.outputTokens);
+    const tokens = (input ?? 0) + (generated ?? 0);
+    const cost = usageValue(o.total_cost_usd);
+    return {
+      type: 'usage', tokens: tokens || undefined, tokensOmitted: tokens === 0, qoderCredits: credits ?? undefined,
+      qoderSessionCredits: ctx?.resumeToken ? sessionCredits ?? undefined : undefined,
+      cost: cost !== null && cost > 0 ? cost : undefined,
+      tokenBreakdown: tokens > 0 ? { input: input ?? undefined, generated: generated ?? undefined } : undefined,
+    };
+  };
 }
 
 /** `session_id` 只在 `system/init` 上出现一次，取它就是续接令牌 */
@@ -992,7 +1163,7 @@ export function createCodexLineageMapper(errorLabel: string): (obj: unknown) => 
 }
 
 function zcodeArgs(prompt: string, ctx: SendContext, outputArgs: string[]): string[] {
-  // 模型由 ZCode 自己的配置决定。
+  // CLI 没有 --model；模型选择通过 ZCODE_PERSONAL_PROVIDER_CONFIG_FILE 临时 overlay 传入。
   const args = ['--prompt', prompt, ...outputArgs, '--no-color'];
   if (ctx.cwd) args.push('--cwd', ctx.cwd);
   const mode = ctx.permissionMode;
@@ -1007,15 +1178,98 @@ function zcodeArgs(prompt: string, ctx: SendContext, outputArgs: string[]): stri
   return args;
 }
 
+function zcodeObject(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith('{')) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function zcodeErrorText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  const error = zcodeObject(value);
+  if (!error) return '';
+  for (const key of ['message', 'detail', 'code', 'type'] as const) {
+    if (typeof error[key] === 'string' && error[key]) return error[key];
+  }
+  return JSON.stringify(value);
+}
+
+function zcodeToolResult(result: unknown): { content: string; isError: boolean } {
+  if (typeof result === 'string') return { content: result, isError: false };
+  const obj = zcodeObject(result);
+  if (!obj) return { content: result == null ? '' : String(result), isError: false };
+  const display = zcodeObject(obj.display);
+  const errorText = obj.error != null ? zcodeErrorText(obj.error) : '';
+  const content =
+    typeof obj.content === 'string' && (obj.content || !errorText)
+      ? obj.content
+      : errorText ||
+        (display?.kind === 'bash_output' && typeof display.output === 'string'
+          ? display.output
+          : obj.content !== undefined || obj.display !== undefined
+            ? JSON.stringify(obj.content ?? obj.display)
+            : JSON.stringify(result));
+  return { content, isError: obj.success === false || obj.error != null };
+}
+
 function createZCodeMapper() {
   let sawTextDelta = false;
+  const openedTools = new Set<string>();
+  const settledTools = new Set<string>();
+  const pendingInputs = new Map<string, { name?: string; input?: Record<string, unknown> }>();
+  const liveOutput = new Map<string, string>();
+
+  const openTool = (
+    id: string,
+    name: unknown,
+    input: unknown,
+    parentToolId?: unknown
+  ): AgentEvent | null => {
+    if (!id || openedTools.has(id)) return null;
+    openedTools.add(id);
+    const cached = pendingInputs.get(id);
+    pendingInputs.delete(id);
+    const parsedInput = zcodeObject(input) ?? cached?.input;
+    return {
+      type: 'tool',
+      id,
+      name: typeof name === 'string' && name ? name : cached?.name || 'unknown',
+      ...(parsedInput ? { input: parsedInput } : {}),
+      ...(typeof parentToolId === 'string' && parentToolId ? { parentToolId } : {}),
+    };
+  };
+
   return (obj: unknown): AgentEvent | AgentEvent[] | null => {
     if (!obj || typeof obj !== 'object') return null;
     const line = obj as {
       type?: string;
       eventId?: string;
       sessionId?: string;
-      payload?: { kind?: string; delta?: string; error?: { message?: string } };
+      payload?: {
+        kind?: string;
+        delta?: string;
+        toolCallId?: string;
+        toolName?: string;
+        parentToolCallId?: string;
+        input?: unknown;
+        outputPreview?: { text?: unknown; fullText?: unknown };
+        stdoutTail?: unknown;
+        stderrTail?: unknown;
+        result?: unknown;
+        error?: unknown;
+      };
       response?: string;
       is_error?: boolean;
       error?: string;
@@ -1023,15 +1277,77 @@ function createZCodeMapper() {
     };
 
     if (line.type === 'model.streaming') {
-      const { kind, delta } = line.payload ?? {};
-      if (kind !== 'text_delta' || typeof delta !== 'string' || !delta) return [];
-      sawTextDelta = true;
-      return { type: 'text', content: delta };
+      const p = line.payload ?? {};
+      if (p.kind === 'reasoning_delta' && typeof p.delta === 'string' && p.delta) {
+        return { type: 'thinking', content: p.delta, format: 'raw' };
+      }
+      if (p.kind === 'text_delta' && typeof p.delta === 'string' && p.delta) {
+        sawTextDelta = true;
+        return { type: 'text', content: p.delta };
+      }
+      if (p.kind === 'tool_call' && typeof p.toolCallId === 'string' && p.toolCallId) {
+        // 工具参数流式分片不渲染；缓存完整入参，供 scheduled 省略 input 时补齐。
+        const input = zcodeObject(p.input);
+        pendingInputs.set(p.toolCallId, {
+          name: typeof p.toolName === 'string' ? p.toolName : undefined,
+          ...(input ? { input } : {}),
+        });
+      }
+      return [];
     }
-    if (line.type === 'turn.failed' && typeof line.payload?.error?.message === 'string') {
-      return { type: 'error', message: line.payload.error.message };
+
+    if (line.type === 'tool.updated') {
+      const p = line.payload ?? {};
+      const id = typeof p.toolCallId === 'string' ? p.toolCallId : '';
+      if (!id) return [];
+      if (p.kind === 'scheduled' || p.kind === 'started') {
+        const tool = openTool(id, p.toolName, p.input, p.parentToolCallId);
+        return tool ? [tool] : [];
+      }
+      if (p.kind === 'progress') {
+        const previewRecord = zcodeObject(p.outputPreview);
+        const preview =
+          (typeof previewRecord?.fullText === 'string' && previewRecord.fullText) ||
+          (typeof previewRecord?.text === 'string' && previewRecord.text) ||
+          (typeof p.stdoutTail === 'string' && p.stdoutTail) ||
+          (typeof p.stderrTail === 'string' && p.stderrTail) ||
+          '';
+        if (!preview) return [];
+        const previous = liveOutput.get(id) ?? '';
+        // fullText 是累积前缀；尾部窗口回退时不再重复追加，最终 result 会覆盖完整输出。
+        if (preview === previous || previous.startsWith(preview)) return [];
+        const delta = preview.startsWith(previous) ? preview.slice(previous.length) : preview;
+        if (!delta) return [];
+        liveOutput.set(id, preview);
+        const events: AgentEvent[] = [];
+        const tool = openTool(id, p.toolName, undefined, p.parentToolCallId);
+        if (tool) events.push(tool);
+        events.push({ type: 'tool_output', toolId: id, content: delta });
+        return events;
+      }
+      if (p.kind === 'result' || p.kind === 'error') {
+        if (settledTools.has(id)) return [];
+        settledTools.add(id);
+        liveOutput.delete(id);
+        pendingInputs.delete(id);
+        const events: AgentEvent[] = [];
+        const tool = openTool(id, p.toolName, undefined, p.parentToolCallId);
+        if (tool) events.push(tool);
+        if (p.kind === 'error') {
+          events.push({ type: 'tool_result', toolId: id, content: zcodeErrorText(p.error) || '工具执行失败', isError: true });
+        } else {
+          const { content, isError } = zcodeToolResult(p.result);
+          events.push({ type: 'tool_result', toolId: id, content, isError });
+        }
+        return events;
+      }
+      return [];
     }
-    // 事件信封还包含回放快照及内部状态。只用正文增量与最终汇总。
+
+    if (line.type === 'turn.failed') {
+      return { type: 'error', message: zcodeErrorText(line.payload?.error) || 'ZCode 执行失败' };
+    }
+    // 事件信封还包含回放快照及内部状态。只用正文、思考、工具与最终汇总。
     if (line.eventId) return [];
     if (line.type !== 'result' && typeof line.sessionId !== 'string' && !line.is_error) return null;
     if (line.is_error) {
@@ -1046,6 +1362,162 @@ function createZCodeMapper() {
     const tokens = Number(u?.totalTokens ?? 0) || Number(u?.inputTokens ?? 0) + Number(u?.outputTokens ?? 0);
     if (tokens > 0) events.push({ type: 'usage', tokens });
     return events;
+  };
+}
+
+/**
+ * OpenCode 系（opencode / deveco）的 JSONL 行映射。
+ *
+ * 两家共用同一份 NDJSON 事件结构；deveco 只是模型与账号体系不同。
+ */
+export function createOpenCodeMapper(): (obj: unknown) => AgentEvent | AgentEvent[] | null {
+  return (obj: unknown): AgentEvent | AgentEvent[] | null => {
+    const o = obj as any;
+    if (!o || typeof o !== 'object') return null;
+
+    switch (o.type) {
+      case 'text': {
+        const t = o.part?.text;
+        return typeof t === 'string' && t ? { type: 'text', content: t } : null;
+      }
+      case 'reasoning': {
+        const t = o.part?.text ?? o.part?.reasoning;
+        return typeof t === 'string' && t ? { type: 'thinking', content: t } : null;
+      }
+      case 'tool_use': {
+        const p = o.part ?? {};
+        const state = p.state ?? {};
+        const id = String(p.id ?? p.callID ?? '');
+        const events: AgentEvent[] = [
+          {
+            type: 'tool',
+            id,
+            name: String(p.tool ?? 'tool'),
+            input: state.input,
+          },
+        ];
+        if (state.status === 'completed' || state.status === 'error') {
+          events.push({
+            type: 'tool_result',
+            toolId: id,
+            content: String(state.output ?? ''),
+            isError: state.status === 'error',
+          });
+        }
+        return events;
+      }
+      case 'step_finish': {
+        // 每一步都会报一次用量，但整轮没结束 —— 交给 CLI 适配器攒着，
+        // 由最终的 done 一并带上（不能在这里发 done，否则一轮会被切成多轮）
+        const p = o.part ?? {};
+        const tk = p.tokens ?? {};
+        const tokens =
+          Number(tk.input ?? 0) + Number(tk.output ?? 0) + Number(tk.reasoning ?? 0);
+        const cost = typeof p.cost === 'number' ? p.cost : undefined;
+        return tokens > 0 || cost != null
+          ? { type: 'usage', tokens: tokens || undefined, cost }
+          : null;
+      }
+      case 'error':
+        return {
+          type: 'error',
+          message: String(
+            o.error?.data?.message ?? o.error?.message ?? o.message ?? 'OpenCode 错误'
+          ),
+        };
+      default:
+        return null;
+    }
+  };
+}
+
+/**
+ * xAI Grok Build `--output-format streaming-json` 的 NDJSON 行映射。
+ *
+ * 成功流未在本机实测（未登录，只观察到 error 事件），按二进制内示例串实现；
+ * 未知行一律忽略。`assistant` 行只取 tool_use（文本已由 text 增量给出，避免重复）；
+ * `usage` 行忽略（result 行已带 usage，双计会让费用翻倍）。
+ */
+export function createGrokMapper(): (obj: unknown) => AgentEvent | AgentEvent[] | null {
+  let sawText = false;
+  return (obj: unknown): AgentEvent | AgentEvent[] | null => {
+    const o = obj as {
+      type?: string;
+      data?: unknown;
+      message?: { content?: Array<Record<string, any>> } | string;
+      result?: unknown;
+      is_error?: boolean;
+      usage?: Record<string, unknown>;
+      total_cost_usd?: number;
+      toolCallId?: unknown;
+      tool_use_id?: unknown;
+      title?: unknown;
+      toolName?: unknown;
+      rawInput?: unknown;
+      isError?: unknown;
+    };
+    if (!o || typeof o !== 'object') return null;
+    switch (o.type) {
+      case 'error':
+        return { type: 'error', message: String(o.message ?? '执行失败') };
+      case 'text':
+        if (typeof o.data === 'string' && o.data) {
+          sawText = true;
+          return { type: 'text', content: o.data };
+        }
+        return null;
+      case 'thought':
+        return typeof o.data === 'string' && o.data
+          ? { type: 'thinking', content: o.data }
+          : null;
+      case 'tool_call':
+        return {
+          type: 'tool',
+          id: String(o.toolCallId ?? ''),
+          name: String(o.title || o.toolName || 'tool'),
+          input: o.rawInput,
+        };
+      case 'tool_result':
+        return {
+          type: 'tool_result',
+          toolId: String(o.toolCallId ?? o.tool_use_id ?? ''),
+          content: typeof o.data === 'string' ? o.data : JSON.stringify(o.data ?? ''),
+          isError: !!o.isError,
+        };
+      case 'assistant': {
+        const msg = o.message;
+        const content = typeof msg === 'object' && msg ? msg.content : undefined;
+        if (!Array.isArray(content)) return null;
+        const events: AgentEvent[] = [];
+        for (const b of content) {
+          if (b?.type === 'tool_use') {
+            events.push({
+              type: 'tool',
+              id: String(b.id ?? ''),
+              name: String(b.name ?? 'tool'),
+              input: b.input,
+            });
+          }
+        }
+        return events.length ? events : null;
+      }
+      case 'result': {
+        if (o.is_error) return { type: 'error', message: String(o.result ?? '执行失败') };
+        const events: AgentEvent[] = [];
+        if (!sawText && typeof o.result === 'string' && o.result) {
+          events.push({ type: 'text', content: o.result });
+        }
+        const u = (o.usage ?? {}) as { input_tokens?: number; output_tokens?: number };
+        const tokens = Number(u.input_tokens ?? 0) + Number(u.output_tokens ?? 0);
+        const cost = typeof o.total_cost_usd === 'number' ? o.total_cost_usd : undefined;
+        if (tokens > 0 || cost != null) {
+          events.push({ type: 'usage', tokens: tokens || undefined, cost });
+        }
+        return events.length ? events : null;
+      }
+      default:
+        return null;
+    }
   };
 }
 
@@ -1409,67 +1881,7 @@ cli: {
         const o = obj as { sessionID?: unknown };
         return typeof o.sessionID === 'string' ? o.sessionID : null;
       },
-      createMapper: () => (obj) => {
-        const o = obj as any;
-        if (!o || typeof o !== 'object') return null;
-
-        switch (o.type) {
-          case 'text': {
-            const t = o.part?.text;
-            return typeof t === 'string' && t ? { type: 'text', content: t } : null;
-          }
-          case 'reasoning': {
-            const t = o.part?.text ?? o.part?.reasoning;
-            return typeof t === 'string' && t ? { type: 'thinking', content: t } : null;
-          }
-          case 'tool_use': {
-            const p = o.part ?? {};
-            const state = p.state ?? {};
-            const id = String(p.id ?? p.callID ?? '');
-            const events: AgentEvent[] = [
-              {
-                type: 'tool',
-                id,
-                name: String(p.tool ?? 'tool'),
-                input: state.input,
-              },
-            ];
-            if (state.status === 'completed' || state.status === 'error') {
-              events.push({
-                type: 'tool_result',
-                toolId: id,
-                content: String(state.output ?? ''),
-                isError: state.status === 'error',
-              });
-            }
-            return events;
-          }
-          case 'step_finish': {
-            // 每一步都会报一次用量，但整轮没结束 —— 交给 CLI 适配器攒着，
-            // 由最终的 done 一并带上（不能在这里发 done，否则一轮会被切成多轮）
-            const p = o.part ?? {};
-            const tk = p.tokens ?? {};
-            const tokens =
-              Number(tk.input ?? 0) + Number(tk.output ?? 0) + Number(tk.reasoning ?? 0);
-            const cost = typeof p.cost === 'number' ? p.cost : undefined;
-            return tokens > 0 || cost != null
-              ? { type: 'usage', tokens: tokens || undefined, cost }
-              : null;
-          }
-          case 'error':
-            return {
-              type: 'error',
-              // opencode 的真实原因在 error.data.message（如 402 Insufficient
-              // Balance / Model not found），此前只看 error.message 会退化成
-              // 一句无信息量的「OpenCode 错误」。
-              message: String(
-                o.error?.data?.message ?? o.error?.message ?? o.message ?? 'OpenCode 错误'
-              ),
-            };
-          default:
-            return null;
-        }
-      },
+      createMapper: () => createOpenCodeMapper(),
     },
     // 本机实测：~/.local/share/opencode 下只有 opencode.db，无 auth.json。
     //
@@ -1576,6 +1988,7 @@ cli: {
         /* A176：知识库 MCP。双向模式下靠 can_use_tool 放行；非双向靠
            --allowedTools，见下面的追加。 */
         if (ctx.historySearchTool) args.push(...kbMcpArgsFor('claude'));
+        if (ctx.clabTools && !ctx.conversationOnly) args.push(...clabMcpArgsFor('claude'));
         if (bidi) {
           // 双向模式下**不能再发** --allowedTools：预授权通过的工具不会触发
           // can_use_tool 控制请求，场景白名单与高危门禁就被绕过了
@@ -1587,7 +2000,7 @@ cli: {
         const allow = claudeAllowedTools(ctx.allowedTools);
         // 只白名单非空时才追加：null 表示「不限制」，此时再传 --allowedTools
         // 会把范围意外收窄到只剩知识库。
-        if (allow) args.push('--allowedTools', ...allow, ...(ctx.historySearchTool ? KB_MCP_ALLOWED_TOOL_IDS : []));
+        if (allow) args.push('--allowedTools', ...allow, ...(ctx.historySearchTool ? KB_MCP_ALLOWED_TOOL_IDS : []), ...(ctx.clabTools && !ctx.conversationOnly ? CLAB_MCP_ALLOWED_TOOL_IDS : []));
         return args;
       },
       parse: 'jsonl',
@@ -1848,11 +2261,11 @@ cli: {
        * （与 A142 同一类缺陷）。用 `-r <本会话的 id>`，归属明确。
        */
       parse: 'jsonl',
-      mapLine: mapQoderLine,
+      createMapper: createQoderMapper,
       extractResumeToken: qoderResumeToken,
-      // A205：Qoder 的长任务（大仓扫描、构建）经常超过默认 8 分钟。
-      // 只放宽这一家，DEFAULT_TIMEOUT_MS 保持 480 秒不动。
-      timeoutMs: 20 * 60 * 1000,
+      // 不设 timeoutMs 覆盖：走通用口径（60 分钟总墙钟兜底 + 15 分钟静默看门狗）。
+      // 持续有输出（含 --include-partial-messages 的流式增量）就不会被固定
+      // 时长打断；长时间没有任何输出才判卡住。
     },
     // 只走 CLI 通道。曾经这里有 `sdk: { flavor: 'qoder-intl' }`（A76），
     // 2026-10-30 因授权依据不足移除，理由见上面 `SdkSpec` 那段注释。
@@ -1946,10 +2359,9 @@ cli: {
       //   `qoderclicn -p -o stream-json "say hi"`
       // 看有没有 `system/init` + `session_id`；没有就把这两行退回 `text`。
       parse: 'jsonl',
-      mapLine: mapQoderLine,
+      createMapper: createQoderMapper,
       extractResumeToken: qoderResumeToken,
-      // A205：与国际版同口径放宽到 20 分钟（默认 480 秒仍适用于其它 CLI Agent）
-      timeoutMs: 20 * 60 * 1000,
+      // 与国际版同口径：走默认 60 分钟总墙钟兜底 + 15 分钟静默看门狗。
     },
     // 只走 CLI 通道（理由同国际版，见 `SdkSpec` 那段注释）。
     // 两个候选目录都搜：`~/.qoder-cn/bin/qoderclicn`（与 `~/.qoder/bin/qodercli`
@@ -2026,7 +2438,7 @@ cli: {
       authScopeName: 'BigModel 或 Z.ai 账号',
       capabilities: ['chat', 'code', 'tools'],
       description: '智谱 GLM 的官方 CLI，支持流式回复',
-      eventCapabilities: ['usage'],
+      eventCapabilities: ['thinking', 'tool', 'tool_output', 'usage'],
       icon: 'zcode',
       color: '#534AB7',
       command: 'zcode',
@@ -2052,15 +2464,14 @@ cli: {
         }
       },
       extractResumeToken: obj => {
-        const line = obj as { type?: unknown; sessionId?: unknown } | null;
-        return (line?.type === 'result' || line?.type === undefined) && typeof line?.sessionId === 'string'
-          ? line.sessionId
-          : null;
+        // 每条信封都带 sessionId；首条事件就记下令牌，中途停止或超时后
+        // 下一轮仍能用 --resume 接回同一条原生会话。
+        const line = obj as { sessionId?: unknown } | null;
+        return typeof line?.sessionId === 'string' && line.sessionId ? line.sessionId : null;
       },
       createMapper: createZCodeMapper,
       // stdout 的非 JSON 行是 CLI 诊断，避免混进正文。
       ignoreLine: () => true,
-      timeoutMs: 15 * 60 * 1000,
       // 这几个错误重试一万次也不会好，直接fail fast
       fatalStderrPattern: /ZCODE_RUNTIME_MODEL_UNAVAILABLE|Unknown option|Unknown command|MODEL_UNAVAILABLE/i,
     },
@@ -2176,12 +2587,18 @@ cli: {
         // 续接：session 头里的 id 就是它自己的项目会话 id，
         // `--session-id` 的语义是「用这个 id，没有就新建」—— 幂等，正好适合我们。
         if (ctx.resumeToken) args.push('--session-id', ctx.resumeToken);
+        if (ctx.piProviderRuntime && ctx.model) {
+          args.push('--extension', ctx.piProviderRuntime.extensionPath, '--provider', ctx.piProviderRuntime.providerId);
+        }
         if (ctx.model) args.push('--model', ctx.model);
         // 思考强度：pi 有 7 档（off…max），但只有取值合法时才传 ——
         // 传错值 pi 不报错、直接按默认跑，等于静默失效。
         if (ctx.reasoningEffort && PI_THINKING_LEVELS.includes(ctx.reasoningEffort)) {
           args.push('--thinking', ctx.reasoningEffort);
         }
+        // 共享技能库：pi 原生支持 --skill <dir>（可重复，直接指向共享库），
+        // 不往用户 ~/.pi 目录复制任何文件。纯净模式不挂载。
+        if (!ctx.pureMode) args.push(...skillArgsFor('pi'));
         args.push(prompt);
         return args;
       },
@@ -2433,6 +2850,339 @@ cli: {
       createMapper: () => createCodexLineageMapper('Trae'),
     },
   },
+  // ---------- 2026-12 补齐：对齐 OPC 生态调研中已确证的国产/国际 Agent ----------
+  {
+    descriptor: {
+      id: 'deveco',
+      name: 'DevEco Code',
+      vendor: 'Huawei',
+      kind: 'cli',
+      family: 'deveco',
+      familyName: 'DevEco Code',
+      surface: 'cli',
+      region: 'cn',
+      regionName: '中国区',
+      authScope: 'account',
+      authScopeName: '华为账号',
+      capabilities: ['chat', 'code', 'tools'],
+      description: '华为鸿蒙 AI 编程智能体，基于 OpenCode，内置 GLM/DeepSeek 免费模型',
+      eventCapabilities: ['thinking', 'tool', 'usage', 'cost'],
+      icon: 'deveco',
+      color: '#9460FF',
+      command: 'deveco',
+      installHint: 'npm i -g @deveco/deveco-code，并运行 deveco auth login 登录华为账号',
+    },
+    probeBudgetMs: 15_000,
+    login: {
+      command: 'deveco',
+      args: ['auth', 'login'],
+      checkedAt: '2026-12-13',
+      checkedFrom: '本机 deveco auth list 显示 deveco oauth 1 credentials；README 登录段实读',
+    },
+    cli: {
+      bin: 'deveco',
+      buildArgs: (prompt, ctx) => {
+        // `deveco run --help` 与 `opencode run --help` 逐字一致（0.3.1-stable 实测）。
+        const args = ['run', '--format', 'json', '--thinking'];
+        if (ctx.resumeToken) args.push('--session', ctx.resumeToken);
+        if (ctx.model) args.push('-m', ctx.model);
+        if (ctx.reasoningEffort) args.push('--variant', ctx.reasoningEffort);
+        args.push(prompt);
+        return args;
+      },
+      parse: 'jsonl',
+      logDir: '~/.local/share/deveco/log/',
+      extractResumeToken: obj => {
+        const o = obj as { sessionID?: unknown };
+        return typeof o.sessionID === 'string' ? o.sessionID : null;
+      },
+      createMapper: () => createOpenCodeMapper(),
+    },
+    authFiles: ['.config/deveco/token.enc', '.local/share/deveco/auth.json'],
+    models: ['deveco/GLM-5.3', 'deveco/DeepSeek-V4.1-Flash-1017'],
+    defaultModel: 'deveco/GLM-5.3',
+  },
+  {
+    descriptor: {
+      id: 'grok-build',
+      name: 'Grok Build',
+      vendor: 'xAI',
+      kind: 'cli',
+      family: 'grok',
+      familyName: 'Grok',
+      surface: 'cli',
+      region: 'intl',
+      regionName: '国际',
+      authScope: 'x.ai',
+      authScopeName: 'xAI 账号',
+      capabilities: ['chat', 'code', 'write', 'tools'],
+      eventCapabilities: ['thinking', 'tool', 'usage', 'cost'],
+      description: 'xAI Grok Build 终端 Agent，经本机 grok CLI 单轮模式接入',
+      icon: 'grok',
+      color: '#1A1A1A',
+      command: 'grok',
+      installHint:
+        '官方安装脚本为 Unix 版（curl -fsSL https://x.ai/cli/install.sh | bash）；Windows 官方命令未核实到，装好后运行 grok login',
+    },
+    cli: {
+      bin: 'grok',
+      buildArgs: (prompt, ctx) => {
+        const args = ['-p', prompt, '--no-auto-update', '--output-format', 'streaming-json'];
+        const mode =
+          ctx.permissionMode === 'plan'
+            ? 'plan'
+            : ctx.permissionMode === 'acceptEdits'
+              ? 'acceptEdits'
+              : ctx.permissionMode === 'bypassPermissions'
+                ? 'bypassPermissions'
+                : 'default';
+        args.push('--permission-mode', mode);
+        if (ctx.model) args.push('-m', ctx.model);
+        if (ctx.resumeToken) args.push('-r', ctx.resumeToken);
+        if (ctx.reasoningEffort) args.push('--reasoning-effort', ctx.reasoningEffort);
+        // 必须用 `--rules=<值>` 等号形式：人设以 `---` 开头，空格形式下 clap
+        // 会把 `---\n用户信息…` 当成 flag 直接退出（grok 1.0.70 实测）。
+        if (ctx.systemPrompt?.trim()) args.push(`--rules=${ctx.systemPrompt.trim()}`);
+        return args;
+      },
+      appendSystemPrompt: true,
+      parse: 'jsonl',
+      createMapper: () => createGrokMapper(),
+      extractResumeToken: obj => {
+        const o = obj as { session_id?: unknown; sessionId?: unknown };
+        const id = o.session_id ?? o.sessionId;
+        return typeof id === 'string' ? id : null;
+      },
+    },
+    authEnvs: ['XAI_API_KEY'],
+    extraPaths: ['%USERPROFILE%\\.grok\\bin'],
+    authFiles: ['.grok/auth.json'],
+  },
+  {
+    descriptor: {
+      id: 'devin-cli',
+      name: 'Devin CLI',
+      vendor: 'Cognition',
+      kind: 'acp',
+      family: 'devin',
+      familyName: 'Devin',
+      surface: 'acp',
+      region: 'intl',
+      regionName: '国际站',
+      authScope: 'devin',
+      authScopeName: 'Devin 账号',
+      capabilities: ['chat', 'code', 'write', 'tools'],
+      eventCapabilities: ['thinking', 'tool', 'usage'],
+      description: 'Cognition 官方编码 Agent，走 devin acp（stdio JSON-RPC）接入；本地 CLI 与 Devin 云共用账号',
+      icon: 'devin',
+      color: '#3969CA',
+      command: 'devin',
+      installHint:
+        '官方安装器（Windows 在 PowerShell 运行 irm https://static.devin.ai/cli/setup.ps1 | iex），装好后运行 devin auth login 完成登录',
+    },
+    acp: { args: ['acp', '--process-model', 'in-process'], probeSession: true },
+    modelSelection: 'client',
+    extraPaths: ['%LOCALAPPDATA%\\devin\\cli\\bin'],
+    authFiles: ['AppData/Roaming/devin/credentials.toml'],
+    login: {
+      command: 'devin',
+      args: ['auth', 'login'],
+      note: '重新登录覆盖 %APPDATA%\\devin\\credentials.toml；远程会话可加 --force-manual-token-flow 手动粘贴 token',
+      checkedAt: '2026-12-25',
+      checkedFrom: '本机 devin auth login --help（Log in to Devin；--force-manual-token-flow）',
+    },
+  },
+  {
+    descriptor: {
+      id: 'codebuddy-code',
+      name: 'CodeBuddy Code',
+      vendor: 'Tencent',
+      kind: 'acp',
+      family: 'codebuddy-code',
+      familyName: 'CodeBuddy Code',
+      surface: 'acp',
+      region: 'cn',
+      regionName: '中国站',
+      authScope: 'codebuddy-code',
+      authScopeName: 'CodeBuddy Code 账号或 CODEBUDDY_API_KEY',
+      capabilities: ['chat', 'code', 'write', 'tools'],
+      eventCapabilities: ['tool'],
+      description:
+        '腾讯 CodeBuddy Code 独立 CLI（~/.codebuddy 配置根），走 codebuddy --acp 接入；与 WorkBuddy 内置 SDK 通道账号与模型清单独立',
+      icon: 'codebuddy-code',
+      color: '#1D9E75',
+      command: 'codebuddy',
+      installHint:
+        'CodeBuddy 官网 www.codebuddy.cn 或官方仓库 cnb.cool/codebuddy/codebuddy-code 获取 CLI（命令 codebuddy / cbc）',
+    },
+    acp: { args: ['--acp'], probeSession: true },
+    authEnvs: ['CODEBUDDY_API_KEY'],
+    credential: {
+      keyEnv: ['CODEBUDDY_API_KEY'],
+      baseUrlEnv: 'CODEBUDDY_BASE_URL',
+      hint: 'BYOK 模型通道会同时写入 models.json 模型清单并注入这两个变量；单独填写 Key 时请一并填 API 地址',
+    },
+    extraPaths: ['%LOCALAPPDATA%\\codebuddy\\bin'],
+    modelSelection: 'client',
+    probeBudgetMs: 45_000,
+  },
+  {
+    descriptor: {
+      id: 'mimo-code',
+      name: 'MiMo Code',
+      vendor: '小米',
+      kind: 'acp',
+      family: 'xiaomi-mimo',
+      familyName: '小米 MiMo',
+      surface: 'acp',
+      region: 'cn',
+      regionName: '中国站',
+      authScope: 'mimo-code',
+      authScopeName: 'MiMo Code 登录凭据（~/.local/share/mimocode/auth.json）',
+      capabilities: ['chat', 'code', 'write', 'tools'],
+      eventCapabilities: ['tool', 'usage'],
+      description: '小米 MiMo 终端编码 Agent，走 mimo acp 接入；支持官方登录与 OpenAI 兼容模型通道写配置',
+      icon: 'mimo-code',
+      color: '#BA7517',
+      command: 'mimo',
+      installHint:
+        '小米 MiMo 官方安装脚本（mimo.xiaomi.com/mimocode）默认装到 %USERPROFILE%\\.mimocode\\bin，装好后运行 mimo auth login',
+    },
+    acp: { args: ['acp'], probeSession: true },
+    login: {
+      command: 'mimo',
+      args: ['auth', 'login'],
+      ptyRequired: true,
+      note: '可选追加服务商地址 url（mimo auth login [url]）；登录态写入 ~/.local/share/mimocode/auth.json',
+      checkedAt: '2026-12-23',
+      checkedFrom: '本机 mimo auth login --help（0.1.18）：Usage: mimo auth login [url]；mimo auth list 显示凭据路径',
+    },
+    authFiles: ['.local/share/mimocode/auth.json'],
+    extraPaths: ['%USERPROFILE%\\.mimocode\\bin'],
+    modelSelection: 'client',
+    probeBudgetMs: 45_000,
+  },
+  {
+    descriptor: {
+      id: 'minimax-code',
+      name: 'MiniMax Code',
+      vendor: 'MiniMax',
+      kind: 'acp',
+      family: 'minimax-code',
+      familyName: 'MiniMax Code',
+      surface: 'acp',
+      region: 'cn',
+      regionName: '中国站',
+      authScope: 'minimax-code',
+      authScopeName: 'MiniMax Code 账号（mcode login，--region cn/global）',
+      capabilities: ['chat', 'code', 'write', 'tools'],
+      eventCapabilities: ['tool'],
+      description:
+        'MiniMax 官方编码 Agent，走 mcode acp 接入；支持 mcode login 订阅登录或 Anthropic 协议模型通道写配置（config.yaml）',
+      icon: 'minimax-code',
+      color: '#993556',
+      command: 'mcode',
+      installHint: 'MiniMax Code 官方包 @minimax-ai/code（官网 www.minimaxi.com）；装好后运行 mcode login 完成登录',
+    },
+    acp: { args: ['acp'], probeSession: true },
+    login: {
+      command: 'mcode',
+      args: ['login'],
+      ptyRequired: true,
+      note: '可加 --region cn 或 --region global 指定站点，加 --no-browser 走终端授权码',
+      checkedAt: '2026-12-23',
+      checkedFrom: '本机 mcode login --help（0.8.2）：Usage: mcode login [options] --region <cn|global> --no-browser',
+    },
+    authFiles: ['.minimax/auth/prod/cn/mcode-public/auth.json'],
+    authFileBaseEnv: 'MINIMAX_DATA_DIR',
+    authFileBaseDir: '.minimax',
+    extraPaths: ['%USERPROFILE%\\.minimax-code'],
+    modelSelection: 'client',
+    probeBudgetMs: 45_000,
+  },
+  {
+    descriptor: {
+      id: 'glm-acp-agent',
+      name: 'GLM Agent',
+      vendor: '社区项目（Stefan de Vogelaere）',
+      kind: 'acp',
+      family: 'glm-acp-agent',
+      familyName: 'GLM Agent',
+      surface: 'acp',
+      region: 'any',
+      regionName: '跟随 Z.ai 站点',
+      authScope: 'z-ai-coding-plan',
+      authScopeName: 'Z.ai GLM Coding Plan',
+      capabilities: ['chat', 'code', 'write', 'tools'],
+      eventCapabilities: ['thinking', 'tool', 'usage'],
+      description: '社区开源 ACP Agent（非智谱官方），走 ACP 接入 GLM Coding Plan 模型',
+      icon: 'glm-acp-agent',
+      color: '#7A5AF8',
+      command: 'glm-acp-agent',
+      installHint: 'npm i -g glm-acp-agent，并设置 Z_AI_API_KEY 或运行 glm-acp-agent --setup（仅支持 GLM Coding Plan）',
+    },
+    acp: { args: [], probeSession: true },
+    authEnvs: ['Z_AI_API_KEY'],
+    credential: {
+      keyEnv: ['Z_AI_API_KEY'],
+      baseUrlEnv: 'ACP_GLM_BASE_URL',
+      hint: '填写 Z.ai GLM Coding Plan 的 API Key（写入 Z_AI_API_KEY）；也可在终端运行 glm-acp-agent --setup',
+    },
+    authFiles: ['.config/glm-acp-agent/credentials.json'],
+    extraPaths: ['%APPDATA%\\npm'],
+    login: {
+      command: 'glm-acp-agent',
+      args: ['--setup'],
+      ptyRequired: true,
+      note: '交互式写入 ~/.config/glm-acp-agent/credentials.json；也可直接在凭据配置里填 Z_AI_API_KEY',
+      checkedAt: '2026-12-26',
+      checkedFrom: 'npm view glm-acp-agent@1.21.1 readme 与 ACP Registry 条目（社区项目，非智谱官方）',
+    },
+    modelSelection: 'client',
+    probeBudgetMs: 45_000,
+  },
+  {
+    descriptor: {
+      id: 'muse-code',
+      name: 'Muse Code',
+      vendor: 'Meta',
+      kind: 'acp',
+      family: 'muse',
+      familyName: 'Muse Code',
+      surface: 'acp',
+      region: 'intl',
+      regionName: '国际站',
+      authScope: 'muse',
+      authScopeName: 'Meta 账号或 META_API_KEY',
+      capabilities: ['chat', 'code', 'write', 'tools'],
+      eventCapabilities: ['tool'],
+      description: 'Meta 官方编程 Agent，走 muse acp（stdio JSON-RPC）接入；支持浏览器登录 Meta 账号或 META_API_KEY',
+      icon: 'muse',
+      color: '#0866FF',
+      command: 'muse',
+      installHint:
+        '官方安装脚本（Windows PowerShell：irm https://dev.meta.ai/install.ps1 | iex），装好后运行 muse login，在浏览器中授权 Meta 账号',
+    },
+    // 官方 ACP Registry 启动条目的约定；未实测客户端切换模型，不标 modelSelection: 'client'。
+    acp: { args: ['acp'], env: { MUSE_EXPERIMENTAL_ACP: 'on' }, probeSession: true },
+    login: {
+      command: 'muse',
+      args: ['login'],
+      note: '在浏览器中登录 Meta 账号并确认授权码。',
+      checkedAt: '2026-12-26',
+      checkedFrom: '本机 Muse Code 1.5.5 的 muse login --help 和 muse auth set --help',
+    },
+    authEnvs: ['META_API_KEY'],
+    credential: {
+      keyEnv: ['META_API_KEY'],
+      hint: '可在浏览器授权 Meta 账号，也可填写 META_API_KEY。已配置的密钥优先。',
+    },
+    authFiles: ['.config/muse/auth.json'],
+    authFileBaseEnv: 'XDG_CONFIG_HOME',
+    authFileBaseDir: '.config',
+    extraPaths: ['%LOCALAPPDATA%\\Programs\\muse'],
+    probeBudgetMs: 45_000,
+  },
 ];
 
 /**
@@ -2634,6 +3384,83 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     checkedAt: CHECKED,
     checkedFrom: '定义里只有 extraPaths（%LOCALAPPDATA%\\hermes\\bin），没有官方 URL',
   },
+
+  // ── 2026-12 补齐：对齐 OPC 生态调研 / ACP Registry ─────────────
+  deveco: {
+    method: 'npm',
+    pkg: '@deveco/deveco-code',
+    command: 'npm i -g @deveco/deveco-code',
+    url: 'https://gitcode.com/openharmony-sig/deveco-code',
+    requires: 'node',
+    note: '装完运行 deveco auth login 登录华为账号；鸿蒙编译/真机调试另需 DevEco Studio 与 DEVECO_HOME（本期不接）',
+    checkedAt: '2026-12-13',
+    checkedFrom: '本机 deveco --help / npm ls -g 实测 0.3.1-stable；仓库树与 README 实读',
+  },
+  'grok-build': {
+    method: 'unknown',
+    requires: 'none',
+    note: '官方安装脚本仅核实到 Unix 版（curl -fsSL https://x.ai/cli/install.sh | bash）；Windows 官方入口未核实，装好后运行 grok login 或设 XAI_API_KEY',
+    checkedAt: '2026-12-01',
+    checkedFrom: '~/.grok/README.md 的 Install 段实读（只有 curl/bash 一种）；Windows 命令未找到',
+  },
+  'devin-cli': {
+    method: 'script',
+    command: 'irm https://static.devin.ai/cli/setup.ps1 | iex',
+    url: 'https://static.devin.ai/cli/setup.ps1',
+    requires: 'powershell',
+    note: '装完运行 devin auth login 完成登录（凭据落在 %APPDATA%\\devin\\credentials.toml）；macOS/Linux 用 curl -fsSL https://cli.devin.ai/install.sh | bash',
+    checkedAt: '2026-12-21',
+    checkedFrom:
+      '官方文档安装段 + 本机 PowerShell 实跑（devin 3000.17.27 已装且 devin auth status = Logged in）；脚本 URL 直连核实',
+  },
+  'codebuddy-code': {
+    method: 'installer',
+    url: 'https://www.codebuddy.cn/',
+    requires: 'none',
+    note: '官方 npm 包 @tencent-ai/codebuddy-code（提供 codebuddy / cbc / codebuddy-code 多个 bin），官网亦提供安装器。本机 ~/.codebuddy 配置根独立；登录可用应用内 Key 配置（CODEBUDDY_API_KEY + CODEBUDDY_BASE_URL）或模型通道 BYOK（自动写 models.json 并注入环境变量）。',
+    checkedAt: '2026-12-23',
+    checkedFrom:
+      'npm view @tencent-ai/codebuddy-code（2.191.6，homepage cnb.cool/codebuddy/codebuddy-code）；官网 https://www.codebuddy.cn/ 与仓库页直连 200；本机 codebuddy.exe 2.191.1 实测 --acp 跑通 BYOK',
+  },
+  'mimo-code': {
+    method: 'installer',
+    url: 'https://mimo.xiaomi.com/mimocode',
+    requires: 'none',
+    note: '小米官方安装脚本默认把 mimo.exe 装到 %USERPROFILE%\\.mimocode\\bin 并加入 PATH（可用 MIMOCODE_INSTALL_DIR 改目录）。装完运行 mimo auth login 完成登录；也可在模型通道写 BYOK（~/.config/mimocode/mimocode.jsonc，走环境变量引用密钥）。',
+    checkedAt: '2026-12-23',
+    checkedFrom:
+      '官网 https://mimo.xiaomi.com/mimocode 直连 200（页面含官方安装说明与 mimo.ico）；本机按官方脚本实装 0.1.18 并跑通 ACP BYOK',
+  },
+  'minimax-code': {
+    method: 'installer',
+    url: 'https://www.minimaxi.com/',
+    requires: 'none',
+    note: '官方 npm 包 @minimax-ai/code（bin 名 mcode；本机官方安装器落在 ~/.minimax-code 并自带 mcode.cmd）。装完运行 mcode login（可加 --region cn|global）登录；BYOK 用 Anthropic 协议模型通道写 ~/.minimax/config.yaml（apiKey 为其 CLI 要求的明文特例）。',
+    checkedAt: '2026-12-23',
+    checkedFrom:
+      'npm view @minimax-ai/code（bin mcode=cli.js，MIT）；官网 https://www.minimaxi.com/ 直连 200；本机 ~/.minimax-code 0.8.2 实测 mcode login --help 与 mcode acp BYOK 全链路',
+  },
+  'glm-acp-agent': {
+    method: 'npm',
+    pkg: 'glm-acp-agent',
+    command: 'npm i -g glm-acp-agent',
+    url: 'https://github.com/natchster/glm-acp-agent',
+    requires: 'node',
+    note: '社区项目（作者 Stefan de Vogelaere，非智谱官方）；仅支持 Z.ai GLM Coding Plan。装完在 Clab 凭据配置填 Z_AI_API_KEY，或在终端运行 glm-acp-agent --setup（凭据写入 ~/.config/glm-acp-agent/credentials.json）。',
+    checkedAt: '2026-12-26',
+    checkedFrom:
+      'npm view glm-acp-agent@1.21.1（Apache-2.0，bin glm-acp-agent，repository natchster/glm-acp-agent）与 ACP Registry 条目（作者 Stefan de Vogelaere，registry 仓库链接指向 stefandevo/glm-acp-agent）；npm readme 实读',
+  },
+  'muse-code': {
+    method: 'script',
+    command: 'irm https://dev.meta.ai/install.ps1 | iex',
+    url: 'https://dev.meta.ai/docs/muse-code',
+    requires: 'powershell',
+    note: '装好后在名片中登录 Meta 账号，或在 Clab 凭据配置中填写 META_API_KEY。',
+    checkedAt: '2026-12-26',
+    checkedFrom:
+      '官方 Muse Code 文档安装/认证段实读，https://dev.meta.ai/install.ps1 与 https://api.meta.ai/muse-launcher.ps1 直连 200；ACP Registry muse-code 条目（Meta，binary 发行，args acp，MUSE_EXPERIMENTAL_ACP=on）',
+  },
 };
 
 /**
@@ -2733,6 +3560,12 @@ export const INSTALL_HOSTS = [
   'qoder.com',
   'www.trae.com.cn',
   'docs.github.com',
+  'gitcode.com',
+  'static.devin.ai',
+  'www.codebuddy.cn',
+  'mimo.xiaomi.com',
+  'www.minimaxi.com',
+  'dev.meta.ai',
   ...PROVIDER_CONTACT_HOSTS,
 ] as const;
 

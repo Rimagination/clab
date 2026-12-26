@@ -12,8 +12,8 @@ export function ProviderReceipt({ receipt }: { receipt: TurnProviderReceipt }) {
     <span>{t('chat.receipt.reported')} {receipt.reportedModel || t('chat.receipt.unknown')}</span>
     {receipt.failure && <span className="text-[var(--td-error-color)]" data-provider-failure={receipt.failure.kind}>
       {t(`chat.receipt.failure.${receipt.failure.kind}`)}
-      {receipt.failure.httpStatus && ` · HTTP ${receipt.failure.httpStatus}`}
-      {receipt.failure.providerCode && ` · ${receipt.failure.providerCode}`}
+      {receipt.failure.httpStatus && ` HTTP ${receipt.failure.httpStatus}`}
+      {receipt.failure.providerCode && ` ${receipt.failure.providerCode}`}
     </span>}
   </div>;
 }

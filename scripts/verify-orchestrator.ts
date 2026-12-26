@@ -11,7 +11,8 @@
 // 必须先于所有 server/** import：把 CLAB_DATA_DIR 指向临时目录，绝不触碰真实 data/
 import './lib/temp-data-dir.js';
 import { loadGroupModeSkill } from '../server/group-mode-skills.js';
-import { ORCHESTRATION_MODES } from '../shared/orchestration.js';
+import { ORCHESTRATION_MODES, groupModeChoices, isOrchestrationMode, parseOrchestrationMode } from '../shared/orchestration.js';
+import { groupReplyTargets, toggleGroupMention } from '../shared/group-addressing.js';
 import {
   runOrchestration,
   extractMentioned,
@@ -101,7 +102,7 @@ function makeDeps(opts: {
   );
   eq(calls[0]?.prompt.includes('coder'), true, '技能匹配：主控路由上下文保留最佳候选');
   eq(calls[0]?.prompt.includes('writer'), false, '技能匹配：明显弱匹配候选从路由范围排除');
-  eq(calls.map(c => `${c.agentId}:${c.phase}`), ['ctrl:route', 'coder:work', 'ctrl:summary'], '技能匹配：工作委派与原有总结流程保留');
+  eq(calls.map(c => `${c.agentId}:${c.phase}`), ['ctrl:route', 'coder:work'], '技能匹配：由执行者直接交付');
   ok(notes.some(note => note.includes('技能匹配推荐 CODER')), '技能匹配：用户可在群聊过程看到推荐成员');
 }
 
@@ -203,7 +204,7 @@ function makeDeps(opts: {
   eq(calls[calls.length - 1].agentId, 'a', '辩论(2人)：无第三方时由正方收敛');
 }
 
-// ── 5. 分派：路由 → 执行 → 汇总 ──────────────────────────────────
+// ── 5. 分派：路由后由执行者直接交付 ─────────────────────────────
 {
   const { deps, calls, notes } = makeDeps({
     reply: (id, phase) => (phase === 'route' ? 'ROUTE: w2' : `${id}的${phase}输出`),
@@ -213,21 +214,17 @@ function makeDeps(opts: {
     deps
   );
 
-  eq(calls.length, 3, '分派：应为 路由+执行+汇总 共 3 次调用');
+  eq(calls.length, 2, '分派：只调用路由者和执行者');
   eq(
     calls.map(c => `${c.agentId}:${c.phase}`),
-    ['ctrl:route', 'w2:work', 'ctrl:summary'],
-    '分派：应路由到 w2 并由 ctrl 汇总'
+    ['ctrl:route', 'w2:work'],
+    '分派：由 w2 直接交付'
   );
   const instruction = loadGroupModeSkill('dispatch').sections.find(section => section.phase === 'work')?.instruction;
   ok(
     calls[1].prompt === `【协作指令】\n${instruction}\n\n帮我重构这个函数`,
     '分派：执行者应拿到原始任务和执行指令',
     `实际: ${calls[1].prompt}`
-  );
-  ok(
-    calls[2].prompt.includes('w2的work输出'),
-    '分派：汇总 prompt 应带上执行者的输出'
   );
   ok(
     notes.some(n => n.includes('W2')),
@@ -263,23 +260,23 @@ function makeDeps(opts: {
   eq(calls.map(c => c.phase), ['work'], '分派(单人)：应直接作答，不做无意义的路由');
 }
 
-// ── 8. @指定：只唤醒被 @ 的人 ────────────────────────────────────
+// ── 8. 旧模式仅在读取时兼容，点名仍按本条消息解析 ─────────────────
 {
-  const { deps, calls } = makeDeps();
-  await runOrchestration(
-    { mode: 'mention', members: ['a', 'b', 'c'], prompt: '@b 帮我看看' },
-    deps
-  );
-  eq(calls.map(c => c.agentId), ['b'], '@指定：只应唤醒被 @ 的成员');
-  eq(calls[0].phase, 'mention', '@指定：phase 应为 mention');
+  eq(isOrchestrationMode('mention'), false, '点名不再是群默认模式');
+  eq(parseOrchestrationMode('mention'), 'dispatch', '旧单人优先按智能协作执行');
+  eq(parseOrchestrationMode('unknown'), undefined, '不接受未知模式');
+  eq(ORCHESTRATION_MODES.map(parseOrchestrationMode), ORCHESTRATION_MODES, '其他模式保持原值');
+  eq(new Set(ORCHESTRATION_MODES).size, 11, '合并入口后保留全部执行方式');
+  eq(groupModeChoices('supervisor'), ['leader', 'supervisor', 'relay', 'broadcast', 'ai-cross'], '任务执行保留分工验收等方式');
+  eq(groupModeChoices('debate'), ['discussion', 'debate'], '辩论归入团队讨论');
+  eq(groupModeChoices('blind-review'), ['review', 'blind-review'], '盲审归入独立评审');
 }
 
-// ── 9. @指定：没人被 @ 时应提示而不是瞎跑 ────────────────────────
+// ── 9. 点名选择与长期协作模式互相独立 ─────────────────────────────
 {
-  const { deps, calls, notes } = makeDeps();
-  await runOrchestration({ mode: 'mention', members: ['a', 'b'], prompt: '帮我看看' }, deps);
-  eq(calls.length, 0, '@指定(无 @)：不应调用任何 Agent');
-  ok(notes.some(n => n.includes('没有识别到')), '@指定(无 @)：应给出可操作的提示');
+  const members = ['a', 'b', 'c'];
+  eq(extractMentioned('@b 帮我看看', members, id => id), ['b'], '点名只命中指定成员');
+  eq(extractMentioned('帮我看看', members, id => id), [], '未点名则按群默认协作');
 }
 
 // ── 10. 不可用成员应被剔除，且明确告知 ───────────────────────────
@@ -316,6 +313,16 @@ function makeDeps(opts: {
   eq(extractMentioned('@codex和@code', ['code', 'codex'], name), ['code', 'codex'], '@解析：CJK 词（和/的）不应截断 @ 名');
   eq(extractMentioned('@codex的代码', ['codex'], name), ['codex'], '@解析：@名后紧跟「的」应能识别');
   eq(extractMentioned('没有 at', ['codex'], name), [], '@解析：无 @ 时应返回空');
+  const members = [{ id: 'qoder', name: 'Qoder' }, { id: 'qoder-cn', name: 'Qoder CN' }, { id: 'pi', name: 'Pi' }];
+  const draft = '请核对 user@pi.example 和 `@Pi`\n> @Qoder\n```\n@Qoder CN\n```';
+  const one = toggleGroupMention(draft, members, members[1]);
+  const two = toggleGroupMention(one, members, members[2]);
+  eq(groupReplyTargets(two, members).map(m => m.id), ['qoder-cn', 'pi'], '多选按点名顺序显示且完整匹配长名称');
+  eq(extractMentioned(two, members.map(m => m.id), id => members.find(m => m.id === id)!.name),
+    ['qoder-cn', 'pi'], '发送时只命中勾选的成员');
+  eq(toggleGroupMention(two, members, members[2]), one, '取消一人保留其余成员和正文');
+  eq(toggleGroupMention(two, members), draft, '恢复默认保留邮箱、引用和代码');
+  eq(toggleGroupMention('＠Pi @pi 请核对', members, members[2]), '请核对', '取消时移除全部同名点名');
 }
 
 // ── 13. 纯函数：路由解析的三级降级 ───────────────────────────────
@@ -366,13 +373,11 @@ function makeDeps(opts: {
 
   // 超长输出截断 + 截断标注
   const long = 'x'.repeat(8000);
-  const { deps: deps2, calls: calls2 } = makeDeps({
-    reply: (_id, phase) => (phase === 'route' ? 'ROUTE: b' : long),
-  });
-  await runOrchestration({ mode: 'dispatch', members: ['ctrl', 'a', 'b'], prompt: '任务' }, deps2);
-  const summaryPrompt = calls2[calls2.length - 1]!.prompt;
+  const { deps: deps2, calls: calls2 } = makeDeps({ reply: () => long });
+  await runOrchestration({ mode: 'relay', members: ['a', 'b'], prompt: '任务' }, deps2);
+  const handoffPrompt = calls2[1]!.prompt;
   ok(
-    summaryPrompt.includes('[已截断') && !summaryPrompt.includes('x'.repeat(7000)),
+    handoffPrompt.includes('[已截断') && !handoffPrompt.includes('x'.repeat(7000)),
     '交接包装：超长输出被截断并标注原文长度'
   );
 }

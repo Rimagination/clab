@@ -2,9 +2,9 @@
  * 回答内容分级渲染（A174）—— 纯计划层。
  *
  * 这一层**不做 Markdown 解析**：它只按「整行」这种最粗的边界把答案切成
- * `md` / `links` / `evidence` / `table` / `coderef` 五种片段。`md` 片段仍然
+ * 正文、资源、证据、表格和代码改动等片段。`md` 片段仍然
  * 原样交给 ChatMarkdown（Cherry），所以语法、代码块这些能力一个都没丢；
- * 新加的四种卡片只是把**本来就自成一块**的内容换成更紧凑的呈现。
+ * 卡片把本来就自成一块的内容换成更紧凑的呈现。
  *
  * 表格是唯一的例外 —— 它必须被解析成行列才能做吸顶、对齐与折叠，因此
  * 这里实现了一个**严格受限**的 GFM 表解析（必须有分隔行、至少两列、至少
@@ -16,7 +16,7 @@
  *
  * 所有判定都是**确定性前缀/整行匹配**，不猜语义：
  *   1. 证据块：```evidence / console / shell / bash / sh 围栏，且首行是 `$ 命令`
- *   2. 链接卡：连续 ≥3 行「整行就是一个链接」（可带 - / * / 1. 前缀）
+ *   2. 链接卡：整行一个链接，保留正文里的引用编号
  *   3. 代码改动卡：整行形如 `path L128–L176 +42 −7`
  *   4. 推测标签：行内 `[推测]`，由装饰层（linkDecor）处理，不在这一层
  *
@@ -25,10 +25,13 @@
  */
 
 import { RESEARCH_CITATION_ID } from '../../shared/research-experiment';
+import { chatAudioLink, chatDocumentLink } from '../../shared/chat-media';
 
 export interface AnswerLinkItem {
-  /** 已规范化（URL.toString()）的 http(s) 地址 */
+  /** 网络链接已规范化。本地文件仅用原始路径向会话接口申请下载。 */
   url: string;
+  localFile?: string;
+  mediaType?: string;
   /** 卡片标题；纯链接行没有标题时退化成 URL 本身 */
   label: string;
   /** 域名（含端口），11px 等宽那一行用 */
@@ -58,6 +61,7 @@ export type AnswerSegment =
   | { kind: 'figure'; source: string; alt: string; caption?: string }
   | { kind: 'image-gallery'; title?: string; images: { source: string; alt: string; note?: string }[] }
   | { kind: 'video'; source: string; label: string; note?: string }
+  | { kind: 'audio'; source: string; label: string; note?: string }
   | { kind: 'links'; items: AnswerLinkItem[] }
   | { kind: 'evidence'; command: string; output: string; lines: number }
   | AnswerTableSegment
@@ -473,9 +477,16 @@ function countLines(body: string): number {
   return body.split('\n').length;
 }
 
-export function planAnswer(text: string, opts: { streaming?: boolean; figures?: boolean; videos?: boolean; imageLinks?: boolean } = {}): AnswerSegment[] {
+export function planAnswer(text: string, opts: { streaming?: boolean; figures?: boolean; videos?: boolean; imageLinks?: boolean; localFiles?: boolean } = {}): AnswerSegment[] {
   const streaming = !!opts.streaming;
   const lines = text.split('\n');
+  function resource(line: string): AnswerLinkItem | null {
+    if (/^(?: {4}|\t)/.test(line)) return null;
+    const link = parseLinkLine(line);
+    if (link) return isCitationLabel(link.label) ? null : link;
+    const doc = opts.localFiles && !streaming && chatDocumentLink(line);
+    return doc ? { url: doc.source, label: doc.label, host: '', localFile: doc.file } : null;
+  }
   const out: AnswerSegment[] = [];
   let md: string[] = [];
 
@@ -537,6 +548,13 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
       continue;
     }
 
+    const audio = opts.localFiles && !streaming && chatAudioLink(line);
+    if (audio) {
+      flushMd();
+      out.push({ kind: 'audio', ...audio });
+      i++;
+      continue;
+    }
     const video = opts.videos && !streaming && chatVideoLink(line);
     if (video) {
       flushMd();
@@ -584,24 +602,25 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
     }
 
     // ③ 连续整行链接
-    const head = parseLinkLine(line);
+    const head = resource(line);
     if (head) {
-      let j = i;
-      const items: AnswerLinkItem[] = [];
+      let j = i + 1;
+      const items: AnswerLinkItem[] = [head];
       while (j < lines.length) {
-        const parsed = parseLinkLine(lines[j]);
+        const next = !lines[j].trim() ? j + 1 : j;
+        const parsed = next < lines.length && resource(lines[next]);
         if (!parsed) break;
         items.push(parsed);
-        j++;
+        j = next + 1;
       }
       const terminated = j < lines.length;
-      if (items.length >= 3 && (terminated || !streaming)) {
+      if (terminated || !streaming) {
         flushMd();
         out.push({ kind: 'links', items });
         i = j;
         continue;
       }
-      // 少于 3 条：保持行内链接（markdown 原样）
+      // 流式末尾仍可能继续补充标题或链接。
       md.push(...lines.slice(i, j));
       i = j;
       continue;
@@ -641,7 +660,7 @@ function countCellLinks(cell: string): number {
 export function countHttpLinks(segments: AnswerSegment[]): number {
   let n = 0;
   for (const seg of segments) {
-    if (seg.kind === 'links') n += seg.items.length;
+    if (seg.kind === 'links') n += seg.items.filter(item => !item.localFile).length;
     else if (seg.kind === 'table') {
       for (const cell of [...seg.header, ...seg.rows.flat()]) n += countCellLinks(cell);
     } else if (seg.kind === 'md') {

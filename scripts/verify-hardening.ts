@@ -226,9 +226,8 @@ console.log('\n[3] 密钥扫描：.env 覆盖 + 全量模式不允许静默放�
 // -------------------------------------------------------------- 4 图标显式尺寸
 console.log('\n[4] lucide 图标显式 size（A141 档位）');
 {
-  const dialog = read('src/components/AgentConfigDialog.tsx');
+  const dialog = read('src/components/ComposerActions.tsx') + read('src/components/PromptTemplateEditor.tsx');
   const about = read('src/components/AboutPanel.tsx');
-  /** 只取报告点名的两处组件里的六颗图标；钉「全部显式给 14」而非全仓扫描。 */
   const iconSizeContract = (dialogSrc: string, aboutSrc: string): boolean => {
     const picks = [
       ...[...dialogSrc.matchAll(/<(?:Plus|PencilLine|Trash2)\b([^>]*)\/>/g)].map(m => m[1]),
@@ -236,12 +235,12 @@ console.log('\n[4] lucide 图标显式 size（A141 档位）');
     ];
     return picks.length >= 6 && picks.every(attrs => /\bsize=\{1[345]\}/.test(attrs));
   };
-  ok(iconSizeContract(dialog, about), '★ 两处组件 6 颗图标全部显式给 13–15 档（不写就是 24）');
+  ok(iconSizeContract(dialog, about), '★ 快捷菜单、模板编辑器与关于页的图标全部显式给 13–15 档（不写就是 24）');
   ok(
     !iconSizeContract(dialog.replace('<Plus size={14} />', '<Plus />'), about),
     '★ 反向探针：删掉一处 size → 契约判红',
   );
-  ok(/A141/.test(dialog), '肯定式：注释写明 24 是按钮档、14 是图标档，避免下棒误读');
+  ok(['Plus', 'PencilLine', 'Trash2'].every(icon => dialog.includes('<' + icon + ' size={14}')), '模板的新建、编辑与删除图标统一为 14px');
 }
 
 console.log(`\n=== ${pass}/${total} 通过 ===`);

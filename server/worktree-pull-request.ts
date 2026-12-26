@@ -62,7 +62,18 @@ async function gh(args: string[], cwd: string, input?: string) {
 const summaryFields = 'number,title,headRefName,isDraft';
 const detailFields = summaryFields + ',body,headRefOid,baseRefName,state,reviewDecision,mergeStateStatus,isCrossRepository,changedFiles,statusCheckRollup,latestReviews';
 const shaPattern = /^[a-f0-9]{40}$/;
-type PullRequestTarget = { repository: string; directory: string };
+export type PullRequestTarget = { repository: string; directory: string };
+
+export async function readPullRequest(repo: PullRequestTarget, number: string, run = gh): Promise<PullRequestReview> {
+  return JSON.parse(await run(['pr', 'view', number, '--repo', repo.repository, '--json', detailFields], repo.directory));
+}
+
+export async function readPullRequestComments(repo: PullRequestTarget, number: string, run = gh) {
+  const comments = (type: 'issues' | 'pulls') => run(['api',
+    `repos/${repo.repository}/${type}/${number}/comments?per_page=50&sort=created&direction=desc`], repo.directory)
+    .then(raw => JSON.parse(raw));
+  return Promise.all([comments('issues'), comments('pulls')]);
+}
 
 export function registerPullRequestReview(
   app: Express, base: string,
@@ -76,8 +87,7 @@ export function registerPullRequestReview(
   const endpoint = (repo: PullRequestTarget, number: string) => `repos/${repo.repository}/pulls/${number}`;
   const readHead = (repo: PullRequestTarget, number: string) =>
     runCommand(['api', endpoint(repo, number), '--jq', '.head.sha'], repo.directory);
-  const detail = (repo: PullRequestTarget, number: string) => load(repo, ['pr', 'view', number,
-    '--repo', repo.repository, '--json', detailFields]) as Promise<PullRequestReview>;
+  const detail = (repo: PullRequestTarget, number: string) => readPullRequest(repo, number, runCommand);
   const guarded = (work: (repo: PullRequestTarget, req: Request) => Promise<unknown>) => async (req: Request, res: Response) => {
     try {
       const repo = await target(req, res);
@@ -118,9 +128,8 @@ export function registerPullRequestReview(
     const review = await detail(repo, number);
     if (review.headRefOid !== req.query.head) throw new Error('PR 已有新的提交，请刷新后重试。');
     const prefix = `repos/${repo.repository}`;
-    const [conversation, lines, reviews, checkRuns] = await Promise.all([
-      load(repo, ['api', `${prefix}/issues/${number}/comments?per_page=50&sort=created&direction=desc`]),
-      load(repo, ['api', `${endpoint(repo, number)}/comments?per_page=50&sort=created&direction=desc`]),
+    const [[conversation, lines], reviews, checkRuns] = await Promise.all([
+      readPullRequestComments(repo, number, runCommand),
       load(repo, ['api', `${endpoint(repo, number)}/reviews?per_page=100`]),
       load(repo, ['api', `${prefix}/commits/${review.headRefOid}/check-runs?per_page=50`]).catch(() => undefined),
     ]);

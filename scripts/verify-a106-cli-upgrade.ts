@@ -606,19 +606,19 @@ setInterval(() => {}, 1000);
     }
   }
 
-  // ── A205：Qoder 家族超时默认值 + 引号提示归类 ─────────────────────────
+  // ── A205 / 2026-12-24：Qoder 家族超时默认值 + 引号提示归类 ──────────────
   console.log('\nA106-9 超时默认值与引号提示');
   {
-    eq(findDef('qoder').cli!.timeoutMs, 1_200_000, 'qoder 放宽到 20 分钟（现口径 = 总墙钟兜底）');
-    eq(findDef('qoder-cn').cli!.timeoutMs, 1_200_000, 'qoder-cn 放宽到 20 分钟');
-    eq(findDef('zcode').cli!.timeoutMs, 900_000, 'zcode 仍是 15 分钟');
+    eq(findDef('qoder').cli!.timeoutMs, undefined, 'qoder 不设总墙钟覆盖，走默认 60 分钟兜底（有进度就继续跑）');
+    eq(findDef('qoder-cn').cli!.timeoutMs, undefined, 'qoder-cn 不设总墙钟覆盖，走默认 60 分钟兜底');
+    eq(findDef('qoder').cli!.idleTimeoutMs, undefined, 'qoder 不设静默覆盖，走默认 15 分钟看门狗');
+    eq(findDef('qoder-cn').cli!.idleTimeoutMs, undefined, 'qoder-cn 不设静默覆盖，走默认 15 分钟看门狗');
+    eq(findDef('zcode').cli!.timeoutMs, undefined, 'zcode 不设总墙钟覆盖，走默认兜底（有进度就继续跑）');
     eq(DEFAULT_TIMEOUT_MS, 3_600_000, '总墙钟兜底默认 60 分钟（2026-11-20 重定义）');
     eq(DEFAULT_IDLE_TIMEOUT_MS, 900_000, '静默上限默认 15 分钟（2026-11-21 用户拍板放宽，无人值守场景）');
     eq(findDef('pi').cli!.idleTimeoutMs, 1_200_000, 'pi 静默单独放宽到 20 分钟（三层静默叠加）');
-    const uncovered = AGENT_DEFS.filter(
-      d => d.cli && d.descriptor.id !== 'qoder' && d.descriptor.id !== 'qoder-cn' && d.descriptor.id !== 'zcode'
-    );
-    for (const d of uncovered) {
+    const allCli = AGENT_DEFS.filter(d => d.cli);
+    for (const d of allCli) {
       eq(d.cli!.timeoutMs ?? DEFAULT_TIMEOUT_MS, 3_600_000, `${d.descriptor.id} 总墙钟 = 默认 60 分钟`);
     }
 

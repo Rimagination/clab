@@ -12,6 +12,7 @@
  *      跑不通的 `xxx login`。
  */
 import { workbuddyState } from './wbProductProfile.js';
+import { isNativeSessionMissingError } from '../../shared/diagnostics.js';
 
 /** 每个 Agent 的「怎么恢复」一句话。键与定义表 id 一致。 */
 const RECOVERY_HINTS: Record<string, string> = {
@@ -39,6 +40,8 @@ const RECOVERY_HINTS: Record<string, string> = {
   pi: 'pi 的模型由它自己的 provider 配置管理（实测 sensenova 等已可用）：在终端运行 `pi` 后用 `/login`，或编辑其 provider 配置；也可设对应 API Key（如 DEEPSEEK_API_KEY）',
   antigravity:
     '在 Clab 通讯录中打开 Antigravity 登录，也可在终端运行 `agy acp --login`。',
+  'muse-code':
+    '在 Muse Code 名片中点「登录」，核对授权码并在 Meta 页面确认。若 Meta 提示当前地区不支持 Model API，本次授权无法完成。',
   kimicli:
     '在终端运行 `kimi login`（凭据写入 ~/.kimi-code/credentials/kimi-code.json）',
   trae: '在终端运行 `trae` 完成登录后重试',
@@ -84,12 +87,12 @@ function workbuddyRecoveryHint(): string {
   return parts.join('；');
 }
 
-export type FailureKind = 'auth' | 'quota' | 'not-installed' | 'network' | 'unknown';
+export type FailureKind = 'auth' | 'quota' | 'not-installed' | 'network' | 'session-missing' | 'unknown';
 
 const QUOTA_RE =
-  /(429|too many requests|rate.?limit|usage limit|quota|insufficient_quota|free usage limit|额度|限流|余额不足|配额)/i;
+  /(429|too many requests|rate.?limit|usage limit|quota|insufficient[_ -](?:quota|balance)|free usage limit|额度|限流|余额不足|配额)/i;
 const AUTH_RE =
-  /(401|403|unauthorized|unauthenticated|not logged in|please log ?in|login required|authentication required|invalid api key|invalid api key|missing api key|no api key|token (?:expired|invalid)|credential|未登录|凭据(?:无效|失效)|认证失败|需要先登录)/i;
+  /(401|403|unauthorized|unauthenticated|not logged in|please log ?in|log in to Muse before opening a session|login required|authentication required|invalid api key|invalid api key|missing api key|no api key|token (?:expired|invalid)|credential|未登录|凭据(?:无效|失效)|认证失败|需要先登录)/i;
 const MISSING_RE =
   /(ENOENT|not found|未找到|未安装|CLI not found|找不到指定的文件|不在 PATH|command not found|is not recognized)/i;
 const NETWORK_RE =
@@ -102,6 +105,7 @@ const NETWORK_RE =
  */
 export function classifyFailure(message: string): FailureKind {
   const text = message ?? '';
+  if (isNativeSessionMissingError(text)) return 'session-missing';
   if (QUOTA_RE.test(text)) return 'quota';
   if (AUTH_RE.test(text)) return 'auth';
   if (MISSING_RE.test(text)) return 'not-installed';
@@ -132,6 +136,8 @@ export function failureAdvice(id: string, message: string): string | undefined {
       return `重新登录：${hint}`;
     case 'not-installed':
       return `未安装或不在 PATH：${hint}`;
+    case 'session-missing':
+      return '该 Agent 的原生会话已不存在（可能被清理、过期或由别处重置），凭据本身没有问题。点「用新会话重试」即可保留这里的聊天记录，并让 Agent 用新会话重新回答这一条。';
     case 'network':
       if (id === 'antigravity') return '检查网络或代理设置，确认能连接 Google 后重试。';
       return `先检查网络/代理（凭据本身可能没问题）。${hint}`;

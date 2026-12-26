@@ -25,7 +25,7 @@ import { UPDATE_MANIFEST_URL, UPDATE_REPO_SLUG } from '../../shared/update.js';
  */
 export const UPDATE_PUBLIC_KEY_BASE64 =
   process.env.CLAB_UPDATE_PUBLIC_KEY?.trim() ||
-  'MCowBQYDK2VwAyEA7coZnabk2Rn/j11TWcR0DYFzm1iJPPvWKdKDkC7/MWw=';
+  'MCowBQYDK2VwAyEAJxYiNj3ZE8y242Pqgj6d74p1CUkI33Qu83d2HnSsdCA=';
 
 /** 固定清单地址；环境变量用于本地/测试仓库，但仍走 HTTPS */
 export function manifestUrl(): string {

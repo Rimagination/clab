@@ -9,7 +9,8 @@
  *      过期缓存不能被当成「没订阅」这个事实。
  *
  * 同时守住两条边界：
- *   · zcode 的模型/套餐**只能读不能切**（`modelSelectable:false` + 引导文案）；
+ *   · 账号/套餐区块只做展示：模型可在输入框菜单按次切换（`modelSelectable:true`
+ *     + 说明边界），账号套餐与登录仍在 ZCode 管理；
  *   · 拿不到账号数据的 Agent（豆包）整块不渲染，**不许**摆「未知」占位。
  *
  * 数据来自本机真实配置（~/.zcode/v2、~/.codex/auth.json）——与 A151 同一套
@@ -156,9 +157,12 @@ try {
   } else {
     ok(zcode?.stale === undefined, '[2] 没有时间戳就不标 stale（不知道就别编）');
   }
-  ok(zcode?.modelSelectable === false, '[2] zcode 的套餐/模型不可在本应用切换');
-  ok(typeof zcode?.switchHint === 'string' && zcode.switchHint.includes('ZCode'),
-    '[2] zcode 给出「去 ZCode 里切」的引导', String(zcode?.switchHint ?? '').slice(0, 20));
+  ok(zcode?.modelSelectable === true, '[2] zcode 的模型可在本应用按次切换');
+  ok(typeof zcode?.switchHint === 'string' && zcode.switchHint.includes('ZCode') && zcode.switchHint.includes('本应用'),
+    '[2] zcode 说明账号套餐在 ZCode 管理、普通模型可在本应用切换',
+    String(zcode?.switchHint ?? '').slice(0, 28));
+  ok(typeof zcode?.modelNote === 'string' && zcode.modelNote.includes('--model') && zcode.modelNote.includes('不改写'),
+    '[2] zcode 的模型说明保留「CLI 无 --model、按次临时传入不改写配置」', String(zcode?.modelNote ?? '').slice(0, 36));
 
   /* A164：过期缓存不许冒充事实 —— 这一条要**拿原始缓存交叉核对**，
      否则「全都标成 unknown」和「实现写死 unknown」看起来一模一样。
@@ -254,7 +258,10 @@ try {
     await page.waitForSelector(`[data-agent-profile="${agentId}"]`, { timeout: 60000 });
     await page.locator(`[data-agent-profile="${agentId}"]`).click();
     await page.waitForSelector('[data-agent-detail-page]', { timeout: 20000 });
-    await page.waitForSelector('[data-agent-account]', { timeout: 20000 });
+    const ident = page.locator('[data-profile-fold="ident"]');
+    await ident.waitFor({ state: 'visible', timeout: 20000 });
+    if (!(await ident.evaluate(el => el.open))) await ident.locator('> summary').click();
+    await page.waitForSelector('[data-agent-account]', { state: 'visible', timeout: 20000 });
     return { ctx, page, errors };
   };
 
@@ -276,12 +283,13 @@ try {
   }
   ok(zText.includes('credentials.json'), '[3] 读不到账号时写明来源与原因');
   const hint = (await z.page.locator('[data-account-switch-hint]').innerText().catch(() => '')).trim();
-  ok(hint.includes('ZCode'), '[3] 给出「去 ZCode 里切换」的引导', hint.slice(0, 24));
+  ok(hint.includes('ZCode'), '[3] 给出「账号在 ZCode 管理、模型可在本应用切换」的引导', hint.slice(0, 28));
   const modelNote = (await z.page.locator('[data-account-model-note]').innerText().catch(() => '')).trim();
-  ok(modelNote.includes('--model'), '[3] 说明为什么不能在这里切（没有 --model）', modelNote.slice(0, 24));
-  // 只读：界面上不许出现「选择 / 切换」按钮
+  ok(modelNote.includes('--model') && modelNote.includes('不改写'),
+    '[3] 说明 CLI 无 --model、按次临时传入不改写配置', modelNote.slice(0, 36));
+  // 账号区块本身保持只读：模型切换入口在会话输入框的模型菜单，不在资料页里重复摆一个假按钮。
   ok((await z.page.locator('[data-agent-account] button').count()) === 0,
-    '[3] 区块里没有任何按钮（只读就是只读）');
+    '[3] 账号区块里没有多余按钮（模型在输入框菜单切换）');
   await z.page.locator('[data-agent-account]').screenshot({ path: path.join(SHOTS, 'zcode-account-light.png') });
   await z.page.screenshot({ path: path.join(SHOTS, 'zcode-detail-light.png') });
   ok(z.errors.length === 0, '[3] zcode 资料页没有未捕获异常', z.errors.slice(0, 2).join(' | '));

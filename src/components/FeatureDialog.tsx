@@ -4,8 +4,9 @@ import { Dialog } from 'tdesign-react';
 import { useTranslation } from '../i18n';
 import './feature-dialog.css';
 
-export function FeatureDialog({ title, subtitle, actions, width, height, expanded = false, onClose, onOpened, closeOnEscape = true, anchor, children }: {
+export function FeatureDialog({ title, heading, subtitle, actions, width, height, expanded = false, onClose, onOpened, closeOnEscape = true, anchor, children }: {
   title: string;
+  heading?: ReactNode;
   subtitle?: string;
   actions?: ReactNode;
   width: number;
@@ -40,12 +41,13 @@ export function FeatureDialog({ title, subtitle, actions, width, height, expande
     closeOnEscKeydown={closeOnEscape} closeOnOverlayClick={false} onClose={onClose} onOpened={onOpened} closeBtn={false} footer={false}
     header={<div className="clab-feature-heading">
       <div className="min-w-0">
-        <h2 id={titleId}>{title}</h2>
+        <h2 className={heading ? 'sr-only' : undefined} id={titleId}>{title}</h2>
+        {heading}
         {subtitle && <p title={subtitle}>{subtitle}</p>}
       </div>
       <div className="clab-feature-actions">
         {actions}
-        <button ref={closeButton} type="button" className="tc-icon-btn size-8 shrink-0" aria-label={t('window.close')} onClick={onClose}>
+        <button ref={closeButton} type="button" className="tc-icon-btn size-8 shrink-0" title={t('window.close')} aria-label={t('window.close')} onClick={onClose}>
           <X size={16} aria-hidden="true" />
         </button>
       </div>

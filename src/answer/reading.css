@@ -105,6 +105,81 @@
   cursor: pointer;
 }
 
+.tc-answer-audio {
+  container: audio / inline-size;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  width: min(100%, 492px);
+  margin-block: 12px;
+  padding: 10px 8px 10px 12px;
+  background: var(--td-bg-color-container);
+  border: 1px solid var(--tc-edge);
+  border-radius: 14px;
+}
+.tc-audio-toggle {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--td-brand-color);
+  color: var(--tc-on-brand);
+  cursor: pointer;
+}
+.tc-audio-toggle:hover { background: var(--td-brand-color-hover); }
+.tc-audio-main {
+  min-width: 0;
+  margin-inline: 12px;
+}
+.tc-audio-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--td-text-color-primary);
+  font-size: var(--text-body);
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.tc-audio-header span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tc-audio-header small {
+  font: 10px/16px var(--font-mono);
+  border-radius: 4px;
+  background: var(--tc-fill-selected);
+  padding-inline: 4px;
+  color: var(--td-text-color-secondary);
+}
+.tc-audio-header :last-child, .tc-audio-note {
+  margin-inline-start: auto;
+  font-weight: 400;
+  font-size: var(--text-caption);
+  color: var(--td-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.tc-audio-note { grid-column: 2 / -1; margin-inline: 12px; }
+.tc-answer-audio .tc-answer-video-progress { display: block; height: 18px; }
+.tc-answer-audio input::-webkit-slider-runnable-track {
+  height: 4px;
+  background: linear-gradient(to right, var(--tc-accent-btn, var(--td-brand-color)) var(--video-progress), color-mix(in srgb, var(--td-text-color-primary) 16%, transparent) var(--video-progress));
+}
+.tc-answer-audio input::-webkit-slider-thumb {
+  background: var(--td-brand-color);
+  margin-top: calc((4px - 0.7rem) / 2);
+}
+@container audio (max-width: 375px) {
+  .tc-audio-header small { display: none; }
+  .tc-audio-main { margin-inline: 8px; }
+}
+@container audio (max-width: 310px) {
+  .tc-audio-header { flex-wrap: wrap; gap: 0; }
+  .tc-audio-header span:first-child { width: 100%; }
+  .tc-audio-header :last-child { margin-inline-start: 0; }
+}
+
 .tc-answer-video-controls {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto auto auto;

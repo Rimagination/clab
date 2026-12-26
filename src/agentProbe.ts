@@ -73,21 +73,21 @@ export function describeProbeFeedback(fb?: AgentProbeFeedback): string {
   if (fb.state === 'probing') return '正在探测…';
   const time = formatProbeTime(fb.at);
   const cost = formatProbeDuration(fb.durationMs);
-  const tail = [time, cost].filter(Boolean).join(' · ');
+  const tail = [time, cost].filter(Boolean).join(' ');
   if (fb.reason) {
     const reason = PROBE_REASON_LABEL[fb.reason];
-    return `${reason}${tail ? ` · ${tail}` : ''}${fb.message ? `：${fb.message}` : ''}`;
+    return `${reason}${tail ? `（${tail}）` : ''}${fb.message ? `：${fb.message}` : ''}`;
   }
   if (fb.probeState === 'timeout') {
-    return `探测超时${tail ? ` · ${tail}` : ''}${fb.message ? `：${fb.message}` : ''}`;
+    return `探测超时${tail ? `（${tail}）` : ''}${fb.message ? `：${fb.message}` : ''}`;
   }
   if (fb.probeState === 'credential-invalid') {
-    return `凭据无效${tail ? ` · ${tail}` : ''}${fb.message ? `：${fb.message}` : ''}`;
+    return `凭据无效${tail ? `（${tail}）` : ''}${fb.message ? `：${fb.message}` : ''}`;
   }
   if (fb.probeState === 'probe-failed') {
-    return `探测失败${tail ? ` · ${tail}` : ''}${fb.message ? `：${fb.message}` : ''}`;
+    return `探测失败${tail ? `（${tail}）` : ''}${fb.message ? `：${fb.message}` : ''}`;
   }
-  return `探测完成${tail ? ` · ${tail}` : ''}`;
+  return `探测完成${tail ? `（${tail}）` : ''}`;
 }
 
 export interface SingleProbeRunnerDeps {

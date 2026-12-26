@@ -1,4 +1,5 @@
-import { classifyErrorMessage } from '../../shared/diagnostics';
+import { classifyErrorMessage, isNativeSessionMissingError } from '../../shared/diagnostics';
+import { classifyProviderFailure } from '../../shared/turn-provider-receipt';
 import type { Block, Message } from '../types';
 
 type ChatFailure = { message: string; kind: string; reason: string };
@@ -11,8 +12,11 @@ export function chatFailureOf(message: Message, blocks = message.blocks ?? []): 
   if (!text) return;
   const reason = text.split(/\s*(?:。)?怎么恢复[：:]/u, 1)[0].trim();
   const diagnostic = classifyErrorMessage(reason);
-  const kind = message.errorKind ?? saved?.errorKind ??
-    (diagnostic === 'auth_expired' ? 'auth' : diagnostic === 'not_installed' ? 'not-installed' : diagnostic);
+  const balance = message.providerReceipt?.failure?.kind === 'balance' || classifyProviderFailure(reason).kind === 'balance';
+  const kind = isNativeSessionMissingError(reason)
+    ? 'session-missing'
+    : balance ? 'balance' : message.errorKind ?? saved?.errorKind ??
+      (diagnostic === 'auth_expired' ? 'auth' : diagnostic === 'not_installed' ? 'not-installed' : diagnostic);
   return { message: text, kind, reason };
 }
 

@@ -189,7 +189,7 @@ async function main() {
     const st = provider.status();
     eq(st.availability, 'needs-auth', '无密钥 → needs-auth');
     ok(
-      !!st.message && st.message.includes('设置 → 生图'),
+      !!st.message && st.message.includes('设置 → 账号与服务 → 智谱图像生成'),
       '缺密钥时指向生图设置',
       st.message
     );
@@ -358,7 +358,7 @@ async function main() {
           () => provider.generate({ prompt: 'cat' }, makeFakeFetch({ json: {} }).impl),
           'auth',
           '无密钥 → auth 错误',
-          '设置 → 生图'
+          '设置 → 账号与服务 → 智谱图像生成'
         );
       }
     );

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#1d1d1d" media="(prefers-color-scheme: dark)">
-  <title>Clab · 跨设备</title>
+  <title>Clab 跨设备</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/app-icon.png">
   <link rel="stylesheet" href="/style.css">
@@ -19,7 +19,6 @@
         <strong>Clab</strong>
       </button>
       <div class="toolbar-actions" id="home-actions" hidden>
-        <button id="attention" class="filter-button attention-button" type="button" aria-haspopup="dialog">待处理<span id="attention-count" hidden></span></button>
         <button id="toggle-search" class="icon-button" type="button" aria-label="搜索会话" aria-expanded="false" data-icon="search"></button>
         <button id="new-chat" class="icon-button" type="button" aria-label="新建会话" aria-haspopup="dialog" data-icon="plus" hidden></button>
       </div>
@@ -59,8 +58,12 @@
           <use href="/clab-logo.svg#crab"/>
         </svg>
         <h1>连接到你的 Clab</h1>
-        <p id="welcome-copy" role="status">在电脑上的 Clab 打开「设置 → 多机协作」，点「连接手机」，再用相机扫码。</p>
+        <p id="welcome-copy" role="status">在电脑上的 Clab 打开「设置 → 远程访问」，点「连接手机」，再用相机扫码。</p>
         <button id="retry" type="button" class="primary" hidden>重试连接</button>
+      </section>
+      <section id="desk" hidden aria-labelledby="desk-title">
+        <div class="home-heading"><h1 id="desk-title"></h1><button id="refresh-desk" class="icon-button" type="button" aria-label="刷新" data-icon="refresh"></button></div>
+        <div id="desk-list"></div>
       </section>
       <section id="home" class="home" hidden>
         <div class="home-heading">
@@ -91,11 +94,26 @@
       </section>
     </main>
 
+    <nav id="dock" aria-label="手机工作区" hidden>
+      <button id="conversations" type="button" aria-current="page"><span data-icon="chat"></span>会话</button>
+      <button id="attention" type="button"><span data-icon="inbox"><b id="attention-count" hidden></b></span>需要我</button>
+      <button id="tasks" type="button"><span data-icon="tasks"></span>任务</button>
+      <button id="profile" type="button"><span data-icon="user"></span>我的</button>
+    </nav>
     <div id="composer-dock" class="composer-dock" hidden>
       <button id="latest" class="icon-button latest" type="button" aria-label="回到最新消息" data-icon="down" hidden></button>
       <form id="composer">
         <p id="queue-status" class="queue-status" hidden></p>
+        <div id="phone-options" hidden>
+          <button type="button" id="select-model" hidden></button>
+          <button type="button" id="select-member" hidden></button>
+          <button type="button" id="pause-run" hidden>暂停</button>
+          <button type="button" id="stop-run" hidden>停止</button>
+        </div>
+        <div id="queued-files" hidden></div>
         <div class="input-row">
+          <input id="upload" type="file" accept="image/jpeg,image/png,image/gif,image/webp,.txt,.md,.csv,.log,.json" multiple hidden>
+          <button id="attach" type="button" data-icon="attach" class="icon-button" aria-label="添加附件" hidden></button>
           <textarea id="text" rows="1" maxlength="20000" required aria-label="输入消息" placeholder="输入消息"></textarea>
           <button id="send" class="send-button" type="submit" aria-label="发送" data-icon="send" disabled></button>
         </div>

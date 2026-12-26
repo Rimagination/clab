@@ -131,7 +131,7 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
         });
       }
     } catch (e: any) {
-      setCheckState({ checking: false, ok: false, path: null, error: e?.message || '检测失败' });
+      setCheckState({ checking: false, ok: false, path: null, error: e?.message || t('addcli.checkFailed') });
     }
   };
 
@@ -151,7 +151,7 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
       setTrial({ running: false, result: data as TrialResult });
     } catch (e: any) {
       setTrial({ running: false, result: null });
-      setError(e?.message || '试跑失败');
+      setError(e?.message || t('addcli.trialFailed'));
     }
   };
 
@@ -177,7 +177,7 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
       if (startChat && typeof data.agent?.id === 'string' && data.agent.status?.availability === 'ready') onStartChat?.(data.agent);
       else onSaved();
     } catch (e: any) {
-      setError(e?.message || '保存失败');
+      setError(e?.message || t('addcli.saveFailed'));
     } finally {
       setSaving(false);
     }
@@ -209,31 +209,32 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
               {editingId ? t('addcli.titleEdit') : t('addcli.title')}
             </h3>
           </div>
-          <Button variant="text" shape="circle" icon={<X />} onClick={onClose} aria-label={t('addcli.cancel')} />
+          <Button variant="text" shape="circle" icon={<X size={14} />} onClick={onClose} aria-label={t('addcli.close')} title={t('addcli.close')} />
         </div>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {/* ① 名称 + 命令 */}
           <div>
-            <label className="mb-1 block text-caption" style={FIELD_LABEL}>
+            <label htmlFor="add-cli-name" className="mb-1 block text-secondary" style={FIELD_LABEL}>
               {t('addcli.name')}
             </label>
             <input
+              id="add-cli-name"
               value={name}
               onChange={e => setName(e.target.value)}
               maxLength={20}
               placeholder={t('addcli.namePlaceholder')}
               data-add-cli-name
-              className="h-9 w-full rounded-lg px-3 text-body outline-none"
-              style={{ backgroundColor: 'var(--tc-fill-input, var(--td-bg-color-component))', color: 'var(--td-text-color-primary)' }}
+              className="tc-input h-8 w-full px-3 text-body"
             />
           </div>
           <div>
-            <label className="mb-1 block text-caption" style={FIELD_LABEL}>
+            <label htmlFor="add-cli-command" className="mb-1 block text-secondary" style={FIELD_LABEL}>
               {t('addcli.command')}
             </label>
             <div className="flex gap-2">
               <input
+                id="add-cli-command"
                 value={command}
                 onChange={e => {
                   setCommand(e.target.value);
@@ -242,11 +243,10 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
                 spellCheck={false}
                 placeholder="my-agent 或 C:\tools\my-agent.exe"
                 data-add-cli-command
-                className="h-9 min-w-0 flex-1 rounded-lg px-3 font-mono text-body outline-none"
-                style={{ backgroundColor: 'var(--tc-fill-input, var(--td-bg-color-component))', color: 'var(--td-text-color-primary)' }}
+                className="tc-input h-8 min-w-0 flex-1 px-3 font-mono text-body"
               />
               <Button variant="outline" className="tc-btn-secondary" onClick={runCheck} disabled={checkState.checking} data-add-cli-check>
-                {checkState.checking ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                {checkState.checking ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
                 {t('addcli.check')}
               </Button>
             </div>
@@ -264,18 +264,19 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
 
           {/* ② 参数 */}
           <div>
-            <label className="mb-1 block text-caption" style={FIELD_LABEL}>
+            <label htmlFor="add-cli-args" className="mb-1 block text-secondary" style={FIELD_LABEL}>
               {t('addcli.args')}
             </label>
             <textarea
+              id="add-cli-args"
               value={argsText}
               onChange={e => setArgsText(e.target.value)}
               rows={3}
               spellCheck={false}
               placeholder={'--run\n{prompt}'}
               data-add-cli-args
-              className="w-full rounded-lg px-3 py-2 font-mono text-body outline-none"
-              style={{ backgroundColor: 'var(--tc-fill-input, var(--td-bg-color-component))', color: 'var(--td-text-color-primary)', resize: 'vertical' }}
+              className="tc-input w-full px-3 py-2 font-mono text-body"
+              style={{ resize: 'vertical' }}
             />
             <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
               {t('addcli.argsHint')}
@@ -285,17 +286,18 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
           {/* ③ 输入方式 + 输出协议 */}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1 block text-caption" style={FIELD_LABEL}>
+              <label className="mb-1 block text-secondary" style={FIELD_LABEL}>
                 {t('addcli.inputMode')}
               </label>
-              <div className="flex rounded-lg p-0.5" style={{ backgroundColor: 'var(--td-bg-color-component)' }} data-add-cli-input-mode>
+              <div role="group" aria-label={t('addcli.inputMode')} className="flex rounded-lg p-0.5" style={{ backgroundColor: 'var(--td-bg-color-component)' }} data-add-cli-input-mode>
                 {([['argv', 'addcli.inputArgv'], ['stdin', 'addcli.inputStdin']] as Array<['argv' | 'stdin', MessageKey]>).map(
                   ([key, labelKey]) => (
                     <button
                       key={key}
                       type="button"
+                      aria-pressed={(key === 'stdin') === stdin}
                       onClick={() => setStdin(key === 'stdin')}
-                      className="h-8 flex-1 rounded-md text-caption transition-colors"
+                      className="h-8 flex-1 rounded-md text-secondary transition-colors"
                       style={{
                         backgroundColor: (key === 'stdin') === stdin ? 'var(--td-bg-color-container)' : 'transparent',
                         color: (key === 'stdin') === stdin ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
@@ -308,17 +310,18 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
               </div>
             </div>
             <div>
-              <label className="mb-1 block text-caption" style={FIELD_LABEL}>
+              <label className="mb-1 block text-secondary" style={FIELD_LABEL}>
                 {t('addcli.protocol')}
               </label>
-              <div className="flex rounded-lg p-0.5" style={{ backgroundColor: 'var(--td-bg-color-component)' }} data-add-cli-protocol>
+              <div role="group" aria-label={t('addcli.protocol')} className="flex rounded-lg p-0.5" style={{ backgroundColor: 'var(--td-bg-color-component)' }} data-add-cli-protocol>
                 {([['text', 'addcli.protocolText'], ['jsonl', 'addcli.protocolJsonl']] as Array<['text' | 'jsonl', MessageKey]>).map(
                   ([key, labelKey]) => (
                     <button
                       key={key}
                       type="button"
+                      aria-pressed={protocol === key}
                       onClick={() => setProtocol(key)}
-                      className="h-8 flex-1 rounded-md text-caption transition-colors"
+                      className="h-8 flex-1 rounded-md text-secondary transition-colors"
                       style={{
                         backgroundColor: protocol === key ? 'var(--td-bg-color-container)' : 'transparent',
                         color: protocol === key ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
@@ -334,10 +337,10 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
 
           {/* ④ 能力 */}
           <div>
-            <label className="mb-1 block text-caption" style={FIELD_LABEL}>
+            <label className="mb-1 block text-secondary" style={FIELD_LABEL}>
               {t('addcli.capabilities')}
             </label>
-            <div className="flex flex-wrap gap-1.5" data-add-cli-capabilities>
+            <div role="group" aria-label={t('addcli.capabilities')} className="flex flex-wrap gap-1.5" data-add-cli-capabilities>
               {CAPABILITIES.map(({ key, labelKey }) => {
                 const on = caps.includes(key);
                 return (
@@ -346,7 +349,7 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
                     type="button"
                     aria-pressed={on}
                     onClick={() => setCaps(v => (on ? v.filter(c => c !== key) : [...v, key]))}
-                    className="rounded-full px-3 py-1 text-caption transition-colors"
+                    className="inline-flex h-8 items-center rounded-full px-3 text-secondary transition-colors"
                     style={{
                       border: `1px solid ${on ? 'var(--td-brand-color)' : 'var(--tc-divider)'}`,
                       color: on ? 'var(--td-brand-color)' : 'var(--td-text-color-secondary)',
@@ -363,7 +366,7 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
           <div>
             <div className="flex items-center gap-2">
               <Button variant="outline" className="tc-btn-secondary" onClick={runTrial} disabled={trial.running} data-add-cli-trial>
-                {trial.running ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
+                {trial.running ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
                 {t('addcli.trial')}
               </Button>
               <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
@@ -405,7 +408,7 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
             {t('addcli.save')}
           </Button>
           {!editingId && onStartChat && <Button variant="outline" onClick={() => void save(true)}
-            disabled={saving || !name.trim() || !command.trim()} data-add-cli-start>添加并发消息</Button>}
+            disabled={saving || !name.trim() || !command.trim()} data-add-cli-start>{t('addcli.addAndChat')}</Button>}
         </div>
       </div>
     </div>,

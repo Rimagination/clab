@@ -223,6 +223,7 @@ export function useSmoothText(
   const prevStreamingRef = useRef(streaming);
   /** 语法保护：结构未闭合时从何时开始等待 */
   const holdSinceRef = useRef<number | null>(null);
+  const wakeReveal = useRef<() => void>();
   /** 等待超过 SYNTAX_HOLD_MS 后放行，直到该结构闭合才恢复保护 */
   const bypassSyntaxRef = useRef(false);
   /**
@@ -300,13 +301,17 @@ export function useSmoothText(
     bypassSyntaxRef.current = false;
     let raf = 0;
     let last = 0;
+    const wake = () => {
+      if (!raf && shownRef.current.length < targetRef.current.length) raf = requestAnimationFrame(tick);
+    };
     const tick = (now: number) => {
-      raf = requestAnimationFrame(tick);
-      if (now - last < SMOOTH_FRAME_MS) return;
-      last = now;
+      raf = 0;
       const target = targetRef.current;
       const cur = shownRef.current;
       if (cur.length >= target.length) return;
+      wake();
+      if (now - last < SMOOTH_FRAME_MS) return;
+      last = now;
       // 目标被整体替换：旧前缀已经不是新文本的前缀，追它没有意义
       if (!target.startsWith(cur)) {
         shownRef.current = target;
@@ -354,9 +359,17 @@ export function useSmoothText(
         noteReveal(Date.now() - firstTargetAtRef.current);
       }
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    wakeReveal.current = wake;
+    wake();
+    return () => {
+      wakeReveal.current = undefined;
+      cancelAnimationFrame(raf);
+    };
   }, [streaming]);
+
+  // Once caught up, sleep until another chunk arrives. Keep the syntax timeout
+  // and the frame clock across chunks, even when the stream pauses for tools.
+  useEffect(() => { wakeReveal.current?.(); }, [text]);
 
   // 只在前缀关系成立时才用 shown —— 目标变短的那一帧立刻回到全文
   return {

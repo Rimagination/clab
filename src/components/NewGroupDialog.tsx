@@ -7,18 +7,14 @@ import { useAgentRemarks } from '../agentRemarks';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { useTranslation } from '../i18n';
 import { useSessionFlags } from '../sessionFlags';
-import { agentStatusViewOf, availabilityLabelOf, ORCHESTRATION_META, type OrchestrationMode, type RegisteredAgent, type Session } from '../types';
-
-const WORK_MODES = [
-  { mode: 'dispatch', label: 'newGroup.modeGeneral' },
-  { mode: 'research', label: 'newGroup.modeResearch' },
-  { mode: 'debate', label: 'newGroup.modeReview' },
-  { mode: 'supervisor', label: 'newGroup.modeDelivery' },
-] as const;
+import { groupReplyOwnerOf, usesGroupReplyOwner } from '../../shared/group-reply-owner';
+import { GroupReplyOwnerSelect, type GroupAssistantBinding } from './GroupReplyOwnerSelect';
+import { agentStatusViewOf, availabilityLabelOf, groupModeLabel, type OrchestrationMode, type RegisteredAgent, type Session } from '../types';
+import { GroupModePicker } from './GroupModePicker';
 
 export type CreateGroup = (
   agentIds: string[],
-  options: { title: string; mode: OrchestrationMode },
+  options: { title: string; mode: OrchestrationMode; groupReplyOwner?: string },
 ) => Promise<boolean>;
 
 /**
@@ -59,13 +55,15 @@ export function NewGroupDialog({
   getAgent,
   onClose,
   onCreate,
+  groupAssistant,
   onOpenGroup,
 }: NewGroupDialogProps) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   const [keyword, setKeyword] = useState('');
   /** 勾选顺序无关，但已选名单按勾选先后排 —— 用户刚点的人在最后，能立刻看到 */
   const [selected, setSelected] = useState<string[]>([]);
   const [mode, setMode] = useState<OrchestrationMode>('dispatch');
+  const [replyOwner, setReplyOwner] = useState<string>();
   const [groupName, setGroupName] = useState('');
   const [creating, setCreating] = useState(false);
   const [groupsOpen, setGroupsOpen] = useState(false);
@@ -86,6 +84,7 @@ export function NewGroupDialog({
     setKeyword('');
     setSelected([]);
     setMode('dispatch');
+    setReplyOwner(undefined);
     setGroupName('');
     setGroupsOpen(false);
     setContactsOpen(true);
@@ -158,14 +157,17 @@ export function NewGroupDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filteredAgents, remarks]);
 
-  const toggle = (id: string) =>
+  const toggle = (id: string) => {
+    if (replyOwner === id && selected.includes(id)) setReplyOwner(undefined);
     setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  };
 
   const submit = async () => {
     if (selected.length === 0 || creating) return;
     setCreating(true);
     try {
-      if (await onCreate(selected, { title: groupName.trim(), mode })) onClose();
+      const groupReplyOwner = usesGroupReplyOwner(mode) ? groupReplyOwnerOf(replyOwner, selected) : undefined;
+      if (await onCreate(selected, { title: groupName.trim(), mode, groupReplyOwner })) onClose();
     } finally {
       setCreating(false);
     }
@@ -243,29 +245,12 @@ export function NewGroupDialog({
         className="tc-dialog flex h-[min(600px,calc(100vh-48px))] w-[min(720px,calc(100vw-48px))] flex-col overflow-hidden rounded-2xl"
       >
         <div className="shrink-0 space-y-2 border-b border-[var(--tc-divider)] px-5 py-3">
-          <div role="group" aria-label={t('newGroup.workMode')} className="flex flex-wrap items-center gap-1.5">
-            {WORK_MODES.map(preset => (
-              <button
-                key={preset.mode}
-                type="button"
-                aria-pressed={mode === preset.mode}
-                data-group-preset={preset.mode}
-                className={`tc-list-item rounded-md px-2.5 py-1.5 text-caption${mode === preset.mode ? ' is-active' : ''}`}
-                onClick={() => {
-                  const previous = WORK_MODES.find(option => option.mode === mode);
-                  if (!groupName || (previous && groupName === t(previous.label))) {
-                    setGroupName(preset.mode === 'dispatch' ? '' : t(preset.label));
-                  }
-                  setMode(preset.mode);
-                }}
-              >
-                {t(preset.label)}
-              </button>
-            ))}
-          </div>
-          {mode !== 'dispatch' && (
-            <p className="text-caption text-[var(--td-text-color-secondary)]">{ORCHESTRATION_META[mode].description}</p>
-          )}
+          <GroupModePicker creating mode={mode} onChange={next => {
+            if (!groupName || groupName === groupModeLabel(mode, locale === 'en')) {
+              setGroupName(next === 'dispatch' ? '' : groupModeLabel(next, locale === 'en'));
+            }
+            setMode(next);
+          }} />
           <input
             value={groupName}
             maxLength={100}
@@ -274,6 +259,18 @@ export function NewGroupDialog({
             placeholder={t('newGroup.name')}
             className="w-full rounded-md bg-[var(--tc-fill-hover)] px-2.5 py-1.5 text-body"
           />
+          {selected.length > 0 && usesGroupReplyOwner(mode) && (
+            <div className="flex items-center justify-between gap-2 text-body">
+              <span>{t('chat.groupReply.default')}</span>
+              <GroupReplyOwnerSelect
+                members={selected.map(id => ({ id, name: getAgent(id)?.name ?? id }))}
+                assistant={groupAssistant}
+                owner={replyOwner}
+                onChange={setReplyOwner}
+                disabled={creating}
+              />
+            </div>
+          )}
         </div>
         {/* ── 中段：左栏（挑人）+ 宽屏右栏（已选）── */}
         <div className="flex min-h-0 flex-1">
@@ -310,7 +307,7 @@ export function NewGroupDialog({
                   <button
                     type="button"
                     onClick={() => { setKeyword(''); inputRef.current?.focus(); }}
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
                     style={{ color: 'var(--td-text-color-placeholder)' }}
                     aria-label={t('contacts.clearSearch')}
                     data-new-group-search-clear
@@ -342,7 +339,7 @@ export function NewGroupDialog({
                         <button
                           type="button"
                           onClick={() => setKeyword('')}
-                          className="mt-1.5 inline-flex text-caption underline"
+                          className="mt-1.5 inline-flex h-8 items-center text-secondary underline"
                           style={{ color: 'var(--td-brand-color)' }}
                           data-new-group-clear-search
                         >
@@ -415,7 +412,7 @@ export function NewGroupDialog({
                       <button
                         type="button"
                         onClick={() => setKeyword('')}
-                        className="mt-1.5 inline-flex text-caption underline"
+                        className="mt-1.5 inline-flex h-8 items-center text-secondary underline"
                         style={{ color: 'var(--td-brand-color)' }}
                         data-new-group-clear-search
                       >
@@ -480,17 +477,14 @@ export function NewGroupDialog({
                       {t('newGroup.needOne')}
                     </p>
                     <ul className="mt-5 flex flex-col gap-1.5 text-left">
-                      <li className="flex items-start gap-1.5 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                        <span aria-hidden="true">·</span>
-                        <span>{t('newGroup.ruleEditable')}</span>
+                      <li className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
+                                                <span>{t('newGroup.ruleEditable')}</span>
                       </li>
-                      <li className="flex items-start gap-1.5 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                        <span aria-hidden="true">·</span>
-                        <span>{t('newGroup.ruleMention')}</span>
+                      <li className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
+                                                <span>{t('newGroup.ruleMention')}</span>
                       </li>
-                      <li className="flex items-start gap-1.5 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                        <span aria-hidden="true">·</span>
-                        <span>{t('newGroup.ruleVisible')}</span>
+                      <li className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
+                                                <span>{t('newGroup.ruleVisible')}</span>
                       </li>
                     </ul>
                   </div>
@@ -525,7 +519,7 @@ export function NewGroupDialog({
                             onClick={() => toggle(id)}
                             title={t('newGroup.remove', { name })}
                             aria-label={t('newGroup.remove', { name })}
-                            className="tc-icon-btn h-6 w-6 shrink-0"
+                            className="tc-icon-btn h-8 w-8 shrink-0"
                             style={{ color: 'var(--td-text-color-placeholder)' }}
                           >
                             <X size={14} />
@@ -584,10 +578,10 @@ export function NewGroupDialog({
                         onClick={() => toggle(id)}
                         title={t('newGroup.remove', { name })}
                         aria-label={t('newGroup.remove', { name })}
-                        className="tc-icon-btn h-5 w-5 shrink-0"
+                        className="tc-icon-btn h-8 w-8 shrink-0"
                         style={{ color: 'var(--td-text-color-placeholder)' }}
                       >
-                        <X size={12} />
+                        <X size={14} />
                       </button>
                     </span>
                   );
@@ -650,6 +644,7 @@ interface NewGroupDialogProps {
   onClose: () => void;
   /** 点「完成」：把勾选到的成员 id 交给上层建群 */
   onCreate: CreateGroup;
+  groupAssistant?: GroupAssistantBinding;
   /** 点已有群：直接进那个群，关掉弹窗 */
   onOpenGroup: (sessionId: string) => void;
 }

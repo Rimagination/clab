@@ -283,7 +283,7 @@ for (const dark of [false, true]) {
     if (await more.count()) {
       await more.click();
       await page.waitForTimeout(400);
-      const item = page.locator('[data-chat-more] .tc-glass button').first();
+      const item = page.locator('[data-chat-more-menu]').getByRole('button', { name: 'Agent 详情' });
       if (await item.count()) {
         await item.click();
         await page.waitForTimeout(650);
@@ -332,7 +332,7 @@ for (const dark of [false, true]) {
   {
     await page.getByText('三剑客', { exact: false }).first().click().catch(() => {});
     await page.waitForTimeout(900);
-    const gear = page.locator('button[aria-label="群聊设置"]').first();
+    const gear = page.locator('[data-titlebar] [data-chat-more][data-right-panel-toggle]').first();
     if (await gear.count()) {
       await gear.click();
       await page.waitForTimeout(700);
@@ -344,7 +344,7 @@ for (const dark of [false, true]) {
         await page.waitForTimeout(450);
         await expectOverlay(page, `${tag} · 群消息设置下拉`, '[role="listbox"]');
         // 下拉是自定义的，Esc 不归它管 —— 再点一次触发器才收得掉。
-        // 不收掉的话它会盖住面板底部的「退出群聊」，下一段点击会被它拦住。
+        // 不收掉的话它会盖住面板底部的「删除聊天记录」，下一段点击会被它拦住。
         await trig.click();
         await page.waitForTimeout(350);
       } else {
@@ -355,7 +355,7 @@ for (const dark of [false, true]) {
     }
   }
 
-  // ── 7. 修改备注弹窗 / 退出群聊确认框 ──
+  // ── 7. 修改备注弹窗 / 删除聊天记录确认框 ──
   //     ⚠️ 群设置面板里的「填写备注」是**就地编辑**（换成 input），不是弹窗；
   //     RemarkDialog 的真实入口是会话右键菜单。
   {
@@ -380,19 +380,19 @@ for (const dark of [false, true]) {
     await open(page, '/?glass=1');
     await page.getByText('三剑客', { exact: false }).first().click().catch(() => {});
     await page.waitForTimeout(800);
-    const gear = page.locator('button[aria-label="群聊设置"]').first();
+    const gear = page.locator('[data-titlebar] [data-chat-more][data-right-panel-toggle]').first();
     if (await gear.count()) {
       await gear.click();
       await page.waitForTimeout(600);
-      const exit = page.locator('[data-exit-group]').first();
-      if (await exit.count()) {
-        await exit.click();
+      const clear = page.locator('[data-clear-messages]').first();
+      if (await clear.count()) {
+        await clear.click();
         await page.waitForTimeout(500);
-        await expectOverlay(page, `${tag} · 退出群聊确认框`, '[data-confirm-dialog]');
+        await expectOverlay(page, `${tag} · 删除聊天记录确认框`, '[data-confirm-dialog]');
         await page.screenshot({ path: join(OUT, `overlay-confirm-${dark ? 'dark' : 'light'}.png`) });
         await page.getByRole('button', { name: '取消' }).click().catch(() => {});
       } else {
-        ok(false, `${tag} · 退出群聊：找不到入口`);
+        ok(false, `${tag} · 删除聊天记录：找不到入口`);
       }
     }
   }

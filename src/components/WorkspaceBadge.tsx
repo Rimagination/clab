@@ -388,12 +388,12 @@ export function WorkspaceBadge({ cwd, onChange }: WorkspaceBadgeProps) {
               <button
                 type="button"
                 onClick={() => void handleRestoreAll()}
-                className={`${MENU_ITEM_CLASS} text-caption`}
+                className={`${MENU_ITEM_CLASS} min-h-8 text-secondary`}
                 style={{ color: 'var(--td-text-color-placeholder)' }}
                 title={t('workspace.restoreHint')}
                 data-workspace-restore
               >
-                <RotateCcw size={12} />
+                <RotateCcw size={14} />
                 {t('workspace.restoreAll', { n: dismissed })}
               </button>
             )}

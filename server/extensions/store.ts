@@ -148,6 +148,13 @@ export function listItems(kind?: ExtensionKind): ExtensionItem[] {
   return rows.map(rowToItem);
 }
 
+/** The composer only needs searchable labels. Keep bodies, paths and MCP configs off this route. */
+export function listSkillLabels() {
+  return db.prepare(`SELECT name, title, substr(description, 1, 240) AS description
+    FROM extension_item WHERE kind = 'skill' AND enabled = 1 AND blocked = 0 ORDER BY name`)
+    .all() as Array<{ name: string; title: string | null; description: string | null }>;
+}
+
 export function listSources(itemId: string): ExtensionSource[] {
   const rows = db
     .prepare('SELECT agent_id, path, content_hash, seen_at FROM extension_source WHERE item_id = ? ORDER BY agent_id')

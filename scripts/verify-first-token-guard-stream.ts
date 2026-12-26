@@ -128,7 +128,11 @@ async function main() {
 
   // [6] 静态闸门：registry.stream 真的包了，且有关闭开关
   const src = readFileSync(new URL('../server/agents/registry.ts', import.meta.url), 'utf8');
-  ok(src.includes('withFirstTokenGuard(signal => provider.send({ ...request, signal })'), 'registry.stream 将超时信号传给适配器');
+  const dispatch = src.slice(src.indexOf('stream(id: string'), src.indexOf('private async *observeResponse'));
+  ok(dispatch.includes('withFirstTokenGuard(signal => send({ ...request, signal })') &&
+    dispatch.includes('this.sendWithFallback(id, provider, input)') &&
+    dispatch.includes('if (!ctx.signal?.aborted) yield* provider.send(ctx)'),
+  'registry.stream 将超时信号传给候补选择和适配器，取消后不再发送');
   ok(src.includes('CLAB_REGISTRY_FIRST_TOKEN_GUARD'), '有一键关闭开关（可回退）');
   // 反向探针：包装调用出现在 stream 方法体内（不是 import 完没用）
   const streamBlock = src.slice(src.indexOf('stream(id: string'), src.indexOf('private async *observeResponse'));

@@ -18,6 +18,7 @@ import type { EventCapability, CapabilityProfile } from '../../shared/capabiliti
 import type { PermissionDecision, PermissionOption } from '../../shared/permissions.js';
 import type { Provenance } from '../../shared/provenance.js';
 import type { TurnProviderReceipt } from '../../shared/turn-provider-receipt.js';
+import type { TurnUsageReport } from '../../shared/turn-usage.js';
 
 /** 统一事件流。与模板 SSE 契约一一对应。 */
 export type AgentEvent =
@@ -115,7 +116,7 @@ export type AgentEvent =
    * （opencode 的 step_finish、gemini 的 result），但整轮并没有结束。
    * 适配器把最新一次报给 CLI 适配器，最终 done 时一并带上。
    */
-  | { type: 'usage'; durationMs?: number; cost?: number; tokens?: number }
+  | ({ type: 'usage' } & TurnUsageReport)
   /**
    * 一轮结束。三个usage字段语义不同，**不要互相冒充**：
    *   - `durationMs`：耗时（毫秒），适配器自己量的 wall-clock
@@ -125,7 +126,7 @@ export type AgentEvent =
    * 曾经 ACP 把 token 数塞进 `cost`，于是「成本统计」把 12000 个 token
    * 显示成 $12000。同类字段必须各就各位，否则统计功能本身就是假数据。
    */
-  | { type: 'done'; durationMs?: number; cost?: number; tokens?: number }
+  | ({ type: 'done' } & TurnUsageReport)
   | { type: 'error'; message: string; httpStatus?: number; providerCode?: string }
   /**
    * 原生事件旁路（A111）。
@@ -366,6 +367,16 @@ export interface AgentDescriptor {
    * 该由描述层显式声明。
    */
   custom?: boolean;
+  /**
+   * 搜索/添加的 ACP Agent 来源。来自 ACP Registry 的条目由本应用管理
+   * 运行组件，移除时会一并清理；本地 ACP 只删接入声明。
+   */
+  customAcp?: {
+    source: 'registry' | 'local';
+    registryAgentId?: string;
+    registryVersion?: string;
+    distribution?: 'binary' | 'npx' | 'uvx';
+  };
   /** 能力标签 */
   capabilities: AgentCapability[];
   /** 细化的任务技能；缺省时由通用能力标签派生兼容技能 */
@@ -665,6 +676,7 @@ export interface AgentInfo extends AgentDescriptor {
     command: string;
     args?: string[];
     acpMethodId?: string;
+    ptyRequired?: boolean;
     note?: string;
     checkedAt: string;
     checkedFrom: string;
@@ -679,6 +691,10 @@ export interface AgentInfo extends AgentDescriptor {
 // ============= 调用上下文 =============
 
 export interface SendContext {
+  /** Local only. Predictions never enter the agent message stream or transcript. */
+  promptSuggestion?: import('../prompt-suggestions.js').SuggestionSource;
+  /** Host-selected fallback. Browser requests cannot set this field. */
+  sharedProviderFallbackId?: string;
   /** 本应用内的会话 ID */
   sessionId: string;
   /** 用户输入 */
@@ -687,6 +703,8 @@ export interface SendContext {
   goodMotion?: boolean;
   /** 当前用户明确要求查会话历史，且已为此 Agent 开启主动检索。 */
   historySearchTool?: boolean;
+  /** 纯净模式：不叠加 Clab 提示词包装、记忆/技能清单层与共享技能挂载。 */
+  pureMode?: boolean;
   /** 系统提示词（并非所有 CLI 都支持，不支持则拼进 prompt） */
   systemPrompt?: string;
   /**
@@ -714,6 +732,8 @@ export interface SendContext {
   memoryCwd?: string;
   /** 指定模型 */
   model?: string;
+  /** Pi 本轮由共享模型服务生成的临时 provider 扩展。 */
+  piProviderRuntime?: { providerId: string; extensionPath: string };
   /** Interpret a conversation against the supplied application state, without network tools. */
   conversationOnly?: boolean;
   /** A one-shot model request for material-only review, with no tools or context injection. */
@@ -750,6 +770,8 @@ export interface SendContext {
   permissionMode?: PermissionMode;
   /** Enable the provider's web search for the research retrieval phase. */
   liveWebSearch?: boolean;
+  /** 我的助理本轮可调用宿主提供的 Clab 受控能力（按轮 stdio MCP）。 */
+  clabTools?: boolean;
   /**
    * 场景声明的工具白名单（**排他**语义）。
    *
@@ -776,7 +798,7 @@ export interface AgentProvider {
   /** 中止某个会话正在进行的调用 */
   abort(sessionId: string): void;
   /** 释放这个会话的厂商上下文。调用者须先确认会话空闲。 */
-  resetSession?(sessionId: string): void;
+  resetSession?(sessionId: string): void | Promise<void>;
   /**
    * 回应一次 permission_request。
    * 只有可能产生该事件的适配器需要实现（目前是 SdkAdapter）。

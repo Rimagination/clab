@@ -31,6 +31,7 @@
  * 内存 + `data/model-catalog.json`，TTL 24h。CLI 枚举与联网都只在这层
  * 缓存过期后发生，正常请求是纯内存查表。
  */
+import { runtimeForCommand } from './runtimeFiles.js';
 import fs from 'fs';
 import path from 'path';
 import { dataDirPath } from '../paths.js';
@@ -38,6 +39,13 @@ import { modelTagKind } from '../../shared/model-tag.js';
 import { makeProvenance, type Provenance } from '../../shared/provenance.js';
 import { expandPath, findExecutable, findOpenCodeCli, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
 import { OPENCODE_CATALOG_SNAPSHOT } from './opencodeCatalogSnapshot.js';
+import {
+  hasPiConfigFiles,
+  filterPiModelRefsForConfig,
+  piConfigFingerprint,
+  readPiConfiguredModels,
+  readPiDefaultModel,
+} from './piConfig.js';
 
 /**
  * 模型角标。
@@ -185,7 +193,8 @@ interface CatalogSource {
  *     （挂起），接进目录只会让「刷新模型」跟着卡死 ⇒ 不接；
  *   - Antigravity 模型由 ACP `session/new` 返回，见 AcpAdapter；
  *   - claude / zcode / kimi 确实没有枚举命令（kimi 只有 `-m`，默认值在
- *     config.toml；zcode 只有交互式 `/model`，模型在 config.json）。
+ *     config.toml；zcode 的模型在 provider_config.json，由配置读取层接入，
+ *     通过临时 provider overlay 按轮切换）。
  * 硬塞一份 models.dev 清单等于给用户一堆本机跑不通的选项 —— 那是把一个假控件
  * 换成另一个假控件。它们继续显示「模型由 Agent 决定」，比铺一份没人验证过的
  * 清单诚实。
@@ -458,6 +467,8 @@ interface CatalogState {
   details?: Record<string, Record<string, ModelDetail>>;
   /** agentId → 该 Agent 的 CLI 自己声明的默认模型（如 codex 的 config.toml） */
   defaults?: Record<string, string>;
+  /** agentId → 枚举时读到的配置指纹；配置变化时据此触发重新枚举 */
+  fingerprints?: Record<string, string>;
 }
 
 /**
@@ -635,7 +646,7 @@ function describeCodexModel(m: CodexRawModel): string | undefined {
   if (mods.length) parts.push(mods.join('/'));
   const desc = (m.description || '').trim();
   if (desc) parts.push(desc);
-  return parts.length ? parts.join(' · ') : undefined;
+  return parts.length ? parts.join('，') : undefined;
 }
 
 /**
@@ -761,7 +772,7 @@ export function parsePiModels(stdout: string): CatalogEntry[] {
     if (context) bits.push(`上下文 ${context}`);
     if (maxOut) bits.push(`输出 ${maxOut}`);
     if (/^yes$/i.test((thinking ?? '').trim())) bits.push('支持思考');
-    out.push({ id, name: model, ...(bits.length ? { description: bits.join(' · ') } : {}) });
+    out.push({ id, name: model, ...(bits.length ? { description: bits.join('，') } : {}) });
   }
   return out;
 }
@@ -852,7 +863,7 @@ export function describeModel(raw: RawProviderModel): string | undefined {
     .map(m => MODALITY_LABEL[m] ?? m);
   if (mods.length) parts.push(mods.join('/'));
   if (raw.reasoning) parts.push('支持推理');
-  return parts.length ? parts.join(' · ') : undefined;
+  return parts.length ? parts.join('，') : undefined;
 }
 
 export function providerLabel(provider: string): string {
@@ -952,8 +963,8 @@ async function runCliEnumeration(spec: {
   args: string[];
   extraDirs?: string[];
 }): Promise<string | null> {
-  const binPath = spec.bin === 'opencode' ? findOpenCodeCli() :
-    findExecutable(spec.bin, [...(spec.extraDirs ?? []).map(expandPath), ...userAgentBinDirs()]);
+  const binPath = runtimeForCommand(spec.bin) ?? (spec.bin === 'opencode' ? findOpenCodeCli() :
+    findExecutable(spec.bin, [...(spec.extraDirs ?? []).map(expandPath), ...userAgentBinDirs()]));
   if (!binPath) return null;
   const target = resolveAnyLaunchTarget(binPath);
   if (target.problem) {
@@ -1044,6 +1055,76 @@ function writeDiskCache(next: CatalogState): void {
   }
 }
 
+/** Pi 的配置（settings / models / auth / 相关环境变量）是否在枚举后变过。 */
+function isPiCatalogStale(st: CatalogState): boolean {
+  const stored = st.fingerprints?.pi;
+  if (stored === undefined) return hasPiConfigFiles();
+  return stored !== piConfigFingerprint();
+}
+
+let piRefreshing: Promise<boolean> | null = null;
+
+/**
+ * 只重新枚举 Pi，并把它合并回现有目录。
+ *
+ * Pi 的模型清单直接由 `~/.pi/agent` 的配置决定；用户换 provider、改默认模型
+ * 或开关 Key 后，24h 的整目录缓存还在，但 Pi 的真实清单已经变了。整目录刷新
+ * 要把 qoder 等慢 CLI 一起跑一遍，这里只跑 `pi --list-models`（实测约 1s）。
+ */
+async function refreshPiCatalog(): Promise<boolean> {
+  if (piRefreshing) return piRefreshing;
+  piRefreshing = (async () => {
+    if (loading) {
+      try { await loading; } catch { /* fall through to a targeted refresh */ }
+    }
+    const src = CATALOG_SOURCES.pi;
+    if (!src.cli) return false;
+    const stdout = await runCliEnumeration(src.cli);
+    if (stdout === null) return false;
+    const parsed = parsePiModels(stdout);
+    const allowed = new Set(filterPiModelRefsForConfig(parsed.map(e => e.id)));
+    const entries = parsed.filter(e => allowed.has(e.id));
+    const refs = entries.map(e => e.id);
+    const detail: Record<string, ModelDetail> = {};
+    for (const e of entries) {
+      detail[e.id] = { name: e.name, description: e.description, reasoning: e.reasoning };
+    }
+    const base: CatalogState = state ?? readDiskCache({ allowStale: true }) ?? {
+      version: CACHE_VERSION,
+      fetchedAt: Date.now(),
+      agents: {},
+      providers: {},
+      details: {},
+      defaults: {},
+      fingerprints: {},
+    };
+    const defaults = { ...(base.defaults ?? {}) };
+    const declared = readPiDefaultModel();
+    if (declared) defaults.pi = declared;
+    else delete defaults.pi;
+    const next: CatalogState = {
+      ...base,
+      version: CACHE_VERSION,
+      fetchedAt: Date.now(),
+      agents: { ...base.agents, pi: refs },
+      providers: base.providers ?? {},
+      details: { ...(base.details ?? {}), pi: detail },
+      defaults,
+      fingerprints: { ...(base.fingerprints ?? {}), pi: piConfigFingerprint() },
+    };
+    state = next;
+    memFetchedAt = next.fetchedAt;
+    writeDiskCache(next);
+    return true;
+  })().catch(e => {
+    console.warn('[ModelCatalog] Pi 目录刷新失败（继续用旧目录）：', String(e));
+    return false;
+  }).finally(() => {
+    piRefreshing = null;
+  });
+  return piRefreshing;
+}
+
 /** 真正去拿一次数据：CLI 枚举 + （仅 opencode）models.dev 元数据 */
 async function refreshCatalog(): Promise<CatalogState> {
   // 1) 先枚举：知道「能跑什么」，才知道要去 models.dev 取哪些 provider。
@@ -1071,7 +1152,7 @@ async function refreshCatalog(): Promise<CatalogState> {
       continue;
     }
 
-    const entries: CatalogEntry[] =
+    const parsed: CatalogEntry[] =
       format === 'qoder'
         ? parseQoderModels(stdout)
         : format === 'cursor'
@@ -1079,6 +1160,10 @@ async function refreshCatalog(): Promise<CatalogState> {
           : format === 'pi-table'
             ? parsePiModels(stdout)
             : parseCodexModels(stdout);
+    const keepRefs = format === 'pi-table'
+      ? new Set(filterPiModelRefsForConfig(parsed.map(e => e.id)))
+      : null;
+    const entries = keepRefs ? parsed.filter(e => keepRefs.has(e.id)) : parsed;
 
     // qoder 的 CLI 只吐 Default + Custom（见 QODER_VERIFIED_EXTRA 的说明），
     // 把实测路由通过的 New Models 补上。只在 qoder 分支做，别的影响不到 codex。
@@ -1119,6 +1204,12 @@ async function refreshCatalog(): Promise<CatalogState> {
     if (format === 'cursor') {
       // cursor 把「当前 / 默认」写在枚举输出的行尾，不用另外读配置文件。
       const declared = parseCursorDefaultModel(stdout);
+      if (declared) defaults[agentId] = declared;
+    }
+
+    if (format === 'pi-table') {
+      // pi 不带 --model 时用 settings.json 的 defaultProvider/defaultModel。
+      const declared = readPiDefaultModel();
       if (declared) defaults[agentId] = declared;
     }
   }
@@ -1164,6 +1255,7 @@ async function refreshCatalog(): Promise<CatalogState> {
     providers,
     details,
     defaults,
+    fingerprints: { pi: piConfigFingerprint() },
   };
   state = next;
   memFetchedAt = next.fetchedAt;
@@ -1266,11 +1358,20 @@ export function invalidateCatalog(): void {
  * - qoder / codex：`buildListOptions` 只用 CLI 自己给的显示名与描述，
  *   **保持来源顺序、不标角标**（没有价格数据就不标）。
  */
-export async function getModelsForAgent(agentId: string): Promise<ModelOption[]> {
+export async function getModelsForAgent(agentId: string, force = false): Promise<ModelOption[]> {
   const src = CATALOG_SOURCES[agentId];
   if (!src) return [];
+  if (agentId === 'pi') {
+    const cached = state ?? readDiskCache({ allowStale: true });
+    if (force || (cached ? isPiCatalogStale(cached) : false)) {
+      await refreshPiCatalog();
+    }
+  } else if (force) {
+    await loadCatalog(true);
+  }
   const st = await loadCatalog();
-  const refs = st.agents[agentId] ?? [];
+  const rawRefs = st.agents[agentId] ?? [];
+  const refs = agentId === 'pi' ? filterPiModelRefsForConfig(rawRefs) : rawRefs;
   if ((src.format ?? 'provider-model') !== 'provider-model') {
     return buildListOptions(refs, st.details?.[agentId]);
   }
@@ -1285,13 +1386,45 @@ export async function getModelsForAgent(agentId: string): Promise<ModelOption[]>
  * 返回 undefined，前端会退化成「列表第一条」，不会瞎填一个模型名。
  */
 export async function getDefaultModelForAgent(agentId: string): Promise<string | undefined> {
+  if (agentId === 'pi') {
+    const declared = readPiDefaultModel();
+    if (declared) return declared;
+  }
   if (!CATALOG_SOURCES[agentId]) return undefined;
   const st = await loadCatalog();
   return st.defaults?.[agentId];
 }
 
 export function getCachedDefaultModelForAgent(agentId: string): string | undefined {
+  if (agentId === 'pi') {
+    const declared = readPiDefaultModel();
+    if (declared) return declared;
+  }
   return state?.defaults?.[agentId] ?? readDiskCache({ allowStale: true })?.defaults?.[agentId];
+}
+
+/**
+ * 会话里存的模型是否已经不在该 Agent 的当前目录里（目前只对 Pi）。
+ *
+ * Pi 以前没把 settings.json 的默认模型交给前端，会话里可能存着从旧缓存
+ * 自动选中的模型（例如已移除的 antigravity 或没配置凭据的 openai）。
+ * 配置已变而目录尚未重枚举时，除 Pi 当前默认模型外的旧记录都先回退，
+ * 交给 Pi 自己的默认模型，避免把失效名字继续传给 `--model`。
+ */
+export function isStaleCatalogModel(agentId: string, modelId?: string | null): boolean {
+  if (!modelId) return false;
+  const src = CATALOG_SOURCES[agentId];
+  if (!src || src.format !== 'pi-table') return false;
+  const st = state ?? readDiskCache({ allowStale: true });
+  if (!st) return false;
+  const declared = readPiDefaultModel();
+  if (declared && modelId === declared) return false;
+  if (isPiCatalogStale(st)) return true;
+  const refs = filterPiModelRefsForConfig(st.agents?.[agentId] ?? []);
+  if (refs.length === 0) return false;
+  if (refs.includes(modelId)) return false;
+  if (readPiConfiguredModels().includes(modelId)) return false;
+  return true;
 }
 
 /**
@@ -1307,7 +1440,9 @@ export function getCachedDefaultModelForAgent(agentId: string): string | undefin
  */
 export function isCatalogModel(agentId: string, modelId: string): boolean {
   const refs = state?.agents[agentId];
-  return refs ? refs.includes(modelId) : false;
+  if (!refs) return false;
+  if (agentId === 'pi') return filterPiModelRefsForConfig(refs).includes(modelId);
+  return refs.includes(modelId);
 }
 
 /**

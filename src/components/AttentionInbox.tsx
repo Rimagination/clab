@@ -1,11 +1,17 @@
-import { ArrowUpRight } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { CircleAlert, Clock3, GitPullRequest, Inbox, CirclePause, MessageCircleQuestion, MessagesSquare, MessageSquare,
+  ChevronRight, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-react';
+import { Popconfirm } from 'tdesign-react';
+import { GuestNotice } from './GuestSharing';
 import type { ResearchAttentionItem } from '../../shared/research-queue';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
-import { DetailEmptyState } from './DetailEmptyState';
+import { refreshFleet } from '../fleet';
+import { useOverflowY } from '../hooks/useOverflowY';
+import { CompactButton } from './CompactButton';
 import { WorkActivityMap } from './WorkActivityMap';
-import { ScheduleAttentionCard, useRemoteScheduleAttention } from './ScheduleAttention';
+import { WorkInboxDetail, type InboxActions, type InboxRow } from './WorkInbox';
+import './attention-inbox.css';
 
 export function useAttentionInbox() {
   const [items, setItems] = useState<ResearchAttentionItem[]>();
@@ -46,115 +52,195 @@ export function useAttentionInbox() {
   return items;
 }
 
-export function AttentionInbox({ items, onOpen }: {
-  items: ResearchAttentionItem[] | undefined;
-  onOpen: (item: ResearchAttentionItem) => void;
+const labels = {
+  approval: ['等待审批', 'Approval requested'], decision: ['等待决定', 'Decision needed'],
+  failed: ['执行失败', 'Failed'], interrupted: ['已中断', 'Interrupted'],
+  question: ['成员提问', 'Question'], queue: ['队列已暂停', 'Queue paused'],
+  pr: ['有更新', 'Updated'], research: ['等待答复', 'Awaiting reply'],
+  schedule: ['执行失败', 'Failed'], record: ['已处理', 'Handled'],
+};
+const icons = { approval: ShieldCheck, decision: MessageCircleQuestion, failed: MessageSquare,
+  interrupted: MessageSquare, question: MessageCircleQuestion, queue: CirclePause,
+  pr: GitPullRequest, research: MessagesSquare, schedule: Clock3, record: Inbox };
+const kindOf = (row: InboxRow) => row.type === 'notice' ? row.item.kind : row.type === 'record' ? row.kind : row.type;
+const outcomes: Partial<Record<keyof typeof icons, [string, string]>> = {
+  approval: ['审批已处理', 'Request handled'], question: ['已答复', 'Answered'],
+  research: ['已答复', 'Answered'], decision: ['已答复', 'Answered'], pr: ['已读', 'Read'],
+};
+const hostOf = (row: InboxRow) => row.type === 'schedule' && row.machine.hostId ? row.machine.hostName : row.host?.name;
+
+function InboxItem({ row, title, onRemove, onUpdate, busy, act, ...actions }: InboxActions & {
+  row: InboxRow;
+  title: string;
+  onRemove: () => void;
+  onUpdate: (state: 'ignored' | 'restore') => void;
+  busy: boolean;
+  act: (task: () => Promise<void>) => void;
 }) {
   const { t, locale } = useTranslation();
-  const [history, setHistory] = useState(false);
-  const [answering, setAnswering] = useState<string>();
-  const [answer, setAnswer] = useState('');
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState('');
-  const remote = useRemoteScheduleAttention();
-  const pending = items?.filter(item => !item.decision.answer) ?? [];
-  const pendingRemote = remote.hosts.reduce((count, host) => count + host.items.filter(item => item.run.status === 'error').length, 0);
-  const visibleRemote = remote.hosts.flatMap(host => host.items.filter(item => history === (item.run.status === 'ok'))
-    .map(item => ({ host, item })));
-  const remoteIssues = history ? [] : remote.hosts.filter(host => host.error);
-  const visible = history ? items?.filter(item => item.decision.answer) ?? [] : pending;
-  const date = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-
-  async function answerAssistant(item: ResearchAttentionItem) {
-    setSending(true);
-    setError('');
-    try {
-      const response = await api.post(`/api/assistant/attention/${encodeURIComponent(item.decision.id)}/answer`, {
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: answer.trim() }),
-      });
-      if (!response.ok) throw new Error((await response.json().catch(() => null))?.error || '提交失败，请重试。');
-      setAnswering(undefined);
-      setAnswer('');
-      window.dispatchEvent(new Event('clab:attention-changed'));
-      onOpen(item);
-    } catch (cause) { setError((cause as Error).message); }
-    finally { setSending(false); }
-  }
-
-  return (
-    <section data-attention-inbox className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg bg-[var(--tc-surface-content)]">
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex min-h-full w-full max-w-[760px] flex-col px-5 py-6 sm:px-8 sm:py-9">
-          <div className="mb-4 flex shrink-0 gap-4" style={{ boxShadow: 'inset 0 -1px var(--tc-edge-strong)' }}
-            role="group" aria-label={t('nav.attention')}>
-            {[false, true].map(answered => (
-              <button key={String(answered)} type="button" aria-pressed={history === answered}
-                className={`px-1 pb-2 text-sm ${history === answered ? 'font-semibold' : 'text-[var(--td-text-color-secondary)]'}`}
-                style={history === answered ? { boxShadow: 'inset 0 -2px var(--tc-sidebar-accent)' } : undefined}
-                onClick={() => setHistory(answered)}>
-                {answered ? t('attention.history') : t('attention.pending', { count: pending.length + pendingRemote })}
-              </button>
-            ))}
-          </div>
-          {items === undefined && !visibleRemote.length && !remoteIssues.length ? <p className="py-8 text-sm text-[var(--td-text-color-secondary)]" role="status">{t('attention.loading')}</p>
-            : visible.length === 0 && !visibleRemote.length && !remoteIssues.length ? (
-              history ? <DetailEmptyState message={t('attention.emptyHistory')} /> : <WorkActivityMap />
-            ) : (
-              <ul className="space-y-3">
-                {remoteIssues.map(host => <li key={host.hostId} role="status" className="tc-card tc-card--lg grid gap-1 p-4 text-caption">
-                  <strong>{host.hostName}</strong><span>{host.error}</span>
-                </li>)}
-                {visibleRemote.map(({ host, item }) => <ScheduleAttentionCard key={host.hostId + '/' + item.run.id}
-                  host={host} item={item} onUpdate={remote.refresh} />)}
-                {visible.map(item => {
-                  const { decision } = item;
-                  const timestamp = decision.answer?.at ?? decision.requestedAt;
-                  return (
-                    <li key={decision.id} className="tc-card tc-card--lg grid gap-2 p-4 sm:p-5">
-                      <div className="flex items-baseline justify-between gap-3 text-caption text-[var(--td-text-color-secondary)]">
-                        <span className="truncate" title={item.sessionTitle}>{item.sessionTitle}</span>
-                        <time className="shrink-0 tabular-nums" dateTime={timestamp}>{date.format(new Date(timestamp))}</time>
-                      </div>
-                      <h2 className="break-words text-base font-semibold">{decision.question}</h2>
-                      <p className="break-words text-sm text-[var(--td-text-color-secondary)]">{decision.reason}</p>
-                      {decision.answer && <p className="whitespace-pre-wrap break-words text-sm">
-                        <strong>{t('attention.answerLabel')}</strong> {decision.answer.text}
-                      </p>}
-                      {item.source === 'assistant' && !decision.answer ? (
-                        answering === decision.id ? (
-                          <form className="grid gap-2" onSubmit={event => { event.preventDefault(); void answerAssistant(item); }}>
-                            {decision.options.length > 0 && <div className="flex flex-wrap gap-2">
-                              {decision.options.map((option, index) => <button type="button" key={index}
-                                className="tc-btn-secondary" aria-pressed={answer === option}
-                                onClick={() => setAnswer(option)}>{option}</button>)}
-                            </div>}
-                            <textarea aria-label="答复我的助理" placeholder="告诉助理你的决定" className="tc-input min-h-16 w-full p-2"
-                              value={answer} onChange={event => setAnswer(event.currentTarget.value)} maxLength={6000} />
-                            {error && <p role="alert" className="text-caption text-[var(--tc-status-danger)]">{error}</p>}
-                            <div className="flex gap-2">
-                              <button type="submit" className="tc-btn-brand" disabled={sending || !answer.trim()}>答复并继续</button>
-                              <button type="button" className="tc-btn-secondary" disabled={sending}
-                                onClick={() => setAnswering(undefined)}>取消</button>
-                            </div>
-                          </form>
-                        ) : <div className="flex flex-wrap gap-2">
-                          <button type="button" className="tc-btn-secondary" onClick={() => {
-                            setAnswering(decision.id); setAnswer(''); setError('');
-                          }}>答复助理</button>
-                          <button type="button" className="tc-btn-secondary" onClick={() => onOpen(item)}>查看对话<ArrowUpRight size={14} /></button>
-                        </div>
-                      ) : (
-                        <button type="button" className="tc-btn-secondary mt-1 w-fit" onClick={() => onOpen(item)}>
-                          {t(decision.answer ? 'attention.openTask' : 'attention.openAndAnswer')}<ArrowUpRight size={14} />
-                        </button>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
+  const en = locale === 'en';
+  const [expanded, setExpanded] = useState(false);
+  const subject = useRef<HTMLSpanElement>(null);
+  const [clipped, setClipped] = useState(false);
+  useLayoutEffect(() => {
+    const node = subject.current;
+    if (!expanded || !node) return;
+    const measure = () => setClipped(node.scrollWidth > node.clientWidth + 1);
+    measure();
+    const resize = new ResizeObserver(measure);
+    resize.observe(node);
+    return () => resize.disconnect();
+  }, [expanded, title]);
+  const detailId = useId();
+  const kind = kindOf(row);
+  const Icon = icons[kind];
+  const machine = hostOf(row);
+  const date = row.at ? new Date(row.at) : null;
+  const day = date && (date.toDateString() === new Date().toDateString() ? (en ? 'Today' : '今天') :
+    date.toLocaleDateString(locale, { month: 'short', day: 'numeric', ...(date.getFullYear() !== new Date().getFullYear() && { year: 'numeric' }) }));
+  const time = date && date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false });
+  const run = row.type === 'schedule' ? row.item.run : undefined;
+  const step = run?.steps && run.steps.length > 1 ? run.steps.findIndex(entry => entry.status === 'error') + 1 : 0;
+  const failed = !row.done && (kind === 'failed' || run?.status === 'error');
+  const outcome = run ? t('sched.resumed') : outcomes[kind]?.[en ? 1 : 0] ?? t('attention.handled');
+  const status = row.ignored ? t('attention.ignored') : row.done ? outcome
+    : step ? t('sched.stepFailed', { n: step }) : labels[kind][en ? 1 : 0];
+  const label = [machine, title, status].filter(Boolean).join(' ');
+  const canRestore = row.ignored && row.type !== 'record';
+  const left = <>
+    <span className="inbox-symbol"><Icon size={16} aria-hidden="true" /></span>
+    <span className="inbox-line">
+      {machine && <span className="inbox-machine truncate">{machine}</span>}
+      <span className="truncate font-medium" ref={subject}>{title}</span>
+      <span className="inbox-status" data-failed={failed}>
+        {failed && <CircleAlert size={14} aria-hidden="true" />}{status}
+      </span>
+      <ChevronRight className="inbox-chevron" aria-hidden="true" size={14} />
+    </span>
+  </>;
+  return <li className="inbox-item" data-inbox-kind={kind} data-inbox-host={row.host?.id}
+    data-remote-schedule-run={run?.id} data-status={run?.status} data-expanded={expanded}>
+    <div className="inbox-row tc-list-item">
+      <button type="button" className="inbox-summary" data-inbox-toggle aria-expanded={expanded} aria-controls={detailId}
+        title={label} onClick={() => setExpanded(!expanded)}>{left}</button>
+      <div className="inbox-end" data-has-date={!!date}>
+        {date && <time dateTime={date.toISOString()} title={date.toLocaleString(locale)}
+          className="text-secondary tabular-nums">{day} {time}</time>}
+        <div className="inbox-actions">
+          {row.done ? <Popconfirm placement="bottom-right" content={t('attention.removeConfirm')}
+            confirmBtn={t('attention.remove')} cancelBtn={t('attention.answerCancel')} onConfirm={onRemove}>
+            <CompactButton theme="danger" variant="text" disabled={busy}>{t('attention.remove')}</CompactButton>
+          </Popconfirm> : <CompactButton variant="text" theme="default" disabled={busy} title={t('attention.ignoreHint')}
+            onClick={() => onUpdate('ignored')}>{t('attention.ignore')}</CompactButton>}
         </div>
       </div>
-    </section>
-  );
+    </div>
+    {expanded && <div id={detailId} className="inbox-detail text-body">
+      {clipped && <h2 className="text-body-lg font-medium">{title}</h2>}
+      {date && row.type !== 'schedule' && <p className="text-secondary text-[var(--td-text-color-secondary)]">{date.toLocaleString(locale)}</p>}
+      {machine && row.type !== 'schedule' && <p className="text-secondary text-[var(--td-text-color-secondary)]">{machine}</p>}
+      {row.ignored && <p className="text-secondary text-[var(--td-text-color-secondary)]">{t('attention.ignoreHint')}</p>}
+      {canRestore && <button type="button" className="tc-btn-secondary w-fit" disabled={busy}
+        onClick={() => onUpdate('restore')}>{t('attention.restore')}</button>}
+      <WorkInboxDetail {...actions} row={row} title={title} busy={busy} act={act} />
+    </div>}
+  </li>;
+}
+
+export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions }: InboxActions & {
+  guestCount?: number;
+  sessionTitle: (id: string) => string;
+  items: ResearchAttentionItem[] | undefined;
+}) {
+  const { work } = actions;
+  const { t, locale } = useTranslation();
+  const [history, setHistory] = useState(false);
+  const [search, setSearch] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const pending = useRef(false);
+  const clearIds = useRef<string[]>([]);
+  const { ref, overflowing, el } = useOverflowY<HTMLDivElement>();
+  const ready = work.ready && items !== undefined;
+  const titleOf = (row: InboxRow) => row.type === 'approval' && !row.host ? sessionTitle(row.item.sessionId) : row.title;
+  const term = search?.trim().toLocaleLowerCase();
+  const rows = history ? work.history : work.pending;
+  const visible = !term ? rows : rows.filter(row =>
+    [titleOf(row), hostOf(row), row.type === 'schedule' && row.item.run.error,
+      row.type === 'notice' && row.item.detail, row.type === 'research' && row.item.sessionTitle]
+      .some(value => typeof value === 'string' && value.toLocaleLowerCase().includes(term)));
+  const today = new Date().toDateString();
+  const handled = work.history.filter(row => !row.ignored && new Date(row.at).toDateString() === today).length;
+  const issues = history ? [] : [...work.hosts.filter(h => h.error).map(h => h.hostName + ' ' + h.error),
+    ...work.workspaces.filter(h => h.error).map(h => h.name + ' ' + h.error)];
+
+  async function act(task: () => Promise<void>) {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true); setError('');
+    try { await task(); }
+    catch (cause) { setError((cause as Error).message || t('attention.submitFailed')); }
+    finally { pending.current = false; setBusy(false); }
+  }
+  function changeTab(next: boolean) {
+    setHistory(next); setSearch(undefined); setError('');
+    el?.scrollTo(0, 0);
+  }
+  return <section data-attention-inbox className="inbox-panel flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg bg-[var(--tc-surface-content)]">
+    <div className="inbox-column shrink-0">
+      <header className="inbox-header">
+        <div className="inbox-intro">
+          <h1 className="text-display font-semibold">{!ready && !work.count && !guestCount ? t('attention.loading') :
+            work.count + guestCount ? t('attention.summary', { count: work.count + guestCount }) : t('attention.empty')}</h1>
+          {handled > 0 && <button type="button" className="text-body text-[var(--td-text-color-secondary)]"
+            onClick={() => changeTab(true)}>{t('attention.handledToday', { count: handled })}</button>}
+        </div>
+        <div className="inbox-tools ml-auto flex max-w-full shrink-0 items-center gap-1">
+          {search !== undefined && <input type="search" autoFocus className="tc-input h-8 w-56 min-w-0 px-2 text-body"
+            aria-label={t('attention.search')} placeholder={t('attention.search')} value={search}
+            onChange={e => setSearch(e.currentTarget.value)} onKeyDown={e => { if (e.key === 'Escape') setSearch(undefined); }} />}
+          <button className="tc-icon-btn size-8 shrink-0" type="button" aria-label={t('attention.search')} title={t('attention.search')}
+            aria-pressed={search !== undefined} onClick={() => setSearch(search === undefined ? '' : undefined)}>
+            <Search size={16} aria-hidden="true" />
+          </button>
+          <button className="tc-icon-btn size-8 shrink-0" type="button" aria-label={t('attention.refresh')} title={t('attention.refresh')}
+            onClick={() => {
+              window.dispatchEvent(new Event('clab:attention-changed'));
+              window.dispatchEvent(new Event('clab:pull-request-watch-changed'));
+              refreshFleet(); void work.refreshRemote();
+            }}><RefreshCw size={16} aria-hidden="true" /></button>
+        </div>
+      </header>
+      <div className="flex min-h-10 flex-wrap items-center justify-between gap-2 pb-1">
+        <div className="flex items-center gap-5" role="group" aria-label={t('nav.attention')}>
+          {[false, true].map(past => <button key={String(past)} type="button" aria-pressed={history === past}
+            className={`inbox-tab text-body-lg ${history === past ? 'font-semibold' : 'text-[var(--td-text-color-secondary)]'}`}
+            onClick={() => changeTab(past)}>{past ? t('attention.history') : t('attention.pending')}</button>)}
+        </div>
+        {history && work.history.length > 0 && !term && <Popconfirm placement="bottom-right"
+          content={t('attention.clearConfirm')} confirmBtn={t('attention.clear')} cancelBtn={t('attention.answerCancel')}
+          onVisibleChange={open => { if (open) clearIds.current = work.history.map(row => row.id); }}
+          onConfirm={() => void act(() => work.update('deleted', clearIds.current))}>
+          <CompactButton variant="text" theme="default" disabled={busy} icon={<Trash2 size={14} />}>{t('attention.clear')}</CompactButton>
+        </Popconfirm>}
+      </div>
+      {work.offline && <p role="status" className="py-1 text-secondary">{locale === 'en' ? 'Some tasks could not be refreshed.' : '部分提醒暂时无法刷新。'}</p>}
+      {error && <p className="inbox-error text-body text-[var(--tc-status-danger)]" role="alert">{error}</p>}
+    </div>
+    <div className="tc-scroll-fade min-h-0 flex-1 overflow-y-auto" ref={ref} data-fade={overflowing ? '1' : undefined}>
+      <div className="inbox-column pt-2">
+        {!history && !term && <GuestNotice title={sessionTitle} pendingOnly />}
+        {issues.map((issue, i) => <p key={i} className="inbox-error py-2 text-secondary" role="status">{issue}</p>)}
+        {visible.length > 0 ? <ul className="min-w-0 list-none">
+          {visible.map(row => {
+            const title = titleOf(row);
+            return <InboxItem {...actions} key={row.id} row={row} title={title} busy={busy} act={act}
+              onUpdate={state => void act(() => work.update(state, [row.id], title))}
+              onRemove={() => void act(() => work.update('deleted', [row.id]))} />;
+          })}
+        </ul> : term || history ? <p className="py-6 text-body text-[var(--td-text-color-secondary)]" role="status">
+          {term ? t('attention.noMatches') : t('attention.emptyHistory')}</p> : ready && !issues.length && <WorkActivityMap />}
+      </div>
+    </div>
+  </section>;
 }

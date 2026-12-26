@@ -50,6 +50,12 @@ export function useAgentRegistry() {
     }
   }, []);
 
+  useEffect(() => {
+    const refresh = () => { void load(); };
+    window.addEventListener('clab:agent-runtime-settled', refresh);
+    return () => window.removeEventListener('clab:agent-runtime-settled', refresh);
+  }, [load]);
+
   const rememberAgent = useCallback((agent: RegisteredAgent) => {
     ++rosterVersion.current;
     const hidden = hiddenAgents.some(entry => entry.id === agent.id);
@@ -179,7 +185,7 @@ export function useAgentRegistry() {
    * 60 秒只是兜底节奏 —— 用户打开通讯录或手动重新探测都会立刻刷新。
    */
   useEffect(() => {
-    const timer = setInterval(() => void load(), 60_000);
+    const timer = setInterval(() => { if (!document.hidden) void load(); }, 60_000);
     return () => clearInterval(timer);
   }, [load]);
 

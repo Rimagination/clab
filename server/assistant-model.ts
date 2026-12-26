@@ -5,6 +5,7 @@ import { findDef } from './agents/definitions.js';
 import { getDefaultModelForAgent } from './agents/modelCatalog.js';
 import { registry } from './agents/registry.js';
 import { dataDirPath } from './paths.js';
+import { boundProvider, sharedModelValue } from './shared-providers.js';
 
 const file = join(dataDirPath, 'assistant-model.json');
 const initial: AssistantModel = { agentId: 'codex' };
@@ -28,13 +29,16 @@ export function saveAssistantDefault(choice: AssistantModel): void {
 
 export async function resolveAssistantModel(choice: AssistantModel): Promise<AssistantModel> {
   const { agentId } = choice;
-  const model = choice.model ?? (await getDefaultModelForAgent(agentId)) ?? findDef(agentId)?.defaultModel;
+  const provider = boundProvider(agentId);
+  const model = provider ? sharedModelValue(agentId, provider) : choice.model ?? registry.runtimeDefaultModel(agentId)
+    ?? (await getDefaultModelForAgent(agentId)) ?? findDef(agentId)?.defaultModel;
   return { agentId, model };
 }
 
 export function assistantModelLabel({ agentId, model }: AssistantModel, name?: string): string {
-  if (agentId === 'antigravity') return `${name || model || 'Gemini'} · Antigravity`;
-  return `Codex · ${name || model || '默认模型'}`;
+  if (agentId === 'antigravity') return `${name || model || 'Gemini'} Antigravity`;
+  const agentName = registry.get(agentId)?.name ?? findDef(agentId)?.descriptor.name ?? agentId;
+  return `${agentName} ${name || model || '默认模型'}`;
 }
 
 export async function assistantModelOptions(): Promise<AssistantModelOption[]> {

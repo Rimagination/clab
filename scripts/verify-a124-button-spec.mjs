@@ -415,7 +415,7 @@ async function main() {
   await page.waitForTimeout(400);
 
   // 2) 聊天 → 「新建」→ 发起群聊
-  await page.locator('nav button[aria-label="聊天"]').click();
+  await page.locator('nav button[aria-label="会话"]').click();
   await page.getByRole('button', { name: '新建', exact: true }).click();
   await page.locator('[data-start-group]').click();
   await page.waitForTimeout(700);

@@ -19,6 +19,7 @@
  */
 
 import { findDef } from './agents/definitions.js';
+import { loadPrefs } from './preferences.js';
 
 /**
  * 旧平台默认模型。**仅作为历史遗留值的过滤哨兵**，不再作为任何 Agent 的默认值。
@@ -91,6 +92,18 @@ let configuredLookup: ConfiguredModelLookup | null = null;
 let boundModel: ((agentId: string) => string | undefined) | undefined;
 export function setBoundModelLookup(fn: typeof boundModel) { boundModel = fn; }
 
+/**
+ * 「会话里存的模型已不在该 Agent 当前目录里」的查表函数（Pi 等动态目录 Agent）。
+ *
+ * 与 Tencent SDK 的 `isStaleSdkModel` 同一角色：失效的旧模型名不再原样传给
+ * CLI，而是回退 undefined，让 Agent 用自己的默认模型。
+ */
+export type StaleCatalogModelLookup = (agentId: string, modelId: string) => boolean;
+let staleCatalogLookup: StaleCatalogModelLookup | null = null;
+export function setStaleCatalogModelLookup(fn: StaleCatalogModelLookup | null) {
+  staleCatalogLookup = fn;
+}
+
 /** 注册/清除本机配置模型查表（传 null 可复位，供测试使用） */
 export function setConfiguredModelLookup(fn: ConfiguredModelLookup | null): void {
   configuredLookup = fn;
@@ -109,6 +122,7 @@ export function resolveModelForAgent(
 ): string | undefined {
   const pinned = boundModel?.(agentId);
   if (pinned) return pinned;
+  if (!requested) requested = loadPrefs().agentDefaultModels?.[agentId] || undefined;
   const def = findDef(agentId);
   if (!def) return requested || undefined;
 
@@ -184,5 +198,6 @@ export function resolveStoredModelForAgent(
   stored?: string | null
 ): string | undefined {
   if (isStaleSdkModel(agentId, stored)) return undefined;
+  if (stored && staleCatalogLookup?.(agentId, stored)) return undefined;
   return resolveModelForAgent(agentId, stored);
 }

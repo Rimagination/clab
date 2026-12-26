@@ -3,16 +3,19 @@
  *
  * ## 这一层守的是什么
  *
- * P5-D 把 OPC 库里「目标 Agent 自己没有的」技能拷进一个 plugin 壳，用
- * `--plugin-dir` 指给 qoder。真机已经验证过（`qodercli plugin validate` +
- * 一次 `-p` 会话里模型能列出 `clab-skill-plugin:shared-one`），但这个链路有
- * 三件**做错了也不报错**的事，必须由自动化闸门守住：
+ * P5-D 把 OPC 库里「目标 Agent 自己没有的」技能放进共享库，用
+ * `--plugin-dir` 指给 qoder、`--skill` 指给 pi。真机已经验证过
+ * （`qodercli plugin validate` + 一次 `-p` 会话里模型能列出
+ * `clab-skill-plugin:shared-one`），但这个链路有几件**做错了也不报错**的事，
+ * 必须由自动化闸门守住：
  *
- * 1. **必须真的可读**。之前用 junction，本机受限文件系统会让链接静默失效
+ * 1. **必须只保存一份**。共享库 `data/extensions/skills` 是唯一内容存储；
+ *    各 Agent 的 view 用硬链接引用同一 inode，不再复制整套技能文件。
+ * 2. **必须真的可读**。之前用 junction，本机受限文件系统会让链接静默失效
  *    （`symlinkSync` 不报错、`lstat` 却 ENOENT），表现是技能在客户端里消失。
- *    现在改为拷贝，闸门直接读 `SKILL.md` 证明内容在。
- * 2. **必须幂等**。拷贝是每轮启动参数都要走的路径，不快照 mtime 就会每次重拷。
- * 3. **必须零写入**。壳只能建在 `data/extensions/` 下；全程不碰假主目录里的
+ *    硬链接是普通目录项，闸门直接读 `SKILL.md` 并比对 inode 证明零额外占用。
+ * 3. **必须幂等**。启动参数每轮都要拼，签名没变就不该重建 view。
+ * 4. **必须零写入**。壳只能建在 `data/extensions/` 下；全程不碰假主目录里的
  *    任何文件（末尾拿文件树快照证明）。
  *
  * ## 假环境
@@ -92,9 +95,11 @@ const store = await import('../server/extensions/store.js');
 
 importer.runImport();
 
-const PLUGIN_ROOT = path.join(DATA, 'extensions', 'clab-skill-plugin');
+const PLUGIN_ROOT = path.join(DATA, 'extensions', 'clab-skill-plugin', 'qoder');
 const SKILLS_DIR = path.join(PLUGIN_ROOT, 'skills');
 const entry = (name: string): string => path.join(SKILLS_DIR, name);
+const MIRROR_ROOT = path.join(DATA, 'extensions', 'skills');
+const mirrorEntry = (name: string): string => path.join(MIRROR_ROOT, name);
 
 /* ══════════════ [1] 源码接线 ══════════════ */
 
@@ -113,16 +118,20 @@ const defsSrc = stripComments(
 
 ok(/export function skillArgsFor/.test(distSrc), 'distribute.ts 导出 skillArgsFor');
 ok(/skillArgsFor\(agentId\)/.test(defsSrc), 'qoder 的 buildArgs 真的拼了技能参数');
-/* 拷贝口径的硬证据：剥掉注释后不该有 symlink/junction 的建链代码。
-   注释里可以留着「为什么不用 junction」的说明 —— 所以必须先剥注释再判。 */
+ok(/skillArgsFor\('pi'\)/.test(defsSrc), 'pi 的 buildArgs 也拼了技能参数');
+/* 零重复存储的硬证据：共享库文件与 view 文件共享 inode（硬链接），
+   且不再建 symlink/junction（注释里保留踩坑说明，必须先剥注释再判）。 */
 ok(
   !/symlinkSync|createJunction|linkUsable/.test(stripComments(distSrc)),
-  'distribute.ts 不再建链接（只有拷贝）'
+  'distribute.ts 不建 symlink / junction'
 );
-ok(
-  /PLUGIN_DIR_AGENTS\s*=\s*new Set\(\['qoder',\s*'qoder-cn'\]\)/.test(distSrc),
-  '只对 qoder / qoder-cn 传 --plugin-dir（gemini 不在里面）'
+ok(/fs\.linkSync\(/.test(stripComments(distSrc)), 'view 通过硬链接引用共享库（同 inode）');
+const targetsSrc = fs.readFileSync(
+  path.join(process.cwd(), 'server', 'extensions', 'targets.ts'),
+  'utf8'
 );
+ok(new RegExp("agentId: 'qoder'[^\\n]*skillMount: 'plugin-dir'").test(targetsSrc), 'qoder 通过声明式 skillMount 走 --plugin-dir');
+ok(new RegExp("agentId: 'pi'[^\\n]*skillMount: 'skill-flag'").test(targetsSrc), 'pi 通过声明式 skillMount 走 --skill');
 
 /* ══════════════ [2] 参数与壳形状 ══════════════ */
 
@@ -155,7 +164,15 @@ try {
 ok(body.includes('第一版正文'), 'SKILL.md 读得到，且是镜像里的正文', body.slice(0, 20));
 ok(
   fs.existsSync(path.join(entry('shared-one'), 'scripts', 'run.sh')),
-  '整目录都搬过去了（scripts/ 一起）'
+  '整目录都挂上了（scripts/ 一起）'
+);
+const mirrorSkillFile = path.join(mirrorEntry('shared-one'), 'SKILL.md');
+const viewStats = fs.statSync(skillFile);
+const mirrorStats = fs.statSync(mirrorSkillFile);
+ok(
+  viewStats.ino !== 0 && viewStats.ino === mirrorStats.ino,
+  'view 与共享库是同一 inode（硬链接，不占第二份空间）',
+  `view=${viewStats.ino} mirror=${mirrorStats.ino}`
 );
 ok(
   !fs.existsSync(entry('own-two')),
@@ -176,7 +193,7 @@ distribute.skillArgsFor('qoder');
 const birth2 = fs.statSync(entry('shared-one')).birthtimeMs;
 ok(
   birth1 === birth2,
-  '第二次调用没有重建目录（size + mtime 一致就跳过）',
+  '第二次调用没有重建目录（签名没变就跳过）',
   `${birth1} vs ${birth2}`
 );
 
@@ -208,6 +225,29 @@ store.toggleEnabled('skill', 'shared-one', true);
 store.toggleEnabled('skill', 'gemini-own', true);
 distribute.skillArgsFor('qoder');
 ok(fs.existsSync(skillFile), '重新启用后又会回到壳里');
+
+/* ══════════════ [6b] Pi 直接用 --skill 挂共享库 ══════════════ */
+
+section('6b Pi 直接挂共享库');
+const piArgs = distribute.skillArgsFor('pi');
+ok(
+  piArgs.length > 0 && piArgs.length % 2 === 0 && piArgs.every((a, i) => i % 2 === 0 ? a === '--skill' : true),
+  'pi 参数是成对的 --skill <dir>',
+  piArgs.join(' ')
+);
+const piDirs = piArgs.filter((_, i) => i % 2 === 1);
+ok(
+  piDirs.some(d => path.resolve(d) === path.resolve(mirrorEntry('shared-one'))) &&
+    piDirs.some(d => path.resolve(d) === path.resolve(mirrorEntry('gemini-own'))) &&
+    piDirs.some(d => path.resolve(d) === path.resolve(mirrorEntry('own-two'))),
+  'pi 直接指向共享库目录（不是 plugin view），差集按 pi 自己的目录算',
+  piDirs.join(', ')
+);
+ok(!piArgs.includes('--plugin-dir'), 'pi 不走 --plugin-dir');
+ok(
+  piDirs.every(d => fs.existsSync(path.join(d, 'SKILL.md'))),
+  '传给 pi 的每个目录都真的可读'
+);
 
 /* ══════════════ [7] 边界 ══════════════ */
 

@@ -124,6 +124,21 @@ function cliApprovalContract(cliSrc: string): boolean {
 }
 
 /**
+ * ACP 通道契约：每轮权限（白名单 / fullAccess / clabTools）按会话存进 turnPermissions，
+ * `session/request_permission` 读回同一个 map 交给 decideAcpToolAccess，被拒时回 deny；
+ * clientApprovesFullAccess 的 fullAccess 自动放行也必须走这份每轮状态。
+ */
+function acpPermissionContract(acpSrc: string): boolean {
+  const code = stripComments(acpSrc);
+  const stored = /turnPermissions\.set\s*\(\s*acpSessionId\s*,\s*\{[\s\S]*?allowedTools:\s*ctx\.allowedTools[\s\S]*?fullAccess:\s*this\.def\.acp\?\.clientApprovesFullAccess\s*===\s*true/.test(code);
+  const readBack = /const\s+permissions\s*=\s*this\.turnPermissions\.get\s*\(\s*acpSessionId\s*\)/.test(code);
+  const gate = /const\s+gate\s*=\s*decideAcpToolAccess\s*\(\s*permissions\?\.allowedTools\s*,/.test(code);
+  const denied = /if\s*\(\s*!gate\.allowed\s*\)[\s\S]{0,260}?behavior:\s*['"]deny['"]/.test(code);
+  const fullAccessAllow = /const\s+allowOnce\s*=\s*permissions\?\.fullAccess\s*&&/.test(code);
+  return stored && readBack && gate && denied && fullAccessAllow;
+}
+
+/**
  * claude `--allowedTools` 名单不变量。
  * 类别口径来自 toolPolicy 的分类表（独立判据），不从 CLAUDE_TOOL_NAMES 读 ——
  * 后者是实现本身，拿它验证自己等于放水。
@@ -314,10 +329,12 @@ eq(permissionSupportFor('__nope__').enforced, [], '未知 Agent 安全兜底为�
 // Antigravity 的 ACP 模式通过 session/set_config_option 下发。
 {
   const support = permissionSupportFor('antigravity');
-  eq(support.enforced, ['default', 'acceptEdits'], 'Antigravity 暴露实际支持的权限档');
+  eq(support.enforced, ['default', 'acceptEdits', 'bypassPermissions'], 'Antigravity 暴露实际支持的权限档');
   eq(support.deviates, ['plan'], 'Antigravity 披露只读和原生计划模式的差异');
-  const modes = AGENT_DEFS.find(d => d.descriptor.id === 'antigravity')?.acp?.sessionOptions?.modes;
+  const anti = AGENT_DEFS.find(d => d.descriptor.id === 'antigravity');
+  const modes = anti?.acp?.sessionOptions?.modes;
   eq(modes, { default: 'default', acceptEdits: 'accept-edits', plan: 'plan' }, 'Antigravity 使用原生会话权限映射');
+  ok(anti?.acp?.clientApprovesFullAccess === true, 'Antigravity bypassPermissions 由客户端在权限请求里放行');
   ok(support.toolWhitelist?.enforced === true, 'Antigravity 复用 ACP 请求的工具白名单');
 }
 
@@ -631,8 +648,15 @@ for (const id of ['codex', 'opencode', 'gemini']) {
   );
 
   const acpSrc = readFileSync(new URL('../server/agents/adapters/acp.ts', import.meta.url), 'utf8');
-  ok(/decideAcpToolAccess\(/.test(acpSrc), 'hermes 声称与实现一致：ACP 授权请求里调了判据');
-  ok(/allowlists\.set\(acpSessionId, ctx\.allowedTools\)/.test(acpSrc), 'ACP 按会话存了白名单');
+  ok(acpPermissionContract(acpSrc), 'ACP 声称与实现一致：按会话存本轮权限、授权时读回并过白名单 gate / fullAccess');
+  for (const [label, broken] of [
+    ['turnPermissions 不存 allowedTools', acpSrc.replace('allowedTools: ctx.allowedTools,', '')],
+    ['授权时不读 turnPermissions', acpSrc.replace('this.turnPermissions.get(acpSessionId)', 'undefined')],
+    ['白名单 gate 不读读回的白名单', acpSrc.replace('decideAcpToolAccess(\n        permissions?.allowedTools,', 'decideAcpToolAccess(\n        undefined,')],
+    ['fullAccess 自动放行失效', acpSrc.replace('permissions?.fullAccess &&', 'false &&')] as [string, string],
+  ]) {
+    ok(!acpPermissionContract(broken), `反向探针：${label} → ACP 契约必须变红`);
+  }
 }
 
 // I-5 场景层：白名单语义与提示范围

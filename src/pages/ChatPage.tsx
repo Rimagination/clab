@@ -1,7 +1,7 @@
 import { useState, useRef, useLayoutEffect, useCallback, useMemo, useEffect } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { MessagePlugin } from 'tdesign-react';
-import { ArrowDown } from 'lucide-react';
+import { ArrowDown, Globe, Workflow } from 'lucide-react';
 /*
  * 注意：chat 组件库的样式**不在这里引**，统一放在 main.tsx。
  * 在这里引会让 TDesign 的 :root 变量随懒加载后注入，把首屏的品牌色盖掉。
@@ -20,25 +20,37 @@ import { NewChatControls } from '../components/NewChatControls';
 import { isModeGap, supportLimitation } from '../scenarios';
 import { parseChatInvite } from '../../shared/chat-invite';
 import { groupReplyTargets, type GroupReplyTarget } from '../../shared/group-addressing';
+import { groupAvailabilityTarget } from '../../shared/group-intent';
+import { onlyMember } from '../../shared/smart-group';
+import { GroupProgress } from '../components/GroupProgress';
+import { groupReplyOwnerOf, usesGroupReplyOwner } from '../../shared/group-reply-owner';
 import { ChatMessages } from '../components/ChatMessages';
 import { ConversationTurnRail } from '../components/ConversationTurnRail';
 import { DetailEmptyState } from '../components/DetailEmptyState';
+import { CompactButton } from '../components/CompactButton';
 import { PanelHeader } from '../components/PanelHeader';
 import { ChatInput, type ComposerDraftExtras } from '../components/ChatInput';
-import { composerPicks, removeComposerPicks } from '../components/kb/composerPicks';
-import { imagePromptFromMessage } from '../imageOptions';
+import { useChatFollowups } from '../hooks/useChatFollowups';
+import type { ChatFollowup } from '../../shared/chat-followups';
 import { ResearchQueueBar } from '../components/ResearchQueueBar';
 import { ResearchAssignmentPreview } from '../components/ResearchAssignmentPreview';
 import { GroupCollaborationPanel } from '../components/GroupCollaborationPanel';
 import { GroupCollaborationMode } from '../components/GroupCollaborationMode';
 import { GroupAnnouncement } from '../components/GroupAnnouncement';
+import { TeamLimits } from '../components/TeamLimits';
+import { TeamMemory } from '../components/TeamMemory';
+import { TeamSpace } from '../components/TeamSpace';
+import { TeamLab } from '../components/TeamLab';
+import { TeamBlueprints } from '../components/TeamBlueprints';
 import { SettingDisclosure } from '../components/SettingDisclosure';
 import { GroupWorkflowSetting } from '../components/WorkflowDialog';
 import { useResearchQueue } from '../hooks/useResearchQueue';
 import { GroupChatHeader } from '../components/GroupChatHeader';
 import { ConversationForwardLinks } from '../components/ConversationForwardLinks';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
+import { peekAssistantHandoff, takeAssistantHandoff } from '../assistant-handoff';
 import { GroupSettingsPanel } from '../components/GroupSettingsPanel';
+import { GroupReplyOwnerSelect, type GroupAssistantBinding } from '../components/GroupReplyOwnerSelect';
 import { GroupWorkSettings } from '../components/GroupWorkSettings';
 import { isGroupReviewMode } from '../../shared/orchestration';
 import { GroupAssignmentsSetting } from '../components/GroupAssignmentsSetting';
@@ -64,22 +76,31 @@ export function ArchivedConversation({ session, messagesLoaded, messagesFailed, 
   onRestore: () => void;
   onBack?: () => void;
 }) {
+  const { t } = useTranslation();
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const { hash } = useLocation();
+  useLayoutEffect(() => {
+    if (!messagesLoaded || !hash.startsWith('#msg-')) return;
+    try {
+      const message = document.getElementById(decodeURIComponent(hash.slice(1)));
+      if (message && scrollRef.current?.contains(message)) message.scrollIntoView({ block: 'center' });
+    } catch { /* Ignore malformed deep links. */ }
+  }, [hash, messagesLoaded, session.id]);
   return (
     <section data-archived-conversation className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[var(--tc-column-radius)] bg-[var(--tc-surface-content)]">
       <PanelHeader title={session.title} compact surface="content" onBack={onBack}
-        badge={<span className="text-caption text-[var(--td-text-color-secondary)]">已归档</span>}
-        actions={<button type="button" className="tc-btn-secondary" onClick={onRestore}>取消归档</button>} />
+        badge={<span className="text-caption text-[var(--td-text-color-secondary)]">{t('chat.archive.badge')}</span>}
+        actions={<button type="button" className="tc-btn-secondary" onClick={onRestore}>{t('chat.actions.restore')}</button>} />
       <div className="relative min-h-0 flex-1">
-        <div ref={scrollRef} className="h-full overflow-y-auto overflow-x-hidden p-6">
+        <div ref={scrollRef} className="h-full overflow-y-auto overflow-x-hidden p-6 [overflow-anchor:none]">
           {messagesFailed && <SessionHistoryError key={session.id} onRetry={onRetryMessages} />}
           {!messagesLoaded && !messagesFailed ? <MessagesSkeleton /> : session.messages.length ? (
-            <ChatMessages messages={session.messages} models={[]} messagesEndRef={messagesEndRef}
+            <ChatMessages historyOrigin="start" messages={session.messages} switches={session.switches} models={[]} messagesEndRef={messagesEndRef}
               getAgent={getAgent} agent={getAgent(session.agentId)}
               groupMode={session.kind === 'group'} researchMode={session.orchestration === 'research'}
               sessionTitle={session.title} />
-          ) : !messagesFailed && <p className="text-body text-[var(--td-text-color-secondary)]">此会话没有消息</p>}
+          ) : !messagesFailed && <p className="text-body text-[var(--td-text-color-secondary)]">{t('chat.archive.empty')}</p>}
         </div>
         {messagesLoaded && !messagesFailed && <ConversationTurnRail key={session.id} messages={session.messages} scrollRef={scrollRef} />}
       </div>
@@ -122,6 +143,10 @@ function findComposerTextarea(root: Element | ShadowRoot | null): HTMLTextAreaEl
 
 interface ChatPageProps {
   currentSession: Session | undefined;
+  settingsOpen: boolean;
+  groupBrowserOpen?: boolean;
+  onToggleGroupBrowser?: () => void;
+  closeGroupSettings: () => void;
   models: Model[];
   /**
    * 模型清单的来源与可切换性（A151）。不传按「可选」处理 ——
@@ -180,18 +205,23 @@ interface ChatPageProps {
   clearInputIfUnchanged: (value: string) => void;
   composerDrafts: Map<string, ComposerDraftExtras>;
   onModelChange: (modelId: string) => void;
+  onRefreshModelList?: () => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
   /** 群聊：改编排模式（本地 + PATCH 后端） */
   onOrchestrationChange: (mode: OrchestrationMode) => void;
+  groupAssistant?: GroupAssistantBinding;
+  onGroupReplyOwnerChange: (id: string, owner: string) => Promise<void>;
   onInviteSync: (sessionId: string, members: string[], mode: OrchestrationMode) => void;
   onSaveGroupMemory: (text: string) => Promise<void>;
   onSaveGroupCwd: (cwd: string) => Promise<void>;
+  onPullRequestFeedback?: (id: string, note: string) => Promise<void>;
+  requestedReview?: { workspaceId?: string; number: number; repository: string };
   onResearchMemoryChange: (text: string) => void;
   /** 群聊：改成员（本地 + PATCH 后端） */
   onMembersChange: (agentIds: string[]) => void;
   /** 群聊：改群名（本地 + PATCH 后端；本地空壳群只改内存） */
   onRenameGroup: (title: string) => void;
-  /** 群设置：置顶 / 取消置顶 */
+  /** 群设置：管理定时任务 */
   onOpenGroupSchedules: (id: string, title: string) => void;
   /**
    * A62：改某个会话的思考强度档位（本地 + PATCH 后端）。
@@ -202,17 +232,17 @@ interface ChatPageProps {
   onReasoningEffortChange?: (sessionId: string, value: string) => void;
   /** 群设置：清空聊天记录，返回删除条数（-1 = 失败） */
   onClearMessages: (sessionId: string) => Promise<number>;
-  onDelete: () => void;
   /** A33：重新生成这条回复（一对一；群聊不传，按钮随之隐藏） */
-  onRegenerate?: (message: Message) => void;
+  onRegenerate?: (message: Message, action?: { freshNative?: boolean }) => void;
   /** A33：从这条消息处分支出一个新会话（同上，群聊不传） */
   onBranch?: (message: Message) => void;
-  onForward?: (message?: Message) => void;
+  onForward?: (message: Message) => void;
   onOpenForward: (id: string, messageId: string) => void;
   /** 为当前单聊选择接下来回复的 Agent。 */
   onRebindAgent?: (agentId: string) => void;
   agentSwitching?: boolean;
   agentSwitchBusy?: boolean;
+  modelSwitching?: boolean;
   /** 单栏（窄屏）模式下返回列表；宽屏不传 */
   onBack?: () => void;
   /**
@@ -237,16 +267,10 @@ interface NewChatOptions {
   systemPrompt?: string;
   keepComposerDraft?: boolean;
   resumePausedMessageId?: string;
+  queueItemId?: string;
+  continueQueue?: boolean;
+  queueRun?: { runId: string; userId: string };
   onAccepted?: () => void;
-  knowledgePicks?: string[];
-}
-
-function selectedForSend(sessionId: string) {
-  const knowledgePicks = composerPicks(sessionId).map(pick => pick.token);
-  return knowledgePicks.length ? {
-    knowledgePicks,
-    onAccepted: () => removeComposerPicks(sessionId, knowledgePicks),
-  } : undefined;
 }
 
 /**
@@ -259,6 +283,10 @@ const SCROLL_RESTICK_GAP = 8;
 
 export function ChatPage({
   currentSession,
+  settingsOpen,
+  groupBrowserOpen,
+  onToggleGroupBrowser,
+  closeGroupSettings,
   models,
   modelSource,
   onSetModelEnabled,
@@ -286,18 +314,22 @@ export function ChatPage({
   clearInputIfUnchanged,
   composerDrafts,
   onModelChange,
+  onRefreshModelList,
   onPermissionModeChange,
   onOrchestrationChange,
+  groupAssistant,
+  onGroupReplyOwnerChange,
   onInviteSync,
   onSaveGroupMemory,
   onSaveGroupCwd,
+  onPullRequestFeedback,
+  requestedReview,
   onResearchMemoryChange,
   onMembersChange,
   onRenameGroup,
   onOpenGroupSchedules,
   onReasoningEffortChange,
   onClearMessages,
-  onDelete,
   onRegenerate,
   onBranch,
   onForward,
@@ -305,6 +337,7 @@ export function ChatPage({
   onRebindAgent,
   agentSwitching = false,
   agentSwitchBusy = false,
+  modelSwitching = false,
   onBack,
   resumeConfirm,
   onResolveResume,
@@ -371,9 +404,6 @@ export function ChatPage({
    * 没地方可存；首条消息发出时才由 useChat 一并落库。
    */
   const [newChatReasoning, setNewChatReasoning] = useState('');
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const closeGroupSettings = useCallback(() => setSettingsOpen(false), []);
-  useEffect(() => setSettingsOpen(false), [currentSessionId]);
   /**
    * 点了哪个 Agent 的头像 → 弹它的详情（P7）。
    *
@@ -388,6 +418,13 @@ export function ChatPage({
   const orchestration = currentSession?.orchestration ?? 'dispatch';
   const isGroupReview = isGroup && isGroupReviewMode(orchestration);
   const isResearch = isGroup && orchestration === 'research';
+  const replyOwner = isGroup && usesGroupReplyOwner(orchestration)
+    ? groupReplyOwnerOf(currentSession.groupReplyOwner, memberIds) : undefined;
+  const replyOwnerName = replyOwner === ASSISTANT_SESSION_ID
+    ? groupAssistant?.name ?? t('chat.groupReply.assistant')
+    : replyOwner && (getAgent(replyOwner)?.name ?? replyOwner);
+  const groupCheck = isGroup && !isResearch && !isGroupReview && orchestration !== 'ai-cross'
+    && groupAvailabilityTarget(inputValue.trim(), allAgents);
   const effectivePermissionMode = isResearch ? 'plan' : permissionMode;
 
   /** 群聊成员（反查注册表拿头像/名字/在线状态） */
@@ -395,6 +432,12 @@ export function ChatPage({
     () => memberIds.map(id => getAgent(id)).filter((a): a is RegisteredAgent => !!a),
     [memberIds, getAgent]
   );
+  const groupReplyLabel = useMemo(() => {
+    if (groupCheck) return t('chat.groupCheck.system');
+    if (orchestration !== 'dispatch') return;
+    const named = onlyMember(inputValue, groupMembers);
+    return groupMembers.find(m => m.id === named)?.name;
+  }, [groupCheck, orchestration, inputValue, groupMembers, t]);
   const onlineCount = useMemo(
     () => groupMembers.filter(m => m.status.availability === 'ready').length,
     [groupMembers]
@@ -411,7 +454,6 @@ export function ChatPage({
       if (!currentSessionId) return;
       upsertGroupMessage(currentSessionId, msg);
     },
-    onOrchestrationSync: mode => onOrchestrationChange(mode),
     onInviteSync,
   });
   const research = useResearchQueue(isResearch ? currentSessionId ?? undefined : undefined, refreshMessages);
@@ -428,9 +470,39 @@ export function ChatPage({
   const queuesResearch = isResearch && (researchActive || research.queue?.paused || research.queue?.items.length || research.queue?.task?.decision);
   const inputRef = useRef(inputValue);
   inputRef.current = inputValue;
-  const directTaskControls = !!currentSession && !isGroup && currentSession.id !== ASSISTANT_SESSION_ID;
+  const isAssistant = currentSession?.id === ASSISTANT_SESSION_ID;
+  const directTaskControls = !!currentSession && !isGroup && !isAssistant;
   const sendTarget = useRef({ id: currentSessionId, send: onSendMessage });
   sendTarget.current = { id: currentSessionId, send: onSendMessage };
+  const queueOwner = directTaskControls && messagesLoaded && !currentSession?.isLocal ? currentSession?.id : undefined;
+  const lastQueueRun = useRef<{ owner: string; run: string }>();
+  const followups = useChatFollowups(queueOwner, loading, snapshot => {
+    if (!queueOwner || loading || !currentSession || sendTarget.current.id !== queueOwner) return;
+    if (snapshot.active && lastQueueRun.current?.run !== snapshot.active.runId) {
+      lastQueueRun.current = { owner: queueOwner, run: snapshot.active.runId };
+      const active = snapshot.active;
+      void onSendMessage(active.message, { keepComposerDraft: true, queueRun: active });
+    } else if (!snapshot.active && !snapshot.dispatching && (!snapshot.items.length || snapshot.paused)) {
+      // A fast turn between two longer streams may never have been attached locally.
+      // Reconcile once at the end, never overwrite a generation still in progress.
+      const watched = lastQueueRun.current?.owner === queueOwner;
+      if (watched) lastQueueRun.current = undefined;
+      if (snapshot.lastSent && (watched || !currentSession.messages.some(item => item.id === snapshot.lastSent))) {
+        void refreshMessages(queueOwner, true);
+      }
+    }
+  });
+  const handoffAttemptedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (currentSessionId !== ASSISTANT_SESSION_ID || !currentSession || isGroup) return;
+    if (!messagesLoaded || messagesFailed || loading || agentSwitching || pausing || !currentSession.agentId) return;
+    const next = peekAssistantHandoff();
+    if (!next || handoffAttemptedRef.current === next.id) return;
+    handoffAttemptedRef.current = next.id;
+    const taken = takeAssistantHandoff(next.id);
+    if (!taken) return;
+    void Promise.resolve(sendTarget.current.send(taken.prompt, { keepComposerDraft: true })).catch(() => {});
+  }, [currentSessionId, currentSession, isGroup, messagesLoaded, messagesFailed, loading, agentSwitching, pausing]);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -439,8 +511,7 @@ export function ChatPage({
   const submitResearch = async (message: string, mode: 'queue' | 'steer') => {
     if (!currentSession || !messagesLoaded || messagesFailed) return;
     const draft = inputRef.current;
-    const picks = selectedForSend(currentSession.id);
-    if (await research.submit(message, mode, picks)) clearInputIfUnchanged(draft);
+    if (await research.submit(message, mode)) clearInputIfUnchanged(draft);
   };
 
   const workflowDraft = useMemo<{ source?: string }>(() => ({}), [currentSessionId]);
@@ -551,7 +622,7 @@ export function ChatPage({
      * 渲染都发生在消息数组不变的时候）。
      */
     if (stickToBottomRef.current) snapToBottom();
-  }, [currentSession?.id, currentSession?.messages, research.queue?.proposal?.id, location.key, messageAnchor, leaveLatest]);
+  }, [currentSession?.id, currentSession?.messages, currentSession?.switches, research.queue?.proposal?.id, location.key, messageAnchor, leaveLatest]);
 
   /**
    * A1：内容高度变化时贴底。
@@ -591,7 +662,7 @@ export function ChatPage({
     };
   }, []);
 
-  const handleSend = (message: string, replyTarget?: GroupReplyTarget) => {
+  const handleSend = (message: string, replyTargets?: GroupReplyTarget[]) => {
     if (!currentSession || agentSwitching || pausing || !messagesLoaded || messagesFailed) return false;
     if (!isGroupReview && !currentSession.isLocal && currentSession.messages.length > 0 && parseChatInvite(message, allAgents)) {
       if (loading) {
@@ -607,31 +678,34 @@ export function ChatPage({
     }
     if (isGroup) {
       if (queuesResearch) {
-        if (replyTarget || groupReplyTargets(message, groupMembers).length) {
-          MessagePlugin.info('请先处理当前研究任务，再发送指定成员的消息。');
+        if (replyTargets?.length || groupReplyTargets(message, groupMembers).length) {
+          MessagePlugin.info(t('chat.input.finishCurrentResearch'));
           return false;
         }
         void submitResearch(message, 'queue');
         return;
       }
       onInputChange('');
-      void group.sendGroupMessage(message, { ...(!isGroupReview && selectedForSend(currentSession.id)), replyTarget: isGroupReview ? undefined : replyTarget });
+      void group.sendGroupMessage(message, {
+        replyTargets: isGroupReview ? undefined : replyTargets,
+        expectedReplyOwner: replyOwner,
+      });
     } else if (!currentSession.agentId) {
       MessagePlugin.info(t('chat.new.noReadyAgent'));
     } else {
-      void onSendMessage(message, imagePromptFromMessage(message) === undefined ? selectedForSend(currentSession.id) : undefined);
+      void onSendMessage(message);
     }
   };
 
-  const applyGuidance = async (text: string, onAccepted: () => void) => {
+  const applyGuidance = async (item: ChatFollowup, onAccepted: () => void, continueQueue?: boolean) => {
     if (!directTaskControls || agentSwitching || pausing || !messagesLoaded || messagesFailed) return;
     let pausedId = currentSession?.pausedMessageId;
     if (loading) {
       pausedId = await onPause?.();
       if (!pausedId || !mounted.current || sendTarget.current.id !== currentSessionId) return;
     }
-    await sendTarget.current.send(text, {
-      keepComposerDraft: true, resumePausedMessageId: pausedId ?? undefined, onAccepted,
+    await sendTarget.current.send(item.message, {
+      keepComposerDraft: true, queueItemId: item.id, continueQueue, resumePausedMessageId: pausedId ?? undefined, onAccepted,
     });
   };
 
@@ -677,9 +751,9 @@ export function ChatPage({
    * shadow 里还有两个 `input[type=file]`（附件选择器），按顺序会先命中它们，
    * 焦点就被送进一个隐藏的文件框 —— 看起来「点了编辑但没反应」。
    */
-  const handleEditMessage = useCallback(
-    (message: Message) => {
-      onInputChange(message.content ?? '');
+  const fillComposer = useCallback(
+    (text: string) => {
+      onInputChange(text);
       // 等这一帧渲染完再聚焦，否则 focus 会被随后的 value 更新打断
       requestAnimationFrame(() => {
         const textarea = findComposerTextarea(document.querySelector('t-chat-sender'));
@@ -692,6 +766,7 @@ export function ChatPage({
     },
     [onInputChange]
   );
+  const handleEditMessage = useCallback((message: Message) => fillComposer(message.content ?? ''), [fillComposer]);
 
   /**
    * 停止按钮的落点（A122）。
@@ -722,12 +797,6 @@ export function ChatPage({
     frame = requestAnimationFrame(focus);
     return () => cancelAnimationFrame(frame);
   }, [draftFocusId]);
-
-  // 指定模式下的提示：不 @ 任何人就没人会被唤醒
-  const mentionHint =
-    orchestration === 'mention' && groupMembers.length > 1
-      ? t('chat.mentionHint')
-      : undefined;
 
   /**
    * 会话中的实时权限缺口（P4-5：提示不再只出现在新建对话页）。
@@ -776,24 +845,39 @@ export function ChatPage({
     <>
       {isGroup && currentSession && (
         <GroupChatHeader
-          sessionId={currentSession.id}
           title={groupTitle}
           members={groupMembers}
           onlineCount={onlineCount}
           onRename={onRenameGroup}
           onShowAgentDetail={setDetailAgentId}
-          settingsOpen={settingsOpen}
-          onSettingsOpenChange={setSettingsOpen}
           onBack={onBack}
           groupAvatar={groupAvatar}
           groupAvatarImage={groupAvatarImage}
-          messages={currentSession.messages}
-          onForward={onForward ? () => onForward() : undefined}
-          collaboration={<GroupCollaborationPanel key={currentSession.id} sessionId={currentSession.id} groupTitle={groupTitle} research={isResearch}
+          collaboration={<>
+            {onToggleGroupBrowser && (
+              <button type="button" className="tc-pane-button" data-group-browser-toggle
+                aria-label={t(groupBrowserOpen ? 'chat.browserMinimize' : 'chat.browserPreview')}
+                title={t(groupBrowserOpen ? 'chat.browserMinimize' : 'chat.browserPreview')}
+                aria-expanded={groupBrowserOpen} onClick={onToggleGroupBrowser}>
+                <Globe size={16} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            )}
+            <GroupCollaborationPanel key={currentSession.id} sessionId={currentSession.id} groupTitle={groupTitle} research={isResearch}
             onMemoryChange={onResearchMemoryChange}
             settings={<>
-              <GroupCollaborationMode mode={orchestration} onChange={onOrchestrationChange} />
-              <GroupAnnouncement memory={currentSession.groupMemory} onSave={onSaveGroupMemory} />
+              <div className="group-collaboration-section clab-setting-surface">
+                <GroupCollaborationMode mode={orchestration} onChange={onOrchestrationChange} />
+                <TeamBlueprints sessionId={currentSession.id} mode={orchestration} />
+              </div>
+              <div className="group-collaboration-section clab-setting-surface">
+                <GroupAnnouncement memory={currentSession.groupMemory} onSave={onSaveGroupMemory} />
+                <TeamLimits sessionId={currentSession.id} />
+                <TeamMemory sessionId={currentSession.id} />
+              </div>
+              <div className="group-collaboration-section clab-setting-surface">
+                <TeamLab sessionId={currentSession.id} />
+                <TeamSpace sessionId={currentSession.id} />
+              </div>
             </>}
             assignments={<div className="clab-setting-surface p-1">
               <GroupAssignmentsSetting sessionId={currentSession.id} revision={research.queue?.revision} />
@@ -807,10 +891,11 @@ export function ChatPage({
                   onChange={event => void research.setDelegated(event.target.checked)} />
               </label>
             </div>}
-            advanced={<SettingDisclosure className="clab-setting-surface" label="高级编排">
+            advanced={<SettingDisclosure className="clab-setting-surface" icon={Workflow} label={t('chat.input.advancedOrchestration')}>
                 <GroupWorkflowSetting sessionId={currentSession.id} memberIds={memberIds} memberNames={groupMembers.map(member => member.name)}
-                  draft={workflowDraft} running={group.isLoading} onRun={source => void group.runWorkflowScript(source)} />
-            </SettingDisclosure>} />}
+                  draft={workflowDraft} running={group.isLoading} onRun={(source, recovery) => void group.runWorkflowScript(source, recovery)} />
+            </SettingDisclosure>} />
+          </>}
         />
       )}
 
@@ -856,10 +941,27 @@ export function ChatPage({
               </div>
             ) : showMessagesSkeleton ? (
               <MessagesSkeleton />
+            ) : isGroup && orchestration === 'discussion' && !messagesFailed && !loading &&
+              currentSession?.messages.length === 0 && !inputValue.trim() ? (
+              <div className="tc-chat-column flex min-h-full flex-col justify-center py-3" data-discussion-starters="">
+                <div>
+                  <DetailEmptyState message={t('chat.discussion.title')} description={t('chat.discussion.hint')} />
+                </div>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {(['choose', 'critique', 'ideas'] as const).map(key => (
+                    <CompactButton key={key} variant="outline" data-discussion-example={key}
+                      onClick={() => fillComposer(t(`chat.discussion.${key}Draft`))}>
+                      {t(`chat.discussion.${key}`)}
+                    </CompactButton>
+                  ))}
+                </div>
+              </div>
             ) : (
               <>
                 <ChatMessages
+                historyOrigin="latest"
                 messages={currentSession!.messages}
+                switches={isGroup ? undefined : currentSession?.switches}
                 models={models}
                 messagesEndRef={messagesEndRef}
                 getAgent={getAgent}
@@ -898,9 +1000,11 @@ export function ChatPage({
             {isResearch && research.queue?.proposal && <ResearchAssignmentPreview key={research.queue.proposal.id}
               proposal={research.queue.proposal} pending={research.pending} onDecide={research.decideAssignment} />}
             {isGroup && currentSession && <>
+              <GroupProgress progress={group.progress} onStop={group.stopRun} />
               <BlackboardBar key={`progress-${currentSession.id}`} sessionId={currentSession.id} research={isResearch}
                 running={loading} latestMessageId={loading ? undefined : currentSession.messages.at(-1)?.id} />
               <WorktreeReview key={`review-${currentSession.id}`} owner="group" id={currentSession.id}
+                onPullRequestFeedback={onPullRequestFeedback} requestedReview={requestedReview}
                 running={loading} latestMessageId={loading ? undefined : currentSession.messages.at(-1)?.id}
                 agentName={id => groupMembers.find(member => member.id === id)?.name ?? id} />
             </>}
@@ -917,11 +1021,13 @@ export function ChatPage({
             <ConversationTurnRail key={currentSession.id} messages={currentSession.messages}
               scrollRef={scrollContainerRef} onBeforeJump={leaveLatest} />
           )}
+          </div>
 
           {/* A1：用户上滑后不再抢滚动，改为给一个显式入口。
               点击是**硬贴底**（同一帧到位），不用 smooth —— 平滑动画在
               流式期间会被下一次内容增长打断，正好又变成要消除的那种抖动。 */}
           {showJumpToLatest && (
+            <div className="flex shrink-0 justify-end px-4 pb-2">
             <button
               type="button"
               data-jump-latest
@@ -932,12 +1038,12 @@ export function ChatPage({
                 setShowJumpToLatest(false);
                 pinToLatest();
               }}
-              className="absolute bottom-4 left-1/2 z-10 grid size-10 -translate-x-1/2 place-items-center rounded-full border border-[var(--tc-hairline)] bg-[var(--tc-surface-content)] text-[var(--td-text-color-primary)] shadow-sm transition-colors hover:bg-[var(--td-bg-color-component-hover)]"
+              className="grid size-8 place-items-center rounded-full border border-[var(--tc-hairline)] bg-[var(--tc-surface-content)] text-[var(--td-text-color-primary)] transition-colors hover:bg-[var(--td-bg-color-component-hover)]"
             >
-              <ArrowDown size={22} aria-hidden="true" />
+              <ArrowDown size={16} aria-hidden="true" />
             </button>
+            </div>
           )}
-          </div>
 
           <div ref={inputWrapRef} data-chat-composer className="relative z-10 shrink-0">
           {!isGroup &&
@@ -949,7 +1055,7 @@ export function ChatPage({
             )}
           <ChatInput
             key={composerKey}
-            knowledgeSessionId={isGroupReview ? undefined : currentSession?.id}
+            session={currentSession}
             draftExtras={draftExtras}
             inputValue={inputValue}
             selectedModel={selectedModel}
@@ -962,18 +1068,20 @@ export function ChatPage({
             permissionMode={effectivePermissionMode}
             materialOnly={isGroupReview}
             compactResearch={isResearch}
-            placeholder={isGroupReview ? '粘贴要送审的原稿' : isResearch ? t('chat.input.researchPlaceholder') :
-              isGroup && orchestration === 'ai-cross' ? '描述任务，交给小组分工、执行和复核' :
-              currentSession?.id === ASSISTANT_SESSION_ID ? t('chat.input.assistantPlaceholder') : undefined}
-            draftControls={showNewChatView && currentSession?.id !== ASSISTANT_SESSION_ID ? (
+            placeholder={isGroupReview ? t('chat.input.reviewDraftPlaceholder') : isResearch ? t('chat.input.researchPlaceholder') :
+              isGroup && orchestration === 'ai-cross' ? t('chat.input.groupTaskPlaceholder') :
+              isGroup && orchestration === 'discussion' ? t('chat.discussion.placeholder') :
+              isAssistant ? t('chat.input.assistantPlaceholder') : undefined}
+            draftControls={showNewChatView && !isAssistant ? (
               <NewChatControls agents={allAgents} agentId={currentSession?.agentId}
-                onSelectAgent={id => onRebindAgent?.(id)} disabled={agentSwitching || agentSwitchBusy} />
+                onSelectAgent={id => onRebindAgent?.(id)} disabled={agentSwitching || agentSwitchBusy || modelSwitching} />
             ) : undefined}
-            agentControls={!showNewChatView && currentSession && !isGroup && currentSession.id !== ASSISTANT_SESSION_ID && onRebindAgent ? (
+            agentControls={currentSession && (isAssistant || !showNewChatView) && !isGroup && onRebindAgent ? (
               <NewChatControls agents={allAgents} agentId={currentSession.agentId} existing
-                onSelectAgent={onRebindAgent} disabled={loading || agentSwitching || agentSwitchBusy} />
+                onSelectAgent={onRebindAgent} disabled={loading || agentSwitching || agentSwitchBusy || modelSwitching} />
             ) : undefined}
             agentSwitching={agentSwitching}
+            modelSwitching={modelSwitching}
             sendBlocked={!messagesLoaded || messagesFailed}
             onSend={handleSend}
             onStop={handleStop ?? onStop}
@@ -986,7 +1094,8 @@ export function ChatPage({
               });
             } : undefined}
             onGuide={directTaskControls ? applyGuidance : undefined}
-            guidanceSessionId={directTaskControls ? composerKey : undefined}
+            followups={queueOwner ? followups : undefined}
+            clearQueuedDraft={clearInputIfUnchanged}
             onChange={onInputChange}
             onModelChange={onModelChange}
             onPermissionModeChange={onPermissionModeChange}
@@ -997,10 +1106,12 @@ export function ChatPage({
             }
             // 群聊：成员 chip 条 + 不用选单一模型
             mentionMembers={isGroup ? groupMembers : undefined}
-            mentionHint={mentionHint}
+            defaultReplyName={replyOwnerName}
+            groupReplyLabel={groupReplyLabel}
             permissionGap={livePermissionGap}
             // A73：模型浮层底部的「添加模型」—— 去设置页刷新模型清单
-            onAddModel={() => navigate('/settings?section=models')}
+            onAddModel={() => navigate('/settings?section=providers')}
+            onRefreshModelList={onRefreshModelList}
           />
           </div>
         </div>
@@ -1016,15 +1127,23 @@ export function ChatPage({
             onMembersChange={onMembersChange}
             sessionId={currentSessionId}
             onClearMessages={onClearMessages}
-            onExitGroup={onDelete}
+            replyOwnerSetting={replyOwner && (
+              <GroupReplyOwnerSelect
+                members={memberIds.map(id => ({ id, name: getAgent(id)?.name ?? id }))}
+                assistant={groupAssistant}
+                owner={replyOwner}
+                onChange={owner => onGroupReplyOwnerChange(currentSession.id, owner)}
+                disabled={loading}
+                field
+              />
+            )}
             tools={<GroupWorkSettings
+              onDismiss={closeGroupSettings}
               sessionId={currentSession.id}
-              title={groupTitle}
               orchestration={orchestration}
               cwd={currentSession.cwd}
               onSaveCwd={onSaveGroupCwd}
               onOpenSchedules={() => onOpenGroupSchedules(currentSession.id, groupTitle)}
-              onOpenKnowledge={closeGroupSettings}
             />}
           />
         )}

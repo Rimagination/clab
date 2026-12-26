@@ -5,6 +5,10 @@ import { bookAttention } from './research-book.js';
 import { listAssistantAttention } from './assistant-attention.js';
 import { AssignmentConflict, assignmentProposal, assignmentState, decideAssignmentProposal, handleAssignmentMessage, removeAssignment, takeResearchAssignments } from './group-assignments.js';
 import { applyActiveBookAssignment } from './research-book.js';
+import { activeBlueprint } from './team-blueprints.js';
+import { registry } from './agents/registry.js';
+import { researchReviewConflict, researchRoleIssue, researchTeamSnapshot } from './research-blueprint.js';
+import { RESEARCH_ROLES } from '../shared/research-team.js';
 import db, { getSession } from './db.js';
 import { CLAB_TOKEN_HEADER } from '../shared/harness-protocol.js';
 import { isResearchGreeting, pendingResearchDecision, type ResearchAttentionItem, type ResearchDecision, type ResearchFollowUpMode,
@@ -98,7 +102,7 @@ function currentTask(id: string): ResearchTask | null {
   const record = currentRecord(id);
   if (!record) return null;
   const { progress, ...task } = record;
-  const { decisions: _decisions, reportDraft, sourceRevisions, evidenceRefresh, experiment, experimentRequest, experimentReportPending, ...published } = progress;
+  const { blueprint: _blueprint, decisions: _decisions, reportDraft, sourceRevisions, evidenceRefresh, experiment, experimentRequest, experimentReportPending, ...published } = progress;
   const decision = pendingResearchDecision(progress);
   const register = researchRegister(progress.lanes, sourceRevisions);
   return { ...published, ...task, decision, reportIssue: reportDraft?.issue,
@@ -129,6 +133,8 @@ function state(id: string): ResearchQueueState {
     items: itemsFor(id).map(({ id, text, mode, status }) => ({ id, text, mode, status })),
   };
 }
+
+export { state as researchQueueState };
 
 export function activeResearchSessionIds(): string[] {
   return [...new Set([...active.keys(), ...draining])];
@@ -204,7 +210,7 @@ export function beginResearch(id: string, taskId: string, prompt: string, abort:
     } else {
       const steering = db.prepare('SELECT snapshot FROM research_steer_assignments WHERE item_id=?').get(taskId) as {snapshot:string} | undefined;
       const snapshot = steering ? JSON.parse(steering.snapshot)
-        : { teamProfile: team ?? null, assignments: { ...team?.roles, ...takeResearchAssignments(id) } };
+        : researchTeamSnapshot(team, takeResearchAssignments(id), activeBlueprint(id));
       progress = { plan: [], lanes: [], ...snapshot };
     }
     db.prepare(`INSERT INTO research_tasks(id, session_id, goal, status, progress)
@@ -229,6 +235,15 @@ export function submitAssignmentChat(session: NonNullable<ReturnType<typeof getS
     const missing = Object.values(owners).find(agent => !run.canAssign(agent));
     if (missing) return missing + ' 当前无法参与本轮只读研究，本次分工未变更。';
     const assignments = { ...run.progress.assignments, ...owners };
+    const template = run.progress.blueprint;
+    if (template) {
+      for (const { id } of RESEARCH_ROLES) {
+        if (!owners[id]) continue;
+        const issue = researchRoleIssue(template, id, registry.get(owners[id])?.capabilities ?? []);
+        if (issue) return issue + '本次分工未变更。';
+      }
+      if (researchReviewConflict(template, assignments)) return '本模板要求独立复核。取证和撰写成员不能兼任复核，本次分工未变更。';
+    }
     const updated = db.prepare("UPDATE research_tasks SET progress=? WHERE session_id=? AND id=? AND status='running'")
       .run(JSON.stringify({ ...run.progress, assignments }), session.id, run.taskId);
     if (!updated.changes) return '当前任务已经收尾，请为下一项任务重新发送分工。';
@@ -539,7 +554,8 @@ export function registerResearchQueueRoutes(app: Express): void {
         .run(itemId, JSON.stringify(selected));
       if (mode === 'steer' && run) {
         db.prepare('INSERT INTO research_steer_assignments(item_id,snapshot) VALUES (?,?)')
-          .run(itemId, JSON.stringify({ teamProfile: run.progress.teamProfile ?? null, assignments: run.progress.assignments ?? {} }));
+          .run(itemId, JSON.stringify({ teamProfile: run.progress.teamProfile ?? null, assignments: run.progress.assignments ?? {},
+            blueprint: run.progress.blueprint && { ...run.progress.blueprint, workers: undefined, reviewers: undefined } }));
       }
       db.exec('RELEASE enqueue_research');
     } catch (error) {

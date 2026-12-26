@@ -15,6 +15,7 @@ export interface ResearchExperimentStep {
   id: string;
   script: string;
   scriptVersion: string;
+  runtime?: { name: 'Rscript' | 'Python'; flags: string[]; binaryVersion: string };
   signature: string;
   inputs: Record<string, string>;
   outputs: ResearchArtifact[];

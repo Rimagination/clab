@@ -269,7 +269,7 @@ await page.locator('.tc-list-item').first().click({ button: 'right' });
 await page.waitForTimeout(250);
 ok((await page.getByRole('menuitem', { name: '修改备注' }).count()) === 1, '通讯录行右键也有「修改备注」');
 await page.keyboard.press('Escape');
-await page.locator('nav button[aria-label="聊天"]').click();
+await page.locator('nav button[aria-label="会话"]').click();
 await page.waitForTimeout(600);
 
 // ============= [4c] 输入框聚焦：不再出现黑色轮廓（A24 用户要求）=============

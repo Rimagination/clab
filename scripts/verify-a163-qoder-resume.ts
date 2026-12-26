@@ -75,8 +75,8 @@ for (const id of ['qoder', 'qoder-cn']) {
   say(`${id} parse = jsonl`, def.cli.parse === 'jsonl', `实际 ${def.cli.parse}`);
   say(`${id} 声明了 extractResumeToken`, typeof def.cli.extractResumeToken === 'function');
   say(
-    `${id} 声明了 mapLine（jsonl 没映射器 = 什么都不显示）`,
-    typeof def.cli.mapLine === 'function'
+    `${id} 声明了 stream-json 映射器`,
+    typeof def.cli.createMapper === 'function'
   );
 }
 
@@ -99,6 +99,10 @@ if (qoder?.cli) {
     '两种情况下都带 --output-format stream-json（否则拿不到 session_id）',
     withTok.join(' ').includes('--output-format stream-json') &&
       noTok.join(' ').includes('--output-format stream-json')
+  );
+  say(
+    '两种情况下都带 --include-partial-messages（过程流式更新）',
+    withTok.includes('--include-partial-messages') && noTok.includes('--include-partial-messages')
   );
   say('提示词是位置参数且排在最后', withTok[withTok.length - 1] === '你好');
   // 续接不能吃掉别的参数：模型与档位仍要在。
@@ -124,8 +128,8 @@ if (qoder?.cli?.extractResumeToken) {
 }
 
 console.log('\n[4] mapLine：钩子噪音要挡掉，正文要出得来');
-if (qoder?.cli?.mapLine) {
-  const map = qoder.cli.mapLine;
+if (qoder?.cli?.createMapper) {
+  const map = qoder.cli.createMapper(baseCtx());
   const hookOut = map({ type: 'system', subtype: 'hook_progress', stdout: 'x'.repeat(5000) });
   // 返回 [] 而不是 null：null 在适配器里等于「进 raw 旁路」，
   // 几 KB 的钩子注入会把真错误挤出抽屉。

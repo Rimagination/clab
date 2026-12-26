@@ -656,19 +656,17 @@ console.log('\n[8] 群设置：危险操作竖排且跟随内容滚动');
   const layout = await page.evaluate(() => {
     const panel = document.querySelector('[data-group-settings] aside');
     const clear = document.querySelector('[data-clear-messages]');
-    const exit = document.querySelector('[data-exit-group]');
     const notify = document.querySelector('[data-notify-trigger]');
     const footer = document.querySelector('[data-settings-footer]');
-    if (!panel || !clear || !exit || !notify || !footer) return null;
+    if (!panel || !clear || !notify || !footer) return null;
     const p = panel.getBoundingClientRect();
     const c = clear.getBoundingClientRect();
-    const e = exit.getBoundingClientRect();
     const n = notify.getBoundingClientRect();
     const f = footer.getBoundingClientRect();
     const scroller = panel.querySelector('div.overflow-y-auto');
     return {
       clear: { x: Math.round(c.x), y: Math.round(c.y), w: Math.round(c.width), h: Math.round(c.height) },
-      exit: { x: Math.round(e.x), y: Math.round(e.y), w: Math.round(e.width), h: Math.round(e.height) },
+      hasExit: !!panel.querySelector('[data-exit-group]'),
       notifyBottom: Math.round(n.bottom),
       footerPosition: getComputedStyle(footer).position,
       scrollable: !!scroller && scroller.scrollHeight > scroller.clientHeight + 1,
@@ -676,27 +674,17 @@ console.log('\n[8] 群设置：危险操作竖排且跟随内容滚动');
     };
   });
 
-  ok(!!layout, '群设置面板与两个操作按钮都在');
+  ok(!!layout, '群设置面板与清空记录按钮都在');
   if (layout) {
-    // 2026-10-20 用户反馈：不要并列、不要钉在底边，要竖排并跟到「群消息设置」之后
+    ok(!layout.hasExit, '群设置不重复提供删除群聊的入口');
     ok(
       layout.footerPosition !== 'sticky' && layout.footerPosition !== 'fixed',
       '操作区不再钉在面板底边（跟随内容滚动）',
       layout.footerPosition
     );
     ok(
-      Math.abs(layout.clear.x - layout.exit.x) <= 1,
-      '两个按钮左边缘对齐（同一列，不是并排）',
-      `clear.x=${layout.clear.x} exit.x=${layout.exit.x}`
-    );
-    ok(
-      layout.exit.y >= layout.clear.y + layout.clear.h,
-      '两个按钮上下排列（「退出群聊」在「删除聊天记录」下方）',
-      `clear.y=${layout.clear.y}+${layout.clear.h} exit.y=${layout.exit.y}`
-    );
-    ok(
       layout.clear.y >= layout.notifyBottom,
-      '按钮组落在「群消息设置」下方',
+      '清空记录按钮位于「群消息设置」下方',
       `notify.bottom=${layout.notifyBottom} clear.y=${layout.clear.y}`
     );
     // 需要往下滚才看得到：内容超出一屏时，按钮初始不能落在可视区内
@@ -716,16 +704,16 @@ console.log('\n[8] 群设置：危险操作竖排且跟随内容滚动');
     return scroller.scrollTop;
   });
   await page.waitForTimeout(250);
-  const exitVisible = await page.evaluate(() => {
+  const clearVisible = await page.evaluate(() => {
     const panel = document.querySelector('[data-group-settings] aside');
-    const exit = document.querySelector('[data-exit-group]');
-    if (!panel || !exit) return null;
+    const clear = document.querySelector('[data-clear-messages]');
+    if (!panel || !clear) return null;
     const p = panel.getBoundingClientRect();
-    const e = exit.getBoundingClientRect();
+    const e = clear.getBoundingClientRect();
     return e.top >= p.top - 1 && e.bottom <= p.bottom + 1;
   });
   ok(scrolled !== null, '找到面板滚动容器');
-  ok(exitVisible === true, '滚到底后「退出群聊」完整可见', String(exitVisible));
+  ok(clearVisible === true, '滚到底后「删除聊天记录」完整可见', String(clearVisible));
 
   await page.screenshot({ path: join(OUT, 'a35-group-settings.png') });
   await ctx.close();

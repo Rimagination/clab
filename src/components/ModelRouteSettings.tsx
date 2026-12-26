@@ -344,7 +344,7 @@ export function ModelRouteSettings() {
                 </div>
                 <div className="truncate text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
                   {agentName(route.agentId)}
-                  {route.baseURL ? ` · ${route.baseURL}` : ''}
+                  {route.baseURL ? ` ${route.baseURL}` : ''}
                 </div>
               </div>
               <Button

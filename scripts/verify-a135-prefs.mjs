@@ -218,6 +218,7 @@ try {
       workspaceOpen: true,
       glow: { enabled: true, size: 520, brightness: 120 },
       defaultModel: 'glm-4.6',
+      agentDefaultModels: { workbuddy: 'wb-pref-model' },
     };
     const r = await fetch(`${base}/api/preferences`, {
       method: 'PATCH',
@@ -250,6 +251,16 @@ try {
     ok(after.transparency === 64, '★ 重启后透明度还是 64（不是默认 28）', `got ${after.transparency}`);
     ok(after.theme === 'dark' && after.sidebarWidth === 380, '★ 主题与栏宽也还在');
     ok(after.glow?.enabled === true && after.glow?.size === 520, '★ 光斑设置还在');
+    ok(after.agentDefaultModels?.workbuddy === 'wb-pref-model', '★ 逐 Agent 默认模型重启后仍在（不是 localStorage）');
+    const mergeRes = await fetch(`${base}/api/preferences`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentDefaultModels: { codex: 'codex-pref-model' } }),
+    });
+    const mergedPrefs = await json(mergeRes);
+    ok(mergeRes.status === 200 && mergedPrefs.agentDefaultModels?.workbuddy === 'wb-pref-model' &&
+      mergedPrefs.agentDefaultModels?.codex === 'codex-pref-model',
+      'agentDefaultModels 分次 PATCH 做浅合并（改 A 不清掉 B）');
     const compatibleEdit = await fetch(`${base}/api/preferences`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -275,6 +286,9 @@ try {
       [{ glow: { enabled: 'yes' } }, 'glow.enabled 非布尔'],
       [{ glow: { enabled: true, size: 10 } }, 'glow.size 越界'],
       [{ defaultModel: '' }, 'defaultModel 空串'],
+      [{ agentDefaultModels: { workbuddy: '' } }, 'agentDefaultModels 模型空串'],
+      [{ agentDefaultModels: { workbuddy: 123 } }, 'agentDefaultModels 值非字符串'],
+      [{ agentDefaultModels: [] }, 'agentDefaultModels 数组'],
     ];
     for (const [body, label] of bad) {
       const r = await fetch(`${base}/api/preferences`, {
@@ -286,7 +300,7 @@ try {
       ok(r.status === 400 && typeof j.error === 'string', `${label} → 400`, `status=${r.status}`);
     }
     const now = await json(await fetch(`${base}/api/preferences`));
-    ok(now.transparency === 64, '★ 12 次非法请求之后原值仍是 64（没被夹紧改写）', `got ${now.transparency}`);
+    ok(now.transparency === 64, `★ ${bad.length} 次非法请求之后原值仍是 64（没被夹紧改写）`, `got ${now.transparency}`);
 
     // null = 清空这一项（回到「没设过」），与 undefined（不动）区分
     const r = await fetch(`${base}/api/preferences`, {

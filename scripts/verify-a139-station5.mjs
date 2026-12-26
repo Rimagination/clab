@@ -1,32 +1,8 @@
 /**
- * A139 验证：逐页第 5 站 —— 项目页 / 群聊创建。
+ * A139 验证：逐页第 5 站 —— 群聊创建（独立项目页已并入会话筛选，相关断言随之移除）。
  *
- * ## 这一站为什么先量再改
- *
- * 审查报告是从缩小截图写出来的，本项目已因此误判过三次（A134 的「三颗按钮
- * 无主次」、A136 的「正文 13px」、P0-2 的「令牌形同虚设」）。所以这一站
- * 先跑只读探针（`.tmp/probe-station5.mjs`），量出来的结论是：
- *
- *   已达标：弹窗固定（A139 时 880×600；C-1 收窄后 720×600，矮窗口退到
- *          100vh-48 且底部按钮仍完整可见）、
- *          成员行 52px 整行可点、不可用成员带状态词、项目路径已用次级样式、
- *          任务空态有输入入口、移除确认说清了影响范围（不删目录/记忆）。
- *   真缺口：① 项目路径只能靠悬停看全、**没有任何复制入口**；
- *          ② 群聊弹窗搜出空时**没有清除搜索的出口**；
- *          ③ 「完成」灰着却**没说明为什么**（title 与界面文案都没有）。
- *
- * 本脚本守的就是这三条，外加「改完别把原来对的东西弄坏」。
- *
- * ## 为什么「复制」要验内容而不是验按钮存在
- *
- * 按钮在 ≠ 复制的是对的东西。路径与项目名长得很像，复制成 name 一样「有反馈」。
- * 所以这里把 `navigator.clipboard.writeText` 打桩记录实参，断言它等于 `project.path`。
- *
- * ## 反向探针
- *
- * `--probe-old` 在运行时把三处改动**退回旧版**（删 title、删空态第二行、
- * 藏掉复制按钮与清除搜索），不重建 dist。断言必须变红，否则说明它们只是在
- * 数元素、并没有真正守住行为。
+ * 守的口径：群聊弹窗「完成」禁用时说明原因、搜出空时给清除搜索出口，
+ * 外加「改完别把原来对的东西弄坏」。
  *
  * 运行：node scripts/verify-a139-station5.mjs [--probe-old]（需先 npm run build）
  */
@@ -166,33 +142,24 @@ async function applyProbe(page) {
       document.querySelectorAll('[data-new-group-dialog] p').forEach(el => {
         if (el.textContent.trim() === '至少 1 名才能发起群聊') el.remove();
       });
-      document.querySelectorAll('[data-project-copy-path],[data-new-group-clear-search],[data-project-clear-search]')
+      document.querySelectorAll('[data-new-group-clear-search]')
         .forEach(el => el.remove());
     };
     revert();
     new MutationObserver(revert).observe(document.body, { childList: true, subtree: true });
   });
-  console.log('  ⚠️ --probe-old：三处改动已退回旧版，下面的断言应当变红\n');
+  console.log('  ⚠️ --probe-old：群聊改动已退回旧版，下面的断言应当变红\n');
 }
 
 async function openNewGroup(page) {
   await page.goto(base + '/', { waitUntil: 'networkidle' });
   await page.waitForTimeout(600);
-  await page.locator('nav button[aria-label="通讯录"]').click();
+  await page.locator('nav button[aria-label="会话"]').click();
   await page.waitForTimeout(500);
-  await page.locator('[aria-label="添加"]').first().click();
-  await page.waitForTimeout(400);
-  await page.getByText('发起群聊', { exact: true }).first().click();
+  await page.locator('[data-conversation-add]').click();
+  await page.waitForTimeout(300);
+  await page.locator('[data-start-group]').click();
   await page.waitForTimeout(500);
-}
-
-async function gotoProjectDetail(page) {
-  await page.goto(base + '/', { waitUntil: 'networkidle' });
-  await page.waitForTimeout(600);
-  await page.locator('nav button[aria-label="项目"]').click();
-  await page.waitForTimeout(700);
-  await page.locator('[data-project-row="p-a"]').first().click();
-  await page.waitForTimeout(700);
 }
 
 // ══════════ [1] 群聊弹窗：禁用态必须说明为什么 ══════════
@@ -252,81 +219,8 @@ console.log('\n[2] 发起群聊：搜出空时给「清除搜索」，且只在�
   await ctx.close();
 }
 
-// ══════════ [3] 项目页：复制路径 ══════════
-console.log('\n[3] 项目详情：复制路径复制的是 path，不是 name');
-{
-  const { ctx, page, errors } = await newPage();
-  await gotoProjectDetail(page);
-  await applyProbe(page);
-
-  const btn = page.locator('[data-project-copy-path]');
-  ok(await btn.count() === 1, '详情页头部有「复制路径」按钮');
-
-  if (await btn.count() > 0) {
-    const label = await btn.getAttribute('aria-label');
-    ok(/复制项目路径/.test(label || ''), '按钮有可读的名称', `aria-label=${JSON.stringify(label)}`);
-
-    await btn.click();
-    await page.waitForTimeout(250);
-    const copied = await page.evaluate(() => window.__copied);
-    ok(copied.length === 1, '点击后调用了剪贴板一次', `calls=${copied.length}`);
-    ok(copied[0] === PROJECT.path, '复制的内容等于 project.path（不是 name）',
-      `实得=${JSON.stringify(copied[0])}`);
-
-    // 跨状态：先有「已复制」，再复位 —— 只验一帧的话「永远显示已复制」也会绿
-    const lit = await btn.evaluate(el => ({ copied: el.dataset.copied, title: el.getAttribute('title') }));
-    ok(lit.copied === '1', '点击后进入「已复制」态');
-    ok(/已复制路径/.test(lit.title || ''), '「已复制」态改 title（悬停可复现）', `title=${JSON.stringify(lit.title)}`);
-
-    await page.waitForTimeout(1600);
-    const reset = await btn.evaluate(el => ({ copied: el.dataset.copied, title: el.getAttribute('title') }));
-    ok(reset.copied === undefined, '1.5s 后复位（否则下一次点击没有反馈）', `data-copied=${JSON.stringify(reset.copied)}`);
-    ok(/复制项目路径/.test(reset.title || ''), '复位后 title 也回到「复制项目路径」');
-  }
-  ok(errors.length === 0, '控制台无错误', errors.length ? JSON.stringify(errors.slice(0, 2)) : '');
-  await ctx.close();
-}
-
-// ══════════ [4] 复制失败要如实提示，不许静默 ══════════
-console.log('\n[4] 剪贴板被拒时如实提示（静默失败会让用户以为复制成功）');
-{
-  const { ctx, page } = await newPage({ clipboardThrows: true });
-  await gotoProjectDetail(page);
-  await page.locator('[data-project-copy-path]').click();
-  await page.waitForTimeout(600);
-  const body = await page.locator('body').innerText();
-  ok(/复制失败/.test(body), '失败时出现「复制失败」提示');
-  const lit = await page.locator('[data-project-copy-path]').getAttribute('data-copied');
-  ok(lit === null, '失败时不进入「已复制」态（不能撒谎）');
-  await ctx.close();
-}
-
-// ══════════ [5] 项目栏：搜出空要有出口 ══════════
-console.log('\n[5] 项目列表：搜出空时给「清除搜索」');
-{
-  const { ctx, page } = await newPage();
-  await page.goto(base + '/', { waitUntil: 'networkidle' });
-  await page.waitForTimeout(600);
-  await page.locator('nav button[aria-label="项目"]').click();
-  await page.waitForTimeout(700);
-  await applyProbe(page);
-
-  ok(await page.locator('[data-project-clear-search]').count() === 0, '没搜索时不出现「清除搜索」');
-  await page.locator('[data-project-search]').fill('zzz');
-  await page.waitForTimeout(300);
-  const clear = page.locator('[data-project-clear-search]');
-  ok(await clear.count() === 1, '搜出空时出现「清除搜索」');
-  if (await clear.count() > 0) {
-    await clear.click();
-    await page.waitForTimeout(300);
-    ok(await page.locator('[data-project-search]').inputValue() === '', '点它后搜索框清空');
-    ok(await page.locator('[data-project-row="p-a"]').count() === 1, '项目行回来了');
-  }
-  await ctx.close();
-}
-
-// ══════════ [6] 原来就对的东西，别改坏 ══════════
-console.log('\n[6] 回归：这一站本来就达标的部分');
+// ══════════ [3] 原来就对的东西，别改坏 ══════════
+console.log('\n[3] 回归：这一站本来就达标的部分');
 {
   const { ctx, page } = await newPage();
   await openNewGroup(page);
@@ -347,18 +241,12 @@ console.log('\n[6] 回归：这一站本来就达标的部分');
   await ctx.close();
 }
 
-// ══════════ [7] 源码契约：口径不能靠运行时偶然 ══════════
-console.log('\n[7] 源码契约');
+// ══════════ [4] 源码契约：口径不能靠运行时偶然 ══════════
+console.log('\n[4] 源码契约');
 {
   const { readFile: rf } = await import('node:fs/promises');
-  const detail = await rf(join(ROOT, 'src/components/ProjectDetail.tsx'), 'utf8');
   const group = await rf(join(ROOT, 'src/components/NewGroupDialog.tsx'), 'utf8');
-  const clip = await rf(join(ROOT, 'src/clipboard.ts'), 'utf8');
 
-  ok(/copyText\(project\.path\)/.test(detail), '复制调用的是 project.path（源码层再钉一次）');
-  ok(/1500/.test(detail), '复位定时器写的是 1500ms');
-  ok(/typeof|navigator\.clipboard/.test(clip), 'clipboard 工具确实优先用 clipboard API');
-  ok(/execCommand/.test(clip), 'clipboard 工具保留了 execCommand 兜底');
   // C 系 i18n：title 文案进 zh/en 键表（newGroup.submitHint），同源条件不变
   ok(/selected\.length === 0 \? t\('newGroup\.submitHint'\)/.test(group), '禁用态 title 与条件同源');
 }

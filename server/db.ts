@@ -19,7 +19,6 @@ import type {
 } from '../shared/capabilities.js';
 import { capabilityKeyString } from '../shared/capabilities.js';
 import { SCENARIOS } from '../shared/scenarios.js';
-import { AI_CROSS_DEFAULT_MEMBERS, AI_CROSS_SESSION_ID, AI_CROSS_SESSION_TITLE } from '../shared/ai-cross.js';
 
 // 路径推导已拆到 `paths.ts`（无副作用），这里只做 re-export：
 // 既有 `import { dataDirPath } from './db.js'` 的调用点无需改动，
@@ -63,7 +62,7 @@ db.exec(`
     kind TEXT NOT NULL DEFAULT 'direct',
     -- 群聊成员 Agent id 的 JSON 数组（direct 会话存单个元素的数组或 NULL）
     agent_ids TEXT,
-    -- 群聊编排模式：dispatch | broadcast | relay | debate | mention
+    -- 群聊协作模式，取值见 shared/orchestration.ts
     orchestration TEXT,
     -- 工作目录（场景/手动指定）。NULL = 用后端进程的 cwd
     cwd TEXT,
@@ -105,6 +104,32 @@ db.exec(`
 
   -- 为会话 ID 创建索引
   CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
+
+  -- 一次成功的用户切换（模型或 Agent）。单独成表，不混进 messages：
+  -- 切换是会话时间线上的只读状态，不是可导出、可计数的聊天消息。
+  CREATE TABLE IF NOT EXISTS session_switches (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('model', 'agent')),
+    from_agent_id TEXT,
+    from_model TEXT NOT NULL DEFAULT '',
+    to_agent_id TEXT,
+    to_model TEXT NOT NULL DEFAULT '',
+    handoff_summary TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_session_switches_session ON session_switches(session_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS chat_followups (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    message TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_followups_session ON chat_followups(session_id);
 
   CREATE TABLE IF NOT EXISTS conversation_forwards (
     id TEXT PRIMARY KEY,
@@ -312,6 +337,7 @@ db.exec(`
     finished_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
+  CREATE INDEX IF NOT EXISTS idx_runs_session_started ON runs(session_id, started_at);
 `);
 
 /**
@@ -365,6 +391,7 @@ db.exec(`
     evidence       TEXT,
     progress       TEXT,
     stall_count    INTEGER NOT NULL DEFAULT 0,
+    resolved_at    TEXT,
     updated_by     TEXT NOT NULL,
     created_at     TEXT NOT NULL
   );
@@ -435,11 +462,15 @@ function ensureColumn(table: string, column: string, ddl: string): void {
 
 // 历史库迁移：以下列在老库里都不存在，逐个补齐（可安全重复执行）
 ensureColumn('sessions', 'sdk_session_id', 'sdk_session_id TEXT');
+ensureColumn('group_state', 'resolved_at', 'resolved_at TEXT');
 ensureColumn('sessions', 'agent_id', 'agent_id TEXT');
 // 群聊三列。kind 用 NOT NULL DEFAULT，老会话自动落成 'direct'，语义正确。
 ensureColumn('sessions', 'kind', "kind TEXT NOT NULL DEFAULT 'direct'");
 ensureColumn('sessions', 'agent_ids', 'agent_ids TEXT');
 ensureColumn('sessions', 'orchestration', 'orchestration TEXT');
+ensureColumn('sessions', 'group_reply_owner', 'group_reply_owner TEXT');
+// 只迁移群默认模式，保留协调人、分工和历史消息中的点名记录。
+db.exec("UPDATE sessions SET orchestration = 'dispatch' WHERE kind = 'group' AND orchestration = 'mention'");
 // P4：工作目录 + 场景绑定。老会话这三列不存在，补齐后为 NULL（= 未指定），语义正确。
 ensureColumn('sessions', 'cwd', 'cwd TEXT');
 // A62：思考强度档位。老会话为 NULL（= 用 CLI 默认），语义正确。
@@ -507,9 +538,9 @@ ensureColumn('extension_item', 'body_original', 'body_original TEXT');
  */
 ensureColumn('sessions', 'project_id', 'project_id TEXT');
 // A226：待消费的会话交接摘要（跨 Agent 转交）。NULL = 没有待交接内容。
-// 语义是「一次性」：下一轮 /api/chat 把它前置进 prompt 后立刻清空，
-// 不留在会话上反复注入（它描述的是「转交那一刻的历史」，不是长期人设）。
+// 目标 Agent 成功回复并落库后才消费。切换记录另存当时的只读快照，便于核对。
 ensureColumn('sessions', 'handoff_context', 'handoff_context TEXT');
+ensureColumn('session_switches', 'handoff_summary', 'handoff_summary TEXT');
 ensureColumn('sessions', 'paused_message_id', 'paused_message_id TEXT');
 ensureColumn('sessions', 'paused_reply_id', 'paused_reply_id TEXT');
 ensureColumn('sessions', 'paused_permission_mode', 'paused_permission_mode TEXT');
@@ -519,6 +550,7 @@ ensureColumn('sessions', 'paused_guidance', 'paused_guidance TEXT');
 ensureColumn('project_tasks', 'assignee_agent_id', 'assignee_agent_id TEXT');
 // 群聊消息来源。老消息为 NULL，前端按「无作者」渲染成单气泡，行为不变。
 ensureColumn('messages', 'author_agent_id', 'author_agent_id TEXT');
+ensureColumn('messages', 'assistant_name', 'assistant_name TEXT');
 // P4-4：生图消息的图片块。老消息为 NULL（纯文本），语义正确。
 ensureColumn('messages', 'images', 'images TEXT');
 // P6：成本统计三列。老消息为 NULL —— 前端按「无数据」不渲染，不会显示 0 秒/$0 冒充有数据。
@@ -563,6 +595,12 @@ function bind(value: unknown): SqlValue {
   return String(value);
 }
 
+/** SQLite 写入因磁盘空间不足失败（errcode 13 = SQLITE_FULL）。 */
+export function isStorageFullError(error: unknown): boolean {
+  const row = error as { errcode?: unknown; message?: unknown } | null;
+  return row?.errcode === 13 || /SQLITE_FULL|database or disk is full/i.test(String(row?.message ?? ''));
+}
+
 // 类型定义
 export interface DbSession {
   id: string;
@@ -579,6 +617,7 @@ export interface DbSession {
   agent_ids: string | null;
   /** 群聊编排模式 */
   orchestration: string | null;
+  group_reply_owner?: string | null;
   /** 工作目录。NULL = 用后端进程 cwd */
   cwd: string | null;
   /**
@@ -641,6 +680,31 @@ export interface DbSession {
   updated_at: string;
 }
 
+export interface DbSessionSwitch {
+  id: string;
+  session_id: string;
+  kind: 'model' | 'agent';
+  from_agent_id: string | null;
+  from_model: string;
+  to_agent_id: string | null;
+  to_model: string;
+  handoff_summary: string | null;
+  created_at: string;
+}
+
+/** 对外返回用的会话切换记录（camelCase，与前端 `SessionSwitch` 对齐）。 */
+export interface SessionSwitchRecord {
+  id: string;
+  sessionId: string;
+  kind: 'model' | 'agent';
+  fromAgentId: string | null;
+  fromModel: string;
+  toAgentId: string | null;
+  toModel: string;
+  handoffSummary?: string;
+  createdAt: string;
+}
+
 export interface DbMessage {
   id: string;
   session_id: string;
@@ -649,6 +713,7 @@ export interface DbMessage {
   model: string | null;
   /** 群聊里这条消息出自哪个 Agent */
   author_agent_id: string | null;
+  assistant_name?: string | null;
   created_at: string;
   tool_calls: string | null;
   /** 生图消息的图片块 JSON 数组字符串（P4-4）。纯文本消息为 NULL */
@@ -1029,11 +1094,11 @@ export function createSession(session: DbSession): DbSession {
   const stmt = db.prepare(`
     INSERT INTO sessions (
       id, title, model, agent_id, sdk_session_id,
-      kind, agent_ids, orchestration,
+      kind, agent_ids, orchestration, group_reply_owner,
       cwd, reasoning_effort, scenario_id, system_prompt, permission_mode, pinned, project_id,
       created_at, updated_at, archived_at, sidebar_section
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     bind(session.id),
@@ -1044,6 +1109,7 @@ export function createSession(session: DbSession): DbSession {
     bind(session.kind ?? 'direct'),
     bind(session.agent_ids),
     bind(session.orchestration),
+    bind(session.group_reply_owner),
     bind(session.cwd),
     bind(session.reasoning_effort),
     bind(session.scenario_id),
@@ -1059,39 +1125,6 @@ export function createSession(session: DbSession): DbSession {
   return session;
 }
 
-let aiCrossSeedChecked = false;
-
-export function ensureAiCrossSession(): void {
-  if (aiCrossSeedChecked) return;
-  db.exec('CREATE TABLE IF NOT EXISTS applied_defaults (key TEXT PRIMARY KEY)');
-  db.exec('SAVEPOINT seed_ai_cross');
-  try {
-    const applyDefault = db.prepare('INSERT OR IGNORE INTO applied_defaults (key) VALUES (?)');
-    const seed = applyDefault.run(AI_CROSS_SESSION_ID);
-    const members = JSON.stringify(AI_CROSS_DEFAULT_MEMBERS);
-    if (seed.changes && !getSession(AI_CROSS_SESSION_ID)) {
-      const now = new Date().toISOString();
-      createSession({
-        id: AI_CROSS_SESSION_ID, title: AI_CROSS_SESSION_TITLE, kind: 'group',
-        model: '', agent_id: null, sdk_session_id: null,
-        agent_ids: members, orchestration: 'ai-cross',
-        cwd: null, reasoning_effort: null, scenario_id: null, system_prompt: null,
-        permission_mode: 'plan', created_at: now, updated_at: now,
-      });
-    }
-    if (applyDefault.run(`${AI_CROSS_SESSION_ID}:antigravity`).changes) {
-      // Apply only to rooms that still use the original default roster.
-      db.prepare(`UPDATE sessions SET agent_ids = ? WHERE id = ? AND kind = 'group' AND agent_ids = ?`)
-        .run(members, AI_CROSS_SESSION_ID, JSON.stringify(['codex', 'claude', 'gemini']));
-    }
-    db.exec('RELEASE seed_ai_cross');
-    aiCrossSeedChecked = true;
-  } catch (error) {
-    db.exec('ROLLBACK TO seed_ai_cross; RELEASE seed_ai_cross');
-    throw error;
-  }
-}
-
 // 更新会话
 export function updateSession(
   id: string,
@@ -1105,6 +1138,7 @@ export function updateSession(
       | 'kind'
       | 'agent_ids'
       | 'orchestration'
+      | 'group_reply_owner'
       | 'cwd'
       | 'reasoning_effort'
       | 'scenario_id'
@@ -1153,6 +1187,10 @@ export function updateSession(
   if (updates.orchestration !== undefined) {
     fields.push('orchestration = ?');
     values.push(updates.orchestration);
+  }
+  if (updates.group_reply_owner !== undefined) {
+    fields.push('group_reply_owner = ?');
+    values.push(updates.group_reply_owner);
   }
   if (updates.cwd !== undefined) {
     fields.push('cwd = ?');
@@ -1257,7 +1295,7 @@ export function deleteSession(id: string): boolean {
   db.exec('BEGIN');
   try {
     changed = toNumber(db.prepare('DELETE FROM sessions WHERE id = ?').run(id).changes) > 0;
-    for (const table of ['agent_messages', 'group_state', 'run_checkpoints']) {
+    for (const table of ['agent_messages', 'group_state', 'run_checkpoints', 'session_switches']) {
       db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(id);
     }
     db.exec('COMMIT');
@@ -1278,11 +1316,36 @@ export function deleteSession(id: string): boolean {
  * 外键是 ON DELETE CASCADE，所以别用 deleteSession 的 SQL 顺手做这件事。
  */
 export function deleteMessagesBySession(sessionId: string): number {
-  const stmt = db.prepare('DELETE FROM messages WHERE session_id = ?');
-  const result = stmt.run(bind(sessionId));
-  const changed = toNumber(result.changes);
+  let changed: number;
+  db.exec('BEGIN');
+  try {
+    const stmt = db.prepare('DELETE FROM messages WHERE session_id = ?');
+    const result = stmt.run(bind(sessionId));
+    changed = toNumber(result.changes);
+    // 切换状态也是这段对话记录的一部分：删聊天记录时一起清掉，
+    // 否则空会话会挂着一条指向旧上下文的切换状态。
+    db.prepare('DELETE FROM session_switches WHERE session_id = ?').run(bind(sessionId));
+    db.prepare('DELETE FROM chat_followups WHERE session_id = ?').run(bind(sessionId));
+    db.prepare('UPDATE sessions SET handoff_context = NULL WHERE id = ?').run(bind(sessionId));
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
   if (changed > 0) notifyKbPersist({ type: 'messages-deleted', sessionId });
   return changed;
+}
+
+export function withTransaction<T>(fn: () => T): T {
+  db.exec('BEGIN');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 // ============= 消息操作 =============
@@ -1291,6 +1354,67 @@ export function deleteMessagesBySession(sessionId: string): number {
 export function getMessagesBySession(sessionId: string): DbMessage[] {
   const stmt = db.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC');
   return stmt.all(sessionId) as unknown as DbMessage[];
+}
+
+// ============= 会话切换记录 =============
+
+function toSessionSwitch(row: DbSessionSwitch): SessionSwitchRecord {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    kind: row.kind,
+    fromAgentId: row.from_agent_id ?? null,
+    fromModel: row.from_model ?? '',
+    toAgentId: row.to_agent_id ?? null,
+    toModel: row.to_model ?? '',
+    ...(row.handoff_summary ? { handoffSummary: row.handoff_summary } : {}),
+    createdAt: row.created_at,
+  };
+}
+
+export function createSessionSwitch(input: {
+  sessionId: string;
+  kind: 'model' | 'agent';
+  fromAgentId?: string | null;
+  fromModel?: string | null;
+  toAgentId?: string | null;
+  toModel?: string | null;
+  handoffSummary?: string;
+  createdAt?: string;
+}): SessionSwitchRecord {
+  const row: DbSessionSwitch = {
+    id: crypto.randomUUID(),
+    session_id: input.sessionId,
+    kind: input.kind,
+    from_agent_id: input.fromAgentId ?? null,
+    from_model: input.fromModel ?? '',
+    to_agent_id: input.toAgentId ?? null,
+    to_model: input.toModel ?? '',
+    handoff_summary: input.handoffSummary || null,
+    created_at: input.createdAt ?? new Date().toISOString(),
+  };
+  db.prepare(`
+    INSERT INTO session_switches (id, session_id, kind, from_agent_id, from_model, to_agent_id, to_model, handoff_summary, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    bind(row.id),
+    bind(row.session_id),
+    bind(row.kind),
+    bind(row.from_agent_id),
+    bind(row.from_model),
+    bind(row.to_agent_id),
+    bind(row.to_model),
+    bind(row.handoff_summary),
+    bind(row.created_at)
+  );
+  return toSessionSwitch(row);
+}
+
+export function getSwitchesBySession(sessionId: string): SessionSwitchRecord[] {
+  const rows = db.prepare(
+    'SELECT * FROM session_switches WHERE session_id = ? ORDER BY created_at ASC, rowid ASC'
+  ).all(bind(sessionId)) as unknown as DbSessionSwitch[];
+  return rows.map(toSessionSwitch);
 }
 
 // ============= S1：多智能体通讯账本 =============
@@ -1423,8 +1547,8 @@ export function getMessage(id: string): DbMessage | undefined {
 // 创建消息
 export function createMessage(message: DbMessageInput): DbMessage {
   const stmt = db.prepare(`
-    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, assistant_name, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     bind(message.id),
@@ -1433,6 +1557,7 @@ export function createMessage(message: DbMessageInput): DbMessage {
     bind(message.content),
     bind(message.model),
     bind(message.author_agent_id),
+    bind(message.assistant_name),
     bind(message.created_at),
     bind(message.tool_calls),
     bind(message.images),
@@ -1515,8 +1640,8 @@ export function deleteMessage(id: string): boolean {
 // 批量创建消息（用于保存对话）
 export function createMessages(messages: DbMessageInput[]): void {
   const stmt = db.prepare(`
-    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, assistant_name, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   db.exec('BEGIN');
@@ -1529,6 +1654,7 @@ export function createMessages(messages: DbMessageInput[]): void {
         bind(msg.content),
         bind(msg.model),
         bind(msg.author_agent_id),
+        bind(msg.assistant_name),
         bind(msg.created_at),
         bind(msg.tool_calls),
         bind(msg.images),
@@ -1611,6 +1737,12 @@ export function listRuns(limit = 50): DbRunRow[] {
   return db
     .prepare('SELECT * FROM runs ORDER BY started_at DESC, rowid DESC LIMIT ?')
     .all(bind(limit)) as unknown as DbRunRow[];
+}
+
+export function getLatestSessionRun(sessionId: string): DbRunRow | undefined {
+  return db
+    .prepare('SELECT * FROM runs WHERE session_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1')
+    .get(bind(sessionId)) as unknown as DbRunRow | undefined;
 }
 
 // ============= 验证结果（A97）=============
@@ -1812,6 +1944,7 @@ export interface GroupStateRow {
   updated_by: string;
   created_at: string;
   archived_at: string | null;
+  resolved_at: string | null;
 }
 
 interface DbGroupStateRow {
@@ -1829,6 +1962,7 @@ interface DbGroupStateRow {
   updated_by: string;
   created_at: string;
   archived_at: string | null;
+  resolved_at: string | null;
 }
 
 function parseArr<T>(raw: string | null): T[] {
@@ -1857,6 +1991,7 @@ function rowToGroupState(r: DbGroupStateRow): GroupStateRow {
     updated_by: r.updated_by,
     created_at: r.created_at,
     archived_at: r.archived_at ?? null,
+    resolved_at: r.resolved_at ?? null,
   };
 }
 
@@ -1895,6 +2030,8 @@ export function appendGroupState(input: {
   /** S5：进度台账与停滞计数 */
   progress?: Array<{ agentId: string; status: 'pending' | 'running' | 'done' | 'failed'; summary: string; updatedAt: string }>;
   stallCount?: number;
+  archivedAt?: string | null;
+  resolvedAt?: string | null;
   updatedBy: string;
 }): GroupStateRow {
   const latest = getLatestGroupState(input.sessionId);
@@ -1903,8 +2040,8 @@ export function appendGroupState(input: {
   const createdAt = new Date().toISOString();
   db.prepare(
     `INSERT INTO group_state
-     (id, session_id, version, plan, decisions, open_questions, artifacts, notes, evidence, progress, stall_count, updated_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     (id, session_id, version, plan, decisions, open_questions, artifacts, notes, evidence, progress, stall_count, updated_by, created_at, archived_at, resolved_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     input.sessionId,
@@ -1918,7 +2055,9 @@ export function appendGroupState(input: {
     JSON.stringify(input.progress ?? []),
     input.stallCount ?? 0,
     input.updatedBy,
-    createdAt
+    createdAt,
+    input.archivedAt ?? null,
+    input.resolvedAt ?? null,
   );
   return rowToGroupState({
     id,
@@ -1934,7 +2073,8 @@ export function appendGroupState(input: {
     stall_count: input.stallCount ?? 0,
     updated_by: input.updatedBy,
     created_at: createdAt,
-    archived_at: null,
+    archived_at: input.archivedAt ?? null,
+    resolved_at: input.resolvedAt ?? null,
   });
 }
 

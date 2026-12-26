@@ -1,4 +1,4 @@
-.kb-panel.kb-dock, .remote-answer-sources {
+.kb-references-dialog, .remote-answer-sources {
   --kb-rule: color-mix(in srgb, var(--tc-ink) 13%, transparent);
   --td-text-color-primary: #242424;
   --td-text-color-secondary: #666;
@@ -10,62 +10,13 @@
   --tc-on-brand: #fff;
   color: var(--td-text-color-primary);
 }
-:is(.dark, [theme-mode="dark"]) :is(.kb-panel.kb-dock, .remote-answer-sources) {
+:is(.dark, [theme-mode="dark"]) :is(.kb-references-dialog, .remote-answer-sources) {
   --td-text-color-primary: #e8e8e8;
   --td-text-color-secondary: #b1b1b1;
   --td-brand-color: #dedede;
   --td-brand-color-hover: #f2f2f2;
   --tc-on-brand: #222;
 }
-.kb-panel.kb-dock {
-  --kb-rule: var(--tc-edge-strong);
-  --tc-fill-hover: var(--tc-edge);
-  --tc-fill-selected: var(--tc-edge-strong);
-  flex: 0 0 clamp(360px, 34vw, 550px);
-  width: clamp(360px, 34vw, 550px);
-  max-width: 100%;
-  max-height: 100%;
-  min-height: 0;
-  border: 1px solid var(--kb-rule);
-  background: var(--tc-surface-aside);
-  box-shadow: none;
-  outline: none;
-}
-.kb-dock .kb-head { border-bottom: 0; padding: 18px 20px 8px; align-items: center; }
-.kb-dock .kb-title { font-family: inherit; font-size: var(--text-page); }
-.kb-view-tabs { display: flex; gap: 18px; padding: 0 20px; border-bottom: 1px solid var(--kb-rule); }
-.kb-view-tabs button { color: var(--td-text-color-secondary); min-height: 38px; padding: 4px 0; border-bottom: 1px solid transparent; font-size: var(--text-body-lg); }
-.kb-view-tabs button:hover, .kb-view-tabs [aria-pressed="true"] { color: var(--td-text-color-primary); }
-.kb-view-tabs [aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
-.kb-dock .kb-body { flex: 1; min-height: 0; overscroll-behavior: contain; }
-.kb-panel.kb-dock[hidden], .kb-dock .kb-body[hidden] { display: none; }
-.kb-dock .kb-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; border: 0; background: var(--tc-fill-hover); }
-.kb-dock .kb-stat { min-width: 0; background: transparent; }
-.kb-dock .kb-section-head { flex-wrap: wrap; }
-.kb-dock .kb-section-desc { text-align: start; }
-.kb-dock .kb-input { background: var(--tc-fill-hover); }
-.kb-dock .kb-input::placeholder { color: var(--td-text-color-secondary); }
-.kb-dock .kb-input:focus-visible { outline-offset: 0; }
-.kb-dock :is(summary, input[type="checkbox"]):focus-visible {
-  outline: 2px solid var(--td-brand-color);
-  outline-offset: 2px;
-}
-.kb-panel.kb-dock ::selection { background: var(--tc-fill-selected); color: var(--td-text-color-primary); }
-.kb-dock :is(.kb-hit, .kb-session-row, .kb-agent-row) {
-  padding-inline: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-.kb-dock .kb-hit,
-.kb-dock .kb-agent-row + .kb-agent-row { border-block-start: 1px solid var(--kb-rule); }
-.kb-dock .kb-agent-list { gap: 0; }
-.kb-dock :is(.kb-hit-orig, .kb-empty, .kb-notice, .kb-error) { background: var(--tc-fill-hover); }
-.kb-dock .kb-binding { border-inline-start: 0; border-block-start: 1px solid var(--kb-rule); padding: 12px 0 0; }
-.kb-dock-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; padding: 10px 18px; border-top: 1px solid var(--kb-rule); font-size: 12px; color: var(--td-text-color-secondary); }
-.kb-dock .kb-link svg { display: inline-block; vertical-align: middle; margin-inline-end: 3px; }
-.kb-history-hint { color: var(--td-text-color-secondary); font-size: 13px; }
-.kb-history-hint button { margin-inline-start: 5px; }
 .kb-reference-count { display: flex; align-items: baseline; justify-content: space-between; padding-bottom: 9px; font-size: 13px; }
 .kb-reference-count span,.kb-reference-caption small,.kb-ref-location { font-size: 12px; color: var(--td-text-color-secondary); }
 .kb-reference { border-top: 1px solid var(--kb-rule); }
@@ -87,10 +38,6 @@
 .kb-trace-empty { padding: 22px 0; color: var(--td-text-color-secondary); }
 .kb-trace-empty h3 { margin: 12px 0 4px; color: var(--td-text-color-primary); font-size: 15px; }
 .kb-trace-empty p { margin: 0; font-size: 13px; }
-@media (min-width: 801px) and (max-width: 1230px) {
-  [data-kb-docked] > [data-workspace-sidebar] > :not(nav) { display: none; }
-}
 @media (max-width: 800px) {
-  .kb-panel.kb-dock { position: absolute; inset: 0 0 0 auto; z-index: 45; width: min(100%, 480px); border-radius: 0; background: var(--tc-overlay-surface); box-shadow: var(--td-shadow-2); }
   .kb-reference-content { margin-left: 0; }
 }

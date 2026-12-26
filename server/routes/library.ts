@@ -17,6 +17,7 @@ import type { Express } from 'express';
 import { getAllSessions } from '../db.js';
 import {
   getConversation,
+  getConversationMeta,
   deleteLibraryConversation,
   getMeta,
   libraryStats,
@@ -36,6 +37,7 @@ import {
 } from '../library/store.js';
 import { readAgentMemoryDocuments, readLocalProjectMemory, readLocalProjectReferences } from '../library/local-memory.js';
 import { searchEvidence, verifyEvidenceClaims, evaluateEvidence } from '../library/evidence.js';
+import { deleteNativeConversation, libraryNativeIdentity, NativeDeletionError, nativeDeletionOptions } from '../native-conversation-delete.js';
 
 export function registerLibraryRoutes(app: Express): void {
   const archivedOf = (value: unknown) => value === '1' ? true : value === '0' ? false : undefined;
@@ -147,11 +149,27 @@ export function registerLibraryRoutes(app: Express): void {
     }
   });
 
-  app.delete('/api/library/conversations/:key', (req, res) => {
+  app.get('/api/library/conversations/:key/native', async (req, res) => {
+    if (!getConversationMeta(req.params.key)) return res.status(404).json({ error: '本机会话不存在' });
+    res.set('Cache-Control', 'no-store').json(await nativeDeletionOptions(libraryNativeIdentity(req.params.key)));
+  });
+
+  app.delete(['/api/library/conversations/:key', '/api/library/conversations/:key/native'], async (req, res) => {
     try {
-      if (!deleteLibraryConversation(req.params.key)) return res.status(404).json({ error: '本机会话不存在' });
+      const key = req.params.key;
+      if (req.path.split('/').filter(Boolean).length === 5) {
+        if (!getConversationMeta(key)) return res.status(404).json({ error: '本机会话不存在' });
+        const deletedLibraryKeys = await deleteNativeConversation(libraryNativeIdentity(key), req.header('x-clab-native-session'), () => libraryNativeIdentity(key));
+        if (!deletedLibraryKeys.includes(key)) {
+          deleteLibraryConversation(key, true);
+          deletedLibraryKeys.push(key);
+        }
+        return res.json({ success: true, deletedLibraryKeys });
+      }
+      if (!deleteLibraryConversation(key)) return res.status(404).json({ error: '本机会话不存在' });
       res.json({ success: true });
     } catch (err) {
+      if (err instanceof NativeDeletionError) return res.status(err.status).json({ error: err.message });
       res.status(500).json({ error: (err as Error).message });
     }
   });

@@ -8,8 +8,10 @@ import { answerImagePath, chartOf, normalizeAnswerMarkdown, planAnswer, readAnsw
 import { CHAT_IMAGE_PATH, chatImageFile } from '../../shared/markdown-image';
 // 2026-11-21：dev-server 回环 URL 自动预览（用户拍板「首现即开」→ 右侧工作区）
 import { autoOpenLoopbackPreview, firstLoopbackUrl } from '../answer/linkRouter';
-import { AnswerChartCard, AnswerCodeCard, AnswerEvidence, AnswerLinkCards, AnswerTableCard } from './AnswerCards';
+import { AnswerChartCard, AnswerCodeCard, AnswerEvidence, AnswerTableCard } from './AnswerCards';
+import { AnswerLinkCards } from './AnswerResources';
 import { AnswerVideo } from './AnswerVideo';
+import { AnswerAudio } from './AnswerAudio';
 import { ChatImageGallery, type ChatImage } from './ChatImageGallery';
 import '../answer/reading.css';
 import { decorateKbText, KB_INLINE_CSS, useKbAnswerReferences } from './kb/KbAnswerCitations';
@@ -51,6 +53,9 @@ function segmentKeys(segments: AnswerSegment[]): string[] {
         break;
       case 'image-gallery':
         base = `image-gallery:${seg.images[0]?.source}`;
+        break;
+      case 'audio':
+        base = `audio:${seg.source}`;
         break;
       case 'video':
         base = `video:${seg.source}`;
@@ -121,12 +126,12 @@ div[data-type='codeBlock']:last-child {
  * 所以同样走影子根注入；幂等标记与 FLUSH_TAIL 的通道独立（后者随末段增删）。
  */
 const MARKDOWN_LAYOUT_CSS = `
-div[data-type='codeBlock'] { margin-bottom: 1em !important; display:block; max-width:100%; }
-div[data-type='codeBlock']:has(.tc-md-code-header) {
+.cherry-markdown div[data-type='codeBlock'][data-type='codeBlock'] { margin-bottom: 1em !important; display:block; max-width:100%; }
+.cherry-markdown div[data-type='codeBlock'][data-type='codeBlock']:has(.tc-md-code-header) {
   border: 1px solid var(--md-code-border); border-radius: 8px; overflow: hidden;
   background: var(--md-code-bg);
 }
-div[data-type='codeBlock']:last-child { margin-bottom: 0 !important; }
+.cherry-markdown div[data-type='codeBlock'][data-type='codeBlock']:last-child { margin-bottom: 0 !important; }
 .tc-md-code-header {
   display:flex; align-items:center; justify-content:space-between; gap:8px;
   padding: 0.25rem 0.5rem 0.25rem 0.8rem;
@@ -141,12 +146,13 @@ div[data-type='codeBlock']:last-child { margin-bottom: 0 !important; }
 .tc-md-code-copy:focus-visible, pre:focus-visible, .Cherry-Math:focus-visible {
   outline: 2px solid var(--td-brand-color); outline-offset: -2px;
 }
-div[data-type='codeBlock'] pre {
+.cherry-markdown div[data-type='codeBlock'][data-type='codeBlock'] pre {
   border:0; border-radius:0; margin:0; padding:0.8rem; background:transparent; white-space:pre;
   font: 0.8125rem/1.62 var(--font-mono, monospace);
 }
-div[data-type='codeBlock'] pre :is(code, .token) {
-  background:transparent; border:0; padding:0; font: inherit; white-space:inherit;
+/* 外层 ::part(md_code) 普通规则按封装级联优先于 shadow 内普通规则，块内重置须用 !important */
+.cherry-markdown div[data-type='codeBlock'][data-type='codeBlock'] pre :is(code, .token) {
+  background:transparent !important; border:0 !important; padding:0 !important; font:inherit !important; white-space:inherit !important;
 }
 pre .token:is(property, keyword, boolean, number, tag, constant) {
   color: color-mix(in srgb, var(--td-brand-color) 68%, var(--td-text-color-primary)) !important;
@@ -461,8 +467,8 @@ export function AnswerFigure({ figure, ...location }: ImageLocation & { figure: 
  * 出现「揭示到第 120 字，但净化后只剩 118 字」的错位，表现为末尾几个字
  * 永远显示不出来。`data-emoji-stripped` 是给闸门的钩子（有没有真的删过）。
  *
- * A174：内容分级渲染。`planAnswer()` 把正文切成 `md` / `links` /
- * `evidence` / `table` / `coderef` 五种片段，`md` 片段**照旧**交给
+ * A174：内容分级渲染。`planAnswer()` 按正文、链接、音视频、表格等切分，
+ * 其中 `md` 片段交给
  * ChatMarkdown —— 这里没有引入任何新的 markdown 解析器，只是在段落边界上
  * 把本来就自成一块的内容换成更紧凑的卡片。切分是纯函数，随揭示游标逐帧
  * 重算（代价是 O(字数)，与 Cherry 自己每帧重渲染相比可以忽略）。
@@ -516,7 +522,7 @@ function AnswerMarkdownImpl({
   const planStreaming = streaming || settling;
   const segments = useMemo(
     () => planAnswer(planStreaming ? trimTrailingEmptyFence(shown) : shown,
-      { streaming: planStreaming, figures: true, videos: !!messageId, imageLinks: !!(messageId || archive) }),
+      { streaming: planStreaming, figures: true, videos: !!messageId, localFiles: !!messageId && !archive, imageLinks: !!(messageId || archive) }),
     [shown, planStreaming, messageId, archive]
   );
   // 2026-11-21 用户拍板「回环 URL 首现即开」：正在增长的正文里首次稳定出现
@@ -549,11 +555,14 @@ function AnswerMarkdownImpl({
           case 'image-gallery':
             return <ChatImageGallery key={key} title={seg.title} images={seg.images.map(image =>
               answerImage(image, { sessionId, messageId, manuscript: answer.manuscript, archive }))} />;
+          case 'audio':
+            return messageId && <AnswerAudio key={`${messageId}:${key}`} messageId={messageId}
+              source={seg.source} label={seg.label} note={seg.note} />;
           case 'video':
             return messageId && <AnswerVideo key={`${messageId}:${key}`} messageId={messageId}
               source={seg.source} label={seg.label} note={seg.note} />;
           case 'links':
-            return <AnswerLinkCards key={key} items={seg.items} />;
+            return <AnswerLinkCards key={key} items={seg.items} messageId={messageId} />;
           case 'evidence':
             return (
               <AnswerEvidence

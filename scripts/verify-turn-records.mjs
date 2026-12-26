@@ -55,8 +55,10 @@ try {
   assert.equal(active.totals.pending, 0);
   startTurnUsage({ id: 'codex-2', sessionId, roundId, promptId: 'prompt-1', agentId: 'codex' });
   startTurnUsage({ id: 'gemini-2', sessionId, roundId, promptId: 'prompt-1', agentId: 'gemini' });
+  startTurnUsage({ id: 'qoder-1', sessionId, roundId, promptId: 'prompt-1', agentId: 'qoder' });
   finishTurnUsage('codex-2', 'ok', { tokens: 0 });
   finishTurnUsage('gemini-2', 'ok', { tokens: 11 });
+  finishTurnUsage('qoder-1', 'ok', { tokensOmitted: true, qoderSessionCredits: .04501915154285714 });
   finishGroupTurnTiming(roundId);
   createMessage({ id: 'old-prompt', session_id: sessionId, role: 'user', content: '旧任务', created_at: '2025-01-01T00:00:00.000Z' });
   createMessage({ id: 'old-reply', session_id: sessionId, role: 'assistant', content: '旧回答',
@@ -70,8 +72,10 @@ try {
   assert.equal(current.promptId, 'prompt-1');
   assert.equal(current.totals.tokens, 139);
   assert.equal(current.totals.missingTokens, 1);
+  assert.equal(current.totals.omittedTokens, 1);
   assert.deepEqual(current.agents.map(row => [row.agentId, row.calls, row.tokens, row.missingTokens]),
-    [['codex', 2, 128, 0], ['gemini', 2, 11, 1]]);
+    [['codex', 2, 128, 0], ['gemini', 2, 11, 1], ['qoder', 1, null, 0]]);
+  assert.equal(current.agents.find(row => row.agentId === 'qoder').qoderSessionCredits, .04501915154285714);
   assert.equal(legacy.elapsedMs, 4000);
   assert.equal(legacy.approximate, true);
   assert.equal(legacy.history, true);

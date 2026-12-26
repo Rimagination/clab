@@ -20,7 +20,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, Check, Download, RefreshCw, RotateCcw, X } from 'lucide-react';
-import type { UpdateState } from '../../shared/update';
+import { useAppUpdate } from '../hooks/useAppUpdate';
 import { UPDATE_RELEASES_PAGE } from '../../shared/update';
 import { InfoHint } from './InfoHint';
 import { parseUpdateNotes, type NotesInline } from '../utils/updateNotes';
@@ -148,27 +148,6 @@ function UpdateNotesDialog({
   );
 }
 
-interface UpdateBridge {
-  update?: {
-    getState: () => Promise<UpdateState>;
-    check: () => Promise<UpdateState>;
-    download: () => Promise<UpdateState>;
-    quitAndInstall: () => Promise<{ ok: boolean; error?: string }>;
-    dismiss: () => Promise<UpdateState>;
-    onStateChange: (cb: (state: UpdateState) => void) => () => void;
-  };
-}
-
-function bridge(): UpdateBridge | undefined {
-  return (window as unknown as { clab?: UpdateBridge }).clab;
-}
-
-const INITIAL: UpdateState = {
-  phase: 'idle',
-  currentVersion: '—',
-  supported: false,
-};
-
 /** 体积按 MB 显示；小于 0.1MB 时保留一位小数，避免显示成 0 MB */
 function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—';
@@ -187,31 +166,12 @@ function formatTime(iso?: string): string {
 
 export function UpdateCard() {
   const { t } = useTranslation();
-  const api = useMemo(() => bridge()?.update, []);
-  const [state, setState] = useState<UpdateState>(INITIAL);
+  const { api, state } = useAppUpdate();
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** 「查看更新内容」弹层：默认关闭，说明正文因此不占版面 */
   const [notesOpen, setNotesOpen] = useState(false);
   const closeNotes = useCallback(() => setNotesOpen(false), []);
-
-  useEffect(() => {
-    if (!api) return;
-    let alive = true;
-    void api
-      .getState()
-      .then(s => {
-        if (alive && s) setState(s);
-      })
-      .catch(() => undefined);
-    const off = api.onStateChange(s => {
-      if (alive && s) setState(s);
-    });
-    return () => {
-      alive = false;
-      off();
-    };
-  }, [api]);
 
   const run = async (fn: () => Promise<unknown>) => {
     setActionError(null);
@@ -288,7 +248,7 @@ export function UpdateCard() {
                 {t('settings.update.restart')}
               </button>
             ) : phase === 'available' && release && !release.requiresFull ? (
-              <button type="button" className="tc-btn-brand" onClick={download}>
+              <button type="button" className="tc-btn-brand" onClick={download} disabled={busy} data-update-download>
                 <Download size={14} />
                 {t('settings.update.download')}
               </button>

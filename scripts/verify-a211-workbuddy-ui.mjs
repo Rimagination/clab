@@ -335,9 +335,9 @@ try {
     '★ 登录分区仍渲染（肯定式，不只钉「没有 X」）');
   ok(await page.locator('[data-wb-state]').count() === 0,
     '坏数据不画状态框（否定式，配上面的肯定式）');
-  await page.locator('[data-settings-section="agents"]').click();
+  await page.locator('[data-settings-section="models"]').click();
   await page.waitForTimeout(300);
-  ok(await page.locator('[data-settings-panel="agents"]').count() > 0,
+  ok(await page.locator('[data-settings-panel="models"]').count() > 0,
     '★ 还能切到别的分区（页面真的没崩）');
   await page.unroute('**/api/workbuddy-profiles');
 } catch (err) {

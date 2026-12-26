@@ -6,7 +6,9 @@ import { QUOTA_AGENT_IDS } from '../../../shared/agent-quota';
 import { api } from '../../api';
 import { readSseStream } from '../../lib/sse-parse';
 import { agentEntryAction, type RegisteredAgent } from '../../types';
+import { useTranslation } from '../../i18n';
 import { AgentAvatar } from '../AgentAvatar';
+import { UsagePerformancePanel } from './UsagePerformancePanel';
 import './quota.css';
 
 const unavailableText: Record<QuotaUnavailable, string> = {
@@ -25,8 +27,9 @@ const unavailableText: Record<QuotaUnavailable, string> = {
 
 const supportedAgents = new Set<string>(QUOTA_AGENT_IDS);
 const quotaTabs = [
-  { id: 'agent', label: 'Agent 订阅' },
-  { id: 'api', label: '模型 API 余额' },
+  { id: 'performance', label: 'insights.usage.performance' },
+  { id: 'agent', label: 'insights.usage.subscription' },
+  { id: 'api', label: 'insights.usage.balance' },
 ] as const;
 type QuotaTab = (typeof quotaTabs)[number]['id'];
 
@@ -63,7 +66,7 @@ function Remaining({ window }: { window: QuotaWindow }) {
       <span className="quota-meter" aria-hidden="true">
         <span style={{ width: value + '%' }} />
       </span>
-      <span>{value > 0 && value < 0.1 ? '<0.1' : percentFormat.format(value)}%</span>
+      <span className="quota-percent">{value > 0 && value < 0.1 ? '<0.1' : percentFormat.format(value)}%</span>
       <span className="quota-muted" title={window.label ? windowLabel(window.durationMinutes) : undefined}>
         {window.label ?? windowLabel(window.durationMinutes)}
       </span>
@@ -129,7 +132,7 @@ function QuotaRow({ row, tab, loading, failed, actions }: {
         </span>
       </span>
       <span className="quota-value">
-        {mainWindow ? <Remaining window={mainWindow} /> : balances.length ? <span>{balances.join(' · ')}</span>
+        {mainWindow ? <Remaining window={mainWindow} /> : balances.length ? <span>{balances.join('，')}</span>
           : credits !== null ? <span>{creditFormat.format(Number(credits))} 积分</span>
             : <span className="quota-muted">{label}</span>}
       </span>
@@ -146,7 +149,7 @@ function QuotaRow({ row, tab, loading, failed, actions }: {
     <details className="quota-details">
       <summary className="quota-row">{fields}</summary>
       <div className="quota-detail-body">
-        {members.length > 1 && <div className="quota-members">{members.map(agent => agent.name).join(' · ')}</div>}
+        {members.length > 1 && <div className="quota-members">{members.map(agent => agent.name).join('、')}</div>}
         {reading && reading.state !== 'available' && reading.detail && <div>{reading.detail}</div>}
         {available && reading.pools.map(pool => (
           <div className="quota-pool" key={pool.id}>
@@ -163,7 +166,7 @@ function QuotaRow({ row, tab, loading, failed, actions }: {
             {pool.balance && <div className="quota-muted">API 余额 {balanceText(pool.balance)}</div>}
           </div>
         ))}
-        {group && <div className="quota-muted">来源 {group.source ?? group.accountLabel} · 查询于 {timeFormat.format(new Date(group.checkedAt))}</div>}
+        {group && <div className="quota-muted">来源 {group.source ?? group.accountLabel}，查询于 {timeFormat.format(new Date(group.checkedAt))}</div>}
         {actions}
       </div>
     </details>
@@ -171,18 +174,48 @@ function QuotaRow({ row, tab, loading, failed, actions }: {
 }
 
 export function QuotaPanel({ agents }: { agents: RegisteredAgent[] }) {
-  const website = (window as Window & { clab?: WorkBuddyWebsiteBridge }).clab;
+  const { t } = useTranslation();
   const tabId = useId();
   const [params, setParams] = useSearchParams();
-  const tab: QuotaTab = params.get('quota') === 'api' ? 'api' : 'agent';
+  const tab: QuotaTab = quotaTabs.find(item => item.id === params.get('quota'))?.id ?? 'performance';
   const setTab = (next: QuotaTab) => {
     if (next === tab) return;
     const search = new URLSearchParams(params);
-    search.set('view', 'quota');
-    if (next === 'api') search.set('quota', 'api');
+    search.delete('view');
+    if (next !== 'performance') search.set('quota', next);
     else search.delete('quota');
     setParams(search);
   };
+  return (
+    <section className="quota-panel" aria-label={t('insights.usage.title')}>
+      <div className="quota-tabs" role="tablist" aria-label={t('insights.usage.title')} onKeyDown={event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const here = quotaTabs.findIndex(item => item.id === tab);
+        const last = quotaTabs.length - 1;
+        const index = event.key === 'Home' ? 0 : event.key === 'End' ? last
+          : (here + (event.key === 'ArrowRight' ? 1 : last)) % quotaTabs.length;
+        const next = quotaTabs[index].id;
+        setTab(next);
+        event.currentTarget.querySelector<HTMLButtonElement>(`[data-quota-tab="${next}"]`)?.focus();
+      }}>
+        {quotaTabs.map(item => (
+          <button key={item.id} type="button" role="tab" id={`${tabId}-${item.id}`}
+            aria-selected={tab === item.id} aria-controls={`${tabId}-panel`} tabIndex={tab === item.id ? 0 : -1}
+            data-quota-tab={item.id} onClick={() => setTab(item.id)}>
+            {t(item.label)}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" id={`${tabId}-panel`} aria-labelledby={`${tabId}-${tab}`} data-quota-kind={tab}>
+        {tab === 'performance' ? <UsagePerformancePanel agents={agents} /> : <Balances agents={agents} tab={tab} />}
+      </div>
+    </section>
+  );
+}
+
+function Balances({ agents, tab }: { agents: RegisteredAgent[]; tab: Exclude<QuotaTab, 'performance'> }) {
+  const website = (window as Window & { clab?: WorkBuddyWebsiteBridge }).clab;
   const [queries, setQueries] = useState({ agent: '', api: '' });
   const [groups, setGroups] = useState<AgentQuotaGroup[]>([]);
   const [websiteQuota, setWebsiteQuota] = useState<AgentQuotaGroup | null | undefined>(undefined);
@@ -339,23 +372,7 @@ export function QuotaPanel({ agents }: { agents: RegisteredAgent[] }) {
   );
 
   return (
-    <section className="quota-panel" aria-label="额度与余额">
-      <div className="quota-tabs" role="tablist" aria-label="额度类型" onKeyDown={event => {
-        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-        event.preventDefault();
-        const next = event.key === 'Home' ? 'agent' : event.key === 'End' || tab === 'agent' ? 'api' : 'agent';
-        setTab(next);
-        event.currentTarget.querySelector<HTMLButtonElement>(`[data-quota-tab="${next}"]`)?.focus();
-      }}>
-        {quotaTabs.map(item => (
-          <button key={item.id} type="button" role="tab" id={`${tabId}-${item.id}`}
-            aria-selected={tab === item.id} aria-controls={`${tabId}-panel`} tabIndex={tab === item.id ? 0 : -1}
-            data-quota-tab={item.id} onClick={() => setTab(item.id)}>
-            {item.label}
-          </button>
-        ))}
-      </div>
-      <div role="tabpanel" id={`${tabId}-panel`} aria-labelledby={`${tabId}-${tab}`} data-quota-kind={tab}>
+    <>
         <div className="quota-toolbar">
           <label className="quota-search">
             <Search size={16} aria-hidden="true" />
@@ -374,14 +391,14 @@ export function QuotaPanel({ agents }: { agents: RegisteredAgent[] }) {
         {visible.length ? (
           <>
             {connected.length > 0 ? (
-              <>
+              <div className="quota-ledger">
                 <div className="quota-column-labels" aria-hidden="true">
                   <span>{modelApi ? '模型服务 / 账号' : 'Agent / 账号'}</span>
                   <span>{modelApi ? '账户余额' : '剩余额度'}</span>
                   {!modelApi && <span>重置时间</span>}
                 </div>
                 {renderRows(connected)}
-              </>
+              </div>
             ) : !filter && <div className="quota-message">{modelApi ? '暂无已连接的模型服务' : '暂无在线 Agent'}</div>}
             {more.length > 0 && (
               <details className="quota-more" key={tab + (filter ? '-search' : '')} open={Boolean(filter) || undefined}>
@@ -399,7 +416,6 @@ export function QuotaPanel({ agents }: { agents: RegisteredAgent[] }) {
               : modelApi ? '暂无模型 API' : loading ? '正在读取额度…' : '暂无 Agent'}
           </div>
         )}
-      </div>
-    </section>
+    </>
   );
 }

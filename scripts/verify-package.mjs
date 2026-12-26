@@ -15,8 +15,8 @@
  *   [1] 进程能起来，后端真的开始监听（从 stdout 解析真实端口）
  *   [2] /api/health 与 /api/image/providers 正常
  *   [3] P4-1：会话的 cwd / scenarioId / systemPrompt 落库并能读回
- *   [4] P4-2 / P4-3：连应用**自己的渲染进程**（CDP）打开聊天页，6 张场景卡可见、选生图后输入区切换
- *   [5] P4-1 验收：**重启进程**后会话与三字段仍在
+ *   [4] 从打包窗口进入会话，检查生图命令、失败草稿恢复与模型设置。
+ *   [5] 重启后会话、目录、自定义提示词保留，旧场景预设按迁移规则清除。
  *   [6] 数据落在 CLAB_DATA_DIR，安装目录不被写入
  *   [7] **隔离自证**：跑完后真实 userData 的文件 mtime 一个都没变
  *
@@ -367,11 +367,14 @@ try {
   const health = await get(first.port, '/api/health');
   ok(health.status === 200 && health.json?.status === 'ok', '/api/health 正常');
   const prov = await get(first.port, '/api/image/providers');
-  ok(
-    prov.json?.providers?.[0]?.availability === 'ready',
-    '生图 provider 就绪（P4-4 代码已进包）',
-    prov.json?.providers?.[0]?.id ?? 'n/a'
-  );
+  const settings = await get(first.port, '/api/image/settings');
+  const provider = prov.json?.providers?.find(p => p.id === 'cogview');
+  ok(settings.status === 200 && !('apiKey' in settings.json) &&
+    [null, 'environment', 'settings'].includes(settings.json.keySource),
+    '生图设置仅返回密钥来源');
+  ok(prov.status === 200 && provider?.availability === (settings.json.keySource ? 'ready' : 'needs-auth') &&
+    provider.models.includes(settings.json.model) && provider.sizes.includes(settings.json.size),
+    '生图服务状态与密钥配置一致，支持已选模型与尺寸', provider?.availability);
 
   // P4-5：能力矩阵必须随 /api/agents 下发 —— 否则打包版 UI 不会提示「只读落不了地」
   const agentsRes = await get(first.port, '/api/agents');
@@ -463,63 +466,42 @@ try {
   ok(s?.scenario_id === 'dev', 'scenario_id 落库并可读回', String(s?.scenario_id));
   ok(s?.system_prompt === 'P5 冒烟提示词', 'system_prompt 落库并可读回');
 
-  console.log('\n[4] P4-2 / P4-3 场景 UI（连应用自己的渲染进程）');
+  console.log('\n[4] 打包窗口的会话、生图命令和服务设置');
   const cdp = await waitForCdp(first.log);
   const browser = await chromium.connectOverCDP(cdp);
   try {
     const page = await waitForAppPage(browser, first.port);
-    /**
-     * 像用户一样「在列表里点进去」，不再直接 goto /chat/:id。
-     *
-     * 为什么：应用启动初期会话列表/模型目录还在预热，此时深链到 /chat/:id
-     * 会卡在「路由切了、会话数据没到」的死状态（实测首屏 35 秒都出不来场景卡，
-     * 等十几秒后再点同一会话则 6 张卡正常）。点列表既避开这个启动竞态，
-     * 也是用户真实路径。列表没刷出来时刷新一次再等。
-     */
     const itemSel = `[data-conversation-item="${sessionId}"]`;
-    const openChat = async () => {
-      await page.goto(`http://127.0.0.1:${first.port}/`, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
-      });
-      await page.waitForSelector(itemSel, { timeout: 20000 });
-      await page.locator(itemSel).click();
-      await page.waitForSelector('[data-scenario]', { timeout: 20000 });
-    };
-    /**
-     * 冷启动预热（2026-11-15 实测）：应用头几秒在跑模型清单与后台探测，
-     * 这段时间渲染进程发起的**动态分包**请求会长时间挂起（控制台零报错，
-     * 服务端用 Node 直接取同一个文件却是 200）；等十几秒后再点同一会话
-     * 就正常。冒烟不该考「冷启动竞态」，先等 10 秒；仍不出卡就整页重来一次。
-     */
-    await page.waitForTimeout(10000);
-    try {
-      await openChat();
-    } catch {
-      await page.waitForTimeout(3000);
-      await openChat();
-    }
-    await page.waitForTimeout(1200);
-    await page.locator('[data-draft-scenario]').click();
-    const scenarios = page.locator('[data-scenario]:not([data-scenario="none"])');
-    await scenarios.first().waitFor();
-    const cards = await scenarios.count();
-    ok(cards === 6, '场景菜单提供 6 个选项', `实际 ${cards}`);
+    // 等待原生窗口加载完成，保留启动参数，再刷新启动后创建的会话。
+    await page.locator('[data-conversation-panel]').waitFor();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator(itemSel + ' > [role="button"]').click();
+    const input = page.locator('t-chat-sender textarea');
+    await input.waitFor({ timeout: 30000 });
+    ok(await input.isEditable() && !await page.locator('[data-draft-scenario], [data-image-mode-toggle]').count(),
+      '点击列表进入可编辑的聊天页，无旧场景开关');
 
-    await page.locator('[data-scenario="image"]').click();
-    await page.waitForTimeout(600);
-    const ui = await page.evaluate(() => {
-      const sender = document.querySelector('t-chat-sender');
-      const vals = Array.from(document.querySelectorAll('input')).map(i => i.value).filter(Boolean);
-      return {
-        placeholder: sender ? sender.getAttribute('placeholder') : '',
-        hasModel: vals.some(v => /cogview/i.test(v)),
-        hasSize: vals.some(v => /\d{3,4}/.test(v)),
-      };
-    });
-    ok(ui.hasModel, '选择生图后出现模型选择器');
-    ok(ui.hasSize, '选择生图后出现尺寸选择器');
-    ok(/图像|生图|描述/.test(ui.placeholder), '输入框切到生图语义', ui.placeholder);
+    // 截住本次测试的发送，避免使用本机密钥或调用真实代理。
+    const draft = '/生图 山间晨光';
+    const endpoint = /\/api\/(image|chat)(?:\?|$)/;
+    await page.route(endpoint, route => route.fulfill({ status: 400, json: { error: '冒烟测试模拟失败' } }));
+    await input.fill(draft);
+    const [response] = await Promise.all([
+      page.waitForResponse(r => endpoint.test(r.url()) && r.request().method() === 'POST'),
+      page.locator('t-chat-sender button, [class*="chat-input__actions"] button').last().click(),
+    ]);
+    ok(new URL(response.url()).pathname === '/api/image' &&
+      response.request().postDataJSON().prompt === '山间晨光', '生图命令路由与描述正确');
+    await page.locator('[data-send-ready]').waitFor();
+    ok(await input.inputValue() === draft, '生图失败保留可重试的草稿');
+    await page.goto(`http://127.0.0.1:${first.port}/settings?section=image`, { waitUntil: 'domcontentloaded' });
+    const service = page.locator('[data-image-service]');
+    const key = service.locator('#image-api-key[type="password"]');
+    await key.waitFor();
+    ok(await key.inputValue() === '', '服务设置不回填密钥');
+    ok(await service.locator('#image-model').getAttribute('data-value') === settings.json.model &&
+      await service.locator('#image-size').getAttribute('data-value') === settings.json.size,
+      '模型和尺寸选择器与后端一致');
   } finally {
     await browser.close();
   }
@@ -556,7 +538,7 @@ try {
   const s2 = after.json?.session;
   ok(!!s2, '重启后会话仍在');
   ok(s2?.cwd === projectDir, '重启后 cwd 仍在', String(s2?.cwd));
-  ok(s2?.scenario_id === 'dev', '重启后 scenario_id 仍在', String(s2?.scenario_id));
+  ok(s2?.scenario_id === null, '重启后按迁移规则清除旧 dev 场景预设', String(s2?.scenario_id));
   ok(s2?.system_prompt === 'P5 冒烟提示词', '重启后 system_prompt 仍在');
 
   console.log('\n[6] 数据落位');

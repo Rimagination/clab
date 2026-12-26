@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { useTranslation } from '../i18n';
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -38,13 +39,14 @@ export function ConfirmDialog({
   open,
   title,
   children,
-  confirmText = '确定',
+  confirmText,
   confirmDisabled = false,
-  cancelText = '取消',
+  cancelText,
   danger = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  const { t } = useTranslation();
   const cancelRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -113,7 +115,7 @@ export function ConfirmDialog({
             onClick={onCancel}
             className="tc-btn-secondary"
           >
-            {cancelText}
+            {cancelText ?? t('settings.common.cancel')}
           </button>
           <button
             type="button"
@@ -129,7 +131,7 @@ export function ConfirmDialog({
               color: danger ? '#fff' : 'var(--tc-on-brand)',
             }}
           >
-            {confirmText}
+            {confirmText ?? t('dialog.confirm')}
           </button>
         </div>
       </div>

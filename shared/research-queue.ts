@@ -1,4 +1,5 @@
-import type { ResearchTeamProfile } from './research-team.js';
+import type { ResearchRole, ResearchTeamProfile } from './research-team.js';
+import type { Blueprint } from './team-lab.js';
 import type { ResearchAssignmentProposal } from './research-assignment-proposal.js';
 import type { ResearchExperiment, ResearchExperimentCheckpoint, ResearchExperimentMode } from './research-experiment.js';
 
@@ -82,7 +83,17 @@ export interface ResearchReportDraft {
 
 export interface ResearchProgress {
   teamProfile?: ResearchTeamProfile | null;
-  assignments?: Partial<Record<'plan' | 'search' | 'review' | 'report', string>>;
+  assignments?: Partial<Record<ResearchRole, string>>;
+  /** The version selected when this task began. Never resolve a different template on resume. */
+  blueprint?: {
+    id: string;
+    version: number;
+    spec: Omit<Blueprint, 'notes' | 'tools'>;
+    stages: ResearchRole[];
+    conflicts?: ResearchRole[];
+    workers?: string[];
+    reviewers?: string[];
+  };
   controllerAgentId?: string;
   plan: ResearchAssignment[];
   lanes: ResearchLane[];
@@ -100,7 +111,7 @@ export interface ResearchProgress {
 
 export type ResearchTaskStatus = 'running' | 'interrupted' | 'partial' | 'complete';
 
-export interface ResearchTask extends Omit<ResearchProgress, 'decisions' | 'reportDraft' | 'sourceRevisions' | 'evidenceRefresh' | 'experiment' | 'experimentRequest' | 'experimentReportPending'> {
+export interface ResearchTask extends Omit<ResearchProgress, 'blueprint' | 'decisions' | 'reportDraft' | 'sourceRevisions' | 'evidenceRefresh' | 'experiment' | 'experimentRequest' | 'experimentReportPending'> {
   id: string;
   goal: string;
   status: ResearchTaskStatus;

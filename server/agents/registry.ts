@@ -30,10 +30,14 @@ import { loadAnswerLanguage } from '../answer-language.js';
 import { withGoodMotion } from '../extensions/inject.js';
 import type { EventSource } from '../../shared/blocks.js';
 // P0 诊断分类学契约：运行期错误 → 诊断分类（纯函数，shared 侧）
-import { authDiagnosticFor, classifyErrorMessage, isAcpSessionTimeout } from '../../shared/diagnostics.js';
+import { authDiagnosticFor, classifyErrorMessage, isAcpSessionTimeout, isNativeSessionMissingError } from '../../shared/diagnostics.js';
 import type { CanaryState, Diagnostic } from '../../shared/diagnostics.js';
 // C3 / 1.1c：全通道首字护栏。包在 stream() 返回侧，外层兜底，不动适配器。
 import { withFirstTokenGuard } from './firstTokenGuardStream.js';
+import { readAgentConfigModels } from './agentConfigModels.js';
+import { listCliConfiguredModels } from './cliConfiguredModels.js';
+import { modelRoutesForAgent } from '../modelRoutes.js';
+import { fallbackProvider, sharedModelValue } from '../shared-providers.js';
 import type {
   AgentDescriptor,
   AgentInfo,
@@ -396,7 +400,7 @@ class AgentRegistry {
    * 这比硬塞一份 SDK 的模型列表要诚实：那些模型名对该 Agent 毫无意义，
    * 选中后只会让调用直接失败。
    */
-  async modelsFor(id: string): Promise<ModelOption[]> {
+  async modelsFor(id: string, refresh = false): Promise<ModelOption[]> {
     const def = findDef(id);
 
     // ACP Agent 上报的 availableModels **不等于客户端能切换**。
@@ -407,17 +411,38 @@ class AgentRegistry {
     // modelSelection: 'client'（即我们确实会调用 set_model 并验证过）时才暴露。
     if (def?.modelSelection === 'client') {
       const p = this.providers.get(id);
-      if (p instanceof AcpAdapter && p.availableModels.length > 0) {
-        return p.availableModels;
+      if (p instanceof AcpAdapter) {
+        if (id === 'deepseek-harness' || (def.acp?.probeSession && (refresh || !p.availableModels.length))) {
+          await (id === 'deepseek-harness' ? p.discoverModels(refresh) : this.probeOne(id, refresh)).catch(() => undefined);
+        }
+        if (p.availableModels.length) return p.availableModels;
       }
     }
 
     const declared = def?.models ?? [];
-    const catalog = await getModelsForAgent(id);
+    const catalog = await getModelsForAgent(id, refresh);
     if (catalog.length === 0) {
       return declared.map(modelId => ({ modelId, name: modelId }));
     }
     return mergeModelOptions(declared, catalog);
+  }
+
+  runtimeDefaultModel(id: string): string | undefined {
+    const provider = this.providers.get(id);
+    return provider instanceof AcpAdapter ? provider.defaultModel : undefined;
+  }
+
+  async fallbackModelFor(id: string, knownModels?: ModelOption[]) {
+    const provider = fallbackProvider(id);
+    if (!provider) return;
+    const models = knownModels ?? await this.modelsFor(id);
+    const fallback = sharedModelValue(id, provider);
+    const includesShared = id === 'deepseek-harness';
+    if (models.some(model => model.enabled !== false && (!includesShared || model.modelId !== fallback))) return;
+    if (includesShared && !models.some(model => model.modelId === fallback)) return;
+    if (readAgentConfigModels(id)?.models.some(model => model.enabled !== false) || modelRoutesForAgent(id).length ||
+        listCliConfiguredModels().some(model => model.agentIds.includes(id))) return;
+    return provider;
   }
 
   private isFresh(id: string): boolean {
@@ -785,6 +810,9 @@ class AgentRegistry {
 
   /** 把运行时错误回写到状态里，让名册页能显示「上次为什么失败」 */
   recordError(id: string, message: string): void {
+    // 原生会话不存在只影响这一条会话（换新会话即可），不代表 Agent 本身出了故障；
+    // 不写回名册，避免把一次可恢复的会话问题显示成 Agent 异常。
+    if (isNativeSessionMissingError(message)) return;
     const prev = this.statuses.get(id);
     if (!prev) return;
     // 运行期失败同样要可执行：401/403 → 重新登录，429 → 额度/限流，ENOENT → 未安装。
@@ -844,16 +872,26 @@ class AgentRegistry {
       sessionId: ctx.sessionId, prompt: ctx.prompt, model: ctx.model, signal: ctx.signal, isolatedReview: true,
     } : {
       ...ctx,
-      prompt: ctx.goodMotion ? withGoodMotion(ctx.prompt, localFiles) : ctx.prompt,
-      systemPrompt: withUserIdentity(ctx.systemPrompt),
-      answerLanguage: ctx.answerLanguage ?? loadAnswerLanguage(),
+      prompt: !ctx.pureMode && ctx.goodMotion ? withGoodMotion(ctx.prompt, localFiles) : ctx.prompt,
+      systemPrompt: ctx.pureMode ? ctx.systemPrompt : withUserIdentity(ctx.systemPrompt),
+      answerLanguage: ctx.pureMode ? 'auto' : (ctx.answerLanguage ?? loadAnswerLanguage()),
     };
     // C3 / 1.1c：全通道首字护栏（外层兜底）。只守首字前，超时交给 turn-runner
     // 的既有 catch/finish 发 error + run_end。CLAB_REGISTRY_FIRST_TOKEN_GUARD=0
     // 可整体关闭（回退=去掉这一层）；阈值沿用 FirstTokenGuard 的 120s 默认值。
-    const guarded = process.env.CLAB_REGISTRY_FIRST_TOKEN_GUARD === '0' ? provider.send(request)
-      : withFirstTokenGuard(signal => provider.send({ ...request, signal }), { signal: request.signal });
+    const send = (input: SendContext) => this.sendWithFallback(id, provider, input);
+    const guarded = process.env.CLAB_REGISTRY_FIRST_TOKEN_GUARD === '0' ? send(request)
+      : withFirstTokenGuard(signal => send({ ...request, signal }), { signal: request.signal });
     return ctx.sessionId?.startsWith('canary:') ? guarded : this.observeResponse(id, provider, guarded);
+  }
+
+  private async *sendWithFallback(id: string, provider: AgentProvider, ctx: SendContext): AsyncIterable<AgentEvent> {
+    const candidate = fallbackProvider(id);
+    if (candidate && (!ctx.model || ctx.model === sharedModelValue(id, candidate))) {
+      const fallback = await this.fallbackModelFor(id);
+      if (fallback) ctx = { ...ctx, model: sharedModelValue(id, fallback), sharedProviderFallbackId: fallback.id };
+    }
+    if (!ctx.signal?.aborted) yield* provider.send(ctx);
   }
 
   private async *observeResponse(id: string, provider: AgentProvider, stream: AsyncIterable<AgentEvent>): AsyncIterable<AgentEvent> {
@@ -918,15 +956,18 @@ class AgentRegistry {
         try {
           this.providers.get(id)?.prewarm?.({
             ...ctx,
-            systemPrompt: withUserIdentity(ctx.systemPrompt),
-            answerLanguage: ctx.answerLanguage ?? loadAnswerLanguage(),
+            systemPrompt: ctx.pureMode ? ctx.systemPrompt : withUserIdentity(ctx.systemPrompt),
+            answerLanguage: ctx.pureMode ? 'auto' : (ctx.answerLanguage ?? loadAnswerLanguage()),
           });
         } catch (err) {
           console.error('[Registry] prewarm 失败（忽略）:', (err as Error).message);
         }
       };
 
-      const availability = this.statuses.get(id)?.availability;
+      // 闸门口径必须与名册一致（this.get → toAgentInfo 合成后的 availability）：
+      // 真实对话成功后 lastDiagnostic 会把合成状态覆盖成 ready，而原始 statuses
+      // 里的 probe 结果仍可能是 unknown；只读原始值会让 UI 显示就绪却永不预热。
+      const availability = this.get(id)?.status.availability;
       if (availability === 'ready') {
         fire();
         return;

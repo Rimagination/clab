@@ -99,6 +99,7 @@ try {
   const open = id => page.locator('[data-conversation-item="' + id + '"] [role=button]').first().click();
   const historyError = page.locator('[data-session-history-error]');
   const input = page.locator('t-chat-sender textarea');
+  const history = page.locator('[data-msg-list]');
   const desktopSend = page.locator('t-chat-sender button, [class*="chat-input__actions"] button').last();
 
   mock.history = 'a';
@@ -117,9 +118,11 @@ try {
   assert.equal(requests.get('a'), firstRead + 1);
   mock.history = '';
   await historyError.getByRole('button', { name: '重试' }).click();
-  await page.getByText('历史消息 a', { exact: true }).waitFor();
+  await history.getByText('历史消息 a', { exact: true }).waitFor();
   await historyError.waitFor({ state: 'hidden' });
-  await desktopSend.click({ trial: true });
+  await page.locator('[data-send-ready]').waitFor();
+  assert.equal(await desktopSend.isEnabled(), true);
+  assert.equal(sends.length, 0);
   assert.equal(await input.inputValue(), '等历史恢复再发送');
 
   mock.history = 'a';
@@ -127,9 +130,9 @@ try {
   await historyError.waitFor();
   mock.history = '';
   await open('b');
-  await page.getByText('历史消息 b', { exact: true }).waitFor();
+  await history.getByText('历史消息 b', { exact: true }).waitFor();
   await open('a');
-  await page.getByText('历史消息 a', { exact: true }).waitFor();
+  await history.getByText('历史消息 a', { exact: true }).waitFor();
   console.log('✓ 桌面历史 503 保留会话标题，手动重试和重新进入都能恢复');
 
   await input.fill('只属于 A 的草稿');
@@ -138,7 +141,7 @@ try {
   await attachmentInput.setInputFiles({ name: 'only-a.txt', mimeType: 'text/plain', buffer: Buffer.from('fixture') });
   await page.locator('[data-attachments]').getByText('only-a.txt').waitFor();
   await open('b');
-  await page.getByText('历史消息 b', { exact: true }).waitFor();
+  await history.getByText('历史消息 b', { exact: true }).waitFor();
   assert.equal(await input.inputValue(), '');
   assert.equal(await page.locator('[data-attachments]').count(), 0);
   await input.fill('只属于 B 的草稿');
@@ -156,11 +159,11 @@ try {
   const target = page.locator('[data-group-model-trigger]');
   await target.click();
   const picker = page.getByRole('dialog', { name: '指定回复成员和模型' });
-  await picker.getByRole('button', { name: 'WorkBuddy', exact: true }).click();
+  await picker.getByRole('button', { name: '选择 WorkBuddy 的模型' }).click();
   await picker.getByRole('button', { name: '默认模型' }).click();
   await target.getByText('WorkBuddy', { exact: true }).waitFor();
   await open('g2');
-  await target.getByText('按群规则回复', { exact: true }).waitFor();
+  await target.getByText('智能协作', { exact: true }).waitFor();
   await open('g');
   await target.getByText('WorkBuddy', { exact: true }).waitFor();
   console.log('✓ 桌面会话往返时文字、附件和指定回复成员分别归到原会话');

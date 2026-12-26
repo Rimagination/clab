@@ -74,6 +74,13 @@ const EXPECTED_HOST: Record<string, string> = {
   cursor: 'cursor.com',
   qoder: 'qoder.com',
   trae: 'www.trae.com.cn',
+  deveco: 'gitcode.com',
+  'devin-cli': 'static.devin.ai',
+  'codebuddy-code': 'www.codebuddy.cn',
+  'mimo-code': 'mimo.xiaomi.com',
+  'minimax-code': 'www.minimaxi.com',
+  'glm-acp-agent': 'github.com',
+  'muse-code': 'dev.meta.ai',
 };
 
 // ============= [1] 字段齐全 + method 合法 =============
@@ -234,10 +241,10 @@ for (const d of defs) {
 // ============= [10] 分布计数冻结 =============
 section('[10] 分布计数（改一条要有人知道）');
 const count = (m: InstallMethod) => defs.filter(d => d.install?.method === m).length;
-eq(count('npm'), 7, 'npm 类条数');
+eq(count('npm'), 9, 'npm 类条数');
 const isMac = process.platform === 'darwin';
-eq(count('script'), isMac ? 0 : 4, 'script 类条数');
-eq(count('installer'), isMac ? 7 : 3, 'installer 类条数');
+eq(count('script'), isMac ? 0 : 6, 'script 类条数');
+eq(count('installer'), isMac ? 12 : 6, 'installer 类条数');
 if (isMac) {
   for (const id of ['antigravity', 'kimicli', 'cursor', 'qoder']) {
     const install = byId.get(id)?.install;
@@ -246,8 +253,8 @@ if (isMac) {
   }
 }
 eq(count('key'), 27, 'key 类条数');
-eq(count('unknown'), 2, 'unknown 类条数');
-eq(defs.length, 43, '内置定义总数');
+eq(count('unknown'), 3, 'unknown 类条数');
+eq(defs.length, 51, '内置定义总数');
 
 // ============= 结果 =============
 console.log('\n— 一览');

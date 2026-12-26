@@ -123,8 +123,11 @@ console.log('\n[1] 自管模型的 Agent（hermes，models 为空）');
 await page.goto(`${base}/chat/g-hermes`, { waitUntil: 'networkidle' });
 await page.waitForTimeout(1400);
 {
-  const badge = await page.locator('text=模型由 Agent 决定').count();
-  check('渲染「模型由 Agent 决定」说明徽标', badge > 0);
+  const configure = page.locator('[data-model-trigger]');
+  check('没有模型时显示「配置模型」入口', (await configure.innerText()).trim() === '配置模型');
+  await configure.click();
+  check('空模型菜单可以打开共享模型设置', await page.locator('[data-model-popup-configure]').isVisible());
+  await page.keyboard.press('Escape');
 
   const sender = page.locator('.t-chat-sender, t-chat-sender, [class*="chat-sender"]').first();
   const ta = page.locator('textarea').first();
@@ -170,8 +173,7 @@ console.log('\n[2b] 模型浮层规格（标题栏 / 行内 ✓ / 底部通栏�
   const pop = page.locator('[data-model-popup]');
   check('点触发器浮层出现', (await pop.count()) === 1);
 
-  // 规格 1：标题栏「内置模型」+ ⓘ
-  check('标题栏写「内置模型」', (await pop.getByText('内置模型', { exact: true }).count()) === 1);
+  check('标题栏写「选择模型」', (await pop.getByText('选择模型', { exact: true }).count()) === 1);
   check('标题栏有 ⓘ 说明按钮', (await pop.locator('[data-model-popup-info]').count()) === 1);
 
   // 规格 2：每行 = 名称 + 角标 + 右侧倍率
@@ -196,11 +198,9 @@ console.log('\n[2b] 模型浮层规格（标题栏 / 行内 ✓ / 底部通栏�
   check('选中行带 ✓ 图标', (await selected.first().locator('svg').count()) >= 1);
   check('选中行标了 aria-selected', (await selected.first().getAttribute('aria-selected')) === 'true');
 
-  // 规格 4：底部通栏「添加模型」，且是钉在底边的（不在列表滚动区里）
-  // M-3（审查报告）：文案带上去向「（去设置）」—— 点的是「设置 → 模型清单」刷新枚举。
   const add = pop.locator('[data-model-popup-add]');
-  check('底部有「添加模型」通栏按钮', (await add.count()) === 1);
-  check('按钮文案是「添加模型（去设置）」', (await add.innerText()).trim() === '添加模型（去设置）');
+  check('底部有「共享模型设置」按钮', (await add.count()) === 1);
+  check('按钮文案是「共享模型设置」', (await add.innerText()).trim() === '共享模型设置');
   const addBox = await add.boundingBox();
   const listBox = await pop.locator('[data-model-popup-list]').boundingBox();
   check(

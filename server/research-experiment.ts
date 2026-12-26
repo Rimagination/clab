@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { RESEARCH_EXPERIMENT_MANIFEST, type ResearchArtifact, type ResearchExperiment, type ResearchExperimentCheckpoint, type ResearchExperimentMode } from '../shared/research-experiment.js';
@@ -116,6 +116,15 @@ async function fileVersion(path: string, signal?: AbortSignal): Promise<string> 
   return hash.digest('hex');
 }
 
+export { file as experimentFileName, projectFile as experimentProjectFile, fileVersion as experimentVersion };
+
+/** Keep the exact executed script and manifest. Raw inputs remain in the
+ * project and require an explicit, version-checked export. */
+export function experimentSource(store: string, version: string): string {
+  if (!/^[a-f0-9]{64}$/.test(version)) throw new Error('无效的实验来源版本。');
+  return join(store, 'sources', version);
+}
+
 export function experimentBlob(store: string, version: string): string {
   if (!/^[a-f0-9]{64}$/.test(version)) throw new Error('无效的实验产物版本。');
   return join(store, 'blobs', version);
@@ -144,7 +153,10 @@ async function runtime(script: string) {
   const command = await realpath(executable);
   const info = await stat(command);
   if (!info.isFile()) throw new Error(`${variables} 须指向可执行文件。`);
-  return { command, flags: isR ? ['--vanilla'] : ['-I'], version: [command, info.size, info.mtimeMs] };
+  const flags = isR ? ['--vanilla'] : ['-I'];
+  const name = isR ? 'Rscript' as const : 'Python' as const;
+  const binaryVersion = await fileVersion(command);
+  return { command, flags, version: [command, info.size, info.mtimeMs], info: { name, flags, binaryVersion } };
 }
 
 function execute(command: string, args: string[], cwd: string, signal?: AbortSignal): Promise<void> {
@@ -202,6 +214,7 @@ export async function runResearchExperiment(cwd: string, store: string, previous
   const declared = new Set(graph.steps.flatMap(step => step.outputs.map(output => output.id)));
   if (required.some(id => !declared.has(id))) throw new Error('请保留报告仍在引用的实验产物 ID。');
   await mkdir(join(store, 'blobs'), { recursive: true });
+  await mkdir(join(store, 'sources'), { recursive: true });
   const temp = await mkdtemp(join(store, 'run-'));
   try {
     const inputs = new Map<string, { path: string; name: string; version: string }>();
@@ -224,7 +237,23 @@ export async function runResearchExperiment(cwd: string, store: string, previous
       inputs.set(input.id, { ...copy, name: input.path });
       data.push({ ...input, version: copy.version });
     }
-    for (const step of graph.steps) await snapshot(step.script);
+    // Publish complete immutable copies only. Reuse them across dependency
+    // reruns and never substitute a modified working file in an older report.
+    const archive = async (source: string, version: string) => {
+      const destination = experimentSource(store, version);
+      if (await fileVersion(destination, signal).catch(() => '') === version) return;
+      const staged = join(temp, version);
+      await copyFile(source, staged);
+      if (await fileVersion(staged, signal) !== version) throw new Error('脚本或配置版本校验失败。');
+      await rename(staged, destination);
+    };
+    const manifestCopy = join(temp, RESEARCH_EXPERIMENT_MANIFEST);
+    await writeFile(manifestCopy, config);
+    await archive(manifestCopy, digest(config));
+    for (const step of graph.steps) {
+      const script = await snapshot(step.script);
+      await archive(script.path, script.version);
+    }
     const old = new Map(previous?.steps.map(step => [step.id, step]));
     const planned = new Set(graph.steps.map(step => step.id));
     const saved = new Map(checkpoint?.steps.filter(step => planned.has(step.id)).map(step => [step.id, step]));
@@ -241,7 +270,8 @@ export async function runResearchExperiment(cwd: string, store: string, previous
       const signature = digest(JSON.stringify([step, script.version, engine.version, step.inputs.map(id => [inputs.get(id)!.name, versions[id]])]));
       const resume = saved.get(step.id);
       const prior = resume?.signature === signature ? resume : mode === 'dependency' ? old.get(step.id) : undefined;
-      const cached = prior?.signature === signature && (await Promise.all(prior.outputs.map(output =>
+      const cached = prior?.signature === signature && (!prior.runtime || prior.runtime.binaryVersion === engine.info.binaryVersion) &&
+        (await Promise.all(prior.outputs.map(output =>
         fileVersion(experimentBlob(store, output.version), signal).then(hash => hash === output.version, () => false)))).every(Boolean);
       signal?.throwIfAborted();
       let outputs: ResearchArtifact[];
@@ -265,6 +295,7 @@ export async function runResearchExperiment(cwd: string, store: string, previous
         for (const path of paths) await mkdir(dirname(path), { recursive: true });
         const scriptPath = join(runDir, basename(step.script));
         await copyFile(script.path, scriptPath);
+        if (await fileVersion(scriptPath, signal) !== script.version) throw new Error('脚本版本校验失败。');
         try {
           await execute(engine.command, [...engine.flags, scriptPath, ...args, ...paths], runDir, signal);
           outputs = [];
@@ -277,12 +308,13 @@ export async function runResearchExperiment(cwd: string, store: string, previous
             outputs.push({ ...output, version, excerpt });
           }
         } catch (error) {
-          throw new Error(`${step.id} · ${(error as Error).message}`, { cause: error });
+          throw new Error(`${step.id}：${(error as Error).message}`, { cause: error });
         }
         ms = Math.round(performance.now() - started);
       }
       for (const output of outputs) inputs.set(output.id, { path: experimentBlob(store, output.version), name: output.path, version: output.version });
-      const verified = { id: step.id, script: step.script, scriptVersion: script.version, signature, inputs: versions, outputs, ran: !cached, ms };
+      const verified = { id: step.id, script: step.script, scriptVersion: script.version, runtime: cached ? prior.runtime : engine.info,
+        signature, inputs: versions, outputs, ran: !cached, ms };
       steps.push(verified);
       // All outputs have been checked and moved to the content-addressed store before committing the step.
       saved.set(step.id, verified);

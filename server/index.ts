@@ -7,6 +7,13 @@ import { unstable_v2_createSession, unstable_v2_authenticate } from "@tencent-ai
 import { v4 as uuidv4 } from "uuid";
 import path from "path";
 import { registerLocalWorkspaceGit } from './workspace-git.js';
+import { registerWorkbenchRoutes } from './workbench.js';
+import { registerSessionOrganizer } from './session-organizer.js';
+import { registerFleetRoutes } from './fleet.js';
+import { registerSessionTransferRoutes } from './session-transfer.js';
+import { mobileReview } from './mobile-review.js';
+import { registerSolutionComparisonRoutes } from './solution-comparison.js';
+import { registerPullRequestWatchRoutes, startPullRequestWatch } from './pull-request-watch.js';
 import fs from "fs";
 import crypto from "node:crypto";
 import { setTimeout as waitForShutdown } from 'node:timers/promises';
@@ -39,7 +46,7 @@ import {
   configureLoginFlowHooks,
   isLoginFlowActive,
 } from "./agents/loginFlow.js";
-import { SDK_LOGIN_WAIT_MS } from "./agents/adapters/sdk.js";
+import { SDK_LOGIN_WAIT_MS, cliOverride } from "./agents/adapters/sdk.js";
 import { scoreAgentSkills, type PermissionMode } from "./agents/types.js";
 import { agentAcceptsModel, findDef, registerCustomDefs } from "./agents/definitions.js";
 // A155：SDK 产品参数（environment / endpoint / configDir）的唯一展开点。
@@ -73,6 +80,10 @@ import {
   trialCustomCli,
   updateCustomCliSpec,
 } from "./agents/customCliAgents.js";
+import {
+  customAcpSpecToDefinition,
+  loadCustomAcpSpecs,
+} from "./agents/customAcpAgents.js";
 // A224：定时派活。cron 是纯函数解析器；调度器到点后对**本机**聊天路由
 // 自取回（self-fetch），与手发消息走同一条链（理由见模块头注释）。
 // HTTP 面已迁 server/routes/schedules.ts（F0-02②）；这里只留启动接线。
@@ -179,7 +190,9 @@ import { registerKbRoutes } from "./kb/routes.js";
 import { registerModelCatalogRoutes } from "./routes/model-catalog.js";
 import { registerAgentCredentialRoutes } from "./routes/agent-credentials.js";
 import { registerSharedProviderRoutes } from "./routes/shared-providers.js";
-import { boundProvider } from "./shared-providers.js";
+import { serviceContacts } from "./agents/serviceContacts.js";
+import { contactAgentId } from "../shared/shared-providers.js";
+import { boundProvider, sharedModelValue } from "./shared-providers.js";
 import { registerUserProfileRoutes } from "./routes/user-profile.js";
 import { registerAvatarRoutes } from "./routes/avatars.js";
 import { registerPreferencesRoutes } from "./routes/preferences.js";
@@ -197,7 +210,9 @@ import { registerLibraryRoutes } from "./routes/library.js";
 import { registerKnowledgeRoutes } from "./routes/knowledge.js";
 import { registerA2ARoutes } from "./routes/a2a.js";
 import { createRemoteChat } from './remote-chat.js';
-import { registerSshHosts } from './ssh-hosts.js';
+import { registerGuestLinks } from './guest-links.js';
+import { registerSshHosts, workspaceProof } from './ssh-hosts.js';
+import { localBindAddress, localManagement } from './local-access.js';
 import { createHostedConnect } from './hosted-connect.js';
 import { listResearchAttention, startResearchQueue, stopResearchQueue } from './research-queue.js';
 import { startAssistantWatch } from './assistant-attention.js';
@@ -209,11 +224,20 @@ import { registerAgentMessageRoutes } from "./routes/agent-messages.js";
 import { registerBlackboardRoutes } from "./routes/blackboard.js";
 import { registerRunCheckpointRoutes } from "./routes/run-checkpoints.js";
 import { reconcileTurnUsage, registerTurnRecordRoutes } from './turn-records.js';
+import { registerTeamLimits } from './team-budget.js';
+import { registerTeamMemoryRoutes } from './team-memory.js';
+import { registerTeamSpaceRoutes } from './team-space.js';
+import { registerResearchProjectRoutes } from './research-project.js';
+import { registerTeamLab } from './team-lab.js';
+import { registerBlueprints } from './team-blueprints.js';
 import { connectProjectAttention, connectProjectTask, reconcileProjectTaskRuns } from './project-task-runs.js';
 import { registerMetricsRoutes } from "./routes/metrics.js";
 import { runConsolidation } from "./memstore/consolidate.js";
 import { registerModelRouteRoutes } from "./routes/model-routes.js";
 import { registerChatRoutes, type ChatRoutesDeps } from "./routes/chat.js";
+import { registerAssistantControlRoutes } from './routes/assistant-control.js';
+import { registerChildChats } from './child-chats.js';
+import { setAssistantControlHost } from './assistant-control.js';
 import { registerVendorComponentRoutes } from "./routes/vendor-components.js";
 import { buildMcpConfig, safeAgentId } from "./extensions/distribute.js";
 import { applyDrift as extApplyDrift, scanDrift as extScanDrift } from "./extensions/drift.js";
@@ -237,10 +261,11 @@ import {
   setBoundModelLookup,
   setConfiguredModelLookup,
   setPlatformModelLookup,
+  setStaleCatalogModelLookup,
   SDK_DEFAULT_MODEL,
   SDK_MODEL_FALLBACK,
 } from "./model-routing.js";
-import { ensureCatalogLoaded, isCatalogModel } from "./agents/modelCatalog.js";
+import { ensureCatalogLoaded, isCatalogModel, isStaleCatalogModel } from "./agents/modelCatalog.js";
 import { listCliConfiguredModels } from "./agents/cliConfiguredModels.js";
 // COMING_SOON_AGENTS 的下发已随名册路由迁 server/routes/agent-roster.ts（F0-02②）。
 import {
@@ -271,12 +296,15 @@ import { parsePermissionBody } from "../shared/permissions.js";
  * 用户建完 CLI 再改一次厂商地址，CLI 就从名册上消失了。
  * 所以所有重灌都必须走这里，任何调用点不许再单独 map 一份。
  */
-function reloadCustomDefs(): void {
+function reloadCustomDefs() {
   const defs = [
     ...loadCustomSpecs().map(customSpecToDefinition),
+    ...serviceContacts(),
     ...loadCustomCliSpecs().map(customCliSpecToDefinition),
+    ...loadCustomAcpSpecs().map(customAcpSpecToDefinition),
   ];
   registerCustomDefs(defs);
+  return defs;
 }
 
 /**
@@ -292,12 +320,11 @@ function reloadCustomDefs(): void {
  * 手动刷新才能看到真实状态。
  */
 {
-  reloadCustomDefs();
-  for (const def of [...loadCustomSpecs().map(customSpecToDefinition), ...loadCustomCliSpecs().map(customCliSpecToDefinition)]) {
+  for (const def of reloadCustomDefs()) {
     registry.registerCustom(def);
   }
   console.log(
-    `[CustomAgents] 已注册 ${loadCustomSpecs().length} 个自建厂商、${loadCustomCliSpecs().length} 个手动 CLI`
+    `[CustomAgents] 已注册 ${loadCustomSpecs().length} 个自建厂商、${loadCustomCliSpecs().length} 个手动 CLI、${loadCustomAcpSpecs().length} 个 ACP`
   );
 }
 loadAgentCredentials();
@@ -338,13 +365,9 @@ const PORT = process.env.PORT !== undefined ? Number(process.env.PORT) : 3000;
 
 // Middleware
 //
-// A160：头像上传要先于全局解析器挂上更大的体积上限。全局 `express.json()`
-// 默认 100kb，而一张 2MB 图片的 base64 约 2.7MB —— 等路由里的解析器接管时
-// 全局那一个已经先 413 了；body-parser 用 `req._body` 标记「已解析」，
-// 所以这条提前挂上后，下面的全局解析器会自动跳过已解析的请求。
-app.use("/api/avatars", express.json({ limit: "4mb" }));
-app.use(["/api/schedules", "/api/ssh-schedules"], express.json({ limit: "192kb" }));
-app.use(express.json());
+app.use(['/api/remote-access', '/api/fleet', '/api/session-transfer', '/api/ssh-schedules', '/api/ssh-workspace', '/api/session-organizer'], localManagement);
+// IM callbacks authenticate their own binding. Parse larger payloads only after local authentication.
+app.use('/api/im/replies', express.json());
 registerImIngress(app, () => serverPort === null ? undefined : { port: serverPort, host: process.env.CLAB_HOST });
 
 // ── 本机 token 鉴权（M01 / 设计 §7.5，必须在所有路由注册之前）──────────────
@@ -361,6 +384,12 @@ registerImIngress(app, () => serverPort === null ? undefined : { port: serverPor
 // 会在长度不同时提前抛错泄漏长度信息；先哈希再比既等长又恒时。
 const localToken = process.env[CLAB_LOCAL_TOKEN_ENV];
 if (localToken) {
+  if (process.env.CLAB_SSH_WORKSPACE === '1') {
+    app.get('/api/ssh-workspace/proof/:nonce', (req, res) => {
+      if (!/^[a-f0-9]{48}$/.test(req.params.nonce)) return res.sendStatus(400);
+      res.json({ proof: workspaceProof(localToken, req.params.nonce) });
+    });
+  }
   const expectedTokenHash = crypto.createHash('sha256').update(localToken).digest();
   app.use('/api', (req, res, next) => {
     if (req.path === CLAB_HEALTH_PATH.slice('/api'.length)) return next();
@@ -373,6 +402,12 @@ if (localToken) {
   });
 }
 
+app.use("/api/avatars", express.json({ limit: "4mb" }));
+app.use(["/api/schedules", "/api/ssh-schedules"], express.json({ limit: "192kb" }));
+app.use('/api/tasks/:taskId/workspace-file', express.json({ limit: '7mb' }));
+app.use('/api/session-transfer/peer/import', express.json({ limit: '20mb' }));
+app.use(express.json());
+
 if (localToken && process.env.CLAB_SSH_WORKSPACE === '1') {
   app.get('/api/ssh-workspace/health', (_req, res) => res.json({ managed: true }));
 }
@@ -382,6 +417,9 @@ const wechat = createWechatChannel(() => serverPort === null ? undefined : { por
 wechat.register(app);
 
 const remoteChat = createRemoteChat({
+  guestLinks: registerGuestLinks,
+  teamSpaces: registerTeamSpaceRoutes(app),
+  mobileReview,
   app,
   localToken,
   render: res => sendIndexHtml(res, true),
@@ -391,8 +429,10 @@ const remoteChat = createRemoteChat({
   mainPort: () => serverPort,
 });
 const sshHosts = registerSshHosts(app);
+process.once('exit', () => sshHosts.close());
 
 const hostedConnect = createHostedConnect({
+  mobileReview,
   app,
   dataDirectory: db.dataDirPath,
   assetsDirectory: path.join(process.env.CLAB_WEB_DIR ? path.dirname(path.resolve(process.env.CLAB_WEB_DIR)) : process.cwd(), 'connect', 'dist'),
@@ -401,6 +441,7 @@ const hostedConnect = createHostedConnect({
   session: db.getSession,
   messages: db.getMessagesBySession,
   message: db.getMessage,
+  modelsFor: id => registry.modelsFor(id),
   chatAgents: () => {
     const hidden = new Set(loadHiddenAgentIds());
     return registry.list().filter(agent => !hidden.has(agent.id) && agent.capabilities.includes('chat') &&
@@ -412,6 +453,7 @@ const hostedConnect = createHostedConnect({
   projectAttention: connectProjectAttention,
   isRunning: id => runHub.activeRuns().some(run => run.sessionId === id),
 });
+remoteChat.usePhone(hostedConnect.phone);
 
 // SDK 模型缓存状态 + 统一失效入口抽在 server/model-cache.ts，
 // 让闸门能 import 到函数本体（内联在这里时单测拿不到）。
@@ -421,6 +463,7 @@ import {
   sdkModelsProbedAt as _sdkProbedAt,
   _setSdkCache,
   _setSdkProbedAt,
+  invalidateSdkModelCache,
   invalidateAllModelCaches,
 } from "./model-cache.js";
 // C8：SSE 静默心跳。独立文件，闸门可直接 import 函数本体验证。
@@ -724,6 +767,7 @@ async function loadSdkModels(force = false): Promise<{
     // sdkRuntimeFor() 现在按生效 profile 派生三项；写死国内版会在官方把活跃
     // 目录切到 .workbuddy-ai 之后拿回另一套清单，或直接 401。
     ...sdkRuntimeFor('workbuddy'),
+    ...(cliOverride() ? { pathToCodebuddyCode: cliOverride() } : {}),
     cwd: process.cwd()
   });
 
@@ -807,18 +851,57 @@ function sdkModelsProvenance(): Provenance | null {
 // `{ modelId, name }`，把 credits（→ 免费/付费）、中文简介、上下文长度全丢了，
 // 模型菜单因此只剩名字（与 opencode 的 A57 是同一类问题）。
 // raw 拿不到时退回 thin，行为与改造前一致。
+function workbuddyModelUnavailableMessage(availability: string | undefined, refresh: boolean): string {
+  if (availability === 'needs-auth') {
+    return refresh
+      ? 'WorkBuddy 尚未登录，未返回模型清单；请先完成登录后重试'
+      : 'WorkBuddy 尚未登录，请先完成登录后刷新';
+  }
+  if (availability === 'unreachable') {
+    return refresh
+      ? 'WorkBuddy 当前不可达，未能刷新模型清单；请检查网络后重试'
+      : 'WorkBuddy 当前不可达，请检查网络后刷新';
+  }
+  if (availability === 'not-installed' || availability === 'needs-setup' || availability === 'unsupported') {
+    return refresh
+      ? 'WorkBuddy 运行组件尚未就绪，未能刷新模型清单；请修复后重试'
+      : 'WorkBuddy 运行组件尚未就绪，请修复后刷新';
+  }
+  if (!availability || availability === 'unknown') {
+    return 'WorkBuddy 尚未就绪，就绪后会自动读取模型清单';
+  }
+  return refresh
+    ? '未从 WorkBuddy 获取到模型清单，请确认已登录或稍后重试'
+    : '未从 WorkBuddy 获取到模型清单，可点击刷新重试';
+}
+
 app.get("/api/models", async (req, res) => {
+  const force = req.query.refresh === '1' || req.query.refresh === 'true';
   try {
-    // 浏览历史和记忆时也会请求清单。Agent 尚未就绪时使用已有缓存或默认别名。
-    const models = registry.get('workbuddy')?.status.availability === 'ready'
-      ? (await loadSdkModels()).models
-      : cachedModelsGetter();
+    const availability = registry.get('workbuddy')?.status.availability;
+    let models: ModelOption[];
+    let error: string | undefined;
+
+    if (force) {
+      // 聊天里的刷新必须真的重新向 WorkBuddy 取数，不能只重读旧缓存。
+      invalidateSdkModelCache('手动刷新模型清单');
+      models = (await loadSdkModels(true)).models;
+      if (models.length === 0) error = workbuddyModelUnavailableMessage(availability, true);
+    } else {
+      // 浏览历史和记忆时也会请求清单。Agent 尚未就绪时使用已有缓存或默认别名。
+      models = availability === 'ready'
+        ? (await loadSdkModels()).models
+        : cachedModelsGetter();
+      if (models.length === 0) error = workbuddyModelUnavailableMessage(availability, false);
+    }
+
     res.json({
       // 兜底只给 SDK 自己的默认别名，不硬编码具体型号 ——
       // 否则 SDK 加载失败时界面会冒出已下线的假选项。
       models: models.length > 0 ? models : [...SDK_MODEL_FALLBACK],
       defaultModel: sdkDefaultGetter() ?? defaultModel,
-      provenance: sdkModelsProvenance()
+      provenance: sdkModelsProvenance(),
+      ...(error ? { error } : {})
     });
   } catch (error: any) {
     console.error("[Models] Error:", error);
@@ -882,6 +965,11 @@ registerBlackboardRoutes(app);
 // S5/P2：Run 检查点 / 时间旅行（分叉）。
 registerRunCheckpointRoutes(app);
 registerTurnRecordRoutes(app);
+registerTeamLimits(app);
+registerTeamMemoryRoutes(app);
+registerResearchProjectRoutes(app);
+registerBlueprints(app);
+registerTeamLab(app);
 
 // S6：评估指标（只读聚合）。
 registerMetricsRoutes(app);
@@ -919,7 +1007,12 @@ registerModelCatalogRoutes(app, {
 // ============= Agent 凭据（应用内登录）=============
 // F0-02②：已迁至 server/routes/agent-credentials.ts。
 registerAgentCredentialRoutes(app);
-registerSharedProviderRoutes(app);
+registerSharedProviderRoutes(app, providerId => {
+  const id = contactAgentId(providerId);
+  const next = reloadCustomDefs().find(def => def.descriptor.id === id);
+  registry.unregisterCustom(id);
+  if (next) registry.registerCustom(next);
+});
 
 // 用户自定义模型路由：与凭据分离，只存 provider/model 与引用名。
 registerModelRouteRoutes(app);
@@ -930,6 +1023,12 @@ registerModelRouteRoutes(app);
 //（行为零改动，parseJsonColumn 与 FS_STATUS 随迁）。注册顺序与拆分前一致。
 registerSessionRoutes(app);
 registerLocalWorkspaceGit(app);
+registerWorkbenchRoutes(app);
+registerFleetRoutes(app, sshHosts.fleet);
+const organizer = registerSessionOrganizer(app, sshHosts.fleet);
+registerSessionTransferRoutes(app, sshHosts.fleet);
+registerSolutionComparisonRoutes(app);
+const checkPullRequestWatches = registerPullRequestWatchRoutes(app);
 
 // ============= 聊天 API =============
 // F0-02③：49 条聊天/群聊/工作流/历史路由已原样迁 server/routes/chat.ts（行为零改动）。
@@ -939,6 +1038,9 @@ const CHAT_ROUTES_DEPS: ChatRoutesDeps = {
   port: PORT,
 };
 registerChatRoutes(app, CHAT_ROUTES_DEPS);
+// 我的助理 → Clab 受控能力（回环 + 每进程控制令牌；由 clab MCP 子进程调用）
+registerAssistantControlRoutes(app);
+registerChildChats(app);
 
 registerImageRoutes(app);
 registerPastedImageRoute(app);
@@ -1073,7 +1175,7 @@ export function startServer() {
 // 顺带把「同局域网内别的机器能访问你的会话接口」这个面也收掉了。
 // 前端加载地址本来就是 `http://127.0.0.1:<port>`（见 electron/main.ts），
 // vite 的 proxy target 也已同步改成 `127.0.0.1`。
-const HOST = process.env.CLAB_HOST || '127.0.0.1';
+const HOST = localBindAddress(process.env.CLAB_HOST);
 // M01：上一代进程没来得及收尾的 run 一律记 interrupted（「进行中的回合记
 // 中断、不假装完成」的落库终点）。老库没有 runs 表时这里也安全（CREATE
 // TABLE IF NOT EXISTS 已在建表块里）。失败不阻断启动。
@@ -1111,7 +1213,11 @@ try {
 //     `opencode/glm-5.3-flash-free` 不在静态白名单里，会被静默换成默认模型；
 //  2) 后台预热一次（CLI 枚举约 2 秒），让第一次打开模型菜单不必等。
 setCatalogModelLookup(isCatalogModel);
-setBoundModelLookup(id => boundProvider(id)?.model);
+setStaleCatalogModelLookup(isStaleCatalogModel);
+setBoundModelLookup(id => {
+  const provider = boundProvider(id);
+  return provider && sharedModelValue(id, provider);
+});
 ensureCatalogLoaded();
 
 server = app.listen(PORT, HOST, () => {
@@ -1134,11 +1240,14 @@ server = app.listen(PORT, HOST, () => {
   // A224：定时派活。必须在拿到真实端口之后启动（打包态 PORT=0，
   // 自取回要按 actualPort 回环请求）。
   serverPort = actualPort;
+  setAssistantControlHost(actualPort, HOST);
   wechat.start();
   srv.once('close', wechat.stop);
   startScheduler({ port: actualPort, host: HOST });
   startResearchQueue(actualPort, localToken);
   srv.once('close', startAssistantWatch(listResearchAttention));
+  srv.once('close', startPullRequestWatch(checkPullRequestWatches));
+  srv.once('close', organizer.start());
   void remoteChat.startIfEnabled().catch(error => {
     console.warn('[Remote Chat] 启动失败:', (error as Error).message);
   });
@@ -1172,18 +1281,11 @@ export function shutdown(signal: string) {
   shuttingDown = true;
   console.log(`\n[Server] 收到 ${signal}，正在清理...`);
   let researchStopped: Promise<void[]> | undefined;
-  try {
-    // A224：先停调度循环，避免清理期间又触发一轮
-    stopScheduler();
-    wechat.stop();
-    stopAgentHealthChecks();
-    researchStopped = stopResearchQueue();
-    hostedConnect.stop();
-    remoteChat.stop();
-    sshHosts.close();
-    registry.disposeAll();
-  } catch (err) {
-    console.error('[Server] 清理失败:', (err as Error).message);
+  for (const stop of [() => sshHosts.close(), () => hostedConnect.stop(), () => remoteChat.stop(),
+    stopScheduler, () => wechat.stop(), stopAgentHealthChecks,
+    () => { researchStopped = stopResearchQueue(); }, () => registry.disposeAll()]) {
+    try { stop(); }
+    catch (err) { console.error('[Server] 清理失败:', (err as Error).message); }
   }
   void Promise.race([researchStopped, waitForShutdown(2500, undefined, { ref: false })]).finally(() => process.exit(0));
 }

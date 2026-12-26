@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate, useNavigationType } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CircleArrowUp, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { useUpdateNotice } from '../hooks/useAppUpdate';
 import { useTranslation } from '../i18n';
 import { APP_CONFIG } from '../config';
-import appLogo from '../assets/app-logo.png';
+import { accentLogoFor, useAccentPreset } from '../accentPreset';
 
 /**
  * 自绘标题栏 —— 窗口最顶上那 40px，**连同三个窗口按钮**。
@@ -118,13 +119,30 @@ function CaptionButton({
   );
 }
 
+function UpdateNotice() {
+  const { phase, label, open } = useUpdateNotice();
+  return (
+    <div role="status" aria-live={phase === 'downloading' ? 'off' : 'polite'} className="flex min-w-0">
+      {label && (
+        <button type="button" data-update-notice={phase} className="tc-pane-button tc-pane-button--label"
+          title={label} aria-label={label} onClick={open}>
+          <CircleArrowUp size={14} aria-hidden="true" className="shrink-0 text-[var(--td-brand-color)]" />
+          <span className="truncate">{label}</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function TitleBar({
   compact = false,
+  panelControls,
   sidebarCollapsed = false,
   canCollapseSidebar = false,
   onToggleSidebar,
 }: {
   compact?: boolean;
+  panelControls?: ReactNode;
   /** 二级栏当前是否收起（开关的 aria-expanded 与底片「亮着」状态取它） */
   sidebarCollapsed?: boolean;
   /** 当前页是否允许收起：没有选中项的页面点了也不收起（见 App 的守卫） */
@@ -133,6 +151,7 @@ export function TitleBar({
   onToggleSidebar?: () => void;
 }) {
   const { t } = useTranslation();
+  const [accent] = useAccentPreset();
   const navigate = useNavigate();
   const { key: locationKey } = useLocation();
   const navigationType = useNavigationType();
@@ -207,7 +226,7 @@ export function TitleBar({
         className="tc-type-item flex h-8 shrink-0 items-center gap-2 px-3"
         style={{ marginLeft: 'var(--tc-column-gap)' }}
       >
-        <img src={appLogo} alt="" width={22} height={22} draggable={false} className="shrink-0" />
+        <img src={accentLogoFor(accent)} alt="" width={22} height={22} draggable={false} className="shrink-0" data-brand-logo={accent} />
         <span>{APP_CONFIG.name}</span>
       </span>
       <div className="flex shrink-0 items-center" role="group" aria-label={t('titleBar.navigation')}>
@@ -229,15 +248,16 @@ export function TitleBar({
         </button>
       )}
 
-      {/* 三个窗口按钮贴右上角，占满标题条高度 —— 与 Windows 自带控件的
-          落点一致（用户不必重新学一个位置）。`ml-auto` 把它们推到最右，
-          标题文字再长也不会把按钮挤走。
+      <div className="flex min-w-0 flex-1 justify-end"><UpdateNotice /></div>
+      {panelControls}
+
+      {/* 三个窗口按钮贴右上角，占满标题条高度。
 
           macOS 不渲染这一组：hiddenInset 下红绿灯由系统画，再画三个
           等于双份窗口控制。浏览器开发态没有 bridge，platform 为 undefined，
           照常渲染 —— DOM 与打靶脚本保持一致。 */}
       {!isDarwin && (
-        <div className="ml-auto flex h-full shrink-0 items-stretch" data-caption-group>
+        <div className="flex h-full shrink-0 items-stretch" data-caption-group>
           <CaptionButton action="minimize" label={t('window.minimize')}>
             <Glyph d="M0 5h10" />
           </CaptionButton>

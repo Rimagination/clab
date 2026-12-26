@@ -210,7 +210,7 @@ section('[C] SDK 审批桥（生产代码）：授权命中不弹卡，门禁仍
     const note = events.find(e => e.type === 'note') as { text?: string } | undefined;
     ok(!!note, '轨迹里有审计叙述（note 事件）');
     ok(
-      !!note?.text?.includes('已授权范围自动放行') && !!note?.text?.includes('agent-a · Bash'),
+      !!note?.text?.includes('已授权范围自动放行') && !!note?.text?.includes('agent-a：Bash'),
       `叙述写明 agent 与工具：${note?.text ?? '(无)'}`
     );
   }
@@ -323,7 +323,7 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   eq(sel?.outcome, 'selected', 'outcome 是 selected（协议的正常 allow 应答路径，不是 cancelled）');
   ok(sel?.optionId === 'o1' || sel?.optionId === 'o2', `回选的是 allow 档：${sel?.optionId}`);
   const note = events.find(e => e.type === 'note') as { text?: string } | undefined;
-  ok(!!note?.text?.includes('acp-agent · 执行命令'), `轨迹叙述写明 agent 与工具：${note?.text ?? '(无)'}`);
+  ok(!!note?.text?.includes('acp-agent：执行命令'), `轨迹叙述写明 agent 与工具：${note?.text ?? '(无)'}`);
 
   // D3 白名单仍在授权之前：空场景白名单拦下一切，授权翻不了
   internal.allowlists.set('acp-s', []);
@@ -359,12 +359,12 @@ section('[E] 投影器：note 落成 NoteBlock，permission_request 登记落库
     agentId: 'agent-x',
   });
 
-  const noteEvents = projector.push({ type: 'note', text: '权限：已授权范围自动放行（agent-x · Bash）' });
+  const noteEvents = projector.push({ type: 'note', text: '权限：已授权范围自动放行（agent-x：Bash）' });
   eq(noteEvents.length, 1, 'note 产出一条 v2 事件');
   const opened = noteEvents[0] as { block?: { type: string; text: string; level: string } };
   eq(opened.block?.type, 'note', '块型是 note（与群聊编排叙述同一渲染路）');
   eq(opened.block?.level, 'info', '级别 info');
-  ok(projector.blockList.some(b => b.type === 'note' && b.text.includes('agent-x · Bash')),
+  ok(projector.blockList.some(b => b.type === 'note' && b.text.includes('agent-x：Bash')),
     '块序列里真的有这条叙述（会随消息落库，刷新后仍可查）');
 
   eq(projector.push({ type: 'note', text: '  ' }).length, 0, '空叙述不产出事件');

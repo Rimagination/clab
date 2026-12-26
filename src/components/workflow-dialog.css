@@ -13,7 +13,7 @@
   box-shadow: var(--tc-dialog-shadow);
 }
 .workflow-dialog::backdrop { background: var(--tc-mask-soft); }
-.workflow-form { display: flex; flex-direction: column; max-height: calc(100dvh - 30px); }
+.workflow-form { display: flex; flex-direction: column; height: min(610px, calc(100dvh - 30px)); }
 .workflow-header, .workflow-footer, .workflow-editor-tools {
   display: flex;
   align-items: center;
@@ -22,8 +22,9 @@
 .workflow-header, .workflow-footer { padding: 12px 18px; flex-shrink: 0; }
 .workflow-header { justify-content: space-between; border-bottom: 1px solid var(--tc-edge); }
 .workflow-header h2 { font-size: var(--text-title-lg); font-weight: 600; }
-.workflow-header button { width: 30px; height: 30px; }
-.workflow-body { min-height: 0; overflow: auto; padding: 14px 18px; }
+.workflow-header .tc-icon-btn { width: 32px; height: 32px; }
+.workflow-header .workflow-link { margin-left: auto; flex-shrink: 0; }
+.workflow-body { flex: 1; min-height: 0; overflow: auto; padding: 14px 18px; }
 .workflow-editor-tools { justify-content: space-between; margin-bottom: 7px; font-size: var(--text-caption); }
 .workflow-editor-tools label { font-weight: 600; }
 .workflow-editor {
@@ -41,7 +42,7 @@
   line-height: 1.6;
 }
 .workflow-editor:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: 1px; }
-.workflow-link, .workflow-reference summary { color: var(--td-text-color-secondary); font-size: var(--text-caption); }
+.workflow-link, .workflow-reference summary { display: inline-flex; min-height: 32px; align-items: center; color: var(--td-text-color-secondary); font-size: var(--text-secondary); }
 .workflow-link:hover:not(:disabled), .workflow-reference summary:hover { color: var(--td-text-color-primary); }
 .workflow-link:disabled { opacity: .65; }
 .workflow-reference { margin-top: 10px; }
@@ -50,10 +51,32 @@
 .workflow-reference[open] summary svg { transform: rotate(90deg); }
 .workflow-reference p, .workflow-note {
   color: var(--td-text-color-secondary);
-  font-size: var(--text-caption);
+  font-size: var(--text-secondary);
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
 .workflow-reference p { margin-top: 6px; }
 .workflow-footer { border-top: 1px solid var(--tc-edge); flex-wrap: wrap; justify-content: end; }
 .workflow-footer span { flex: 1 1 180px; }
+.workflow-run-row, .workflow-step {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  text-align: left;
+  width: 100%;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--tc-edge);
+  font-size: var(--text-body);
+}
+.workflow-run-row:hover { background: var(--tc-hover-chrome); }
+.workflow-run-row > span:first-child { min-width: 0; flex: 1; }
+.workflow-step { flex-direction: column; align-items: start; overflow-wrap: anywhere; }
+.workflow-reference pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--text-secondary); }
+.workflow-recovery { display: grid; justify-items: start; gap: 12px; margin-top: 16px; }
+.workflow-recovery label { display: flex; gap: 8px; align-items: start; font-size: var(--text-body); }
+.workflow-recovery input { flex-shrink: 0; margin-top: 4px; }
+.workflow-dialog :is(button, summary, input):focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: 1px; }
+
+@media (pointer: coarse) {
+  .workflow-link, .workflow-reference summary, .workflow-recovery label, .workflow-header .tc-icon-btn { min-height: 44px; min-width: 44px; }
+}

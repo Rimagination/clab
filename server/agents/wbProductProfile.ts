@@ -364,7 +364,7 @@ export function readWorkbuddyCustomModels(root: string): CliConfiguredModel[] {
     out.push({
       id,
       label: name,
-      source: `WorkBuddy 桌面端自定义模型 · ${vendor}`,
+      source: `WorkBuddy 桌面端自定义模型（${vendor}）`,
       agentIds: ['workbuddy'],
     });
     if (out.length >= MAX_CUSTOM_MODELS) break;

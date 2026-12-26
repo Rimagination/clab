@@ -131,8 +131,14 @@ export function ConversationTurnRail({ messages, scrollRef, onBeforeJump }: {
     const scroller = scrollRef.current;
     const ids = anchors ? anchors.split('\n') : [];
     if (!scroller || ids.length < 2) return;
+    // One traversal instead of one selector walk per turn. Hold the stable slot
+    // even while its inner placeholder changes into the actual message.
+    const elements = new Map<string, HTMLElement>();
+    scroller.querySelectorAll<HTMLElement>('[data-message-id]').forEach(el => {
+      elements.set(el.dataset.messageId!, el.closest<HTMLElement>('[data-history-slot]') ?? el);
+    });
     const positions = ids.flatMap(id => {
-      const element = scroller.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
+      const element = elements.get(id);
       return element ? [{ id, element }] : [];
     });
     let frame = 0;
@@ -173,7 +179,9 @@ export function ConversationTurnRail({ messages, scrollRef, onBeforeJump }: {
     onBeforeJump?.();
     setActiveId(id);
     const top = scroller.scrollTop + target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 16;
-    scroller.scrollTo({ top, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    // A cross-window jump must not animate through every intervening Markdown tree.
+    const far = target.closest('[data-history-slot]') && Math.abs(top - scroller.scrollTop) > scroller.clientHeight * 2;
+    scroller.scrollTo({ top, behavior: far || window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   }
 
   return <TurnRail turns={turns} activeId={turns.some(turn => turn.id === activeId) ? activeId : undefined} onJump={jumpTo} />;

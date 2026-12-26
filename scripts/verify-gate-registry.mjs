@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** 链外纯离线单测的棘轮基线；下调可以，上调必须先真的把脚本挂进链。 */
-const BASELINE_OFFLINE_UNIT = 18;
+const BASELINE_OFFLINE_UNIT = 17;
 
 const failures = [];
 let total = 0;

@@ -111,7 +111,7 @@ function formatUsage(row: ExportMessageRow): string | null {
         : `${row.tokens} tokens`
     );
   }
-  return parts.length > 0 ? parts.join(' · ') : null;
+  return parts.length > 0 ? parts.join(' ') : null;
 }
 
 /**
@@ -185,7 +185,7 @@ export function buildSessionMarkdown(
         ? '🧑 我'
         : `🤖 ${m.author_agent_id ? resolveName(m.author_agent_id) : 'Agent'}`;
     const usage = formatUsage(m);
-    lines.push(`## ${who} · ${formatTime(m.created_at)}${usage ? `（${usage}）` : ''}`);
+    lines.push(`## ${who} ${formatTime(m.created_at)}${usage ? `（${usage}）` : ''}`);
     lines.push('');
 
     const body = (m.content ?? '').trim();
@@ -213,9 +213,9 @@ export function buildSessionMarkdown(
           (typeof input.pattern === 'string' && input.pattern) ||
           (typeof input.url === 'string' && input.url) ||
           '';
-        const mark = t.isError ? '❌' : t.status === 'completed' ? '✅' : '•';
+        const mark = t.isError ? '❌ ' : t.status === 'completed' ? '✅ ' : '';
         const clipped = target.length > 80 ? `${target.slice(0, 77)}...` : target;
-        lines.push(`> ${mark} \`${t.name}\`${clipped ? ` ${clipped}` : ''}`);
+        lines.push(`> ${mark}\`${t.name}\`${clipped ? ` ${clipped}` : ''}`);
       }
     }
 

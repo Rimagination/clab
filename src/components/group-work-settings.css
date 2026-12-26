@@ -2,6 +2,45 @@
   width: min(100%, var(--tc-group-settings-width, 320px));
 }
 
+.group-settings-wrap .group-member-remove.t-button {
+  color: var(--td-text-color-secondary);
+}
+
+.group-settings-wrap .group-member-remove.t-button:enabled:is(:hover, :focus-visible) {
+  color: var(--td-error-color);
+}
+
+.group-settings-wrap :is(.group-setting-row, [data-clear-messages]):focus-visible {
+  outline: 2px solid var(--td-brand-color);
+  outline-offset: -2px;
+}
+
+.group-collaboration-section:empty { display: none; }
+.group-collaboration-section > .clab-setting-surface {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.group-collaboration-section > .clab-setting-surface + .clab-setting-surface {
+  border-top: 1px solid var(--tc-edge);
+}
+[data-group-collaboration] .group-collaboration-section > details > summary,
+[data-group-collaboration] .clab-setting-disclosure.clab-setting-surface > summary {
+  min-height: 40px;
+  padding-inline: 14px;
+}
+[data-group-collaboration] .clab-setting-surface.clab-setting-disclosure > .clab-setting-disclosure__body {
+  padding-inline: 14px;
+  padding-bottom: 14px;
+}
+
+@media (pointer: coarse) {
+  .group-settings-wrap .group-setting-row,
+  [data-group-collaboration] .clab-setting-disclosure.clab-setting-surface > summary {
+    min-height: 44px;
+  }
+}
+
 @media (min-width: 1024px) {
   .group-settings-wrap { max-width: max(264px, calc(100% - 320px)); }
 }
@@ -9,15 +48,15 @@
 .group-settings-resizer {
   position: absolute;
   z-index: 2;
-  inset: 0 auto 0 -4px;
-  width: 9px;
+  inset: 0 auto 0 -8px;
+  width: 16px;
   cursor: col-resize;
   touch-action: none;
 }
 
 .group-settings-resizer::before {
   position: absolute;
-  inset: 50% auto auto 3px;
+  inset: 50% auto auto 6px;
   width: 3px;
   height: 20px;
   border-radius: 2px;
@@ -29,7 +68,7 @@
 
 .group-settings-resizer:is(:hover, :focus-visible, [data-dragging])::after {
   position: absolute;
-  inset: 0 auto 0 4px;
+  inset: 0 auto 0 7px;
   width: 2px;
   background: var(--td-brand-color);
   pointer-events: none;

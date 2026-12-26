@@ -213,21 +213,22 @@ node scripts/verify-package-macos.mjs release/mac-arm64/Clab.app
 
 ### 更新产物（本地复现 CI）
 
+Windows 客户端通过 GitHub 最新正式版的 `latest.json` 检查更新。单独上传安装程序不会触发提醒。发布时将 package.json 和锁文件版本对齐，推送相同版本的 `vX.Y.Z` 标签触发发布工作流。预发布版用独立的 `vX.Y.Z-beta.N` 等标签，不能占用最新正式版入口。
+
+公开版 0.1.0 使用指纹 `2d7226634698e315` 的旧公钥。0.2.0 起使用指纹 `30003c82fbca0f1e` 的发布公钥，指纹取 SPKI DER 的 SHA-256 前 16 个十六进制字符。0.1.0 用户需从正式发布页手动安装一次，升级前请另存未发送的草稿。后续发版沿用仓库 Actions Secret `CLAB_UPDATE_PRIVATE_KEY`，不要重新生成密钥。客户端的更新清单签名和 Windows 程序签名分开管理。
+
 应用内更新走「只替换 `resources/app.asar`」，资产由同一套脚本生成，本地与
 `.github/workflows/release-update.yml` 的产物一致：
 
 ```bash
-npm run update:keygen -- --out .tmp/update-signing-key.json   # 只做一次；公钥写进 electron/updater/config.ts
 npm run build && npm run build:electron
 node scripts/build-installer.mjs --dir                        # 产出 release/win-unpacked/
-npm run update:build -- --version 1.1.0 --notes-file release-notes.md \
-  --key .tmp/update-signing-key.json
+npm run update:build -- --notes-file release-notes.md
 ```
 
-产物在 `release/update/`：`app-<版本>.asar`、`OPC-Agent-<版本>-x64-full.zip`、
+产物在 `release/update/`：`app-<版本>.asar`、`Clab-<版本>-x64-full.zip`、
 已签名的 `latest.json`。CI 把清单签名私钥放在 Secret `CLAB_UPDATE_PRIVATE_KEY`
-（base64 PKCS#8），本地则用 `.tmp/` 下的密钥文件 —— `.tmp/` 已被 gitignore，
-私钥不要提交。闸门：`npm run verify:a171-update`。
+（base64 PKCS#8）。本地复现时只在签名进程中临时提供同名变量，私钥不要写入仓库。签名后用客户端公钥验签，失败则不上传。运行 `npm run verify:a171-update` 验证协议，构建后运行 `npm run verify:update-notice` 检查侧栏、更新详情和手动下载流程。
 
 ### 更新状态文件的生命周期与清理口径
 

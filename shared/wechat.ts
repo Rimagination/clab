@@ -1,4 +1,4 @@
-export type AssistantModel = { agentId: 'codex' | 'antigravity'; model?: string };
+export type AssistantModel = { agentId: string; model?: string };
 export type AssistantModelOption = AssistantModel & { label: string };
 export type AssistantModelSettings = {
   default: AssistantModelOption;

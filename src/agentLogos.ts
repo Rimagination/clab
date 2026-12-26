@@ -6,15 +6,29 @@ export { AGENT_LOGOS, type AgentLogo } from './basicAgentLogos';
 const brandFiles = import.meta.glob<string>('./assets/brand-logos/*.{svg,png,ico,webp}', {
   eager: true, query: '?url', import: 'default',
 });
-const brandLogos = new Map<string, AgentLogo>(Object.entries(brandSources).map(([key, { file, source }]) => [key, {
-  src: brandFiles[`./assets/brand-logos/${file}`], tile: 'light', fit: 'contain', source,
-}]));
+
+interface BrandSourceEntry {
+  file: string;
+  source: string;
+  tile?: AgentLogo['tile'];
+  fit?: AgentLogo['fit'];
+  inset?: number;
+  mono?: boolean;
+  hex?: string;
+}
+
+const brandLogos = new Map<string, AgentLogo>(
+  Object.entries(brandSources as Record<string, BrandSourceEntry>).map(([key, { file, source, ...style }]) => [key, {
+    src: brandFiles[`./assets/brand-logos/${file}`], tile: 'light', fit: 'contain', source, ...style,
+  }]),
+);
 
 const agentBrands: Record<string, string> = {
   'qoder-cn': 'qoder', kimicli: 'kimicode', kimicode: 'kimi',
   'qwen-code': 'qwen', 'copilot-cli': 'github-copilot', 'kiro-cli': 'kiro',
   'grok-build': 'grok', 'codebuddy-code': 'codebuddy', 'comate-cli': 'comate',
   'mimo-code': 'mimo', 'minimax-code': 'minimax', 'devin-cli': 'devin',
+  'glm-acp-agent': 'zhipu', 'muse-code': 'muse',
   'openai-api': 'openai', 'anthropic-api': 'anthropic', 'deepseek-api': 'deepseek',
   'alibaba-model-studio': 'aliyun', 'zhipu-api': 'zhipu', 'minimax-api': 'minimax',
   'tencent-tokenhub': 'tencentcloud', 'baidu-qianfan': 'baidu', 'xiaomi-mimo': 'mimo',
@@ -58,12 +72,30 @@ const modelFamilies: [brand: string, pattern: RegExp][] = [
   ['tencentcloud', /^(?:tencent|腾讯|hunyuan|混元|hy[34](?:[\s.-]|$))/],
 ];
 
+/** WorkBuddy 三档模型的默认图标，取自 Qoder 对应档位：快速→轻量、均衡→性能、极致→旗舰 */
+const MODEL_TIER_LOGOS: Record<string, string> = {
+  'fast-model': 'qoder-model-lite',
+  'balanced-model': 'qoder-model-performance',
+  'deep-model': 'qoder-model-ultimate',
+};
+
+/** Qoder 自身档位模型使用官方图标；其他厂商同名 "Auto" 等不要误用，因此只在无 provider 时匹配 */
+const QODER_TIER_LOGOS: Record<string, string> = {
+  auto: 'qoder-model-auto',
+  efficient: 'qoder-model-efficient',
+  performance: 'qoder-model-performance',
+  lite: 'qoder-model-lite',
+  ultimate: 'qoder-model-ultimate',
+};
+
 export function modelLogoKey(id: string, name?: string, provider?: string): string | undefined {
   const candidates = [...id.toLowerCase().split('/').reverse(), name?.toLowerCase(), provider?.toLowerCase()];
   for (const candidate of candidates) {
     if (!candidate?.trim()) continue;
     const value = candidate.trim();
-    const key = modelFamilies.find(([, pattern]) => pattern.test(value))?.[0]
+    const key = MODEL_TIER_LOGOS[value]
+      ?? (!provider ? QODER_TIER_LOGOS[value] : undefined)
+      ?? modelFamilies.find(([, pattern]) => pattern.test(value))?.[0]
       ?? agentBrands[value] ?? value;
     if (logoForKey(key)) return key;
   }

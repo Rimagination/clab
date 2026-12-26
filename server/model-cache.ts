@@ -62,6 +62,17 @@ export function invalidateAllModelCaches(reason: string): void {
   invalidateCatalog();
 }
 
+/**
+ * 只作废 SDK 模型缓存，供聊天里的「刷新模型清单」重新向 WorkBuddy 取数。
+ * 不动 CLI 目录缓存：那个清单与 SDK 平台清单是两套来源。
+ */
+export function invalidateSdkModelCache(reason: string): void {
+  console.log(`[Models] SDK 模型缓存失效（${reason}）`);
+  cachedModels = [];
+  sdkDefaultModel = undefined;
+  sdkModelsProbedAt = 0;
+}
+
 /** 测试用：查当前 SDK 缓存是否为空（供闸门断言「失效后确实空了」） */
 export function __sdkCacheEmpty(): boolean {
   return cachedModels.length === 0 && sdkDefaultModel === undefined && sdkModelsProbedAt === 0;

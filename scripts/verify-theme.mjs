@@ -60,7 +60,7 @@ await page.emulateMedia({ colorScheme: 'light' });
 await page.waitForTimeout(500);
 const r2 = await state();
 
-await page.locator('button[title="设置"]').first().click();
+await page.getByRole('button', { name: '设置', exact: true }).first().click();
 await page.waitForTimeout(900);
 // A28 之后设置默认落在「我的资料」，主题卡在「外观」分区；先切分区再点卡片，
 // 否则会一直等一个尚未渲染的 [data-theme-option]。

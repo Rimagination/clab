@@ -1,6 +1,9 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
+import { ConfigProvider } from 'tdesign-react';
+import enUS from 'tdesign-react/es/locale/en_US';
+import zhCN from 'tdesign-react/es/locale/zh_CN';
 import App from './App';
 import { APP_CONFIG } from './config';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -23,10 +26,24 @@ import 'tdesign-react/esm/style/index.js';
 import '@tdesign/web-components-chat/style/index.css';
 import './index.css';
 import { applyUiPrefs } from './uiPrefs';
-import { initI18n } from './i18n';
+import { initI18n, useTranslation } from './i18n';
 
 const RemoteChatPage = React.lazy(() => import('./pages/RemoteChatPage'));
+const GuestPage = React.lazy(() => import('./pages/GuestPage'));
+const TeamSpacePage = React.lazy(() => import('./pages/TeamSpacePage'));
 const remoteChat = (window as Window & { __CLAB_REMOTE_CHAT__?: boolean }).__CLAB_REMOTE_CHAT__ === true;
+
+function LocalizedApp() {
+  const { locale } = useTranslation();
+  return (
+    <ConfigProvider globalConfig={locale === 'en' ? enUS : zhCN}>
+      {remoteChat ? <React.Suspense fallback={null}>
+        {location.pathname.startsWith('/team/') ? <TeamSpacePage /> :
+          location.pathname.startsWith('/guest/') ? <GuestPage /> : <RemoteChatPage />}
+      </React.Suspense> : <App />}
+    </ConfigProvider>
+  );
+}
 
 // 设置页面标题
 document.title = APP_CONFIG.name;
@@ -88,7 +105,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         本地状态的一面镜子，没有需要被 transition 降优先级的大页面切换。
       */}
       <BrowserRouter useTransitions={false}>
-        {remoteChat ? <React.Suspense fallback={null}><RemoteChatPage /></React.Suspense> : <App />}
+        <LocalizedApp />
       </BrowserRouter>
     </ErrorBoundary>
   </React.StrictMode>,

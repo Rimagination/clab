@@ -2,7 +2,6 @@ import { useEffect, useId, useMemo, useState } from 'react';
 import {
   RefreshCw,
   Search,
-  Loader2,
   Plus,
   PencilLine,
   IdCard,
@@ -14,14 +13,20 @@ import {
   EyeOff,
   X,
   MessagesSquare,
+  MessageSquarePlus,
 } from 'lucide-react';
+import { MessagePlugin } from 'tdesign-react';
+import { runtimeBusy } from '../../shared/agent-runtime';
+import { changeRuntime, useAgentRuntimes, useRuntime } from '../agentRuntimes';
 import { AgentAvatar } from './AgentAvatar';
+import { CompactButton } from './CompactButton';
 import { AgentHoverCard } from './AgentHoverCard';
 import { GetAgentsDialog, isInstallable } from './GetAgentsDialog';
 import { ContextMenu } from './ContextMenu';
 import { RemarkDialog } from './RemarkDialog';
 import { ConfirmDialog } from './ConfirmDialog';
 import { AddCustomCliDialog } from './AddCustomCliDialog';
+import { AddAcpAgentDialog } from './AddAcpAgentDialog';
 import { LoginTerminalDialog } from './LoginTerminalDialog';
 import { EmptyState } from './EmptyState';
 import { useAgentRemarks, setAgentRemark } from '../agentRemarks';
@@ -32,19 +37,22 @@ import {
   SEARCH_ICON_SIZE,
   ADD_ICON_SIZE,
 } from './columnHeader';
-import { MENU_ITEM_CLASS } from './menuItem';
 import {
   agentEntryAction, agentStatusViewOf, diagnosticActionOf,
   type AgentSetupSection, type ComingSoonAgent, type RegisteredAgent,
 } from '../types';
 import { useTranslation, type MessageKey } from '../i18n';
 import { api } from '../api';
+import { useFleet } from '../fleet';
+import { FleetContacts, remoteContacts } from './FleetLists';
 
 interface ContactsPanelProps {
+  /** 切换到单栏时保留添加目录和安装进度。 */
+  hidden?: boolean;
   agents: RegisteredAgent[];
   /**
    * 被用户从列表移除的内置 Agent。与 `agents` 互斥：它们不出现在通讯录，
-   * 只透传给「获取 Agent」弹窗的恢复分组。
+   * 只透传给「添加 Agent」目录供恢复。
    */
   hiddenAgents?: RegisteredAgent[];
   /** A210：只透传给「获取 Agent」弹窗的独立分组，不参与通讯录任何判定 */
@@ -56,7 +64,7 @@ interface ContactsPanelProps {
   /** 把内置 Agent 从列表移除（可恢复） */
   onHideAgent?: (agentId: string) => void;
   /** 把已移除的内置 Agent 放回列表 */
-  onShowAgent?: (agentId: string) => void;
+  onShowAgent?: (agentId: string) => Promise<boolean>;
   onViewDetail: (agentId: string, section?: AgentSetupSection) => void;
   onStartChat: (agentId: string) => void;
   onStartConnectedAgent?: (agent: RegisteredAgent) => void;
@@ -79,9 +87,13 @@ interface ContactsPanelProps {
    */
   keyword?: string;
   onKeywordChange?: (keyword: string) => void;
+  selectedAgentId?: string | null;
 }
 
+type CustomRemoveKind = 'cli' | 'http' | 'acp-registry' | 'acp-local';
+
 export function ContactsPanel({
+  hidden = false,
   agents,
   hiddenAgents = [],
   comingSoon = [],
@@ -100,32 +112,35 @@ export function ContactsPanel({
   onNoMatchChange,
   keyword: keywordProp,
   onKeywordChange,
+  selectedAgentId,
 }: ContactsPanelProps) {
   const { t } = useTranslation();
   // 关键词真源：受控（App 抬走了）或本地。两条路径都同步回调宿主。
   const [keywordInner, setKeywordInner] = useState('');
   const keyword = keywordProp !== undefined ? keywordProp : keywordInner;
+  const { hosts } = useFleet();
+  const remote = useMemo(() => remoteContacts(hosts, keyword), [hosts, keyword]);
   const setKeyword = (next: string) => {
     setKeywordInner(next);
     onKeywordChange?.(next);
   };
-  /**
-   * 「获取 Agent」清单弹窗（A71）。
-   *
-   * 新用户装完本应用时 14 条里约 11 条是「未安装」（安装包里只有定义，没有 CLI）。
-   * 逐条点进资料页各找一次按钮，是把一件一次性的事拆成十一次 —— 所以主入口在这里。
-   */
+  const runtimes = useAgentRuntimes();
+  const managed = runtimes.filter(r => r.managed && agents.some(a => a.id === r.id));
+  const updates = managed.filter(r => r.update && !r.blocked);
   const [getAgentsOpen, setGetAgentsOpen] = useState(false);
-  /** 右上角「+」的下拉（添加 Agent / 重新探测） */
-  const [addMenuOpen, setAddMenuOpen] = useState(false);
   /**
    * A223：手动添加 CLI Agent 弹窗。editingId 非空 = 编辑模式
    * （从自定义条目的右键菜单进入）。
    */
   const [addCliOpen, setAddCliOpen] = useState(false);
   const [editingCliId, setEditingCliId] = useState<string | null>(null);
-  /** A223：移除确认（右键菜单 → ConfirmDialog），pending 存待删条目 */
-  const [removeCli, setRemoveCli] = useState<{ id: string; name: string } | null>(null);
+  const [acpOpen, setAcpOpen] = useState(false);
+  /** ACP Registry / 本地 ACP 添加弹窗的移除目标 */
+  const [removeTarget, setRemoveTarget] = useState<{
+    id: string;
+    name: string;
+    kind: CustomRemoveKind;
+  } | null>(null);
   /** 内置 Agent「从列表移除」确认（可恢复，不是删除） */
   const [hideTarget, setHideTarget] = useState<{ id: string; name: string } | null>(null);
   /** P2：登录代管终端（open_login 且该 Agent 有已核实登录命令时直开） */
@@ -142,19 +157,57 @@ export function ContactsPanel({
   const readyCount = agents.filter(a => agentEntryAction(a) === 'chat').length;
   const installableCount = agents.filter(isInstallable).length;
 
-  // ── A223：手动接入条目的编辑 / 移除 ──────────────────────────────
+  // ── 自建条目的编辑 / 移除 ────────────────────────────────────────
   // 移除走确认框：删的是「联系人」，误触右键直接删没有后悔药。
-  const removeCustomCli = async (id: string) => {
+  const removeCustomAgent = async (target: { id: string; name: string; kind: CustomRemoveKind }) => {
+    const base =
+      target.kind === 'cli'
+        ? '/api/agents/custom-cli'
+        : target.kind === 'http'
+          ? '/api/agents/custom'
+          : '/api/agents/custom-acp';
     try {
-      const r = await api.delete(`/api/agents/custom-cli/${id}`);
+      const r = await api.delete(`${base}/${encodeURIComponent(target.id)}`);
+      const data = (await r.json().catch(() => ({}))) as {
+        error?: string;
+        runtimeWarning?: string;
+      };
       if (!r.ok) {
-        const data = await r.json().catch(() => ({}));
-        console.error('[Contacts] 移除失败:', (data as { error?: string }).error);
+        MessagePlugin.warning(data.error || t('acp.errGeneric'));
+        return;
       }
+      if (data.runtimeWarning) MessagePlugin.warning(data.runtimeWarning);
+    } catch (e: unknown) {
+      MessagePlugin.warning(e instanceof Error && e.message ? e.message : t('acp.errGeneric'));
     } finally {
-      setRemoveCli(null);
-      onProbe(); // 名册里少了一条，重新探测一次刷掉残留状态
+      setRemoveTarget(null);
+      (onLoginStatusChanged ?? onProbe)();
     }
+  };
+
+  const customMenuOf = (
+    agent: RegisteredAgent
+  ): Pick<ContactRowProps, 'onEdit' | 'onRemove'> => {
+    if (agent.id.startsWith('customacp-')) {
+      const kind: CustomRemoveKind =
+        agent.customAcp?.source === 'registry' ? 'acp-registry' : 'acp-local';
+      return {
+        onRemove: () => setRemoveTarget({ id: agent.id, name: agent.name, kind }),
+      };
+    }
+    if (agent.id.startsWith('customcli-')) {
+      return {
+        onEdit: () => {
+          setEditingCliId(agent.id);
+          setAddCliOpen(true);
+        },
+        onRemove: () => setRemoveTarget({ id: agent.id, name: agent.name, kind: 'cli' }),
+      };
+    }
+    return {
+      ...(onOpenCredential ? { onEdit: () => onOpenCredential(agent.id) } : {}),
+      onRemove: () => setRemoveTarget({ id: agent.id, name: agent.name, kind: 'http' }),
+    };
   };
 
   /** 内置 Agent 的「从列表移除」：可恢复，所以不需要重新探测 */
@@ -215,14 +268,15 @@ export function ContactsPanel({
   // E-2：搜索无结果要抬给宿主 —— 右侧空态不能再说「从左侧选一个 Agent」
   //（左侧明明一条都没匹配上）。关键词为空 / 有匹配时回调 false。
   useEffect(() => {
-    onNoMatchChange?.(keyword.trim().length > 0 && visibleAgents.length === 0);
-  }, [keyword, visibleAgents.length, onNoMatchChange]);
+    onNoMatchChange?.(keyword.trim().length > 0 && visibleAgents.length === 0 && remote.length === 0);
+  }, [keyword, visibleAgents.length, remote.length, onNoMatchChange]);
 
   return (
     <div
       className={`flex flex-col ${compact ? 'w-full' : 'shrink-0'}`}
       style={{
         backgroundColor: 'var(--tc-surface-chrome)',
+        display: hidden ? 'none' : undefined,
         // 与会话列表同一个宽度令牌，切栏不跳宽
         width: compact ? undefined : 'var(--tc-sidebar-width)',
         // A103：微圆角，与 ConversationList 同规格（见那里的注释）。
@@ -266,91 +320,20 @@ export function ContactsPanel({
                 title={t('contacts.clearSearch')}
                 aria-label={t('contacts.clearSearch')}
                 data-contacts-search-clear
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-[var(--tc-hover-chrome)]"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-[var(--tc-hover-chrome)]"
                 style={{ color: 'var(--td-text-color-secondary)' }}
               >
-                <X size={13} />
+                <X size={14} />
               </button>
             )}
           </div>
 
-          {/* z-30：要压住下面那层「点外面关闭」的透明遮罩（z-20），
-              否则菜单打开后这个按钮自己也被遮罩挡住，点第二下关不掉 */}
-          <div className="relative z-30 shrink-0">
-            <button
-              type="button"
-              onClick={() => setAddMenuOpen(v => !v)}
-              title={t('contacts.add')}
-              aria-label={t('contacts.add')}
-              aria-expanded={addMenuOpen}
-              className={`relative z-30 ${ROUND_ADD_CLASS}`}
-              style={{ color: 'var(--td-text-color-secondary)' }}
-            >
-              <Plus size={ADD_ICON_SIZE} />
-            </button>
-
-            {addMenuOpen && (
-              <>
-                {/* 透明遮罩：点外面收起。details/summary 不会自己关，这里显式做 */}
-                <div className="fixed inset-0 z-20" onClick={() => setAddMenuOpen(false)} />
-                {/* A27：这里原来是内联 `backgroundColor: var(--td-bg-color-container)`，
-                    而那个变量跟的是「抬升面」—— t=100 时归零，下拉就变成一块
-                    透明玻璃纸，背后的联系人名单整片穿上来。浮层必须走
-                    `.tc-glass`（底色 = `--tc-overlay-alpha`，下限 0.9）。
-                    ⚠️ 不能再写内联背景色：内联优先级高于 class，会把玻璃底盖掉。 */}
-                <div
-                  className="tc-glass tc-pop-in absolute right-0 top-full z-30 mt-1 w-[196px] overflow-hidden rounded-xl py-1 shadow-popup"
-                  data-contacts-add-menu
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddMenuOpen(false);
-                      setEditingCliId(null);
-                      setAddCliOpen(true);
-                    }}
-                    className={MENU_ITEM_CLASS}
-                    style={{ color: 'var(--td-text-color-primary)' }}
-                    data-contacts-add-cli
-                  >
-                    <Terminal size={14} />
-                    {t('contacts.addCliAgent')}
-                  </button>
-                  {/* A71：获取入口。放在「重新探测」上面 —— 探测是运维动作，
-                      获取是新用户第一次打开就要做的事，位置要更靠上。 */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddMenuOpen(false);
-                      setGetAgentsOpen(true);
-                    }}
-                    className={MENU_ITEM_CLASS}
-                    style={{ color: 'var(--td-text-color-primary)' }}
-                    data-contacts-get-agents
-                  >
-                    <Download size={14} />
-                    {t('contacts.getAgents')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddMenuOpen(false);
-                      onProbe();
-                    }}
-                    disabled={probing}
-                    className={MENU_ITEM_CLASS}
-                    style={{
-                      color: 'var(--td-text-color-primary)',
-                      opacity: probing ? 0.6 : 1,
-                    }}
-                  >
-                    {probing ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-                    {t('contacts.reprobe')}
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
+          <button type="button" onClick={() => setGetAgentsOpen(true)}
+            title={t('contacts.getAgents')} aria-label={t('contacts.getAgents')} aria-haspopup="dialog"
+            aria-expanded={getAgentsOpen} className={ROUND_ADD_CLASS} data-contacts-get-agents
+            style={{ color: 'var(--td-text-color-secondary)' }}>
+            <Plus size={ADD_ICON_SIZE} />
+          </button>
         </div>
 
       </div>
@@ -372,6 +355,17 @@ export function ContactsPanel({
           {t('contacts.probing')}
         </div>
       )}
+
+      {managed.length > 0 && <div className="mx-3 flex flex-wrap items-center justify-between gap-1 py-1 text-caption"
+        style={{ color: 'var(--td-text-color-secondary)' }} data-runtime-updates>
+        <button type="button" className="flex items-center gap-1 rounded px-1 py-1" disabled={managed.some(runtimeBusy)}
+          onClick={() => managed.filter(r => !r.blocked).forEach(r => void changeRuntime(r.id, 'check'))}>
+          <RefreshCw size={13} />{managed.some(r => r.phase === 'checking') ? '正在检查' : '检查更新'}
+        </button>
+        {updates.length ? <button type="button" className="rounded px-1 py-1" disabled={managed.some(runtimeBusy)}
+          onClick={() => updates.forEach(r => void changeRuntime(r.id, 'update'))}>全部更新 ({updates.length})</button>
+          : <span>{managed.some(r => r.error || r.blocked) ? '请查看名片' : managed.every(r => r.checkedAt) ? '已检查' : managed.length + ' 个由 Clab 管理'}</span>}
+      </div>}
 
       {/* 列表区 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
@@ -414,7 +408,8 @@ export function ContactsPanel({
           </div>
         ) : (
           <div data-contacts-list>
-            {visibleAgents.length === 0 ? (
+            <FleetContacts groups={remote} />
+            {visibleAgents.length === 0 && !remote.length ? (
               /* 共性 3 / E-1：搜索无结果走统一空态（图标 + 标题 + 一行说明 +
                  「清除搜索」出口）；没关键词的空名册同样收进组件，不再各写一套。 */
               <EmptyState
@@ -457,19 +452,12 @@ export function ContactsPanel({
                     <ContactRow
                       key={s.agent.id}
                       agent={s.agent}
+                      selected={selectedAgentId === s.agent.id}
                       onViewDetail={section => onViewDetail(s.agent.id, section)}
                       onStartChat={() => onStartChat(s.agent.id)}
                       onOpenCredential={onOpenCredential}
                       onOpenLogin={() => setLoginTerminalAgent(s.agent)}
-                      {...(s.agent.custom
-                        ? {
-                            onEdit: () => {
-                              setEditingCliId(s.agent.id);
-                              setAddCliOpen(true);
-                            },
-                            onRemove: () => setRemoveCli({ id: s.agent.id, name: s.agent.name }),
-                          }
-                        : hideMenuOf(s.agent))}
+                      {...(s.agent.custom ? customMenuOf(s.agent) : hideMenuOf(s.agent))}
                     />
                   ) : (
                     /* 同族分组：标题可折叠。标题行本身不是 Agent，不可点开资料页 ——
@@ -496,19 +484,12 @@ export function ContactsPanel({
                           <ContactRow
                             key={agent.id}
                             agent={agent}
+                            selected={selectedAgentId === agent.id}
                             onViewDetail={section => onViewDetail(agent.id, section)}
                             onStartChat={() => onStartChat(agent.id)}
                             onOpenCredential={onOpenCredential}
                             onOpenLogin={() => setLoginTerminalAgent(agent)}
-                            {...(agent.custom
-                              ? {
-                                  onEdit: () => {
-                                    setEditingCliId(agent.id);
-                                    setAddCliOpen(true);
-                                  },
-                                  onRemove: () => setRemoveCli({ id: agent.id, name: agent.name }),
-                                }
-                              : hideMenuOf(agent))}
+                            {...(agent.custom ? customMenuOf(agent) : hideMenuOf(agent))}
                           />
                         ))}
                     </section>
@@ -520,8 +501,6 @@ export function ContactsPanel({
         )}
       </div>
 
-      {/* 获取 Agent 清单（A71）：新用户的主入口。与资料页的「获取」卡片
-          共用 InstallCard —— 同一件事只有一种做法。 */}
       <GetAgentsDialog
         open={getAgentsOpen}
         agents={agents}
@@ -529,10 +508,18 @@ export function ContactsPanel({
         comingSoon={comingSoon}
         onClose={() => setGetAgentsOpen(false)}
         onReprobe={onProbe}
-        onOpenCredential={onOpenCredential}
-        onStartChat={onStartChat}
+        probing={probing}
+        onAddCli={() => {
+          setGetAgentsOpen(false);
+          setEditingCliId(null);
+          setAddCliOpen(true);
+        }}
         onViewDetail={onViewDetail}
         onRestore={onShowAgent}
+        onOpenAcpSearch={() => {
+          setGetAgentsOpen(false);
+          setAcpOpen(true);
+        }}
       />
 
       {/* A223：手动添加 / 编辑本地 CLI Agent。保存成功后重探一次名册，
@@ -545,6 +532,12 @@ export function ContactsPanel({
         onStartChat={onStartConnectedAgent}
       />
 
+      <AddAcpAgentDialog
+        open={acpOpen}
+        onClose={() => setAcpOpen(false)}
+        onSaved={onLoginStatusChanged ?? onProbe}
+      />
+
       {/* P2：登录代管终端。退出后服务端自动 canary 复检，名册经轮询自动更新 */}
       {loginTerminalAgent && (
         <LoginTerminalDialog
@@ -554,21 +547,24 @@ export function ContactsPanel({
         />
       )}
 
-      {/* A223：移除确认。删除只影响接入声明，本机文件不动 —— 文案要说清，
-          否则「移除」看起来像卸载。 */}
+      {/* 自建 / 手动 / ACP 条目的移除确认：按来源说明清理范围 */}
       <ConfirmDialog
-        open={removeCli !== null}
+        open={removeTarget !== null}
         title={t('contacts.removeCliAgent')}
         danger
         confirmText={t('contacts.removeCliAgent')}
         cancelText={t('addcli.cancel')}
         onConfirm={() => {
-          if (removeCli) void removeCustomCli(removeCli.id);
+          if (removeTarget) void removeCustomAgent(removeTarget);
         }}
-        onCancel={() => setRemoveCli(null)}
+        onCancel={() => setRemoveTarget(null)}
       >
         <p>
-          {t('contacts.removeCliConfirm', { name: removeCli?.name ?? '' })}
+          {removeTarget?.kind === 'acp-registry'
+            ? t('contacts.removeAcpRegistryConfirm', { name: removeTarget.name })
+            : removeTarget?.kind === 'http'
+              ? t('contacts.removeHttpConfirm', { name: removeTarget.name })
+              : t('contacts.removeCliConfirm', { name: removeTarget?.name ?? '' })}
         </p>
       </ConfirmDialog>
 
@@ -593,6 +589,7 @@ export function ContactsPanel({
 
 interface ContactRowProps {
   agent: RegisteredAgent;
+  selected?: boolean;
   onViewDetail: (section?: AgentSetupSection) => void;
   onStartChat: () => void;
   onOpenCredential?: (agentId: string) => void;
@@ -612,10 +609,11 @@ interface ContactRowProps {
 }
 
 function ContactRow({
-  agent, onViewDetail, onStartChat, onOpenCredential, onEdit, onRemove, onHide, onOpenLogin,
+  agent, selected = false, onViewDetail, onStartChat, onOpenCredential, onEdit, onRemove, onHide, onOpenLogin,
 }: ContactRowProps) {
   const { t } = useTranslation();
   const remarks = useAgentRemarks();
+  const runtime = useRuntime(agent.id);
   const statusId = useId();
   const remark = remarks[agent.id] ?? '';
   const displayName = remark || agent.name;
@@ -625,7 +623,7 @@ function ContactRow({
   const canChat = entry === 'chat';
   const keyInvalid = view.key === 'credential-invalid' || view.key === 'diag-auth_expired';
   const profileLabel = t('contacts.viewProfile', { name: displayName });
-  const rowLabel = canChat ? t('contacts.startChatWith', { name: displayName }) : profileLabel;
+  const newChatLabel = t('contacts.newChatWith', { name: displayName });
   const statusLabel = entry === 'key' && !keyInvalid
     ? t('contacts.keyRequired')
     : t((view.labelKey ?? `status.${view.key}`) as MessageKey);
@@ -633,12 +631,18 @@ function ContactRow({
 
   let followUp: { label: string; run: () => void } | undefined;
   switch (entry) {
-    case 'install':
+    case 'install': {
+      const direct = runtime && !runtime.blocked && !runtime.managed && !agent.status.installed && !agent.custom && !runtimeBusy(runtime);
       followUp = {
-        label: t(view.key === 'runtime-missing' ? 'contacts.getRuntime' : 'contacts.installGuide'),
-        run: () => onViewDetail('install'),
+        label: runtimeBusy(runtime) ? '安装中' : direct ? '安装'
+          : t(view.key === 'runtime-missing' ? 'contacts.getRuntime' : 'contacts.installGuide'),
+        run: () => {
+          onViewDetail('install');
+          if (direct) void changeRuntime(agent.id, 'install');
+        },
       };
       break;
+    }
     case 'login':
       followUp = agent.login && onOpenLogin
         ? { label: t(agent.id === 'qoder' ? qoderLoginLabel : 'contacts.login'), run: onOpenLogin }
@@ -670,7 +674,7 @@ function ContactRow({
   return (
     <>
       <div
-        className="tc-list-item flex w-full items-center gap-1 pr-2.5"
+        className={`tc-list-item flex w-full items-center gap-1 pr-2${selected ? ' is-active' : ''}`}
         onContextMenu={e => {
           e.preventDefault();
           setMenu({ x: e.clientX, y: e.clientY });
@@ -678,10 +682,11 @@ function ContactRow({
       >
         <button
           type="button"
-          onClick={canChat ? onStartChat : openProfile}
+          onClick={openProfile}
           data-agent-row={agent.id}
-          data-agent-profile={canChat ? undefined : agent.id}
-          aria-label={rowLabel}
+          data-agent-profile={agent.id}
+          aria-label={profileLabel}
+          aria-current={selected ? 'true' : undefined}
           aria-describedby={statusId}
           className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md px-2.5 py-2.5 text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--td-brand-color)]"
         >
@@ -705,30 +710,29 @@ function ContactRow({
               {displayName}
             </span>
             <span id={statusId} className="block truncate text-caption" style={{ color: view.color }} data-agent-status={view.key}>
-              {statusLabel}
+              {statusLabel}{runtime?.update ? '（有更新）' : agent.status.version && agent.status.installed ? ' v' + agent.status.version.replace(/^v/, '') : ''}
             </span>
           </span>
-          {canChat && (
-            <span className="shrink-0 whitespace-nowrap text-secondary" style={{ color: 'var(--td-brand-color)' }}>
-              {t('contacts.startChat')}
-            </span>
-          )}
         </button>
         {canChat && (
-          <button
+          <CompactButton
             type="button"
-            onClick={openProfile}
-            aria-label={profileLabel}
-            data-agent-profile={agent.id}
-            className="grid h-8 w-8 shrink-0 place-items-center rounded-md text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-layer-3)] focus-visible:ring-2 focus-visible:ring-[var(--td-brand-color)]"
+            variant="text"
+            icon={<MessageSquarePlus size={14} aria-hidden="true" />}
+            onClick={onStartChat}
+            data-agent-new-chat={agent.id}
+            aria-label={newChatLabel}
+            title={newChatLabel}
+            className="shrink-0"
           >
-            <IdCard size={15} aria-hidden="true" />
-          </button>
+            {t('contacts.newChat')}
+          </CompactButton>
         )}
         {followUp && (
           <button
             type="button"
             onClick={followUp.run}
+            title={followUp.label === '安装' ? '将 ' + agent.name + ' 安装到 Clab 专用目录' : undefined}
             data-agent-diag-action={agent.id}
             className="tc-btn-secondary min-h-8 max-w-[46%] shrink-0 px-2 py-1 text-secondary leading-snug"
           >
@@ -755,9 +759,17 @@ function ContactRow({
               icon: <IdCard size={14} />,
               onSelect: openProfile,
             },
-            // A223：自定义条目才有「声明」可编辑；内置条目的接入方式是核实过的，
-            // 不提供编辑入口（改了等于换一条没核实过的接入）
-            ...(onEdit && onRemove
+            ...(canChat
+              ? [{
+                  key: 'new-chat',
+                  label: t('contacts.newChatFull'),
+                  icon: <MessageSquarePlus size={14} />,
+                  onSelect: onStartChat,
+                }]
+              : []),
+            // 自定义条目才有声明可编辑（ACP 本地/Registry 条目只提供移除）；
+            // 内置条目的接入方式是核实过的，不提供编辑入口
+            ...(onEdit
               ? [
                   {
                     key: 'edit-cli',
@@ -765,10 +777,15 @@ function ContactRow({
                     icon: <Terminal size={14} />,
                     onSelect: onEdit,
                   },
+                ]
+              : []),
+            ...(onRemove
+              ? [
                   {
                     key: 'remove-cli',
                     label: t('contacts.removeCliAgent'),
                     icon: <Trash2 size={14} />,
+                    ...(onEdit ? {} : { divider: true }),
                     onSelect: onRemove,
                   },
                 ]

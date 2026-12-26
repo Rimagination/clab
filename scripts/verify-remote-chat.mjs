@@ -209,9 +209,35 @@ try {
   assert.equal(devices[0]?.name, 'Second computer');
   assert.equal('hash' in devices[0], false);
 
+  // The same paired browser on a narrow viewport should open the common phone UI.
+  const phone = await remoteContext.newPage();
+  await phone.setViewportSize({ width: 320, height: 660 });
+  await phone.goto(remote + '/remote/chat/original-thread');
+  await phone.locator('#thread .message').first().waitFor();
+  await phone.locator('#text').fill('Only a draft');
+  await phone.locator('#back').click();
+  await phone.locator('#dock').waitFor();
+  assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth), 320);
+  await phone.getByRole('button', { name: /Original host thread/ }).click();
+  await phone.getByText('Existing answer.', { exact: true }).waitFor();
+  assert.equal(await phone.locator('#text').inputValue(), 'Only a draft');
+  const unsafeChoice = await phone.evaluate(async () => (await fetch('/api/remote/phone', {
+    method:'POST', headers:{ 'Content-Type':'application/json' },
+    body:JSON.stringify({ action:'manage-session', operation:'delete', sessionId:'original-thread' }),
+  })).json());
+  assert.ok(unsafeChoice.error);
+  await phone.close();
+
   const pairedStatus = path => page.evaluate(async url => (await fetch(url, { signal: AbortSignal.timeout(5000) })).status, path);
   assert.equal(await pairedStatus('/api/remote-access'), 404);
   assert.equal(await pairedStatus('/api/remote-access/ssh-hosts'), 404);
+  assert.equal(await pairedStatus('/api/fleet/hosts'), 404);
+  assert.equal(await pairedStatus('/api/fleet/peer/snapshot'), 404);
+  for (const path of ['/api/fleet/peer/dispatch', '/api/session-transfer/peer/export']) {
+    assert.equal(await page.evaluate(async url => (await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    })).status, path), 404);
+  }
   assert.equal(await pairedStatus('/api/fs/read?path=private'), 404);
   assert.equal(await pairedStatus('/api/remote/workspace/files'), 403);
   assert.equal(await pairedStatus('/api/remote/workspace/git/status'), 403);
@@ -333,13 +359,13 @@ try {
   await resultB.getByRole('button', { name: '标为未达标', exact: true }).click();
   await lab.getByRole('textbox', { name: '适用条件和经验' }).fill('Keep GPT on evidence review for these tasks.');
   await lab.getByRole('button', { name: '写入群记忆' }).click();
-  await lab.getByText('已写入群记忆 · 组合 A').waitFor();
+  await lab.getByText('已写入群记忆：组合 A').waitFor();
   const learned = db.getSession('original-research').group_memory;
   assert.match(learned, /Pilot lab memory held constant[\s\S]*2\/2 项达标[\s\S]*Keep GPT/);
   await page.reload();
   await page.getByRole('button', { name: '智能体协作', exact: true }).click();
   await lab.getByRole('button', { name: '对照结果' }).click();
-  await lab.getByText('已写入群记忆 · 组合 A').waitFor();
+  await lab.getByText('已写入群记忆：组合 A').waitFor();
   await lab.getByRole('button', { name: '关闭智能体协作' }).click();
   await composer.fill('Pilot research fixture follow-up.');
   await page.getByRole('button', { name: '发送' }).click();
@@ -368,11 +394,14 @@ try {
   assert.equal(await pairedStatus('/api/remote/workspace/file?path=../chat.db'), 404);
   await page.getByRole('button', { name: '改动', exact: true }).click();
   await page.getByRole('button', { name: 'probe.txt', exact: true }).click();
-  await page.locator('pre').filter({ hasText: 'Edited from another computer.' }).waitFor();
-  await page.getByRole('button', { name: '暂存变更块 1', exact: true }).click();
-  await page.getByText('已暂存 · 1', { exact: true }).waitFor();
+  const addedLine = page.locator('[data-workspace-diff-view] [data-kind="add"]').filter({ hasText: 'Edited from another computer.' });
+  await addedLine.waitFor();
+  await page.getByRole('button', { name: '暂存块 1', exact: true }).click();
+  await page.getByRole('heading', { name: '已暂存', exact: true }).locator('..').getByText('1', { exact: true }).waitFor();
+  assert.equal(git('show', ':probe.txt').toString().trim(), 'Edited from another computer.');
   await page.getByRole('button', { name: '取消暂存文件', exact: true }).click();
-  await page.getByText('未暂存 · 1', { exact: true }).waitFor();
+  await page.getByRole('heading', { name: '未暂存', exact: true }).locator('..').getByText('1', { exact: true }).waitFor();
+  assert.equal(git('diff', '--cached', '--name-only').toString().trim(), '');
   await page.getByRole('button', { name: '暂存文件', exact: true }).click();
   await page.getByRole('textbox', { name: '提交信息' }).fill('Remote staged fixture');
   await page.getByRole('button', { name: '提交暂存区', exact: true }).click();
@@ -380,11 +409,11 @@ try {
   assert.equal(git('log', '-1', '--format=%s').toString().trim(), 'Remote staged fixture');
   await page.getByText('分支和提交', { exact: true }).click();
   await page.getByRole('button', { name: /Remote staged fixture/ }).click();
-  await page.locator('pre').filter({ hasText: 'Edited from another computer.' }).waitFor();
+  await addedLine.waitFor();
   await pickEnum(page.getByRole('combobox', { name: '本地分支' }), 'test-branch');
   await page.getByRole('button', { name: '切换分支', exact: true }).click();
   await page.getByRole('dialog', { name: '切换工作区分支' }).getByRole('button', { name: '切换分支', exact: true }).click();
-  await page.getByText(/^test-branch · /).waitFor();
+  await page.getByText(/^test-branch [a-f0-9]{8}$/).waitFor();
   assert.equal(git('branch', '--show-current').toString().trim(), 'test-branch');
   await page.getByRole('button', { name: '文件', exact: true }).click();
   await page.getByRole('button', { name: 'probe.txt', exact: true }).click();

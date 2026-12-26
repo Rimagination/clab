@@ -123,7 +123,7 @@ function SearchField({ value, onChange, label, inputRef }: {
       <input ref={input} aria-label={label} placeholder={label} value={value} onChange={e => onChange(e.target.value)} />
       {value && <button type="button" className="mem-icon-button" aria-label={'清空' + label} onClick={() => {
         onChange(''); input.current?.focus();
-      }}><X size={15} aria-hidden="true" /></button>}
+      }}><X size={14} aria-hidden="true" /></button>}
     </div>
   );
 }
@@ -348,7 +348,7 @@ function Meta({ memory }: { memory: MemRow }) {
       <span>{TYPES[memory.type] ?? memory.type}</span>
       <span title={memory.scope_key ?? undefined}>
         {memory.scope === 'session' && memory.scope_key === ASSISTANT_SESSION_ID ? '助理私有' : SCOPES[memory.scope] ?? memory.scope}
-        {memory.scope_key && memory.scope === 'project' ? ' · ' + baseName(memory.scope_key) : ''}
+        {memory.scope_key && memory.scope === 'project' ? ' ' + baseName(memory.scope_key) : ''}
       </span>
       {Number.isFinite(date.getTime()) && <time dateTime={date.toISOString()}>{date.toLocaleDateString()}</time>}
     </span>
@@ -509,10 +509,10 @@ function Evidence({ id, onOpenConversation }: { id: string; onOpenConversation: 
           const canOpen = Boolean(e.conv_key && !e.conv_key.startsWith('manual:') &&
             (!e.source_kind || e.source_kind === 'conversation'));
           const label = e.conv_key.startsWith('manual:assistant-memory-edit') ? '手动修改' : e.source_kind === 'import' ? '导入记录' : e.paper_title
-            || (e.source_kind === 'paper' ? '论文' + (e.paper_id ? ' · ' + e.paper_id : '') : '会话摘录');
+            || (e.source_kind === 'paper' ? '论文' + (e.paper_id ? '：' + e.paper_id : '') : '会话摘录');
           return (
             <figure key={index}>
-              <figcaption>{label}{e.msg_seq != null ? ' · 第 ' + e.msg_seq + ' 条消息' : ''}</figcaption>
+              <figcaption>{label}{e.msg_seq != null ? '，第 ' + e.msg_seq + ' 条消息' : ''}</figcaption>
               {e.quote && <blockquote>{e.quote}</blockquote>}
               {canOpen && <button className="mem-link" type="button" onClick={() => onOpenConversation(e.conv_key)}>
                 打开原会话 <ArrowUpRight size={14} aria-hidden="true" />
@@ -703,7 +703,7 @@ function ProjectMemory({ project, onOpenConversation, onOpenProjectHistory }: {
     <div className="mem-project">
       <Section title="已确认记忆">
         {memories.length ? <ul>{memories.map(({ title, text }, index) => (
-          <li key={index}>{title && title !== text ? `${title} · ${text}` : text}</li>
+          <li key={index}>{title && title !== text ? `${title}：${text}` : text}</li>
         ))}</ul> : <p className="mem-note">这个项目还没有已确认的记忆。</p>}
       </Section>
       {(pendingCount > 0 || review) && (

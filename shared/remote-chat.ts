@@ -7,6 +7,7 @@ export interface RemoteChatDevice {
   pairedAt: number;
   expiresAt: number;
   workspace?: RemoteWorkspaceGrant;
+  previewPort?: number;
 }
 
 export interface RemoteWorkspaceGrant {
@@ -52,5 +53,6 @@ export interface SshHost {
   port?: number;
   url?: string;
   managed?: boolean;
+  background?: boolean;
   connecting: boolean;
 }

@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
+import { BrowserTabs, PageRecorder } from './BrowserTools';
 import {
   ArrowLeft,
   ArrowRight,
   Bug,
+  Crosshair,
   ExternalLink,
   Globe,
   RotateCw,
+  Send,
+  X,
 } from 'lucide-react';
 import {
   getCdpInfo,
@@ -13,16 +17,23 @@ import {
   goBack,
   goForward,
   hasBrowserView,
+  LAST_BROWSER_URL_KEY,
   loadUrl,
   openDevTools,
   reload,
   reportRect,
+  setBrowserDesignMode,
   setBrowserVisible,
+  subscribeDesignPick,
   subscribeNavState,
   type BrowserNavState,
   type CdpInfo,
+  type DesignElementPick,
 } from '../browserPanel';
+import { formatDesignPickPrompt } from '../../shared/design-mode';
 import { isOverlayVisible, subscribeOverlay } from '../overlayGuard';
+import { copyText } from '../clipboard';
+import { CompactButton } from './CompactButton';
 
 /**
  * P2：工作区面板的「浏览器」标签。
@@ -63,10 +74,8 @@ const EMPTY: BrowserNavState = {
   canGoBack: false,
   canGoForward: false,
   loading: false,
+  designMode: false,
 };
-
-/** 上次预览的 URL。布局/会话偏好，不是业务数据 —— 所以放 localStorage。 */
-const LAST_URL_KEY = 'clab.workspace-last-url';
 
 /** 只收 http/https：localStorage 是可以被别的脚本改的，恢复时不能当信任输入。 */
 function isRestorableUrl(url: string): boolean {
@@ -80,7 +89,7 @@ function isRestorableUrl(url: string): boolean {
 
 function readLastUrl(): string | null {
   try {
-    const saved = localStorage.getItem(LAST_URL_KEY);
+    const saved = localStorage.getItem(LAST_BROWSER_URL_KEY);
     return saved && isRestorableUrl(saved) ? saved : null;
   } catch {
     return null;
@@ -89,23 +98,65 @@ function readLastUrl(): string | null {
 
 function saveLastUrl(url: string): void {
   try {
-    localStorage.setItem(LAST_URL_KEY, url);
+    localStorage.setItem(LAST_BROWSER_URL_KEY, url);
   } catch {
     /* 隐私模式：写不进去只影响下次启动的兜底 */
   }
 }
 
-export function WorkspaceBrowser() {
+export function WorkspaceBrowser({
+  isolated = false,
+  onSendFeedback,
+  onInsertFeedback,
+}: {
+  isolated?: boolean;
+  onSendFeedback?: (prompt: string) => void | Promise<unknown>;
+  onInsertFeedback?: (prompt: string) => void;
+}) {
   const available = hasBrowserView();
   const [nav, setNav] = useState<BrowserNavState>(EMPTY);
   const [input, setInput] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [cdp, setCdp] = useState<CdpInfo | null>(null);
+  const [picked, setPicked] = useState<DesignElementPick | null>(null);
+  const [pickNote, setPickNote] = useState('');
+  const [sendingPick, setSendingPick] = useState(false);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const addressRef = useRef<HTMLInputElement>(null);
+  const previousTab = useRef<string>();
+  useEffect(() => {
+    const changed = previousTab.current && previousTab.current !== nav.activeTab;
+    previousTab.current = nav.activeTab;
+    setEditing(false);
+    setPicked(null);
+    setPickNote('');
+    if (changed && !nav.url && !nav.loading) {
+      setInput('');
+      addressRef.current?.focus({preventScroll:true});
+    }
+  }, [nav.activeTab]);
 
-  // 导航状态由主进程推送（URL / 标题 / 前进后退 / 加载中）
+  // 导航状态由主进程推送（URL / 标题 / 前进后退 / 加载中 / Design Mode）
   useEffect(() => subscribeNavState(setNav), []);
+
+  // Design Mode 拾取结果推送
+  useEffect(
+    () =>
+      subscribeDesignPick(element => {
+        setPicked(element);
+        setPickNote('');
+      }),
+    []
+  );
+
+  // 组件卸载时确保退出元素拾取态，避免覆层残留在预览页里
+  useEffect(() => {
+    if (!available) return;
+    return () => {
+      void setBrowserDesignMode(false);
+    };
+  }, [available]);
 
   // P3：人机同屏状态。只拉一次 —— 端口是启动时定下的，运行期不变
   useEffect(() => {
@@ -118,24 +169,26 @@ export function WorkspaceBrowser() {
     void getNavState().then(state => {
       if (cancelled) return;
       if (state) setNav(state);
+      if (isolated) return;
       const current = state?.url ?? '';
       if (current && current !== 'about:blank') {
         saveLastUrl(current);
         return;
       }
       // 主进程那边是空的：应用刚启动（或视图刚重建），用上次的 URL 兜底
+      if (state?.tabs && state.tabs.length > 1) return;
       const saved = readLastUrl();
       if (saved) void loadUrl(saved);
     });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [isolated]);
 
   // URL 变了就记下来：下次启动靠它恢复
   useEffect(() => {
-    if (nav.url && nav.url !== 'about:blank') saveLastUrl(nav.url);
-  }, [nav.url]);
+    if (!isolated && nav.url && nav.url !== 'about:blank') saveLastUrl(nav.url);
+  }, [isolated, nav.url]);
 
   // 地址栏跟随真实 URL，但用户正在输入时不抢
   useEffect(() => {
@@ -195,6 +248,48 @@ export function WorkspaceBrowser() {
     if (!ok) setNotice('只支持 http/https 地址');
   };
 
+  const pageLoaded = !!nav.url && nav.url !== 'about:blank';
+  const designActive = !!nav.designMode;
+
+  const toggleDesignMode = async () => {
+    if (!pageLoaded) return;
+    if (designActive) {
+      await setBrowserDesignMode(false);
+      return;
+    }
+    setPicked(null);
+    const started = await setBrowserDesignMode(true);
+    if (!started) setNotice('请先加载可预览的网页地址');
+  };
+
+  const dispatchPicked = async (mode: 'send' | 'insert' | 'copy') => {
+    if (!picked) return;
+    const prompt = formatDesignPickPrompt(picked, pickNote);
+    if (!prompt) return;
+    if (mode === 'copy') {
+      const ok = await copyText(prompt);
+      setNotice(ok ? '已复制元素上下文' : '复制失败');
+      return;
+    }
+    if (mode === 'insert') {
+      onInsertFeedback?.(prompt);
+      setPicked(null);
+      setPickNote('');
+      return;
+    }
+    if (!onSendFeedback || sendingPick) return;
+    setSendingPick(true);
+    try {
+      const res = await onSendFeedback(prompt);
+      if (res !== false) {
+        setPicked(null);
+        setPickNote('');
+      }
+    } finally {
+      setSendingPick(false);
+    }
+  };
+
   if (!available) {
     return (
       <div
@@ -212,6 +307,9 @@ export function WorkspaceBrowser() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {nav.activeTab && nav.tabs && <BrowserTabs nav={nav}>
+        <PageRecorder key={nav.activeTab} id={nav.activeTab} disabled={!pageLoaded}/>
+      </BrowserTabs>}
       {/* 工具栏 */}
       <div
         className="flex h-9 shrink-0 items-center gap-1 px-2"
@@ -251,6 +349,7 @@ export function WorkspaceBrowser() {
         </button>
 
         <input
+          ref={addressRef}
           value={input}
           onChange={e => setInput(e.target.value)}
           onFocus={() => setEditing(true)}
@@ -280,13 +379,30 @@ export function WorkspaceBrowser() {
 
         <button
           type="button"
+          onClick={() => void toggleDesignMode()}
+          disabled={!pageLoaded}
+          aria-pressed={designActive}
+          data-browser-design-toggle
+          title={designActive ? '退出元素拾取（Esc）' : '元素拾取（Design Mode）'}
+          aria-label={designActive ? '退出元素拾取' : '元素拾取'}
+          className="tc-icon-btn h-8 w-8 shrink-0 disabled:opacity-40"
+          style={{
+            backgroundColor: designActive ? 'var(--tc-fill-selected)' : undefined,
+            color: designActive ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
+          }}
+        >
+          <Crosshair size={14} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
           onClick={() => void openDevTools()}
           title="打开开发者工具（分离窗口）"
           aria-label="打开开发者工具"
-          className="flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="tc-icon-btn h-8 w-8 shrink-0"
           style={{ color: 'var(--td-text-color-secondary)' }}
         >
-          <Bug size={13} />
+          <Bug size={14} />
         </button>
 
         {/*
@@ -306,12 +422,132 @@ export function WorkspaceBrowser() {
           disabled={!nav.url || nav.url === 'about:blank'}
           title="在系统浏览器打开"
           aria-label="在系统浏览器打开"
-          className="flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:opacity-40"
+          className="tc-icon-btn h-8 w-8 shrink-0 disabled:opacity-40"
           style={{ color: 'var(--td-text-color-secondary)' }}
         >
-          <ExternalLink size={13} />
+          <ExternalLink size={14} />
         </button>
       </div>
+
+      {designActive && (
+        <div className="tc-design-banner" data-browser-design-banner role="status">
+          <span className="min-w-0 flex-1 text-caption text-[var(--td-text-color-primary)]">
+            拾取模式已开启，点选页面元素抓取结构、样式与截图，按 Esc 取消
+          </span>
+          <CompactButton variant="text" onClick={() => void setBrowserDesignMode(false)}>
+            取消
+          </CompactButton>
+        </div>
+      )}
+
+      {picked && (
+        <div className="tc-design-card" data-design-pick-card>
+          <div className="tc-design-card-head">
+            <code className="min-w-0 flex-1 truncate text-caption text-[var(--td-text-color-primary)]" title={picked.selector}>
+              {picked.selector || picked.tag}
+            </code>
+            <span className="shrink-0 text-caption tabular-nums text-[var(--td-text-color-secondary)]">
+              {Math.round(picked.rect.width)} × {Math.round(picked.rect.height)}
+            </span>
+            <button
+              type="button"
+              className="tc-icon-btn size-8 shrink-0"
+              aria-label="关闭拾取结果"
+              title="关闭拾取结果"
+              onClick={() => {
+                setPicked(null);
+                setPickNote('');
+              }}
+            >
+              <X size={14} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="tc-design-card-body">
+            {picked.screenshotDataUrl && (
+              <div className="tc-design-thumb-wrap">
+                <img
+                  src={picked.screenshotDataUrl}
+                  alt={`${picked.tag} 元素截图`}
+                  className="tc-design-thumb"
+                  data-design-pick-thumb
+                />
+              </div>
+            )}
+
+            <details className="tc-design-details">
+              <summary className="flex min-h-8 cursor-pointer select-none items-center text-secondary text-[var(--td-text-color-secondary)]">
+                查看 DOM 与计算样式（{Object.keys(picked.styles).length} 项）
+              </summary>
+              <div className="tc-design-code-wrap">
+                {Object.keys(picked.styles).length > 0 && (
+                  <pre className="tc-design-code">
+                    {Object.entries(picked.styles)
+                      .map(([k, v]) => `${k}: ${v};`)
+                      .join('\n')}
+                  </pre>
+                )}
+                {picked.outerHTML && <pre className="tc-design-code">{picked.outerHTML}</pre>}
+              </div>
+            </details>
+
+            <input
+              value={pickNote}
+              onChange={event => setPickNote(event.currentTarget.value)}
+              onKeyDown={event => {
+                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                  event.preventDefault();
+                  void dispatchPicked(onSendFeedback ? 'send' : 'insert');
+                }
+              }}
+              aria-label="补充修改要求"
+              placeholder="补充修改要求（可选），例如把间距调大一些"
+              className="tc-input w-full px-2 py-1 text-secondary"
+              data-design-pick-note
+            />
+
+            <div className="tc-design-card-actions">
+              {onSendFeedback && (
+                <CompactButton
+                  theme="primary"
+                  disabled={sendingPick}
+                  onClick={() => void dispatchPicked('send')}
+                  data-design-send-agent
+                >
+                  <Send size={14} strokeWidth={1.75} aria-hidden="true" />
+                  发给 Agent
+                </CompactButton>
+              )}
+              {onInsertFeedback && (
+                <CompactButton
+                  variant="outline"
+                  disabled={sendingPick}
+                  onClick={() => void dispatchPicked('insert')}
+                  data-design-insert-input
+                >
+                  填入输入框
+                </CompactButton>
+              )}
+              {!onSendFeedback && !onInsertFeedback && (
+                <CompactButton variant="outline" onClick={() => void dispatchPicked('copy')}>
+                  复制上下文
+                </CompactButton>
+              )}
+              <CompactButton
+                variant="text"
+                disabled={sendingPick}
+                onClick={() => {
+                  setPicked(null);
+                  setPickNote('');
+                  void setBrowserDesignMode(true);
+                }}
+              >
+                重新拾取
+              </CompactButton>
+            </div>
+          </div>
+        </div>
+      )}
 
       {notice && (
         <div

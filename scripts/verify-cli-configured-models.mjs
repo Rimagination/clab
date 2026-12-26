@@ -242,20 +242,20 @@ const serverIndex = rd('server/routes/custom-agents.ts') + rd('server/index.ts')
 ok(/Array\.isArray\(data\.configured\)/.test(app), '[6] App 读取平级字段 data.configured 并 Array.isArray 校验');
 ok(/agentIds\.includes\(currentAgentId\)/.test(app), '[6] App 按当前 Agent 过滤 configured');
 ok((app.match(/setConfiguredModels\(\[\]\)/g) || []).length >= 3, '[6] App 切 Agent / 无 Agent / catch 三处都清空');
-ok(app.includes('configuredModels={configuredModels}'), '[6] App 把 configuredModels 作为新 prop 下传');
+ok(app.includes('configuredModels={agentModelSource.forAgent === currentAgentId ? configuredModels : []}'), '[6] App 按当前 Agent 过滤后下传 configuredModels');
 ok(popup.includes('data-configured-group'), '[6] ModelSelectPopup 有 data-configured-group 独立分组');
 ok(popup.includes('data-configured-selectable="1"'), '[6] ModelSelectPopup 有可点行标记 data-configured-selectable="1"');
 ok(popup.includes('data-configured-model') && popup.includes('data-model-id={m.id}'), '[6] 每行标记 data-configured-model / data-model-id');
-ok(/onClick=\{\(\) => onChange\(m\.id\)\}/.test(popup), '[6] 点击调 onChange(id)');
+ok(/onClick=\{\(\) => selectModel\(m\.id\)\}/.test(popup) && popup.includes('const selectModel = (id: string) =>') && popup.includes('onChange(id);'), '[6] 点击经 selectModel 调 onChange(id)');
 ok(popup.includes('!readonly && configuredModels.length > 0'), '[6] readonly / 空分组时不渲染可点分组');
 ok(popup.includes('未验证'), '[6] 行标「未验证」');
 ok(chatInput.includes('configuredModels={configuredModels}'), '[6] ChatInput 转发 configuredModels 给浮层');
-ok(chatInput.includes('readonly={!canPickModel && !manualModel}'), '[6] ChatInput 既有 readonly 字面量未改（反向断言）');
+ok(chatInput.includes('readonly={!canPickModel && !canPickConfigured && !manualModel}'), '[6] ChatInput 只在清单/配置/手动都不可选时传 readonly');
 ok(chatPage.includes('configuredModels={configuredModels}'), '[6] ChatPage 转发，prop 链闭合');
 ok(/export interface CliConfiguredModel \{/.test(types), '[6] types.ts 追加了 CliConfiguredModel');
-const obIdx = chatInput.indexOf('onChange={v => {');
-const obSlice = obIdx >= 0 ? chatInput.slice(obIdx, obIdx + 220) : '';
-ok(obSlice.includes('setOpenSelect(null)') && obSlice.includes('onModelChange(v)'), '[6] 选中后 onChange 回调 onModelChange 并关闭浮层');
+const obIdx = chatInput.indexOf('onChange={modelId => {');
+const obSlice = obIdx >= 0 ? chatInput.slice(obIdx, obIdx + 480) : '';
+ok(obSlice.includes('closeModelPopup()') && obSlice.includes('onModelChange(modelId)'), '[6] 选中后 onChange 回调 onModelChange 并关闭浮层');
 
 // ── [7] 反向断言：没动只读档 ─────────────────────────────────────────────
 console.log('\n[7] 反向断言：agent-config 只读档仍在');

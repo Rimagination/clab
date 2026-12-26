@@ -10,7 +10,7 @@
  *   [1] 群聊设置面板：点「⋯」从右侧滑出、宽度/位置、Esc 关闭
  *   [2] 群内昵称和列表备注的编辑与持久化
  *   [3] 列表置顶和群通知四档
- *   [4] 删除聊天记录 / 退出群聊：都过确认框，且真的生效
+ *   [4] 删除聊天记录 / 右键删除群聊：都过确认框，且真的生效
  *   [5] 点头像 → Agent 详情弹窗（群聊头部成员位 + 消息流头像两条入口）
  *   [6] 液态玻璃：面板与弹窗都半透明 + backdrop-filter 真的生效，
  *       且 alpha 没有低到读不出字
@@ -141,6 +141,28 @@ const errors = [];
 page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
 page.on('pageerror', e => errors.push(String(e)));
 
+// 侧栏用内容面，枚举菜单用不透明的浮层面。只有模态详情使用玻璃。
+async function checkSurface(locator, token, label) {
+  await locator.waitFor();
+  const result = await locator.evaluate((el, name) => {
+    const probe = document.createElement('span');
+    // EnumSelect 用相对色语法强制菜单不透明，比较同一种 CSS 颜色序列化。
+    probe.style.backgroundColor = name === '--tc-surface-raised'
+      ? 'rgb(from var(' + name + ') r g b / 1)' : 'var(' + name + ')';
+    el.appendChild(probe);
+    const color = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    const box = el.getBoundingClientRect();
+    return {
+      expected: color, actual: getComputedStyle(el).backgroundColor,
+      fits: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight,
+    };
+  }, token);
+  ok(result.expected === result.actual && result.actual !== 'rgba(0, 0, 0, 0)',
+    label + '使用 ' + token, result.actual + ' / ' + result.expected);
+  ok(result.fits, label + '完整显示在窗口内');
+}
+
 /** 玻璃断言：半透明 + 真的模糊。alpha 太低会让文字读不出（见 index.css 注释） */
 async function glassOf(selector, label) {
   const style = await page.evaluate(sel => {
@@ -195,12 +217,11 @@ await shot('verify-p7-panel');
 
 {
   // 位置与尺寸：贴右、上下同起同止（2026-10-20 用户反馈）。
-  // G-1（ui-review 17 号图）：面板 236 → 260，比成员栏（236）宽一档 ——
-  // 8 组内容在 236 里塞不下。两者仍不同时渲染，宽度不必再相等。
+  // 默认宽度以群设置面板初始值为准，不能覆盖输入区。
   const box = await panel.boundingBox();
   ok(
-    !!box && Math.round(box.width) === 260,
-    '面板宽度 = 260（G-1 加宽档）',
+    !!box && Math.round(box.width) === 320,
+    '面板默认宽度为 320',
     box ? `panel.w=${Math.round(box.width)}` : '无 box'
   );
   // A103 起三栏各内缩 6px（圆角落到画布上，见 verify:surface [3]），
@@ -228,7 +249,11 @@ await shot('verify-p7-panel');
   );
 }
 
-for (const label of ['群聊成员', '消息怎么分派', '更多工具', '群资料', '群消息设置', '删除聊天记录', '退出群聊']) {
+ok(await panel.getByRole('region', { name: '群聊成员' }).isVisible() &&
+  await panel.locator('[data-settings-invite-toggle]').isVisible(), '群聊成员区和邀请入口可见');
+ok(await page.locator('[data-group-collaboration-label]').isVisible() &&
+  !await panel.getByText('消息怎么分派').count(), '分工统一从聊天栏的智能体协作入口管理');
+for (const label of ['更多工具', '群资料', '群消息设置', '删除聊天记录']) {
   ok((await panel.getByText(label, { exact: true }).count()) >= 1, `面板含「${label}」`);
 }
 ok(!await panel.locator('[data-group-nickname]').isVisible(), '群资料默认折叠');
@@ -259,53 +284,25 @@ ok((await panel.locator('[data-group-remark]').count()) === 0, '备注只在会�
   }
 }
 
-// 两个不可恢复的操作：**上下排列**，跟在「群消息设置」之后（2026-10-20 用户反馈）
+// 群设置保留清空记录，整段会话由列表右键删除。
 {
-  const exitBox = await panel.locator('[data-exit-group]').boundingBox();
-  const clearBox = await panel.locator('[data-clear-messages]').boundingBox();
-  ok(
-    !!exitBox && !!clearBox && Math.abs(exitBox.x - clearBox.x) < 4,
-    '「退出群聊」与「删除聊天记录」左边缘对齐（同一列）',
-    exitBox && clearBox ? `exit.x=${Math.round(exitBox.x)} clear.x=${Math.round(clearBox.x)}` : 'n/a'
-  );
-  ok(
-    !!exitBox && !!clearBox && exitBox.y >= clearBox.y + clearBox.height - 4,
-    '「退出群聊」在「删除聊天记录」下方（上下排列，不并排）',
-    exitBox && clearBox ? `exit.y=${Math.round(exitBox.y)} clear.bottom=${Math.round(clearBox.y + clearBox.height)}` : 'n/a'
-  );
+  ok(await panel.locator('[data-exit-group]').count() === 0, '群设置没有重复的退出群聊入口');
   await panel.getByRole('button', { name: '更多工具' }).click();
   const shape = await panel.evaluate(el => ({
     children: el.children.length,
-    exitInScroll: !!(el.children[1]?.querySelector?.('[data-exit-group]')),
+    clearInScroll: !!(el.children[1]?.querySelector?.('[data-clear-messages]')),
     scheduleInScroll: !!(el.children[1]?.querySelector?.('[data-group-schedule]')),
   }));
   ok(shape.children === 2, '面板只有栏头和滚动区', `children=${shape.children}`);
-  ok(shape.exitInScroll, '「退出群聊」在滚动内容里');
+  ok(shape.clearInScroll, '「删除聊天记录」在滚动内容里');
   ok(shape.scheduleInScroll, '「本群定时任务」在更多工具里');
   await panel.getByRole('button', { name: '更多工具' }).click();
 
-  // A24 用户反馈：两个按钮都不要红色描边。断言「描边同值」而不是
-  // 「描边等于某个具体色」—— 具体色随主题变，但两者必须一致；
-  // 同时确认它不再是 error 色（红描边会把退出抬成页面上最显眼的按钮）。
-  const borders = await panel.evaluate(el => {
-    const pick = sel => {
-      const b = el.querySelector(sel);
-      if (!b) return null;
-      const cs = getComputedStyle(b);
-      return { border: cs.borderTopColor, color: cs.color };
-    };
-    return { exit: pick('[data-exit-group]'), clear: pick('[data-clear-messages]') };
+  const neutral = await panel.locator('[data-clear-messages]').evaluate(button => {
+    const style = getComputedStyle(button);
+    return style.borderTopColor !== style.color;
   });
-  ok(
-    !!borders.exit && !!borders.clear && borders.exit.border === borders.clear.border,
-    '两个按钮描边同值（都是中性描边）',
-    `${borders.exit?.border} / ${borders.clear?.border}`
-  );
-  ok(
-    !!borders.exit && borders.exit.border !== borders.exit.color,
-    '「退出群聊」的描边不是它自己的红字色（没有红描边）',
-    `border=${borders.exit?.border} text=${borders.exit?.color}`
-  );
+  ok(neutral, '删除聊天记录使用中性描边');
 }
 
 // 再点一次「⋯」即收起 —— 用户明确要求「不必去点空白处」
@@ -370,7 +367,8 @@ await page.locator('[data-chat-more]').click();
 const notifyTrigger = panel.locator('[data-notify-trigger]');
 await notifyTrigger.click();
 await page.waitForTimeout(150);
-const options = panel.locator('[role="option"]');
+const notifyList = page.locator('[id="' + await notifyTrigger.getAttribute('aria-controls') + '"]');
+const options = notifyList.locator('[role="option"]');
 ok((await options.count()) === 4, '群消息设置有四档（含「接收消息并提醒」）', `count=${await options.count()}`);
 {
   const labels = (await options.allInnerTexts()).map(t => t.replace(/\n/g, ' ').trim());
@@ -388,9 +386,9 @@ await page.waitForTimeout(200);
 await notifyTrigger.click();
 await page.waitForTimeout(150);
 {
-  const checked = await panel.locator('[role="option"][aria-selected="true"]').count();
+  const checked = await notifyList.locator('[role="option"][aria-selected="true"]').count();
   ok(checked === 1, '当前档位有选中标记', `count=${checked}`);
-  const activeText = await panel.locator('[role="option"][aria-selected="true"]').innerText();
+  const activeText = await notifyList.locator('[role="option"][aria-selected="true"]').innerText();
   ok(/但不提醒/.test(activeText), '选中档位与 flags 一致', activeText.replace(/\n/g, ' '));
 }
 await options.nth(2).click();
@@ -400,7 +398,7 @@ ok((await notifyTrigger.innerText()).includes('群助手'), '切到「收进群�
 // 切回「接收消息并提醒」（normal 是缺省值，不占位存储）
 await notifyTrigger.click();
 await page.waitForTimeout(150);
-await panel.locator('[role="option"]').nth(0).click();
+await options.first().click();
 await page.waitForTimeout(300);
 {
   const label = await notifyTrigger.innerText();
@@ -409,8 +407,8 @@ await page.waitForTimeout(300);
   ok(flags.g1?.notifyMode === undefined, 'normal 是缺省值，不占位存储（localStorage 里不留 notifyMode）', JSON.stringify(flags.g1 || null));
 }
 
-// ============= [4] 删除聊天记录 / 退出群聊 ==============
-console.log('\n[4] 删除聊天记录 / 退出群聊（都过确认框）');
+// ============= [4] 删除聊天记录 / 右键删除群聊 ==============
+console.log('\n[4] 删除聊天记录 / 右键删除群聊（都过确认框）');
 await panel.locator('[data-clear-messages]').click();
 await page.waitForTimeout(250);
 {
@@ -424,18 +422,16 @@ await page.waitForTimeout(250);
   ok((await page.locator('[data-group-settings]').getAttribute('data-open')) === 'true', '面板仍然开着（不必反复打开）');
 }
 
-// 重进一次会话，再走退出群聊（清空后消息接口仍返回夹具，重新填充也无妨）
+// 仅操作此脚本的模拟会话。
 await page.reload({ waitUntil: 'networkidle' });
-await page.waitForTimeout(800);
-await page.locator('[data-chat-more]').click();
-await page.waitForTimeout(450);
-await page.locator('[data-group-settings] [data-exit-group]').click();
-await page.waitForTimeout(250);
+await page.locator('[data-conversation-item="g1"]').click({ button: 'right' });
+await page.locator('[data-menu-item="delete"]').click();
 {
-  const dialog = page.locator('[data-confirm-dialog]');
-  ok((await dialog.count()) === 1, '退出群聊弹确认框', `count=${await dialog.count()}`);
-  await shot('verify-p7-exit-confirm');
-  await dialog.getByRole('button', { name: '退出', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '永久删除会话' });
+  await dialog.waitFor();
+  ok(await dialog.isVisible(), '右键删除群聊弹确认框');
+  await shot('verify-p7-delete-confirm');
+  await dialog.getByRole('button', { name: '永久删除', exact: true }).click();
   await page.waitForTimeout(600);
   ok(!page.url().endsWith('/chat/g1'), '确认后退出了群聊会话页', page.url());
 }
@@ -465,23 +461,24 @@ ok((await page.locator('[data-agent-detail-overlay] [role="dialog"]').count()) =
 await page.keyboard.press('Escape');
 await page.waitForTimeout(250);
 
-// ============= [6] 液态玻璃 ==============
-console.log('\n[6] 液态玻璃：半透明 + 真的模糊');
+// ============= [6] 侧栏、选择器与模态弹窗 ==============
+console.log('\n[6] 区分内容面、浮层面和玻璃弹窗');
 await page.locator('[data-chat-more]').click();
 await page.waitForTimeout(450);
-await glassOf('[data-group-settings] aside', '群聊设置面板');
+await checkSurface(panel, '--tc-surface-content', '群聊设置面板');
 await shot('verify-p7-glass-panel');
 
-// 群消息设置的下拉也是玻璃
-await page.locator('[data-group-settings] [data-notify-trigger]').click();
-await page.waitForTimeout(200);
-await glassOf('[data-group-settings] [role="listbox"]', '群消息设置下拉');
+await notifyTrigger.click();
+const menu = page.locator('[id="' + await notifyTrigger.getAttribute('aria-controls') + '"]');
+await checkSurface(menu, '--tc-surface-raised', '群消息设置下拉');
 await page.keyboard.press('Escape');
-await page.waitForTimeout(400);
+ok(await notifyTrigger.evaluate(el => document.activeElement === el), 'Esc 关闭菜单，焦点回到通知选择器');
+await page.keyboard.press('Escape');
+await panel.waitFor({ state: 'detached' });
 
 // Agent 详情弹窗压在**图片消息**上：这正是用户要求的场景
 await page.locator('[data-agent-avatar="claude"]').first().click();
-await page.waitForTimeout(400);
+await page.locator('[data-agent-detail-overlay] [role="dialog"]').waitFor();
 {
   const imgOk = await page.evaluate(() => {
     const img = document.querySelector('img[src*="glass-bg.png"]');
@@ -514,7 +511,7 @@ await page.evaluate(() => document.documentElement.classList.add('dark'));
 await page.waitForTimeout(600);
 await page.locator('[data-chat-more]').click();
 await page.waitForTimeout(450);
-await glassOf('[data-group-settings] aside', '暗色 · 群聊设置面板');
+await checkSurface(panel, '--tc-surface-content', '暗色群聊设置面板');
 await shot('verify-p7-glass-dark');
 {
   // 暗色下浮层要比内容面亮（「亮 = 靠前」），否则玻璃看起来像挖了个洞
@@ -587,7 +584,7 @@ await page.goto(base + '/chat/g1', { waitUntil: 'load' });
   );
   await shot('verify-p7-skeleton');
 }
-await page.waitForTimeout(1200);
+await page.locator('[data-messages-loading]').waitFor({ state: 'hidden', timeout: 6000 });
 ok((await page.locator('[data-messages-loading]').count()) === 0, '消息到达后骨架撤掉');
 ok((await page.getByText('拉个群', { exact: false }).count()) >= 1, '消息真的渲染出来了');
 {
@@ -622,9 +619,9 @@ async function watchChatMounts() {
 }
 
 // 先切到设置页
-await page.locator('button[title="设置"]').click();
-await page.waitForTimeout(500);
-ok(page.url().endsWith('/settings'), '进入了设置页', page.url());
+await page.locator('nav button[aria-label="设置"]').click();
+await page.locator('[data-settings-modal]').waitFor();
+ok(new URL(page.url()).pathname === '/settings', '进入了设置页', page.url());
 
 await watchChatMounts();
 // A37 起设置是**弹窗**：遮罩铺满内容区，左侧导航栏的点击会被它拦下
@@ -641,12 +638,12 @@ await page.waitForTimeout(700);
   ok((await page.locator('[data-chat-page]').count()) === 1, '关掉设置后仍停在原会话（改完外观接着看）');
 }
 
-await page.locator('button[title="设置"]').click();
+await page.locator('nav button[aria-label="设置"]').click();
 await page.waitForTimeout(500);
 await page.keyboard.press('Escape');
 await page.waitForTimeout(400);
 await watchChatMounts();
-await page.locator('button[title="通讯录"]').click();
+await page.locator('nav button[aria-label="通讯录"]').click();
 await page.waitForTimeout(700);
 {
   // 从「正在看的会话」切到通讯录：切完右侧不该还挂着会话页。
@@ -658,7 +655,7 @@ await page.waitForTimeout(700);
     '切到通讯录后右侧不再挂着会话页',
   );
   ok(
-    (await page.getByPlaceholder('搜索 AGENT、群聊').count()) === 1,
+    (await page.getByPlaceholder('搜索 Agent').count()) === 1,
     '通讯录真的渲染出来了',
   );
 }

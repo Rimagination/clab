@@ -9,6 +9,7 @@
 import type { Express } from 'express';
 import { pipeline } from 'node:stream/promises';
 import * as db from '../db.js';
+import type { ScheduleOptions } from '../../shared/schedule.js';
 import {
   artifactsForScheduleRun,
   createSchedule,
@@ -27,7 +28,7 @@ export function registerScheduleRoutes(app: Express): void {
   app.get('/api/schedules/targets', (_req, res) => {
     res.json({ sessions: db.getAllSessions().filter(session => !session.archived_at && session.cwd &&
       session.scenario_id !== 'image' && (session.kind === 'group' || session.agent_id)).map(session => ({
-      id: session.id, title: session.title, cwd: session.cwd,
+      id: session.id, title: session.title, cwd: session.cwd, kind: session.kind,
     })) });
   });
   app.get('/api/schedules/attention', (_req, res) => {
@@ -37,7 +38,7 @@ export function registerScheduleRoutes(app: Express): void {
     const task = listSchedules().find(entry => entry.id === req.params.id);
     const run = task?.runs?.find(entry => entry.id === req.params.runId);
     if (!task || !run || !artifactsForScheduleRun(task, run).some(file => file.id === req.params.artifactId)) return res.sendStatus(404);
-    const file = await readScheduleArtifact(task.sessionId, req.params.artifactId);
+    const file = await readScheduleArtifact(run.sessionId ?? task.sessionId, req.params.artifactId);
     if (!file) return res.status(409).json({ error: '文件已移动、变更，或超过 64 MB。请到远程工作区查看。' });
     res.attachment(file.path.split('/').at(-1)).set({ 'Content-Type': 'application/octet-stream',
       'Content-Length': String(file.size), 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' });
@@ -47,7 +48,7 @@ export function registerScheduleRoutes(app: Express): void {
     try {
       const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
       const tasks = listSchedules(sessionId).map(scheduleView);
-      res.json({ tasks, timeZone: new Intl.DateTimeFormat().resolvedOptions().timeZone });
+      res.json({ tasks, supportsScheduleModes: true, timeZone: new Intl.DateTimeFormat().resolvedOptions().timeZone });
     } catch (error: any) {
       console.error("[Scheduler] List error:", error);
       res.status(500).json({ error: error?.message || "获取定时任务失败" });
@@ -83,6 +84,7 @@ export function registerScheduleRoutes(app: Express): void {
       const result = createSchedule(
         {
           sessionId,
+          ...readOptions(body),
           prompt: String(body.prompt ?? ''),
           steps: body.steps,
           cron: typeof body.cron === 'string' ? body.cron : undefined,
@@ -105,6 +107,7 @@ export function registerScheduleRoutes(app: Express): void {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const task = updateSchedule(req.params.id, {
+        ...readOptions(body),
         ...(body.prompt !== undefined ? { prompt: String(body.prompt) } : {}),
         steps: body.steps,
         ...(body.cron !== undefined ? { cron: String(body.cron) } : {}),
@@ -143,4 +146,10 @@ export function registerScheduleRoutes(app: Express): void {
       res.status(500).json({ error: error?.message || "删除定时任务失败" });
     }
   });
+}
+
+// Only these settings may cross the API. Validation lives in the scheduler.
+function readOptions(body: Record<string, unknown>): ScheduleOptions {
+  const { name, mode, notifyOnFailureOnly } = body;
+  return { name, mode, notifyOnFailureOnly } as ScheduleOptions;
 }

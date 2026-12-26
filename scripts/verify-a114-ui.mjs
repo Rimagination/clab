@@ -262,6 +262,10 @@ const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, d
 await ctx.route('**/api/**', async route => {
   const url = route.request().url();
   const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
+  if (url.endsWith('/api/shared-providers')) return json({
+    providers: [{ id: 'shared-demo', name: 'OpenAI', protocol: 'openai-responses', model: 'example', authType: 'api-key', baseUrl: 'https://example.test/v1' }],
+    bindings: { codex: { providerId: 'shared-demo' } },
+  });
   if (/\/api\/sessions\/[^/]+$/.test(url)) {
     const id = url.split('/').pop().split('?')[0];
     const s = SESSIONS.find(x => x.id === id) || SESSIONS[0];
@@ -361,20 +365,27 @@ try {
   if (hasItem) failures.push('通讯录「+」菜单仍提供模型厂商入口');
   console.log(hasItem ? '  ❌ 通讯录里仍有模型厂商入口' : '  ✓ 通讯录添加菜单只提供 Agent 操作');
 
-  await page.goto(base + '/settings?section=login', { waitUntil: 'networkidle' });
-  const section = page.locator('[data-provider-section]');
-  // 登录配置有好几段，厂商编辑器在下面：滚到它再断言可见
+  await page.goto(base + '/settings?section=login&shared=1', { waitUntil: 'networkidle' });
+  const section = page.locator('[data-settings-panel="providers"] [data-shared-provider-settings]');
   await section.scrollIntoViewIfNeeded().catch(() => {});
   const sectionVisible = (await section.count()) === 1 && (await section.isVisible());
   if (!sectionVisible) failures.push('设置页里没有厂商编辑器分区');
-  console.log(sectionVisible ? '  ✓ 登录配置里有「自定义模型厂商」' : '  ❌ 缺厂商分区');
+  console.log(sectionVisible ? '  ✓ 旧链接进入模型服务分区' : '  ❌ 缺厂商分区');
 
-  const row = page.locator('[data-provider-row="custom-demo"]');
+  const row = page.locator('[data-direct-provider="custom-demo"]');
   const rowOk = (await row.count()) === 1;
   if (!rowOk) failures.push('已保存的厂商没列出来');
   console.log(rowOk ? '  ✓ 已保存厂商在列表里' : '  ❌ 已保存厂商没显示');
 
+  await section.locator('[data-shared-provider="shared-demo"]').click();
+  if (!await section.locator('[data-remove-service]').isDisabled()) failures.push('在用服务可以被删除');
+  await section.locator('[data-manage-service]').click();
+  if (await section.locator('[data-shared-binding="claude"]').count()) failures.push('显示了协议不兼容的助手');
+  if (!await section.locator('[data-shared-binding="codex"] input').isChecked()) failures.push('丢失原来的显式绑定');
+  await section.locator('[data-service-back]').click();
+  await section.locator('[data-service-back]').click();
   await section.locator('[data-provider-add]').click();
+  await section.locator('[data-add-direct]').click();
   const editor = page.locator('[data-provider-editor]');
   await page.waitForTimeout(400);
   const opened = (await editor.count()) === 1;
@@ -454,7 +465,7 @@ try {
     console.log(errText.includes('请填写 API 地址') ? '  ✓ 保存失败显示后端错误' : '  ❌ 没有错误提示');
 
     // 收起编辑器
-    await page.locator('[data-provider-editor] button:has-text("收起")').click();
+    await page.locator('[data-provider-editor] button:has-text("取消")').click();
     await page.waitForTimeout(300);
     const closed = (await page.locator('[data-provider-editor]').count()) === 0;
     if (!closed) failures.push('「收起」没能关掉编辑器');

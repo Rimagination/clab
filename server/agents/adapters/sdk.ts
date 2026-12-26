@@ -44,8 +44,11 @@ import type { AgentDefinition } from '../definitions.js';
 import { resolveSdkRuntime, sdkAuthChildFor, type SdkRuntime } from '../sdkRuntime.js';
 import { applyWorkbuddyProfile, workbuddyKeyblobDisplay } from '../wbProductProfile.js';
 import { kbMcpServerSpec, KB_MCP_SERVER_NAME } from '../../kb/tool.js';
+import { clabControlChildEnv, clabStdioMcpEntry } from '../../assistant-control.js';
+import { CLAB_MCP_SERVER_NAME } from '../../../shared/assistant-control.js';
 import { workbuddyKeyblobInfo, formatLocalMinute } from '../credentialStatus.js';
 import { appendFailureAdvice } from '../recovery.js';
+import { workBuddyMessageReceipt } from '../provider-receipt.js';
 // P5 修2：首内容等待说明的看门狗（与 claude/codex 同一份）
 import { armWaitNote } from '../waitNote.js';
 // A222：登录流全局单飞。探测必须先让路，且只在流活着时下发它的 URL。
@@ -182,7 +185,7 @@ function resolvedSdkModel(agentId: string, requested?: string | null): string | 
  * ⚠️ 必须是**运行时读取**——模块级常量会在 import 时固化，验证脚本
  * 在 import 之后才设 env，模块级常量永远读不到。
  */
-function cliOverride(): string | undefined {
+export function cliOverride(): string | undefined {
   return process.env.CLAB_CODEBUDDY_CLI || undefined;
 }
 /** 空闲多久后回收 CLI 进程（每个 ≈24MB 内存 + 一个 node 进程） */
@@ -208,6 +211,11 @@ interface PoolEntry {
   configKey: string;
   /** CLI 侧 session id（init 消息带回），跨重启 resume 与保上下文都用它 */
   cliSessionId: string | null;
+  /**
+   * CLI 侧是否存在可续接的原生会话：由 resume 创建，或本轮拿到了 result。
+   * 新建/预热时 SDK 生成的是一个还没有 transcript 的占位 id，不能拿去 resume。
+   */
+  hasNativeSession: boolean;
   /** 正在跑的那一轮的身份牌与中断器；没在跑就是 null */
   inflightToken: object | null;
   inflightInterrupt: (() => void) | null;
@@ -241,20 +249,22 @@ interface SessionSlot {
  *  **不传则完全不碰扩展层**，保持 `verify-a107` 那条纯函数断言（不读库、不碰 fs）
  *  仍然成立。 */
 export function configKeyOf(ctx: SendContext, agentId?: string): string {
-  const base = withMemoryContext(ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT, ctx.memoryCwd);
+  const base = ctx.pureMode
+    ? (ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT)
+    : withMemoryContext(ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT, ctx.memoryCwd);
   // A209：回答语言也进指纹 —— 用户改了档位之后，长驻会话必须重建才能吃到新指令，
   // 否则要等下一个结构变更（表现是「改了设置，旧会话还按老语言答」）。
-  const sys = withAnswerLanguage(
-    agentId ? withExtensionsContext(base, agentId) : base,
-    ctx.answerLanguage
-  );
+  const sys = ctx.pureMode
+    ? base
+    : withAnswerLanguage(agentId ? withExtensionsContext(base, agentId) : base, ctx.answerLanguage);
   return [
     ctx.cwd || process.cwd(),
     ctx.model ?? '',
     ctx.permissionMode || 'default',
     // systemPrompt 动辄几百字节，哈希成短指纹；djb2 足够（仅用于判等）
     String(sys.length) + ':' + Array.from(sys).reduce((h, c) => ((h << 5) - h + c.codePointAt(0)!) | 0, 5381).toString(36),
-    ...(ctx.historySearchTool ? ['history'] : []),
+    // 放在固定下标 4：configDiff 比较 a[4]，history / clab 任一开关变化都要判为 structural
+    ctx.clabTools ? (ctx.historySearchTool ? 'history+clab' : 'clab') : ctx.historySearchTool ? 'history' : '',
   ].join('\n');
 }
 
@@ -628,6 +638,14 @@ export class SdkAdapter implements AgentProvider {
 
   // ============= 调用 =============
 
+  private configuredReceipt(model?: string) {
+    let providerHost: string | undefined;
+    if (this.runtime.endpoint && !isCustomModelId(model)) {
+      try { providerHost = new URL(this.runtime.endpoint).host; } catch { /* No recorded endpoint. */ }
+    }
+    return { source: 'agent' as const, providerHost, requestedModel: model };
+  }
+
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
     const queue = new AsyncQueue<AgentEvent>();
     const sessionId = ctx.sessionId;
@@ -845,7 +863,11 @@ export class SdkAdapter implements AgentProvider {
       }
       // cwd / systemPrompt 变了：只能重建，但用旧 CLI session id 把上下文
       // 接回去 —— 直接丢弃的话，用户看到的会是「它突然失忆了」。
-      const resumeFrom = existing.cliSessionId;
+      // 只有真的存在过转录（resume 成功或拿到过 result）才续接；预热/新建的
+      // 占位 id 尚未在 CLI 落盘，拿去 resume 会报 No conversation found。
+      const resumeFrom = existing.hasNativeSession && existing.cliSessionId
+        ? existing.cliSessionId
+        : (ctx.resumeToken ?? null);
       this.dropEntry(slot, existing);
       return this.createEntry(slot, ctx, resumeFrom);
     }
@@ -860,29 +882,34 @@ export class SdkAdapter implements AgentProvider {
     // 一个它不认识的参数。resolveFallbackModel 保证 fallback !== model，
     // 否则 SDK 的 process-transport.js 会直接抛错。
     const fallback = isCustomModelId(ctx.model) ? resolveFallbackModel(ctx.model) : undefined;
+    const clabMcp = ctx.clabTools && !ctx.conversationOnly ? clabStdioMcpEntry(ctx.sessionId) : undefined;
     const options = {
       // A155：产品三要素（environment / endpoint / env）必须跟着会话走。
       // 少这三项的后果不是报错，而是**连到另一个产品**上继续跑。
       ...this.runtime,
+      ...(clabMcp ? { env: { ...this.runtime.env, ...clabControlChildEnv(ctx.sessionId) } } : {}),
       cwd: ctx.cwd || process.cwd(),
       model: resolvedSdkModel(this.descriptor.id, ctx.model),
       ...(fallback ? { fallbackModel: fallback } : {}),
-      maxTurns: 10,
+      maxTurns: clabMcp ? 20 : 10,
       // P1：正文/思考要逐块到达，不能等整条 assistant 消息。
       includePartialMessages: true,
       // A38/A98：提示词装配与 one-shot 路径完全一致（记忆层在这里注入）
       // A209：回答语言追加在最末，用户人设与项目记忆保持在前
-      systemPrompt: withAnswerLanguage(
-        withExtensionsContext(
-          withMemoryContext(ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT, ctx.memoryCwd),
-          this.descriptor.id
-        ),
-        ctx.answerLanguage
-      ),
+      systemPrompt: ctx.pureMode
+        ? (ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT)
+        : withAnswerLanguage(
+            withExtensionsContext(
+              withMemoryContext(ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT, ctx.memoryCwd),
+              this.descriptor.id
+            ),
+            ctx.answerLanguage
+          ),
       permissionMode: ctx.permissionMode || 'default',
-      mcpServers: ctx.historySearchTool ? {
-        [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id),
-      } : {},
+      mcpServers: {
+        ...(ctx.historySearchTool ? { [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id) } : {}),
+        ...(clabMcp ? { [CLAB_MCP_SERVER_NAME]: clabMcp } : {}),
+      },
       // 占位 handler：每一轮 send 前都会 setCanUseTool 覆盖掉它。
       // fail-closed —— 万一哪轮忘了覆盖，也不至于放行未知工具。
       canUseTool: (async () => ({
@@ -892,6 +919,7 @@ export class SdkAdapter implements AgentProvider {
       ...(cliOverride() ? { pathToCodebuddyCode: cliOverride() } : {}),
     };
     let session: SdkSession;
+    let resumeRequested = Boolean(resumeFrom);
     try {
       session = resumeFrom
         ? unstable_v2_resumeSession(resumeFrom, options)
@@ -899,15 +927,17 @@ export class SdkAdapter implements AgentProvider {
     } catch {
       // resume 构造失败（构造阶段不连网，正常不该抛；防的是 SDK 升级
       // 改了签名）。退回全新会话 —— 丢上下文也比不可用强。
+      resumeRequested = false;
       session = unstable_v2_createSession(options);
     }
     const entry: PoolEntry = {
       session,
       configKey: configKeyOf(ctx, this.descriptor.id),
-      // SessionImpl 把这个 id 通过 --session-id 递给 CLI，CLI 采纳它 ——
-      // 所以它就是 CLI 侧会话 id，不等 init 消息也能当 resume 令牌用
-      //（init 流消息可能被 send() 的 discardPendingMessages() 冲掉）。
+      // SessionImpl 把这个 id 通过 --session-id 递给 CLI，CLI 采纳它；
+      // 但新建/预热得到的仍是尚未落盘的占位 id，不能直接当 resume 令牌：
+      // hasNativeSession 要等 resume 创建或本轮拿到 result 后才为真（见 ensureEntry）。
       cliSessionId: session.sessionId,
+      hasNativeSession: resumeRequested,
       inflightToken: null,
       inflightInterrupt: null,
     };
@@ -921,20 +951,18 @@ export class SdkAdapter implements AgentProvider {
   /**
    * A217/#10：护栏超时后的完整回收。
    *
-   * `dropEntry()` 只做 `session.close()`（杀进程、释放会话锁）。但 V2 Session
-   * 的 `stream()` 还挂在 `messageIterator.next()` 上；官方 SDK 文档特别提醒
-   * 终态可能只来 `task_updated` 而没有 `task_notification`。所以这里按
-   * 「interrupt → 尽力归还 generator → close/drop」三段走，且**不 await**
-   * 任何一个可能永远不 resolve 的 promise —— 那正是护栏要治的病。
-   * 真正让挂起的 iterator 终了的仍是 close()：进程一死，stdout 关闭，
-   * `messageIterator` 自然 done。
+   * 直接 `close/drop`（连同尽力归还 generator），不先调 `session.interrupt()`：
+   * SDK 的 `interrupt()` 在 `await this.transport()` 之后才 `sendControlRequest`，
+   * 不重新检查 closed，而 transport `close()` 把 `process` 置空后 `start()` 没有
+   * closed 闸门，会在下一微任务把刚杀掉的会话重新 spawn 成一个无主孤儿进程。
+   * `close()` 自己会触发 `messageStream.done()` 并关闭 stdout，挂起的
+   * `messageIterator.next()` 同样会终了。
    */
   private terminateStalledEntry(
     slot: SessionSlot,
     entry: PoolEntry,
     iterator?: AsyncIterator<unknown>
   ): void {
-    void entry.session.interrupt().catch(() => {});
     if (iterator && typeof iterator.return === 'function') {
       void Promise.resolve(iterator.return()).catch(() => {});
     }
@@ -1088,6 +1116,7 @@ export class SdkAdapter implements AgentProvider {
         type: 'init',
         sessionId: ctx.sessionId,
         model: ctx.model,
+        receipt: this.configuredReceipt(effectiveModel ?? entry.session.getModel?.()),
         // 见 createEntry：令牌不等 CLI 的 init 消息，直接上报
         resumeToken: entry.cliSessionId,
         source: 'native',
@@ -1169,6 +1198,7 @@ export class SdkAdapter implements AgentProvider {
         return;
       }
       if (finished === 'result') {
+        entry.hasNativeSession = true;
         queue.close();
         return;
       }
@@ -1191,7 +1221,8 @@ export class SdkAdapter implements AgentProvider {
       // A217 之前一律不重试；现在只在「一个流事件都没到」且是 initialize
       // 冷启动超时时重建一次。已经产出过内容的轮次仍然绝不重放 ——
       // prompt 可能已在 CLI 侧执行了一半，重放有双重副作用风险。
-      if (entry) void entry.session.interrupt().catch(() => {});
+      // 不在 close 前发 interrupt：异步 interrupt 会在 close 之后落到已清空的
+      // transport 上，触发 start() 把进程重新拉起来（孤儿进程）。
       this.dropEntry(slot, entry ?? undefined);
       const message = err instanceof Error ? err.message : String(err);
       if (
@@ -1241,36 +1272,42 @@ export class SdkAdapter implements AgentProvider {
     });
     try {
       const fallback = isCustomModelId(ctx.model) ? resolveFallbackModel(ctx.model) : undefined;
+      const clabMcp = ctx.clabTools && !ctx.conversationOnly ? clabStdioMcpEntry(ctx.sessionId) : undefined;
       const stream = query({
         prompt: ctx.prompt,
         options: {
           // A155：回退路径同样要带产品三要素，否则关掉会话池
           // （CLAB_SDK_SESSION_POOL=0）就立刻退回「接到另一个产品」。
           ...this.runtime,
+          ...(clabMcp ? { env: { ...this.runtime.env, ...clabControlChildEnv(ctx.sessionId) } } : {}),
           cwd: ctx.cwd || process.cwd(),
           model: resolvedSdkModel(this.descriptor.id, ctx.model),
           ...(fallback ? { fallbackModel: fallback } : {}),
-          maxTurns: 10,
+          maxTurns: clabMcp ? 20 : 10,
           includePartialMessages: true,
-          systemPrompt: withAnswerLanguage(
-            withExtensionsContext(
-              withMemoryContext(ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT, ctx.memoryCwd),
-              this.descriptor.id
-            ),
-            ctx.answerLanguage
-          ),
+          systemPrompt: ctx.pureMode
+            ? (ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT)
+            : withAnswerLanguage(
+                withExtensionsContext(
+                  withMemoryContext(ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT, ctx.memoryCwd),
+                  this.descriptor.id
+                ),
+                ctx.answerLanguage
+              ),
           permissionMode: ctx.permissionMode || 'default',
           canUseTool,
           // A176：one-shot 回退路径与池路径保持同一套工具面
-          mcpServers: ctx.historySearchTool ? {
-            [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id),
-          } : {},
+          mcpServers: {
+            ...(ctx.historySearchTool ? { [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id) } : {}),
+            ...(clabMcp ? { [CLAB_MCP_SERVER_NAME]: clabMcp } : {}),
+          },
           ...(cliOverride() ? { pathToCodebuddyCode: cliOverride() } : {}),
           ...(ctx.resumeToken ? { resume: ctx.resumeToken } : {}),
         },
       });
 
-      queue.push({ type: 'init', sessionId: ctx.sessionId, model: ctx.model, source: 'native' });
+      queue.push({ type: 'init', sessionId: ctx.sessionId, model: ctx.model, source: 'native',
+        receipt: this.configuredReceipt(resolvedSdkModel(this.descriptor.id, ctx.model)) });
 
       // ---- A214 首字护栏（one-shot 路径）----
       // query() 起进程后到首条事件之间与池路径同源，是这条回退路上唯一的
@@ -1442,6 +1479,8 @@ export function mapSdkMessage(
   queue: AsyncQueue<AgentEvent>,
   st: TurnState
 ): 'continue' | 'result' | 'error' {
+  const receipt = workBuddyMessageReceipt(m);
+  if (receipt) queue.push({ type: 'init', sessionId: ctx.sessionId, receipt });
   const stream = (st.stream ??= createStreamTextState());
   // 子 Agent 的流与主回答是两段独立正文，不能共用一份去重缓存（同 claude-sdk）
   const isSubAgent = m.parent_tool_use_id != null && m.parent_tool_use_id !== '';

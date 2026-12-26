@@ -617,7 +617,7 @@ export function LibraryListPanel({
             type="button"
             onClick={() => setMode(key)}
             aria-pressed={mode === key}
-            className="rounded-md px-2.5 py-1 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+            className="inline-flex h-8 items-center rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
             style={{
               backgroundColor: mode === key ? 'var(--tc-sidebar-accent-fill)' : undefined,
               color: mode === key ? 'var(--tc-sidebar-accent)' : 'var(--td-text-color-secondary)',
@@ -675,7 +675,7 @@ export function LibraryListPanel({
               onClick={() => {
                 setSource(chip.key);
               }}
-              className="rounded-full px-2.5 py-1 text-caption"
+              className="inline-flex h-8 items-center rounded-full px-2.5 text-secondary"
               style={{
                 backgroundColor: active ? 'var(--tc-fill-selected)' : 'transparent',
                 color: active ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
@@ -718,8 +718,8 @@ export function LibraryListPanel({
             <>
               <div className="flex items-center gap-2 px-2 pb-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                 <span>
-                  r{knowledge.revision} · 论文 {knowledge.counts.paper} · 会话{' '}
-                  {knowledge.counts.session} · 记忆 {knowledge.counts.memory} ·{' '}
+                  r{knowledge.revision}，论文 {knowledge.counts.paper}，会话{' '}
+                  {knowledge.counts.session}，记忆 {knowledge.counts.memory}，
                   {knowledge.timings.totalMs}ms
                 </span>
                 {revisions.length > 1 && (
@@ -789,7 +789,7 @@ export function LibraryListPanel({
                       </div>
                       {Array.isArray(hit.metadata.citations) && hit.metadata.citations.length > 0 && (
                         <div className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                          引文 {hit.metadata.citations.length} 处 · 可回链文末条目
+                          引文 {hit.metadata.citations.length} 处，可回链文末条目
                         </div>
                       )}
                     </>
@@ -889,17 +889,8 @@ export function LibraryListPanel({
                 style={{ color: 'var(--td-text-color-placeholder)' }}
                 data-evidence-meta
               >
-                {EVIDENCE_ROUTE_LABEL[evidence.route]} · r{evidence.revision} ·{' '}
-                {evidence.retrieval === 'hybrid' ? '混合召回' : 'BM25'} · 词法{' '}
-                {evidence.candidates} ·{' '}
-                {evidence.vectorSource === 'remote'
-                  ? '神经向量'
-                  : evidence.vectorSource === 'snapshot'
-                    ? '历史快照'
-                    : 'n-gram'}{' '}
-                {evidence.vectorCandidates}
-                {evidence.rerank === 'cross-encoder' ? ' · cross-encoder' : ''} ·{' '}
-                {evidence.latencyMs}ms
+                {EVIDENCE_ROUTE_LABEL[evidence.route]}，r{evidence.revision}，{evidence.retrieval === 'hybrid' ? '混合召回' : 'BM25'}，词法 {evidence.candidates}，{evidence.vectorSource === 'remote' ? '神经向量' : evidence.vectorSource === 'snapshot' ? '历史快照' : 'n-gram'}{' '}
+                {evidence.vectorCandidates}{evidence.rerank === 'cross-encoder' ? '，cross-encoder' : ''}，{evidence.latencyMs}ms
               </div>
               {evidence.vectorsBackfilled > 0 && (
                 <div className="px-2 pb-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
@@ -970,8 +961,8 @@ export function LibraryListPanel({
                     </div>
                     {(h.reasons.length > 0 || h.vector_similarity !== null) && (
                       <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                        {h.reasons.join(' · ')}
-                        {h.vector_similarity !== null ? ` · 向量 ${h.vector_similarity.toFixed(2)}` : ''}
+                        {h.reasons.join('，')}
+                        {h.vector_similarity !== null ? `（向量 ${h.vector_similarity.toFixed(2)}）` : ''}
                       </div>
                     )}
                     {h.citations && h.citations.length > 0 && (
@@ -987,7 +978,7 @@ export function LibraryListPanel({
                             title={c.references.map(r => r.raw).join('\n')}
                           >
                             引用 {c.marker}
-                            {c.references.some(r => r.matched_paper_id) ? ' · 本地全文' : ''}
+                            {c.references.some(r => r.matched_paper_id) ? '（本地全文）' : ''}
                           </span>
                         ))}
                         {h.citations.length > 4 && (
@@ -1060,10 +1051,10 @@ function ProcessDetails({ segments = [], record }: {
         type="button"
         onClick={() => setOpen(v => !v)}
         aria-expanded={open}
-        className="flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+        className="flex h-8 items-center gap-1.5 rounded-md px-1.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
         style={{ color: 'var(--td-text-color-secondary)' }}
       >
-        {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         <span>执行过程</span>
         {record && <span className="text-[var(--td-text-color-placeholder)]">{record.label}</span>}
         {reasoningCount > 0 && <span style={{ color: 'var(--td-text-color-placeholder)' }}>思考 {reasoningCount}</span>}
@@ -1117,7 +1108,7 @@ function ProcessDetails({ segments = [], record }: {
                 {s.output && (
                   <details className="mt-1">
                     <summary
-                      className="cursor-pointer select-none text-caption"
+                      className="flex min-h-8 cursor-pointer select-none items-center text-secondary"
                       style={{ color: 'var(--td-text-color-placeholder)' }}
                     >
                       输出
@@ -1229,7 +1220,7 @@ const LibraryMessageRow = memo(function LibraryMessageRow({
               onToggle={event => setContextOpen(event.currentTarget.open)}
             >
               <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-sm py-0.5 [&::-webkit-details-marker]:hidden">
-                {context.files.length > 0 ? <Paperclip size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+                {context.files.length > 0 ? <Paperclip size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
                 {context.files.length > 0 ? `${context.files.length} 个附件` : '原始记录'}
               </summary>
               {contextOpen && (
@@ -1639,7 +1630,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           {conv && (
             <div className="mt-0.5 truncate text-caption text-[var(--td-text-color-secondary)]" title={conv.project_dir ?? undefined}>
               {[conversationAgentLabel(conversationAgent(conv.agent, conv.source)), baseName(conv.project_dir), `${conv.message_count} 条消息`,
-                conv.archived ? '已归档' : ''].filter(Boolean).join(' · ')}
+                conv.archived ? '已归档' : ''].filter(Boolean).join(' ')}
             </div>
           )}
         </div>
@@ -1648,7 +1639,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           <div className="relative shrink-0" ref={turnMenuRef}>
             <button type="button" ref={turnButtonRef} title="跳转问答轮次" aria-label="跳转问答轮次"
               aria-expanded={turnMenuOpen} onClick={() => setTurnMenuOpen(open => !open)}
-              className="flex h-8 items-center gap-1.5 rounded-md px-2 text-caption text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
+              className="flex h-8 items-center gap-1.5 rounded-md px-2 text-secondary text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
               <ListOrdered size={16} aria-hidden="true" />
               <span className="hidden sm:inline">轮次 {activeTurn + 1}/{turnAnchors.length}</span>
             </button>
@@ -1659,7 +1650,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
                   <button type="button" key={turn.seq} aria-label={`跳到第 ${i + 1} 轮问答`}
                     aria-current={i === activeTurn ? 'true' : undefined}
                     disabled={loading} onClick={() => jumpToTurn(turn.seq)}
-                    className={`flex w-full items-baseline gap-2 rounded-md px-2 py-1.5 text-left text-caption hover:bg-[var(--tc-hover-chrome)]${i === activeTurn ? ' bg-[var(--tc-fill-selected)]' : ''}`}>
+                    className={`flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-secondary hover:bg-[var(--tc-hover-chrome)]${i === activeTurn ? ' bg-[var(--tc-fill-selected)]' : ''}`}>
                     <span className="w-7 shrink-0 text-right tabular-nums text-[var(--td-text-color-placeholder)]">{i + 1}</span>
                     <span className="truncate text-[var(--td-text-color-primary)]">{previewText(codexMessageParts(turn.question)?.text ?? turn.question, 110) || '附件消息'}</span>
                   </button>
@@ -1672,13 +1663,13 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           <button
             type="button"
             onClick={() => onOpenChat(conv.source_id)}
-            className="flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+            className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
             style={{
               backgroundColor: 'var(--tc-surface-chrome)',
               color: 'var(--td-text-color-secondary)',
             }}
           >
-            <ExternalLink className="h-3.5 w-3.5" />
+            <ExternalLink size={14} />
             在聊天中打开
           </button>
         )}
@@ -1742,7 +1733,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
                 <button type="button" disabled={loading} onClick={() => {
                   scrollToPageEnd.current = false;
                   requestPage({ before: page.olderBefore! });
-                }} className="self-center rounded-md px-2.5 py-1.5 text-caption text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50">
+                }} className="inline-flex min-h-8 items-center self-center rounded-md px-2.5 py-1.5 text-secondary text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50">
                   查看更早的消息
                 </button>
               )}
@@ -1765,7 +1756,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
               ))}
               {page?.newerFrom != null && (
                 <button type="button" disabled={loading} onClick={loadNewer}
-                  className="self-center rounded-md px-2.5 py-1.5 text-caption text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50">
+                  className="inline-flex min-h-8 items-center self-center rounded-md px-2.5 py-1.5 text-secondary text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50">
                   {loading && pageRequest.append ? '正在加载…' : '查看后续消息'}
                 </button>
               )}
@@ -1779,7 +1770,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           disabled={loading} onJump={id => jumpToTurn(Number(id))} />}
         {messages.length > 0 && (page?.newerFrom != null || !nearBottom) && (
           <button type="button" disabled={loading} onClick={jumpToLatest}
-            className="absolute bottom-3 right-5 z-10 flex items-center gap-1.5 rounded-full border border-[var(--tc-hairline)] bg-[var(--tc-surface-raised)] px-3 py-1.5 text-caption text-[var(--td-text-color-primary)] shadow-popup disabled:opacity-60">
+            className="absolute bottom-3 right-5 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--tc-hairline)] bg-[var(--tc-surface-raised)] px-3 text-secondary text-[var(--td-text-color-primary)] shadow-popup disabled:opacity-60">
             <ArrowDown size={14} aria-hidden="true" /> 回到最新
           </button>
         )}
@@ -1943,7 +1934,7 @@ function PaperDetailView({
     >
       <div className="flex items-center gap-2 border-b px-4 py-3" style={{ borderColor: 'var(--tc-divider)' }}>
         {onBack && (
-          <button type="button" onClick={onBack} className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
+          <button type="button" onClick={onBack} className="inline-flex h-8 items-center text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
             ← 返回
           </button>
         )}
@@ -1990,11 +1981,11 @@ function PaperDetailView({
                       key={c.node_id}
                       type="button"
                       onClick={() => void loadConceptPapers(c.node_id, c.label || '')}
-                      className="rounded-full px-2 py-0.5 text-caption"
+                      className="inline-flex h-8 items-center rounded-full px-2.5 text-secondary"
                       style={{ backgroundColor: 'var(--tc-surface-chrome)', color: 'var(--td-text-color-secondary)' }}
                     >
                       {c.label}
-                      {c.doc_count ? ` · ${c.doc_count}` : ''}
+                      {c.doc_count ? `（${c.doc_count}）` : ''}
                     </button>
                   ))}
                 </div>
@@ -2011,7 +2002,7 @@ function PaperDetailView({
                       <ul className="flex flex-col gap-0.5">
                         {conceptPapers.papers.map(p => (
                           <li key={p.paper_id} className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                            · {p.title || p.paper_id}
+                            {p.title || p.paper_id}
                             {p.year ? `（${p.year}）` : ''}
                           </li>
                         ))}
@@ -2043,7 +2034,7 @@ function PaperDetailView({
                         key={r.ref_key}
                         type="button"
                         onClick={() => jumpToReference(r.ref_key)}
-                        className="max-w-[260px] truncate rounded px-1.5 py-0.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+                        className="inline-flex h-8 max-w-[260px] items-center truncate rounded px-2 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
                         style={{
                           backgroundColor: 'var(--tc-surface-chrome)',
                           color: r.matched_paper_id

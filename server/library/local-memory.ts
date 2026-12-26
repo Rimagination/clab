@@ -81,7 +81,7 @@ function readArchivedProjectDocuments(cwd: string): LocalMemoryDocument[] {
       for (const row of archive.prepare(`SELECT source_agent, created_at, summary, resume_command
         FROM checkpoints WHERE repo_id IN (${params}) ORDER BY created_at DESC`).all(...ids)) {
         const text = [row.summary, row.resume_command ? '当时的续办命令\n' + row.resume_command : null].filter(Boolean).join('\n\n');
-        if (text) docs.push({ source: '迁入的检查点', name: [row.source_agent, row.created_at].filter(Boolean).join(' · '), text: documentPreview(text) });
+        if (text) docs.push({ source: '迁入的检查点', name: [row.source_agent, row.created_at].filter(Boolean).join(' '), text: documentPreview(text) });
       }
     }
     return docs;

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "_readme": "verify:* 脚本的挂链登记。规则：一个脚本要么出现在 verify:ui / CI 里，要么在这里登记并写明链外原因。新增链外脚本必须登记，否则 verify:gate-registry 判红。分类理由按脚本头部自述与实现形态填写，不是运行结论。",
-  "maxOfflineUnit": 18,
+  "maxOfflineUnit": 17,
   "categories": {
     "offline-unit": "纯离线单测（无浏览器 / 无打包产物 / 无本机 CLI）。链外属历史未接线，已登记待逐条评估挂链；数量受棘轮约束，只许减不许增。",
     "composite": "组合命令，把多个子脚本串成一条人工入口；可直接单跑子脚本，整条不进主链。",
@@ -13,6 +13,22 @@
     "retired": "脚本自述已退役，被测 UI 已不存在，保留仅作历史记录。"
   },
   "entries": {
+    "verify:group-browser": {
+      "category": "needs-built-app",
+      "reason": "需构建前端和 Electron 主进程，在隔离桌面窗口验证群聊内置浏览器、会话切换和元素反馈。"
+    },
+    "verify:child-chats": {
+      "category": "needs-built-app",
+      "reason": "在隔离数据库、本机服务与浏览器验证子对话树、独立记录、定向纠正、版本采用、依赖更新与只读边界。"
+    },
+    "verify:smart-group": {
+      "category": "needs-built-app",
+      "reason": "本机构建后在临时数据库与浏览器验证智能分工、自由讨论、科研分工、进度及停止。"
+    },
+    "verify:team-lab": {
+      "category": "needs-built-app",
+      "reason": "在构建后的本机应用、隔离数据库和浏览器验证团队模板、四组盲评、科研项目和团队空间。"
+    },
     "verify:connect": {
       "category": "needs-built-app",
       "reason": "使用编译后的 Connect 页面、系统浏览器，以及配置测试主机密钥的本地 Cloudflare Worker。"
@@ -20,6 +36,10 @@
     "verify:codex-shared-provider": {
       "category": "needs-local-cli",
       "reason": "使用系统安装或 SDK 提供的 Codex CLI，通过回环服务验证凭据绑定和续接。"
+    },
+    "verify:pi-shared-provider": {
+      "category": "needs-local-cli",
+      "reason": "使用本机安装的 Pi CLI，通过回环模型服务验证共享配置绑定、协议与临时扩展清理。"
     },
     "verify:agent-status-copy-probe": {
       "category": "source-probe",
@@ -29,13 +49,45 @@
       "category": "needs-built-app",
       "reason": "使用已构建的浏览器界面连接回环续聊端口，以隔离数据库验证配对、原会话续接及撤销访问。"
     },
+    "verify:prompt-suggestions": {
+      "category": "needs-built-app",
+      "reason": "用隔离数据库、浏览器和本地模型桩验证建议的生成、取消、采纳与会话隔离。"
+    },
     "verify:chat-pause": {
       "category": "needs-built-app",
-      "reason": "用构建产物、系统浏览器和隔离数据库独立复测单聊暂停、引导及更换 Agent、模型和权限后的接续。"
+      "reason": "用构建产物、系统浏览器和隔离数据库复测暂停、引导、多条待发送队列及更换 Agent、模型和权限后的接续。"
+    },
+    "verify:assistant-tasks": {
+      "category": "needs-built-app",
+      "reason": "用浏览器打开助理任务树，验证真实委派链及暂停、继续、停止、重试和改派。"
+    },
+    "verify:fleet": {
+      "category": "needs-built-app",
+      "reason": "依赖已构建界面和浏览器，用 OpenSSH 配置检查、独立回环服务和临时仓库验证主机隔离、派发队列、回执恢复、待办和会话迁移。"
+    },
+    "verify:mobile-review": {
+      "category": "needs-built-app",
+      "reason": "用配对后的移动端和本地中继验证审批、提问、失败处理、变更审阅和项目验收。"
+    },
+    "verify:chat-performance": {
+      "category": "needs-built-app",
+      "reason": "用生产构建和真实浏览器测量长会话切换、滚动、首字与后台流式渲染。"
+    },
+    "verify:workbench": {
+      "category": "needs-built-app",
+      "reason": "打开桌面端页面验证全局搜索、工作区文件定位、跨会话引用和统一待办。"
+    },
+    "verify:composer-actions": {
+      "category": "needs-built-app",
+      "reason": "浏览器验证输入框快捷菜单、引用和草稿，依赖编译后的页面。"
+    },
+    "verify:session-workspace": {
+      "category": "needs-built-app",
+      "reason": "用临时 Git 仓库、隔离数据库、模拟 PR 和浏览器验证并行保护、普通会话工作区和审查反馈回传。"
     },
     "verify:orchestrator": {
-      "category": "offline-unit",
-      "reason": "编排引擎决策逻辑的纯函数验证：先后顺序、prompt 内容、路由解析、失败兜底，不调真实 LLM、不联网。"
+      "category": "composite",
+      "reason": "组合验证编排、独立工作树、团队记忆、并发限制、预算和工作流重启恢复。各脚本可单跑，使用临时数据库、Git 和回环服务。"
     },
     "verify:routing": {
       "category": "offline-unit",
@@ -172,6 +224,22 @@
     "verify:a115": {
       "category": "composite",
       "reason": "命令本身就是 npm run verify:a115-identity && npm run verify:a115-ui，两个子闸门各自可查。"
+    },
+    "verify:chat-switch": {
+      "category": "needs-built-app",
+      "reason": "起临时数据目录的真实服务与 Chromium 验证会话切换，脚本化模型与流，不使用外部凭据，放构建后手动或成套运行。"
+    },
+    "verify:assistant-control": {
+      "category": "needs-built-app",
+      "reason": "起临时数据目录的真实 Express 与 stdio MCP 子进程验证受控工具权限与回合闭环，依赖 tsx 运行环境。"
+    },
+    "verify:msg-time": {
+      "category": "needs-built-app",
+      "reason": "使用 dist 构建产物与 Chromium 验证消息发送时间悬停/聚焦显隐与零布局位移，需先 npm run build。"
+    },
+    "verify:model-menu-standard": {
+      "category": "needs-built-app",
+      "reason": "使用 dist 构建产物与 Chromium 验证标准化模型菜单外壳、子视图与窄屏键盘交互，需先 npm run build。"
     }
   }
 }

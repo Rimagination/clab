@@ -85,8 +85,17 @@ function staticContract(src: { agentLogin: string; runtimeSrc: string }): Record
     String(wb.env.USERPROFILE)
   );
   ok(wb.env.HOME === os.homedir(), 'A234：HOME 必须指回真实家目录，保证 git 等工具仍可用');
+  ok(
+    wb.env.CODEBUDDY_REMOTE_CONFIG_DISABLED === '1',
+    'WorkBuddy headless 必须关闭首次启动的远端产品配置同步（否则与登录刷新互锁）'
+  );
+  ok(
+    auth.env.CODEBUDDY_REMOTE_CONFIG_DISABLED === '1',
+    '登录子进程同样继承远端配置同步开关'
+  );
   const nonWb = resolveSdkRuntime({ environment: 'internal', configDir: '~/.codebuddy' });
   ok(!('USERPROFILE' in nonWb.env), 'A234：非 WorkBuddy 产品不许注入隔离 USERPROFILE');
+  ok(!('CODEBUDDY_REMOTE_CONFIG_DISABLED' in nonWb.env), '非 WorkBuddy 产品不注入远端配置开关');
 }
 
 // ── 2. 前端源码契约 ────────────────────────────────────────────────

@@ -136,7 +136,7 @@ export function AgentDetailModal({
               <span style={{ color: meta.color }}>{meta.labelKey ? t(meta.labelKey as never) : meta.label}</span>
               {agent.vendor && (
                 <span className="truncate" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                  · {agent.vendor}
+                  {agent.vendor}
                 </span>
               )}
             </div>

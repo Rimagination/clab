@@ -110,6 +110,9 @@ asarUnpack:
   # Codex 之外的三条通道都会拉起它）。asar 内的 .cjs 在 ELECTRON_RUN_AS_NODE
   # 子进程里读得到但没有真实路径可执行，放到 asar.unpacked 最稳。
   - dist-electron/kb-mcp.cjs
+  # 「我的助理」的 Clab 受控能力 stdio MCP server，由 Codex SDK 按轮拉起；
+  # 同样的 asar.unpacked 处置，保证 ELECTRON_RUN_AS_NODE 子进程有真实路径可执行。
+  - dist-electron/clab-mcp.cjs
   # A231：SDK 登录类子进程的设置源 shim，同 kb-mcp 的处置理由 —— 它由
   # executable/executableArgs 当脚本 spawn（node shim.cjs <cliJs> ...），
   # asar 内的路径没有真实文件可执行，必须放行到 unpacked。

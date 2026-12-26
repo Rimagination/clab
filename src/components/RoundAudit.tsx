@@ -6,6 +6,8 @@ import { FileEvidencePanel } from './FileEvidencePanel';
 import { useTranslation } from '../i18n';
 
 interface RoundAuditProps {
+  /** 群聊由消息操作栏的核对按钮控制面板。 */
+  embedded?: boolean;
   sessionId: string;
   messageId: string;
   cwd?: string;
@@ -30,6 +32,7 @@ interface RoundAuditProps {
  * 点开就是原来的两个面板本身（组件原样复用，不另写一份），信息一点没少。
  */
 export function RoundAudit({
+  embedded = false,
   sessionId,
   messageId,
   cwd,
@@ -63,7 +66,7 @@ export function RoundAudit({
 
   return (
     <div className="tc-verify" data-round-audit>
-      <button
+      {!embedded && <button
         type="button"
         className="tc-verify-bar"
         data-round-audit-bar
@@ -75,9 +78,9 @@ export function RoundAudit({
           {t('chat.audit.meta', { steps: stepCount, verified: verifiedCount, evidence: evidenceText })}
         </span>
         {open ? <ChevronDown size={13} className="tc-verify-chev" /> : <ChevronRight size={13} className="tc-verify-chev" />}
-      </button>
+      </button>}
 
-      {open && (
+      {(embedded || open) && (
         <div className="tc-round-audit-body" data-round-audit-body>
           <VerifyPanel
             sessionId={sessionId}

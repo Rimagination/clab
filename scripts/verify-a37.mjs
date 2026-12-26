@@ -5,9 +5,7 @@
  *   [2] 分区导航去掉了那行小字（信息保留在 title 上；A38/A40 后为 5 个分区）
  *   [3] 外观：去「选择浅色或深色…」，主题按钮只留标签，选中描边 1px
  *   [4] 四个滑杆/开关的说明收进提示图标（悬停出文案）
- *   [5] 自定义 Agent：去标题下说明、去 agent 描述行
- *   [6] 「创建 Agent」：文案、尺寸、不是虚线
- *   [7] 内置四助手不再彩色填充
+ *   [5] 自定义助手已移出设置，模板行为由 verify-composer-actions 验证
  *   [8] 聊天空态显示小螃蟹线稿、标题和「打开通讯录」（无说明 / 无箭头）
  *   [9] 通讯录右侧栏无「本机共有…」小字
  *   [10] 通讯录 Tab 两等分居中
@@ -63,15 +61,6 @@ const MESSAGES = [
   },
 ];
 
-/** 种一个自定义 Agent，用来验证「agent 下方的小字」被去掉 */
-const SEED_AGENTS = [
-  {
-    id: 'a-seed', name: '我的代码助手', description: '专门处理重构与代码审查',
-    systemPrompt: '你是一个代码助手', icon: 'Code', color: '#0e7a8c',
-    permissionMode: 'default', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-  },
-];
-
 const failures = [];
 const checks = { total: 0 };
 function ok(cond, label, detail) {
@@ -110,10 +99,6 @@ const errors = [];
 
 async function newPage() {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
-  // 自定义 Agent 存在 localStorage，必须在首帧前种进去
-  await ctx.addInitScript(seed => {
-    localStorage.setItem('customAgents', JSON.stringify(seed));
-  }, SEED_AGENTS);
   const page = await ctx.newPage();
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
   page.on('pageerror', e => errors.push(String(e)));
@@ -125,6 +110,8 @@ async function newPage() {
     if (url.includes('/api/permission-response')) return json({ ok: true });
     if (url.includes('/api/check-login')) return json({ isLoggedIn: false, method: 'none' });
     if (url.includes('/api/agent-credentials')) return json({ credentials: [] });
+    if (url.endsWith('/api/shared-providers')) return json({ providers: [], bindings: {} });
+    if (/\/api\/sessions\/[^/]+\/forwards$/.test(url)) return json({ forwards: [] });
     if (url.includes('/api/image/providers')) return json({ providers: [] });
     if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
     if (/\/api\/agents(\?|$)/.test(url)) return json({ agents: AGENTS });
@@ -142,7 +129,7 @@ async function newPage() {
 const openSettings = async (page, from = '/chat/s1') => {
   await page.goto(base + from, { waitUntil: 'networkidle' });
   await page.waitForTimeout(900);
-  await page.locator('button[title="设置"]').first().click();
+  await page.getByRole('button', { name: '设置', exact: true }).click();
   await page.waitForSelector('[data-settings-modal]', { timeout: 8000 });
   await page.waitForTimeout(400);
 };
@@ -161,7 +148,7 @@ console.log('\n[1] 设置是弹窗：主界面在下面，关闭回到来路');
   await page.waitForTimeout(900);
 
   const before = await page.locator('.tc-list-item').count();
-  await page.locator('button[title="设置"]').first().click();
+  await page.getByRole('button', { name: '设置', exact: true }).click();
   await page.waitForSelector('[data-settings-modal]', { timeout: 8000 });
   await page.waitForTimeout(400);
 
@@ -205,7 +192,7 @@ console.log('\n[1] 设置是弹窗：主界面在下面，关闭回到来路');
   ok(page.url().includes('/chat/s1'), '回到打开设置前的会话（不是跳首页）', page.url().replace(base, ''));
 
   // 遮罩关闭
-  await page.locator('button[title="设置"]').first().click();
+  await page.getByRole('button', { name: '设置', exact: true }).click();
   await page.waitForSelector('[data-settings-modal]', { timeout: 8000 });
   await page.waitForTimeout(300);
   await page.mouse.click(30, 500); // 左侧遮罩区域
@@ -213,7 +200,7 @@ console.log('\n[1] 设置是弹窗：主界面在下面，关闭回到来路');
   ok((await page.locator('[data-settings-modal]').count()) === 0, '点遮罩也能关');
 
   // Esc 关闭
-  await page.locator('button[title="设置"]').first().click();
+  await page.getByRole('button', { name: '设置', exact: true }).click();
   await page.waitForSelector('[data-settings-modal]', { timeout: 8000 });
   await page.waitForTimeout(300);
   await page.keyboard.press('Escape');
@@ -238,22 +225,15 @@ console.log('\n[2] 分区导航：只剩图标 + 标签');
     }))
   );
   // A38/A40 之后是 5 个分区；A60 加了「模型清单」→ 6 个；A95 加了
-  // 「关于与隐私」→ 7 个；A115 加了「我的资料」→ 8 个。改成显式标签表：
-  // 漏一个/多一个/顺序错了都会抓到。
+  // 「关于与隐私」→ 7 个；A115 加了「我的资料」→ 8 个；知识库集中到设置 → 9 个。
+  // 改成显式标签表：漏一个/多一个/顺序错了都会抓到。
   // ⚠️ 这张表与 verify-a28 的 NAV_LABELS 是同一份事实的两处拷贝 ——
   // 加分区时两处都要改，只改一处另一边必红（a28 那边已经这么错过一次）。
   const LABELS = {
-    profile: '我的资料',
-    memory: '记忆',
-    permission: '权限门禁',
-    appearance: '外观',
-    login: '登录配置',
-    models: '模型清单',
-    // A137：A129 改名（自定义 Agent → 助手人设）。上一行注释说「两处都要改」，
-    // 但 A129 那次两处都漏了 —— 说明「靠注释提醒」不管用，只能靠链真的跑起来才会发现。
-    // T7-1（UI 优化 2026-11-18）：随效果图 07~14 全量再度改名「自定义助手」。
-    agents: '自定义助手',
-    about: '关于与隐私',
+    profile: '常规', appearance: '外观', chat: '聊天与输入', workspace: '工作区',
+    login: '账号与服务', providers: '模型服务', models: '模型与路由',
+    memory: '记忆', knowledge: '知识库', permission: '权限与审批',
+    collab: '远程访问', channels: '微信与协作', about: '关于与隐私',
   };
   ok(nav.length === Object.keys(LABELS).length, `${Object.keys(LABELS).length} 个分区都在`, String(nav.length));
   ok(nav.every(n => n.text === LABELS[n.key]), '导航项文本只剩标签（没有第二行小字）', nav.map(n => n.text).join(' / '));
@@ -315,7 +295,7 @@ console.log('\n[4] 外观页提示图标：常驻说明已删，只留滑杆参�
   await ctx.addInitScript(() => {
     localStorage.setItem('clab.glow', JSON.stringify({ enabled: true, size: null, brightness: null }));
   });
-  await openSettings(page);
+  await openSettings(page, '/?glass=1');
   await pickSection(page, 'appearance');
 
   const panelText = await page.evaluate(() => document.querySelector('[data-settings-panel="appearance"]')?.innerText ?? '');
@@ -330,7 +310,7 @@ console.log('\n[4] 外观页提示图标：常驻说明已删，只留滑杆参�
   // 2026-11-21 c850ec9：用户圈删外观页五个常驻 ⓘ（界面语言 / 回答语言 /
   // 界面透明度 / 鼠标光斑 / 关闭窗口时）。滑杆自己的「光斑大小 / 亮度」
   // 说明仍保留 —— 那是调参时才需要的上下文，不属于被圈删的常驻说明。
-  ok(tips.length === 2, '外观页只剩 2 个参数提示图标', tips.join(' / '));
+  ok(tips.length === 3, '外观页有主题色和两个光斑参数的说明', tips.join(' / '));
   ok(!tips.some(t => t && t.includes('界面透明度')), '界面透明度 ⓘ 已按用户圈删移除', tips.join(' / '));
   ok(!tips.some(t => t && t.includes('鼠标光斑')), '鼠标光斑 ⓘ 已按用户圈删移除');
   ok(tips.some(t => t && t.includes('光斑大小')), '光斑大小仍有参数提示图标');
@@ -354,79 +334,12 @@ console.log('\n[4] 外观页提示图标：常驻说明已删，只留滑杆参�
   await ctx.close();
 }
 
-// ============= [5][6][7] 自定义 Agent 分区 =============
-console.log('\n[5] 自定义 Agent：去小字');
+console.log('\n[5] 旧模板入口已移出设置');
 {
   const { ctx, page } = await newPage();
-  await openSettings(page);
-  await page.locator('[data-settings-section="agents"]').click();
-  await page.waitForTimeout(400);
-
-  const text = await page.evaluate(() => document.querySelector('[data-settings-panel="agents"]')?.innerText ?? '');
-  ok(!text.includes('创建和管理自定义 Agent'), '标题下的说明已删');
-  ok(!text.includes('专门处理重构与代码审查'), 'agent 卡片里没有描述小字');
-  ok(text.includes('我的代码助手'), 'agent 名称还在');
-  // T7-2（UI 优化 2026-11-18）：模板卡描述从悬停 title 挪为常驻小字 —— 判据随
-  // 13 号效果图翻转：描述必须在（原 A37 断言「描述也去掉了」）。「我的 Agent」
-  // 列表行仍无描述小字（上一条断言继续钉住）。
-  ok(text.includes('专注于编程和代码相关任务'), '模板卡描述小字常驻可见（T7-2，原 A37 只留悬停）');
-  // 2026-11-21 df31f4d：整卡本来就可点，「使用模板」只是重复动作，用户圈删。
-  // 这里反向钉住它已消失，同时肯定式确认模板卡还在、仍是可点入口。
-  ok(!text.includes('使用模板'), '模板卡不再重复「使用模板」按钮');
-  ok((await page.locator('[data-agent-template]').count()) >= 4, '四张模板卡仍在（整卡即入口）');
-
-  // ── [6] 创建按钮 ──
-  const btn = await page.evaluate(() => {
-    const el = document.querySelector('[data-create-agent]');
-    if (!el) return null;
-    const cs = getComputedStyle(el);
-    const r = el.getBoundingClientRect();
-    const parent = el.parentElement?.getBoundingClientRect();
-    return {
-      text: (el.innerText || '').trim(),
-      borderStyle: cs.borderTopStyle,
-      width: Math.round(r.width),
-      parentWidth: parent ? Math.round(parent.width) : 0,
-      height: Math.round(r.height),
-    };
-  });
-  ok(!!btn, '存在创建按钮');
-  if (btn) {
-    // T7-1（UI 优化 2026-11-18）：文案随分区改名，A37 的尺寸/描边断言不受影响。
-    ok(btn.text === '新建自定义助手', '文案是「新建自定义助手」（T7-1，原「创建 Agent」）', btn.text);
-    ok(btn.borderStyle !== 'dashed', '不再是虚线描边', btn.borderStyle);
-    ok(btn.width < btn.parentWidth * 0.6, '不再撑满整栏（组件收小）', `${btn.width} / ${btn.parentWidth}`);
-    ok(btn.height <= 36, '高度是小按钮规格', `${btn.height}px`);
-  }
-
-  // ── [7] 内置四助手不彩色 ──
-  // T7-2 后模板卡里多了描述与「使用模板」，按 data-agent-template 定位卡片
-  //（不再能靠 innerText 全等匹配到裸名字）；图标盒仍是卡片的第一个 div。
-  const tiles = await page.evaluate(() => {
-    const names = ['代码助手', '写作助手', '翻译助手', '创意助手'];
-    const out = [];
-    for (const el of document.querySelectorAll('[data-settings-panel="agents"] [data-agent-template]')) {
-      const t = (el.innerText || '').trim();
-      const name = names.find(n => t.startsWith(n));
-      if (!name) continue;
-      const iconBox = el.querySelector('div');
-      if (!iconBox) continue;
-      const cs = getComputedStyle(iconBox);
-      out.push({ name, bg: cs.backgroundColor, color: cs.color });
-    }
-    return out;
-  });
-  ok(tiles.length === 4, '四个内置助手都在', String(tiles.length));
-  const colorful = tiles.filter(t => {
-    const m = t.bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-    if (!m) return false;
-    const [r, g, b] = [Number(m[1]), Number(m[2]), Number(m[3])];
-    const max = Math.max(r, g, b), min = Math.min(r, g, b);
-    return max - min > 12; // 有彩度 = 还是彩色填充
-  });
-  ok(colorful.length === 0, '四个助手的图标底不再是彩色', colorful.map(c => `${c.name}:${c.bg}`).join(' ') || '全为中性色');
-
-  await page.screenshot({ path: join(OUT, 'a37-settings-agents.png'), fullPage: false });
+  await page.goto(base + '/settings?section=agents');
+  await page.locator('[data-settings-panel="profile"]').waitFor();
+  ok(await page.locator('[data-settings-section="agents"]').count() === 0, '旧链接回到常规设置，导航不再显示自定义助手');
   await ctx.close();
 }
 
@@ -470,35 +383,31 @@ console.log('\n[9] 通讯录右侧栏：无小字');
   await page.goto(base + '/', { waitUntil: 'networkidle' });
   await page.waitForTimeout(700);
   // 点导航进通讯录
-  await page.locator('button[title="通讯录"]').first().click();
+  await page.getByRole('button', { name: '通讯录', exact: true }).click();
   await page.waitForTimeout(900);
 
   const t = await page.evaluate(() => document.body.innerText);
-  ok(t.includes('从左侧选一个 Agent 开始对话'), '标题还在');
+  ok(t.includes('选择一位 Agent 查看名片'), '名片空态标题已就位');
+  ok(!t.includes('从左侧选一个 Agent 开始对话'), '不再用聊天式引导标题');
+  ok(!t.includes('发起会话'), '名片空态不再摆「发起会话」按钮');
   ok(!t.includes('本机共有'), '标题下方的小字已删');
 
-  // ── [10] Tab 两等分居中 ──
-  const tabs = await page.evaluate(() => {
-    const els = [...document.querySelectorAll('[role="tab"]')];
-    if (els.length < 2) return null;
-    const rs = els.map(e => e.getBoundingClientRect());
-    const container = els[0].parentElement?.getBoundingClientRect();
+  // ── [10] 名片目录栏头：不再保留旧的 Agent / 群聊 Tab ──
+  const contactsHead = await page.evaluate(() => {
+    const list = document.querySelector('[data-contacts-list]');
+    if (!list) return null;
+    let col = list;
+    while (col.parentElement && !col.querySelector('input')) col = col.parentElement;
     return {
-      count: els.length,
-      widths: rs.map(r => Math.round(r.width)),
-      lefts: rs.map(r => Math.round(r.left)),
-      centerDelta: Math.abs((rs[0].left + rs[0].width / 2) - (container ? container.left + container.width / 2 : 0)),
-      texts: els.map(e => (e.textContent || '').trim()),
+      tabCount: col.querySelectorAll('[role="tab"]').length,
+      hasSearch: !!col.querySelector('input'),
+      texts: [...col.querySelectorAll('[role="tab"]')].map(e => (e.textContent || '').trim()),
     };
   });
-  ok(!!tabs, '找到两个 Tab');
-  if (tabs) {
-    // S3-4（审查报告）：Tab 统一为「Agent / 群聊」（首字母大写）。
-    ok(tabs.texts.join('/') === 'Agent/群聊', 'Tab 文案正确（A72 → S3-4：Agent / 群聊）', tabs.texts.join(' / '));
-    ok(Math.abs(tabs.widths[0] - tabs.widths[1]) <= 1, '两个 Tab 等宽（平均分布）', tabs.widths.join(' vs '));
-    ok(tabs.lefts[0] < tabs.lefts[1], '顺序是 Agent 在左');
-    // 两栏的分界应落在容器中点附近（±2px）
-    ok(Math.abs((tabs.lefts[1] - tabs.lefts[0]) - tabs.widths[0]) <= 2, '两栏紧邻、各占一半', `间距 ${tabs.lefts[1] - tabs.lefts[0]} vs 宽 ${tabs.widths[0]}`);
+  ok(!!contactsHead, '找到名片列表容器 [data-contacts-list]');
+  if (contactsHead) {
+    ok(contactsHead.tabCount === 0, '名片目录不再渲染 Agent/群聊 Tab', `tabs=${contactsHead.tabCount} ${contactsHead.texts.join('/')}`);
+    ok(contactsHead.hasSearch, '栏头保留 Agent 搜索输入框');
   }
 
   await page.screenshot({ path: join(OUT, 'a37-contacts.png'), fullPage: false });

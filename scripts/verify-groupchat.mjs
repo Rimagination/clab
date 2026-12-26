@@ -64,7 +64,8 @@ const AGENTS = [
 const GID = 'grp-e2e-1';
 const SESSION = {
   id: GID, title: 'Hermes、OpenCode', agent_id: null, kind: 'group',
-  agent_ids: JSON.stringify(['hermes', 'opencode']), orchestration: 'dispatch',
+  // 旧主机仍可能返回已并入智能协作的模式名。
+  agent_ids: JSON.stringify(['hermes', 'opencode']), orchestration: 'mention',
   model: '', created_at: new Date().toISOString(),
 };
 const MESSAGES = [
@@ -74,7 +75,7 @@ const MESSAGES = [
   },
   {
     id: 'a1', role: 'assistant', content: '多智能体协作是多个自主 Agent 分工协同完成复杂任务。',
-    author_agent_id: 'opencode', model: 'zai/glm-4.7',
+    author_agent_id: 'opencode', model: 'zai/glm-4.7', tokens: 1024,
     created_at: new Date(Date.now() - 4e4).toISOString(),
     blocks: [
       { id: 'skill-run', type: 'tool', toolId: 'read-skill', name: 'Read',
@@ -123,7 +124,7 @@ const SSE_BODY = [
     input: { command: 'pwsh -Command "Get-Content D:/skills/source-review/SKILL.md"' },
     output: 'Source review instructions', status: 'completed', startedAt: 1, endedAt: 2,
   } },
-  { type: 'turn_done', agentId: 'opencode', messageId: 'sse-o1', runId: 'r-o1' },
+  { type: 'turn_done', agentId: 'opencode', messageId: 'sse-o1', runId: 'r-o1', tokens: 1024 },
 
   { type: 'done' },
 ].map(e => `data: ${JSON.stringify(e)}\n\n`).join('');
@@ -160,9 +161,10 @@ const browser = await chromium.launch({ executablePath: CHROME, args: ['--no-san
 const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 
 let chatCalls = 0;
+let modeWrites = 0;
 let sentReplyTarget;
 let panelWidth;
-let clientMessageId;
+let usageRequests = 0;
 let researchSent = false;
 let researchSaved = false;
 let researchContinued = false;
@@ -187,25 +189,13 @@ await ctx.route('**/api/**', async route => {
   if (url.includes('/api/group-chat') && route.request().method() === 'POST') {
     chatCalls++;
     const request = route.request().postDataJSON();
-    clientMessageId = request.clientMessageId;
     sentReplyTarget = request.replyTarget;
     researchSent = request.orchestration === 'research';
     return route.fulfill({ status: 200, contentType: 'text/event-stream; charset=utf-8', body: researchSent ? RESEARCH_SSE : SSE_BODY });
   }
   if (url.endsWith('/turn-records/usage')) {
-    const completeAgent = { agentId: 'opencode', calls: 1, pending: 0, durationMs: 4000, missingDuration: 0, tokens: 1024, missingTokens: 0 };
-    const missingAgent = { agentId: 'hermes', calls: 1, pending: 0, durationMs: 3000, missingDuration: 0, tokens: null, missingTokens: 1 };
-    const rounds = [{
-      id: 'fixture-round', promptId: 'u1', messageIds: ['a1', 'a2'], elapsedMs: 5000,
-      approximate: false, history: false, running: false,
-      totals: { ...completeAgent, calls: 2, durationMs: 7000, missingTokens: 1 },
-      agents: [completeAgent, missingAgent],
-    }];
-    if (chatCalls === 1) rounds.push({
-      id: 'sent-round', promptId: clientMessageId, messageIds: ['sse-h1', 'sse-o1'], elapsedMs: 4000,
-      approximate: false, history: false, running: false, totals: completeAgent, agents: [completeAgent],
-    });
-    return json({ rounds });
+    usageRequests++;
+    return json({ rounds: [] });
   }
   if (url.includes('/api/blackboard?')) return json({ state: {
     plan: '核查关键出处', progress: [{ agentId: 'hermes', status: 'done', summary: '已定位原文' }],
@@ -237,6 +227,8 @@ await ctx.route('**/api/**', async route => {
   }
   if (url.endsWith('/api/agents/opencode/models')) return json({ selectable: true,
     models: [{ modelId: 'zai/glm-4.7', name: 'GLM-4.7' }] });
+  if (url.endsWith('/api/agents/hermes/models')) return json({ selectable: false, source: 'agent-config',
+    defaultModel: 'route-1', models: [{ modelId: 'route-1', name: 'Flash 1017', providerName: 'DeepSeek' }] });
   if (/\/api\/agents\/[^/]+\/models/.test(url)) return json({ models: [] });
   if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
   if (/\/api\/agents(\?|$)/.test(url)) return json({ agents: AGENTS });
@@ -246,7 +238,7 @@ await ctx.route('**/api/**', async route => {
     if (route.request().method() === 'PATCH') {
       const patch = route.request().postDataJSON();
       if (patch.orchestration === 'research') researchSaved = true;
-      if (patch.orchestration) SESSION.orchestration = patch.orchestration;
+      if (patch.orchestration) { modeWrites++; SESSION.orchestration = patch.orchestration; }
       if (typeof patch.groupMemory === 'string') groupMemory = patch.groupMemory;
       if ('cwd' in patch) SESSION.cwd = patch.cwd || null;
       return json({ ok: true });
@@ -295,7 +287,44 @@ check('标题显示群名', await page.locator('text=Hermes、OpenCode').count()
 const memberStatus = page.locator('.group-chat-row [data-chat-status]');
 check('群名后集中显示人数和在线数', await memberStatus.count() === 1 &&
   /2\s*人\s*2\s*在线/.test(await memberStatus.innerText()) && await memberStatus.getAttribute('data-online') === 'true');
-check('群聊头部只有一个设置入口', await page.locator('[data-panel-header-actions] button[data-chat-more]').count() === 1);
+check('群聊设置只在标题栏右侧出现一次', await page.locator('[data-titlebar] button[data-chat-more][data-right-panel-toggle]').count() === 1 &&
+  await page.locator('[data-chat-more]').count() === 1);
+check('群聊顶栏不重复显示转发会话', await page.locator('.group-chat-row [data-chat-handoff]').count() === 0);
+const forwardDialog = page.locator('[data-handoff-dialog]');
+await page.locator('[data-conversation-item="' + GID + '"]').click({ button: 'right' });
+await page.getByRole('menuitem', { name: '转发会话', exact: true }).click();
+await forwardDialog.waitFor();
+check('右键菜单打开整场群聊的转发窗口', await forwardDialog.getByText('转发会话', { exact: true }).isVisible() &&
+  await forwardDialog.locator('.handoff-source blockquote').count() === 0);
+await page.keyboard.press('Escape');
+await forwardDialog.waitFor({ state: 'hidden' });
+await page.locator('[data-conversation-item="' + GID + '"]').click({ button: 'right' });
+await page.getByRole('menuitem', { name: '永久删除', exact: true }).click();
+const deleteGroup = page.getByRole('dialog', { name: '永久删除会话' });
+await deleteGroup.waitFor();
+check('群聊右键删除仍要求确认会话名称', (await deleteGroup.innerText()).includes(SESSION.title));
+await deleteGroup.getByRole('button', { name: '取消' }).click();
+await deleteGroup.waitFor({ state: 'hidden' });
+// 建群和已有群使用同一套分类，切换方式只更新自动生成的群名。
+await page.getByRole('button', { name: '新建', exact: true }).click();
+await page.locator('[data-start-group]').click();
+const createGroup = page.locator('[data-new-group-dialog]');
+await createGroup.waitFor();
+const groupMethod = createGroup.locator('[data-group-method]');
+const groupTitle = createGroup.getByRole('textbox', { name: '群名称（选填）' });
+check('建群默认智能协作，只展示五类模式', await createGroup.locator('[data-group-preset]').count() === 5 && !await groupMethod.count());
+await createGroup.locator('[data-group-preset="leader"]').click();
+await createGroup.getByRole('checkbox', { name: '强制独立验收' }).check();
+check('建群可选择分工并开启独立验收', await groupTitle.inputValue() === '分工与验收' && await groupMethod.getAttribute('data-value') === 'leader');
+if (process.env.CLAB_CAPTURE_SETTINGS) await createGroup.screenshot({ path: '.render-check/group-create.png' });
+await groupTitle.fill('论文讨论组');
+await createGroup.locator('[data-group-preset="review"]').click();
+await pickEnum(groupMethod, 'blind-review');
+check('切换评审方式保留手填群名', await groupMethod.getAttribute('data-value') === 'blind-review' && await groupTitle.inputValue() === '论文讨论组');
+await createGroup.locator('[data-group-preset="dispatch"]').click();
+check('返回智能协作隐藏执行方式', !await groupMethod.count());
+await createGroup.getByRole('button', { name: '取消', exact: true }).click();
+await createGroup.waitFor({ state: 'detached' });
 check('收起时不显示群配置', await page.locator('[data-group-announcement], [data-member-panel-collapsed]').count() === 0);
 const h1 = await page.locator('h1').first().evaluate(el => {
   const cs = getComputedStyle(el);
@@ -321,7 +350,7 @@ check('两个成员的 logo 互不相同（data URI 也参与比对）',
 
 // 核对侧栏占位和窄屏换行后的真实坐标。
 const groupHeaderRow = page.locator('.group-chat-row');
-const settingsTrigger = groupHeaderRow.locator('[data-chat-more]');
+const settingsTrigger = page.locator('[data-titlebar] [data-right-panel-toggle]');
 const settings = page.locator('[data-group-settings] aside');
 const collaboration = groupHeaderRow.getByRole('button', { name: '智能体协作', exact: true });
 const collaborationDialog = page.getByRole('dialog', { name: '智能体协作', exact: true });
@@ -349,8 +378,32 @@ for (const width of [936, 597, 390, 320]) {
     layout.fits && layout.clear && layout.name >= 24, JSON.stringify(layout));
 
   await settingsTrigger.click();
+  check(`窗口 ${width}px 时群设置只保留清空消息，不重复删除群聊`,
+    await settings.locator('[data-clear-messages]').count() === 1 &&
+    await settings.getByText(/退出群聊|永久删除|删除会话/).count() === 0);
   check(`窗口 ${width}px 时群设置没有重复的协作入口`,
     await settings.locator('[data-group-announcement], [data-orchestration-menu], [data-chat-workflow]').count() === 0);
+  const ownerSetting = settings.locator('[data-group-reply-setting]');
+  const ownerSelect = ownerSetting.getByRole('combobox', { name: '默认回复人', exact: true });
+  const ownerLayout = await ownerSetting.evaluate(section => {
+    const label = section.firstElementChild.firstElementChild.getBoundingClientRect();
+    const field = section.querySelector('[data-group-reply-owner]').getBoundingClientRect();
+    const panel = section.getBoundingClientRect();
+    return label.bottom <= field.top && Math.abs(label.left - field.left) <= 2 &&
+      field.right <= panel.right && field.width >= panel.width - 36;
+  });
+  check(`窗口 ${width}px 时默认回复人标题和选择框上下对齐`, ownerLayout);
+  await ownerSelect.press('ArrowDown');
+  const ownerMenu = ownerSetting.getByRole('listbox', { name: '默认回复人', exact: true });
+  await ownerMenu.waitFor();
+  const ownerMenuFits = await ownerMenu.evaluate(list => {
+    const { top, left, right, bottom } = list.getBoundingClientRect();
+    return list.matches(':popover-open') && top >= 0 && left >= 0 && right <= innerWidth && bottom <= innerHeight;
+  });
+  await page.keyboard.press('Escape');
+  await ownerMenu.waitFor({ state: 'hidden' });
+  check(`窗口 ${width}px 时默认回复人菜单完整显示并可用键盘关闭`,
+    ownerMenuFits && await ownerSelect.evaluate(node => document.activeElement === node));
   await settingsTrigger.click();
   await settings.waitFor({ state: 'detached' });
   await collaboration.click();
@@ -365,7 +418,7 @@ for (const width of [936, 597, 390, 320]) {
       fits: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight,
     };
   });
-  check(`窗口 ${width}px 时协作菜单在视口内且可使用全部模式`, menuLayout.fits && menuLayout.topLayer && menuLayout.options === 11, JSON.stringify(menuLayout));
+  check(`窗口 ${width}px 时协作菜单在视口内且只展示五类模式`, menuLayout.fits && menuLayout.topLayer && menuLayout.options === 5, JSON.stringify(menuLayout));
   if (width === 936) {
     const appearance = await menu.evaluate(node => {
       const root = document.documentElement;
@@ -389,6 +442,18 @@ for (const width of [936, 597, 390, 320]) {
   await page.keyboard.press('Escape');
   await menu.waitFor({ state: 'hidden' });
   check('Esc 关闭菜单并回焦协作模式', await modeSelect.evaluate(node => document.activeElement === node));
+  if (width === 320) {
+    await pickEnum(modeSelect, 'leader');
+    const method = collaborationDialog.getByRole('combobox', { name: '执行方式' });
+    await method.click();
+    const methodList = collaborationDialog.getByRole('listbox', { name: '执行方式' });
+    check('窄屏执行方式菜单可见且没有重复的验收方式', await methodList.evaluate(list => {
+      const box = list.getBoundingClientRect();
+      return box.left >= 0 && box.right <= innerWidth && list.querySelectorAll('[role="option"]').length === 4;
+    }));
+    await page.keyboard.press('Escape');
+    await pickEnum(modeSelect, 'dispatch');
+  }
   await page.keyboard.press('Escape');
   await collaborationDialog.waitFor({ state: 'hidden' });
 }
@@ -428,14 +493,7 @@ await settings.getByText('未绑定', { exact: true }).first().waitFor();
 check('解除绑定提交给主机', SESSION.cwd === null);
 await settingsTrigger.click();
 await settings.waitFor({ state: 'detached' });
-const turnRecords = page.getByRole('button', { name: '轮次记录', exact: true });
-const skills = page.locator('[data-turn-records-dialog] [data-group-turn-skills]');
-await turnRecords.click();
-check('只展示实际加载的技能，并标明成员',
-  /OpenCode/.test(await skills.innerText()) && /evidence-check/.test(await skills.innerText()) &&
-  !/unavailable-skill/.test(await skills.innerText()));
-await page.keyboard.press('Escape');
-await skills.waitFor({ state: 'hidden' });
+check('顶栏不再挂轮次记录弹窗入口', await page.getByRole('button', { name: '轮次记录', exact: true }).count() === 0);
 const progress = page.locator('[data-chat-scroll] [data-blackboard-bar]');
 await progress.getByText('任务进度与决定', { exact: true }).click();
 check('在聊天里查看当前目标和成员进度', /核查关键出处/.test(await progress.innerText())
@@ -499,22 +557,30 @@ check('两个作者的 logo 互不相同',
   !!oc && !!hm && !!oc.avatarSrc && !!hm.avatarSrc && oc.avatarSrc !== hm.avatarSrc);
 check('用户气泡在右侧且不带作者标签',
   !!usr && /flex-row-reverse/.test(usr.classes || '') && /多智能体协作/.test(usr.text || ''));
-const usage = page.locator('[data-group-turn-usage="fixture-round"]');
-await usage.waitFor();
-const summary = await usage.locator('summary').innerText();
-check('每轮先显示实际总耗时、已上报 Token 和缺报数量',
-  summary.includes('本轮耗时 5 秒') && summary.includes('已上报 1,024 Token') && summary.includes('1 次缺报'));
-check('Agent 明细默认折叠', !await usage.locator('[data-group-usage-agent="hermes"]').isVisible());
-await usage.locator('summary').press('Enter');
-const hermesUsage = await usage.locator('[data-group-usage-agent="hermes"]').innerText();
-check('展开后按 Agent 显示累计耗时和未上报状态',
-  hermesUsage.includes('Hermes') && hermesUsage.includes('累计 3 秒') && hermesUsage.includes('Token 未上报'));
-await usage.locator('summary').click();
+const footer = page.locator('#msg-a1 .tc-actions-assistant');
+await page.mouse.move(1, 1);
+await footer.waitFor();
+await page.waitForFunction(() => getComputedStyle(document.querySelector('#msg-a1 .tc-actions-assistant')).opacity === '0');
+await page.locator('#msg-a1 :is([data-flow-answer], .tc-bubble-assistant)').last().hover();
+await page.waitForFunction(() => getComputedStyle(document.querySelector('#msg-a1 .tc-actions-assistant')).opacity === '1');
+check('悬停只显示这条回复的操作、用量和时间', await footer.evaluate(el =>
+  el.querySelector('[data-usage]')?.textContent === '1.0k tokens' && !!el.querySelector('[data-msg-time]') &&
+  !!el.querySelector('.tc-act-btn') && getComputedStyle(el).flexWrap === 'nowrap') &&
+  await page.locator('#msg-a2 .tc-actions-assistant').evaluate(el => getComputedStyle(el).opacity === '0'));
+await footer.getByRole('button', { name: '转发', exact: true }).click();
+await forwardDialog.waitFor();
+check('悬停操作栏仍能单独转发这条回复', await forwardDialog.getByText('转发这条消息', { exact: true }).isVisible() &&
+  await forwardDialog.locator('.handoff-source blockquote').innerText() === MESSAGES[1].content);
+await page.keyboard.press('Escape');
+await forwardDialog.waitFor({ state: 'hidden' });
+await page.mouse.move(1, 1);
+await page.waitForFunction(() => getComputedStyle(document.querySelector('#msg-a1 .tc-actions-assistant')).opacity === '0');
 
 // ── [3] 输入框 ──────────────────────────────────────────────────────
 console.log('\n[3] 输入框');
 const ta = page.locator('t-chat-sender textarea').first();
 const modelTrigger = page.locator('[data-group-model-trigger]');
+check('旧单人优先群打开后显示智能协作', (await modelTrigger.innerText()).trim() === '智能协作');
 await ta.fill('@');
 const mentionOptions = page.getByRole('listbox', { name: '可提及的群成员' });
 check('输入 @ 时列出两个成员', (await mentionOptions.getByRole('option').count()) === 2);
@@ -525,21 +591,57 @@ await ta.press('Enter');
 check('回车插入提及且没有发送', (await ta.inputValue()) === '请 @OpenCode ' && chatCalls === 0);
 await ta.fill('hello@opencode.example');
 check('输入邮箱时不显示提及候选', !(await mentionOptions.isVisible()));
-await ta.fill('');
-await page.getByRole('button', { name: '提及群成员', exact: true }).click();
+check('群聊不再显示单独的 @ 按钮', !await page.getByRole('button', { name: '提及群成员', exact: true }).count());
+await ta.fill('@');
 await mentionOptions.waitFor();
 await mentionOptions.getByRole('option', { name: 'Hermes' }).click();
-check('点击提及入口及候选，可在光标处插入', (await ta.inputValue()) === '@Hermes ');
-await ta.fill('');
+check('点击候选插入点名，底栏只显示名字', (await ta.inputValue()) === '@Hermes ' && (await modelTrigger.innerText()).trim() === 'Hermes');
+await ta.fill('@Hermes 核对方案');
 await modelTrigger.click();
 const modelMenu = page.getByRole('dialog', { name: '指定回复成员和模型' });
-await modelMenu.getByRole('button', { name: 'OpenCode' }).click();
+const hermes = modelMenu.getByRole('button', { name: 'Hermes', exact: true });
+const opencode = modelMenu.getByRole('button', { name: 'OpenCode', exact: true });
+check('手打点名同步勾选', await hermes.getAttribute('aria-pressed') === 'true');
+await opencode.click();
+check('勾选第二人保留原草稿与先前点名', await ta.inputValue() === '@Hermes @OpenCode 核对方案' &&
+  await opencode.getAttribute('aria-pressed') === 'true' && (await modelTrigger.innerText()).trim() === 'Hermes、OpenCode');
+await hermes.click();
+check('取消勾选只移除对应的点名', await ta.inputValue() === '@OpenCode 核对方案' && !chatCalls);
+await modelMenu.getByRole('button', { name: '完成' }).click();
+await ta.fill('核对方案');
+await modelTrigger.click();
+check('删除正文点名取消勾选', await opencode.getAttribute('aria-pressed') === 'false');
+await hermes.click();
+await opencode.click();
+await modelMenu.getByRole('button', { name: /智能协作/ }).click();
+check('恢复智能协作只清除点名', await ta.inputValue() === '核对方案' && !chatCalls);
+await modelTrigger.click();
+await modelMenu.getByRole('button', { name: '选择 Hermes 的模型' }).click();
+const defaultModel = modelMenu.getByRole('button', { name: /默认模型.*Flash 1017/ });
+await defaultModel.waitFor();
+check('群聊只读模型能从服务商识别图标，且没有额外可选行',
+  await defaultModel.locator('[data-brand-avatar-mono]').isVisible() && await modelMenu.locator('.group-composer-option').count() === 1);
+await defaultModel.click();
+check('群聊选默认模型后，成员和模型图标同时显示',
+  await modelTrigger.locator('[data-avatar-frame]').count() === 2 && await modelTrigger.locator('[data-brand-avatar-mono]').isVisible());
+await ta.fill('@Hermes ');
+check('点名同一成员仍显示对应模型', await modelTrigger.locator('[data-brand-avatar-mono]').isVisible());
+await ta.fill('@OpenCode ');
+check('点名其他成员只保留新成员头像', await modelTrigger.locator('[data-avatar-frame]').count() === 1 &&
+  (await modelTrigger.innerText()).trim() === 'OpenCode');
+await ta.fill('@Hermes @OpenCode ');
+check('同时点名多人不显示单一模型', !await modelTrigger.locator('[data-avatar-frame]').count());
+await ta.fill(QUESTION);
+await modelTrigger.click();
+await modelMenu.getByRole('button', { name: '选择 OpenCode 的模型' }).click();
 await modelMenu.getByRole('button', { name: 'GLM-4.7' }).click();
-check('选定模型在输入框可见', /OpenCode.*GLM-4.7/.test(await modelTrigger.innerText()));
+check('选定模型在输入框可见', await modelTrigger.getByText(/OpenCode/).isVisible() &&
+  await modelTrigger.getByText('GLM-4.7', { exact: true }).isVisible());
+check('选择 OpenCode 后同时显示成员与 GLM 品牌图标', await modelTrigger.locator('[data-brand-avatar]').count() === 2);
 
 // ── [4] 真 SSE 流驱动 useGroupChat ──────────────────────────────────
 console.log('\n[4] 真 SSE 流（发一条消息）');
-await ta.fill(QUESTION);
+check('选择模型同时点名', await ta.inputValue() === '@OpenCode ' + QUESTION);
 await page.locator('t-chat-sender button, [class*="chat-input__actions"] button').last()
   .click({ timeout: 5000 }).catch(e => check('点击发送', false, String(e).slice(0, 80)));
 
@@ -559,10 +661,12 @@ await page.waitForFunction(() => {
 
 const full = await page.evaluate(DEEP_TEXT);
 check('真的打了 /api/group-chat', chatCalls === 1, `${chatCalls} 次`);
+check('点名发送不回写群协作模式', modeWrites === 0);
 check('发送携带明确的成员及模型', sentReplyTarget?.agentId === 'opencode' && sentReplyTarget?.modelId === 'zai/glm-4.7');
+check('本轮指定结束后移除模型图标', !await modelTrigger.locator('[data-avatar-frame]').count());
+check('用完本轮指定后恢复智能协作', (await modelTrigger.innerText()).trim() === '智能协作');
 await modelTrigger.click();
-await modelMenu.getByRole('button', { name: '按群规则回复' }).click();
-check('可切回群默认回复规则', (await modelTrigger.innerText()).includes('按群规则回复'));
+await modelMenu.getByRole('button', { name: /智能协作.*协调人 Hermes/ }).click();
 check('用户消息即时回显', full.includes(QUESTION));
 check('hermes turn 气泡出现（作者 Hermes）',
   /Hermes/.test(full) && /主控正在判断该交给谁/.test(full));
@@ -584,18 +688,17 @@ const notes = await page.evaluate(() => {
 const note = notes.find(n => /路由判断/.test(n.text));
 check('group_note 渲染为居中的叙述行', !!note && note.centered, note ? `centered=${note.centered}` : '未找到');
 check('group_note 落在消息列表里（不是浮在别处）', !!note && note.inList);
-check('叙述行带 `·` 前缀（不是气泡标题）', !!note && /^\s*·/.test(note.text), note?.text?.trim().slice(0, 20));
+check('叙述行无装饰圆点', !!note && !/^\s*·/.test(note.text), note?.text?.trim().slice(0, 20));
 check('group_note 不是气泡',
-  (await page.locator('.tc-bubble-assistant:has-text("路由判断")').count()) === 0);
+  (await page.locator('.tc-msg-assistant:has-text("路由判断")').count()) === 0);
 check('opencode turn 气泡正文正确', /SSE 流式正文渲染成功。/.test(full));
 check('流式状态已收尾（无残留光标）',
   (await page.locator('.animate-cursor-blink').count()) === 0);
-const newUsage = page.locator('[data-group-turn-usage="sent-round"]');
-await newUsage.waitFor();
-check('发完一轮自动出现汇总，完整上报时显示总 Token',
-  (await newUsage.locator('summary').innerText()).includes('总 Token 1,024'));
-check('新汇总紧跟在这轮最后一个 Agent 的消息后',
-  await newUsage.evaluate(node => node.previousElementSibling?.getAttribute('data-message-id') === 'sse-o1'));
+const sentUsage = page.locator('#msg-sse-o1 .tc-actions-assistant [data-usage]');
+await sentUsage.waitFor();
+check('流式结束后仅显示本条消息用量', await sentUsage.textContent() === '1.0k tokens');
+check('不再加载或显示本轮详情', usageRequests === 0 && !await page.locator('[data-group-turn-usage]').count()
+  && !await page.getByText('本轮详情', { exact: true }).count());
 
 // 发送后输入框必须清空。
 // 群聊走的是 useGroupChat，不经过 useChat 的 setInputValue('') ——
@@ -604,21 +707,68 @@ const afterSend = await ta.inputValue().catch(() => '<读不到>');
 check('发送后输入框已清空', afterSend === '', JSON.stringify(afterSend));
 
 console.log('\n[5] 深度研究模式与报告引用');
-await turnRecords.click();
-check('新一轮技能来自运行记录，上一轮技能不混入',
-  /source-review/.test(await skills.innerText()) && !/evidence-check/.test(await skills.innerText()));
-await page.keyboard.press('Escape');
-await skills.waitFor({ state: 'hidden' });
 await collaboration.click();
+await pickEnum(modeSelect, 'leader');
+await collaborationDialog.getByRole('button', { name: '切换模式' }).click();
+await page.keyboard.press('Escape');
+await collaborationDialog.waitFor({ state: 'hidden' });
+check('分工群底栏默认显示协作模式', (await modelTrigger.innerText()).trim() === '分工完成');
+await ta.fill('@Hermes @OpenCode 检查建议');
+await modelTrigger.click();
+check('多人点名仅本轮分别回复', await modelMenu.getByText('本轮由所选成员分别回复').isVisible());
+await modelMenu.getByRole('button', { name: /群默认.*分工完成/ }).click();
+check('清除点名回到群默认分工，保留正文', (await modelTrigger.innerText()).trim() === '分工完成' &&
+  await ta.inputValue() === '检查建议' && modeWrites === 1);
+await ta.fill('');
+await collaboration.click();
+const methodSelect = collaborationDialog.locator('[data-group-method]');
+const verification = collaborationDialog.getByRole('checkbox', { name: '强制独立验收' });
+check('分工默认不强制独立验收', await methodSelect.getAttribute('data-value') === 'leader' && !await verification.isChecked());
+await verification.check();
+const savedVerification = page.waitForResponse(r => r.request().method() === 'PATCH' && r.request().postDataJSON()?.orchestration === 'supervisor');
+await collaborationDialog.getByRole('button', { name: '切换模式' }).click();
+await savedVerification;
+await page.keyboard.press('Escape');
+await collaborationDialog.waitFor({ state: 'hidden' });
+check('开启验收后底栏显示具体方式', (await modelTrigger.innerText()).trim() === '分工与验收');
+await collaboration.click();
+check('原分工与验收映射到任务执行的验收选项', await modeSelect.getAttribute('data-value') === 'leader'
+  && await methodSelect.getAttribute('data-value') === 'leader' && await verification.isChecked());
+await modeSelect.click();
+const modeOptions = collaborationDialog.getByRole('listbox', { name: '协作模式' }).getByRole('option');
+check('五类共用一个菜单，去掉高级和单人优先入口',
+  (await modeOptions.evaluateAll(nodes => nodes.map(el => el.dataset.value))).join() === 'dispatch,discussion,leader,review,research'
+  && !await collaborationDialog.getByText(/显示高级模式|单人优先|点名回复/).count());
+await page.keyboard.press('Escape');
+if (process.env.CLAB_CAPTURE_SETTINGS) {
+  await methodSelect.click();
+  await collaborationDialog.screenshot({ path: '.render-check/group-execution.png' });
+  await page.keyboard.press('Escape');
+}
+for (const value of ['relay', 'broadcast', 'ai-cross']) {
+  await pickEnum(methodSelect, value);
+  check(`任务执行可预览 ${value}，不显示分工验收`, await methodSelect.getAttribute('data-value') === value && !await verification.count());
+}
+await pickEnum(methodSelect, 'leader');
+check('切回分工恢复原验收设置', await verification.isChecked());
+await pickEnum(modeSelect, 'discussion');
+await pickEnum(methodSelect, 'debate');
+check('团队讨论可以切换到正反辩论', await methodSelect.getAttribute('data-value') === 'debate');
+await pickEnum(modeSelect, 'review');
+await pickEnum(methodSelect, 'blind-review');
+check('独立评审可以切换到跨厂商盲审', await methodSelect.getAttribute('data-value') === 'blind-review');
+await pickEnum(modeSelect, 'leader');
+check('跨类别预览不写回群设置，保留原验收', modeWrites === 2 && SESSION.orchestration === 'supervisor' && await verification.isChecked());
 await pickEnum(modeSelect, 'research');
+check('深度研究不显示多余的方式和验收项', !await methodSelect.count() && !await verification.count());
 await collaborationDialog.getByRole('button', { name: '切换模式' }).click();
 check('深度研究成为当前模式', await modeSelect.getAttribute('data-value') === 'research');
 const researchDialog = collaborationDialog;
 check('协作设置默认展示，实验细节按需查看', await researchDialog.getByRole('button', { name: '协作设置', pressed: true }).isVisible()
   && !await researchDialog.getByRole('textbox', { name: /GPT 模型 ID/ }).isVisible());
 await researchDialog.getByRole('button', { name: '当前分工' }).click();
-await researchDialog.getByRole('region', { name: '本群默认' }).getByText('检索 · Codex').waitFor();
-await researchDialog.getByRole('region', { name: '待用的一次分工' }).getByText('检索 · Gemini').waitFor();
+await researchDialog.getByRole('region', { name: '本群默认' }).getByText('检索 Codex').waitFor();
+await researchDialog.getByRole('region', { name: '待用的一次分工' }).getByText('检索 Gemini').waitFor();
 await researchDialog.getByRole('button', { name: '撤销一次分工：检索' }).click();
 await researchDialog.getByText('暂无一次性分工。').waitFor();
 check('撤销一次分工保留同环节的默认负责人', bindings.length === 1 && bindings[0].scope === 'default');
@@ -630,6 +780,12 @@ await page.keyboard.press('Escape');
 await researchDialog.waitFor({ state: 'hidden' });
 check('关闭分工配置后回到聊天', await collaboration.isVisible() && !await settings.isVisible());
 check('研究聊天保留精简输入栏', !await page.locator('[data-permission-mode-select], [data-mention-name]').first().isVisible());
+await settingsTrigger.click();
+await settings.getByRole('button', { name: '更多工具' }).click();
+check('研究模式没有快捷菜单，更多工具保留引用入口', await settings.getByText('引用其他会话').isVisible() &&
+  await settings.getByText('多方案对比').count() === 0);
+await settingsTrigger.click();
+await settings.waitFor({ state: 'hidden' });
 proposal = { id: 'assign-e2e', changes: [{ label: '复核', before: 'Codex', after: 'Gemini' }] };
 const proposalCard = page.getByRole('region', { name: '待确认的分工' });
 await proposalCard.getByText('Codex → Gemini').waitFor();
@@ -674,6 +830,53 @@ check('清空后显示群公告入口', groupMemory === '' && (await announcemen
 check('无控制台错误', errors.length === 0, errors.slice(0, 2).join(' | '));
 
 await page.screenshot({ path: '.render-check/group-chat.png' });
+
+console.log('\n[7] 单聊与群聊的资源卡和音频状态');
+const resources = [
+  '[研究论文](https://arxiv.org/abs/2601.01885)', '[报告](report.pdf)', '[数据](results.xlsx)',
+  '[播客](episode.wav)', '[讲解](https://youtu.be/abcde123456)', '[演示](https://www.bilibili.com/video/BV1234567890/)',
+].join('\n');
+const resourceMessage = { id: 'media', role: 'assistant', content: resources,
+  author_agent_id: 'opencode', created_at: new Date().toISOString() };
+// One second of unsigned 8-bit silence. Only the browser's media handling is under test.
+const wav = Buffer.alloc(8044, 128);
+wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(8000, 28); wav.writeUInt16LE(1, 32);
+wav.writeUInt16LE(8, 34); wav.write('data', 36); wav.writeUInt32LE(wav.length - 44, 40);
+let missingAudio = false;
+await page.route('**/api/chat/audio?*', route => route.fulfill({ contentType: 'audio/wav', body: missingAudio ? Buffer.alloc(0) : wav }));
+await page.route('**/api/chat/document?*', route => route.fulfill({ json: { error: 'Missing test file' } }));
+await page.route('**/api/chat/video-preview?*', route => route.fulfill({ json: {} }));
+for (const kind of ['group', 'direct']) {
+  missingAudio = true;
+  const session = kind === 'direct'
+    ? { id: 'direct-media', title: '单聊文件', agent_id: 'opencode', kind, model: '', created_at: SESSION.created_at }
+    : { ...SESSION, orchestration: 'dispatch' };
+  await page.route(url => url.pathname === '/api/sessions/' + session.id, route =>
+    route.fulfill({ json: { session, messages: [resourceMessage] } }));
+  await page.route(url => url.pathname === '/api/sessions', route => route.fulfill({ json: { sessions: [session] } }));
+  await page.goto(base + '/chat/' + session.id, { waitUntil: 'networkidle' });
+  const row = page.locator('#msg-media');
+  check(kind + ' 打开对应类型的会话', !!await page.locator('[data-group-model-trigger]').count() === (kind === 'group'));
+  const retryAudio = row.locator('[data-answer-audio][data-status="failed"] .tc-audio-toggle');
+  await retryAudio.waitFor({ timeout: 8000 });
+  missingAudio = false;
+  await retryAudio.click();
+  const player = row.locator('[data-answer-audio][data-status="ready"]');
+  await player.waitFor({ timeout: 8000 });
+  check(kind + ' 使用相同的文件卡和视频组',
+    (await row.locator('[data-resource-kind]').evaluateAll(els => els.map(el => el.dataset.resourceKind).join())) === 'web,pdf,sheet,video'
+    && await row.locator('[data-answer-videos="2"]').count() === 1);
+  check(kind + ' 音频能定位，默认不播放', await player.locator('audio').evaluate(el => el.paused && el.duration === 1)
+    && await player.getByRole('slider').isEnabled());
+  await row.locator('[data-resource-kind="pdf"]').click();
+  await row.locator('[data-answer-document-card][data-status="failed"]').waitFor({ timeout: 5000 });
+  check(kind + ' 文件不可用时在原位置提示重试', !!await row.getByText('下载失败，点击重试').count());
+  await row.getByRole('button', { name: '下一个视频' }).click();
+  check(kind + ' 无封面时仍可切换到原始视频链接',
+    (await row.locator('.tc-video-feature').getAttribute('href')).includes('bilibili.com'));
+}
 await browser.close();
 server.close();
 const failed = results.filter(r => !r.ok);

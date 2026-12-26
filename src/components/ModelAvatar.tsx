@@ -7,5 +7,5 @@ export function ModelAvatar({ id, name = id, provider, size = 20 }: {
   provider?: string;
   size?: number;
 }) {
-  return <AgentAvatar kind="model" name={name} icon={modelLogoKey(id, name, provider)} tileSize={size} showTooltip={false} />;
+  return <AgentAvatar kind="model" name={name} icon={modelLogoKey(id, name, provider)} tileSize={size} showTooltip={false} noTile />;
 }

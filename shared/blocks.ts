@@ -202,6 +202,7 @@ export interface NoteBlock {
   text: string;
   level: 'info' | 'warn';
   speaker?: 'clab';
+  diagnosticAgentId?: string;
 }
 
 /**
@@ -323,6 +324,7 @@ export type RunEvent = Seq &
         sessionId: string;
         messageId: string;
         agentId: string;
+        assistantName?: string;
         model?: string;
         /**
          * P1：这一轮**真正交给 Agent 的模型名**（服务端 resolve 之后的值）。
@@ -351,6 +353,8 @@ export type RunEvent = Seq &
     | {
         type: 'run_end';
         status: RunStatus;
+        /** This live run has an optional, one-time prediction to request separately. */
+        canSuggestPrompt?: boolean;
         providerReceipt?: TurnProviderReceipt;
         /** Present when this run saves or clears a paused task. */
         pausedMessageId?: string | null;

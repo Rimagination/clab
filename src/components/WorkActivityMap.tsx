@@ -99,14 +99,14 @@ function ActivityCalendar({ days }: { days: WorkActivityDay[] }) {
             );
           })}
         </div>
-      </div>
-      <div className="work-activity-day" aria-live="polite">
-        <h3><time dateTime={selected.date}>{fullDate.format(dateFor(selected.date))}</time></h3>
-        <ActivityStats items={[
-          [t('attention.userMessages'), selected.userMessages],
-          [t('attention.completedRuns'), selected.completedRuns],
-          [t('attention.activeSessions'), selected.activeSessions],
-        ]} />
+        <div className="work-activity-day" aria-live="polite" aria-atomic="true">
+          <time dateTime={selected.date}>{fullDate.format(dateFor(selected.date))}</time>
+          <ActivityStats items={[
+            [t('attention.userMessages'), selected.userMessages],
+            [t('attention.completedRuns'), selected.completedRuns],
+            [t('attention.activeSessions'), selected.activeSessions],
+          ]} />
+        </div>
       </div>
     </>
   );

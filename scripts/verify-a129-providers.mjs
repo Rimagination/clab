@@ -290,6 +290,23 @@ async function main() {
       JSON.stringify(listed.models));
     ok((listed.models ?? []).includes('mock-chat-1'), '清单里含 mock-chat-1');
 
+    const draft = {
+      baseUrl: mock.base, protocol: 'openai-responses', authType: 'api-key',
+      name: 'Shared demo', model: 'mock-chat-1', key: 'sk-test',
+    };
+    const sharedRoot = base + '/api/shared-providers';
+    const before = await j(await fetch(sharedRoot));
+    const sharedList = await j(await post(sharedRoot + '/models', draft));
+    ok(sharedList.ok && sharedList.models.includes('mock-chat-1'), '共享服务可在保存前获取模型');
+    ok(JSON.stringify(await j(await fetch(sharedRoot))) === JSON.stringify(before), '获取模型不会写入配置');
+    const stored = await j(await post(sharedRoot, draft));
+    ok(stored.id && !('key' in stored), '保存后仅返回公开字段');
+    const fromStored = await j(await post(sharedRoot + '/models', stored));
+    ok(fromStored.ok && fromStored.models.includes('mock-chat-1'), '读取清单可沿用已保存的密钥');
+    const moved = await post(sharedRoot + '/models', { ...stored, baseUrl: mock.origin + '/other' });
+    ok(moved.status === 400, '更换接入地址不能沿用旧密钥');
+    await fetch(sharedRoot + '/' + stored.id, { method: 'DELETE' });
+
     const noList = await j(
       await post(`${base}/api/agents/custom/models`, {
         baseUrl: `${mock.origin}/plain/v1`,

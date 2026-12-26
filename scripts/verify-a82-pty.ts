@@ -59,7 +59,7 @@ function sourceContracts() {
   ok(ui.includes("@xterm/xterm"), '契约：PTY 通道用 xterm.js 渲染');
   ok(ui.includes('FitAddon'), '契约：xterm 挂了 FitAddon（尺寸自适应）');
   ok(/state\.pty \?/.test(ui), '契约：界面按 pty 标志分流');
-  ok(ui.includes('PTY · 交互式可用') && ui.includes('管道版 · 无 TTY'), '契约：两种通道都有如实标注');
+  ok(ui.includes('PTY 交互式可用') && ui.includes('管道版 无 TTY'), '契约：两种通道都有如实标注');
   ok(/term\.onData\(data => sendKeys\(data\)\)/.test(ui), '契约：xterm 键流走 sendKeys（原始键，不是一整行）');
   ok(/state\.pty \? \([\s\S]*data-terminal-host/.test(ui), '契约：PTY 模式下不渲染管道版输入行（摆一个过不去方向键的输入框就是假控件）');
 
@@ -197,7 +197,7 @@ async function runSmoke() {
     }
 
     console.log('  · 切终端标签…');
-    await appPage.getByRole('tab', { name: '终端' }).click();
+    await appPage.locator('[data-titlebar] [data-terminal-toggle]').click();
 
     // xterm 挂上来了（PTY 通道的 UI 标志）
     await appPage.waitForSelector('[data-terminal-host] .xterm', { timeout: 20_000 });

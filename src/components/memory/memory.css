@@ -208,9 +208,9 @@
 .mem-icon-button {
   display: grid;
   place-items: center;
-  flex: 0 0 26px;
-  width: 26px;
-  height: 26px;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
   border-radius: 6px;
 }
 .mem-icon-button:hover { background: var(--mem-hover); }
@@ -254,7 +254,6 @@
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
-.mem-meta > * + *::before { content: '·'; margin-right: 9px; }
 .mem-record-affordance {
   display: flex;
   align-items: center;
@@ -374,3 +373,7 @@
   .mem-nav-row, .mem-record-toggle { transition: none; }
 }
 
+
+@media (pointer: coarse) {
+  .mem-icon-button { min-width: 44px; min-height: 44px; }
+}

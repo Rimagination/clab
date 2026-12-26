@@ -21,10 +21,11 @@
  *
  * ## 诚实边界（比上面更要紧的一条）
  *
- * 本应用**改不了**任何 Agent 的账号与套餐：ZCode 只认它自己设置里的选择，
- * zcode 的 CLI 连 `--model` 都没有（实测 `--model` 会让它打印帮助后退出）。
- * 所以返回值里带 `modelSelectable` 与 `switchHint`：能在这里切的才说能切，
- * 不能的给出「去哪儿切」的原话，而不是画一个点了不生效的假控件。
+ * 本应用**改不了**任何 Agent 的账号与套餐：ZCode 的账号套餐仍只认它自己
+ * 设置里的选择；它的 CLI 没有 `--model`，普通模型由本应用通过临时 provider
+ * overlay 按轮传入（不改写 ZCode 配置）。所以返回值里带 `modelSelectable`
+ * 与 `switchHint`：能在这里切的才说能切，不能的给出「去哪儿切」的原话，
+ * 而不是画一个点了不生效的假控件。
  */
 import fs from 'fs';
 import path from 'path';
@@ -278,12 +279,12 @@ function probeZcode(home: string): AgentAccountProbe | null {
       reason || sysReason,
     ]
       .filter(Boolean)
-      .join(' · ');
+      .join('，');
     plans.push({
       id,
       name: value.name || id.replace('builtin:', ''),
       status,
-      detail: parts ? (downgraded ? `缓存快照 · ${parts}` : parts) : undefined,
+      detail: parts ? (downgraded ? `缓存快照（${parts}）` : parts) : undefined,
       models: Object.keys(value.models ?? {}),
       selected,
       // 「选中」与「生效」必须分开：本机就是 selected=true、enabled=false 的状态。
@@ -332,7 +333,7 @@ function probeZcode(home: string): AgentAccountProbe | null {
       effective: enabled,
       // 过期时同样加前缀：这一行是整块最醒目的「当前选择」，
       // 它上面写「未订阅该套餐」最容易被当成事实。
-      detail: enabled ? undefined : `${stale ? '缓存快照 · ' : ''}${reason || '未启用'}`,
+      detail: enabled ? undefined : `${stale ? '缓存快照：' : ''}${reason || '未启用'}`,
     };
   });
 
@@ -364,12 +365,12 @@ function probeZcode(home: string): AgentAccountProbe | null {
       ? '上面这张表读的是 ZCode 的 builtin 套餐槽位缓存，已经过期 —— 它只说明「上次检查时 builtin 槽位的样子」，' +
         '既不代表你现在的订阅状态，也看不到 account 账号型套餐（刚领的 Weekend Build 就在那边）。'
       : '套餐状态来自 ZCode 的本地缓存；本应用只读，不改它的任何配置。',
-    modelSelectable: agentAcceptsModel('zcode'),
+    modelSelectable: true,
     modelNote: agentAcceptsModel('zcode')
       ? '本应用可以把选中的模型传给 zcode。'
-      : 'zcode 的 CLI 没有 --model：套餐与模型只能在 ZCode 设置里切换，本应用只读取展示。',
+      : 'ZCode 的 CLI 没有 --model：本应用会按本次选择临时传入模型，不改写 ZCode 自己的配置。',
     switchHint:
-      '在 ZCode 里打开「设置 → 模型 / 套餐」刷新或切换；选好后从这里发起对话就会用它。若刷新后仍显示未订阅，请核对领取权益时用的是哪个账号。',
+      '账号套餐与登录仍在 ZCode 里管理；普通模型可在本应用（或 ZCode「设置 → 模型」）切换。若刷新后仍显示未订阅，请核对领取权益时用的是哪个账号。',
   };
 }
 

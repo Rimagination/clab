@@ -448,7 +448,8 @@ class UpdateController {
   }
 
   async check(): Promise<UpdateState> {
-    if (this.state.phase === 'checking' || this.state.phase === 'downloading') {
+    // A periodic check must not discard a verified download awaiting the user's restart.
+    if (this.state.phase === 'checking' || this.state.phase === 'downloading' || this.state.phase === 'ready') {
       return this.getState();
     }
     if (!this.state.supported) {
@@ -476,7 +477,7 @@ class UpdateController {
       });
 
       if (decision.status === 'invalid') {
-        // 旧版客户端（≤1.0.0）内置旧公钥，看到新私钥签的清单必然「签名不匹配」。
+        // 0.1.0 使用旧公钥，识别不了 0.2.0 起的发布签名。
         // 这是唯一可以把它解释成「需要手动更新一次」的组合；其余 code 一律照实报错。
         if (isLegacyPubkeyFailure(decision.code, this.state.currentVersion)) {
           const parsed = parseManifest(raw);

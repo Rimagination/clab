@@ -1,0 +1,54 @@
+import { useEffect, useState } from 'react';
+import { Checkbox } from 'tdesign-react';
+import { api } from '../api';
+import { useTranslation } from '../i18n';
+import { ConfirmDialog } from './ConfirmDialog';
+
+interface Props {
+  endpoint?: string;
+  title: string;
+  detail: string;
+  confirmText: string;
+  agentName: (agent?: string) => string;
+  onDelete: (nativeTarget?: string) => Promise<boolean> | boolean | void;
+  onClose: () => void;
+}
+
+export function DeleteConversationDialog({ endpoint, title, detail, confirmText, agentName, onDelete, onClose }: Props) {
+  const { t } = useTranslation();
+  const [options, setOptions] = useState<{ agent?: string; target?: string }>();
+  const [includeNative, setIncludeNative] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    if (!endpoint) return;
+    const controller = new AbortController();
+    void api.get(endpoint + '/native', { cache: 'no-store', signal: controller.signal }).then(async response => {
+      const body = response.ok ? await response.json() : {};
+      if (!controller.signal.aborted) setOptions({ agent: body.agent, target: body.available ? body.target : undefined });
+    }).catch(() => {
+      if (!controller.signal.aborted) setOptions({});
+    });
+    return () => controller.abort();
+  }, [endpoint]);
+
+  const nativeTarget = includeNative ? options?.target : undefined;
+  const agent = agentName(options?.agent);
+  return <ConfirmDialog open title={title} danger
+    confirmText={deleting ? t('chat.actions.deleting') : nativeTarget ? t('chat.actions.deleteBoth') : confirmText}
+    confirmDisabled={deleting || (!!endpoint && !options)} onCancel={() => { if (!deleting) onClose(); }}
+    onConfirm={async () => {
+      if (deleting) return;
+      setDeleting(true);
+      try { if (await onDelete(nativeTarget) !== false) onClose(); }
+      finally { setDeleting(false); }
+    }}>
+    <div className="grid gap-2">
+      <p>{nativeTarget ? t('chat.actions.deleteNativeBody', { agent }) : detail}</p>
+      {endpoint && !options && <p role="status">{t('chat.actions.checkingNativeDelete')}</p>}
+      {options?.target && <Checkbox checked={includeNative} disabled={deleting}
+        onChange={setIncludeNative}>{t('chat.actions.includeNativeDelete', { agent })}</Checkbox>}
+      {endpoint && options && !options.target && <p className="text-secondary">{t('chat.actions.nativeDeleteUnavailable')}</p>}
+    </div>
+  </ConfirmDialog>;
+}

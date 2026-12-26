@@ -23,8 +23,10 @@
  *     用 `on-request` 只会把一轮对话挂死；
  *   - **没有**「本会话始终允许」与逐次门禁回调，这一点不假装支持。
  *
- * A176：`@openai/codex-sdk` 没有 MCP 注入面（ThreadOptions 里没有
- * `mcpServers`），所以知识库结果由宿主按本轮用户请求提供。
+ * A176：`@openai/codex-sdk` 的 ThreadOptions 没有 `mcpServers`，但
+ * `CodexOptions.config` 支持按轮写入 `mcp_servers`。知识库结果仍由宿主按本轮
+ * 用户请求提供；仅「我的助理」轮次按需注入 Clab 受控 stdio MCP
+ * （见 server/assistant-control.ts），独立审阅保持不注入任何 MCP。
  *
  * ## 二进制
  *
@@ -55,6 +57,7 @@ function loadSdk(): Promise<CodexSdkModule> {
   return sdkPromise;
 }
 import { AsyncQueue, linkAbort } from '../channel.js';
+import { clabMcpServerSpec } from '../../assistant-control.js';
 import { toUnpackedPath } from '../sdkRuntime.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
 import { findExecutable, resolveAnyLaunchTarget, runCapture } from '../probe.js';
@@ -67,8 +70,9 @@ import {
 } from '../credentialStatus.js';
 import { recoveryHintFor } from '../recovery.js';
 import { withAnswerLanguagePrefix } from '../../answer-language.js';
-import { boundProvider } from '../../shared-providers.js';
-import { codexTurnReceipt } from '../codexTurnReceipt.js';
+import { boundProvider, providerForTurn } from '../../shared-providers.js';
+import { readCodexTurnMetadata } from '../codexTurnReceipt.js';
+import { sampleCodex } from '../codex-prompt-sample.js';
 import type {
   AgentDescriptor,
   AgentEvent,
@@ -198,22 +202,34 @@ function sharedConfigOverrides(provider: SharedCodexProvider): string[] {
   ];
 }
 
-function codexChildEnv(provider: SharedCodexProvider) {
+function codexChildEnv(provider: SharedCodexProvider | undefined, extra?: Record<string, string>) {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && !['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY'].includes(key.toUpperCase())) env[key] = value;
+    if (value === undefined) continue;
+    if (provider && ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY'].includes(key.toUpperCase())) continue;
+    env[key] = value;
   }
-  env[providerKeyEnv] = provider.key;
+  if (provider) env[providerKeyEnv] = provider.key;
+  if (extra) Object.assign(env, extra);
   return env;
 }
 
 function currentCredential(): Pick<AgentStatus, 'availability' | 'message' | 'probeState' | 'statusSummary' | 'statusDetail'> {
   const shared = boundProvider('codex');
-  if (shared || process.env.OPENAI_API_KEY) {
-    const summary = shared ? `已绑定共享配置「${shared.name}」` : '已通过环境变量配置凭据';
+  if (shared) {
+    const summary = `已绑定共享配置「${shared.name}」`;
     return { availability: 'ready', message: summary + '（未校验）', statusSummary: summary, statusDetail: '未校验' };
   }
-  return resolveCodexCredential(inspectCodexCredentials());
+  // The native CLI prefers ~/.codex/auth.json over an ambient OPENAI_API_KEY;
+  // report the credential it will actually use instead of the stale env key.
+  const native = inspectCodexCredentials();
+  if (native.state === 'present' || native.state === 'expired-refreshable') {
+    return resolveCodexCredential(native);
+  }
+  if (process.env.OPENAI_API_KEY) {
+    return { availability: 'ready', message: '已通过环境变量配置凭据（未校验）', statusSummary: '已通过环境变量配置凭据', statusDetail: '未校验' };
+  }
+  return resolveCodexCredential(native);
 }
 
 /**
@@ -401,7 +417,7 @@ export class CodexSdkAdapter implements AgentProvider {
   }
 
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
-    const shared = boundProvider('codex');
+    const shared = providerForTurn('codex', ctx.sharedProviderFallbackId);
     if (shared) ctx = { ...ctx, model: shared.model };
     yield { type: 'init', sessionId: ctx.sessionId, source: 'native', receipt: shared
       ? { source: 'shared', providerName: shared.name, providerHost: new URL(shared.baseUrl).host, requestedModel: shared.model }
@@ -426,23 +442,47 @@ export class CodexSdkAdapter implements AgentProvider {
     const started = Date.now();
     // P5 修1：done 是否已随 turn.completed 推送（防双推）
     let doneSent = false;
+    // The SDK throws "Codex Exec exited with code 1: <stderr>" after a
+    // turn.failed event already carried the real reason (quota, auth, ...).
+    let reportedError: string | undefined;
+    let exitError: string | undefined;
     // 每轮新建映射器：累积文本的游标不能跨会话串味
     const mapper = createCodexLineageMapper('Codex');
     let threadId: string | undefined;
     const emitNativeReceipt = () => {
       if (!threadId) return;
-      const receipt = codexTurnReceipt(threadId, started, !shared && !ctx.resumeToken);
-      if (receipt) queue.push({ type: 'init', sessionId, receipt });
+      const metadata = readCodexTurnMetadata(threadId, started, !shared && !ctx.resumeToken);
+      if (!metadata) return;
+      const { providerName, ...receipt } = metadata.receipt;
+      queue.push({ type: 'init', sessionId, receipt: shared ? receipt : { ...receipt, providerName } });
+      return metadata;
     };
 
     void (async () => {
-      let tokens = 0;
       try {
         const { Codex } = await loadSdk();
         const binary = await this.locateBinary();
+        const clabSpec = ctx.clabTools && !ctx.conversationOnly ? clabMcpServerSpec(ctx.sessionId) : undefined;
+        const codexEnv = shared || clabSpec ? codexChildEnv(shared, clabSpec?.secretEnv) : undefined;
         const codex = new Codex({
           ...(binary ? { codexPathOverride: binary } : {}),
-          ...(shared ? { configOverrides: sharedConfigOverrides(shared), env: codexChildEnv(shared) } : {}),
+          ...(codexEnv ? { env: codexEnv } : {}),
+          ...(shared ? { configOverrides: sharedConfigOverrides(shared) } : {}),
+          ...(clabSpec
+            ? {
+                // 敏感值在 Codex 子进程环境里，这里只写变量名，避免令牌进命令行
+                config: {
+                  mcp_servers: {
+                    clab: {
+                      command: clabSpec.command,
+                      args: clabSpec.args,
+                      env: clabSpec.env,
+                      env_vars: Object.keys(clabSpec.secretEnv),
+                    },
+                  },
+                },
+              }
+            : {}),
         });
         // 续接时**不传** sandboxMode：`codex exec resume` 没有这个选项，
         // 传了只会让续接失败；沿用创建会话时的沙箱（与 CLI 通道一致）。
@@ -500,29 +540,56 @@ export class CodexSdkAdapter implements AgentProvider {
           }
           if (event.type === 'turn.completed') {
             const u = event.usage;
-            tokens = Number(u.input_tokens ?? 0) + Number(u.output_tokens ?? 0);
             // P5 修1：turn.completed = 语义整轮结束（usage 已在手）——done
             // **在这里推**，不等事件流排干。实测网关拖着不关流时，正文已
             // 显示、计时还在虚跑 10 秒+。turn 之后的事件（如果有）丢弃。
             doneSent = true;
-            emitNativeReceipt();
+            const native = emitNativeReceipt();
+            if (ctx.promptSuggestion) {
+              const thread = threadId;
+              const turn = native?.turnId;
+              if (shared) ctx.promptSuggestion.shared = shared;
+              else if (binary && thread && turn) {
+                const cwd = ctx.cwd || process.cwd();
+                ctx.promptSuggestion.sample = signal => sampleCodex(binary, cwd, thread, turn, signal);
+              }
+            }
+            const tokens = native?.tokens ?? (Number(u.input_tokens ?? 0) + Number(u.output_tokens ?? 0));
             queue.push({
               type: 'done',
               durationMs: Date.now() - started,
               ...(tokens > 0 ? { tokens } : {}),
+              // Use the token count and duration of the same completed text items for throughput.
+              outputTokens: native?.text?.tokens,
+              textSpanMs: native?.text?.durationMs,
+              tokenBreakdown: native?.tokenBreakdown,
             });
             break;
           }
           // 未知事件走原生旁路，保证「不折损」
           if (shared && (event.type === 'error' || event.type === 'turn.failed')) {
             const error = event.type === 'turn.failed' ? event.error : event;
-            queue.push({ type: 'error', message: error.message.replaceAll(shared.key, '[redacted]') });
+            const message = error.message.replaceAll(shared.key, '[redacted]');
+            if (message !== reportedError) {
+              reportedError = message;
+              queue.push({ type: 'error', message });
+            }
             continue;
           }
           const mapped = mapper(event as unknown);
           if (Array.isArray(mapped)) {
-            for (const ev of mapped) queue.push(ev);
+            for (const ev of mapped) {
+              if (ev.type === 'error') {
+                if (ev.message === reportedError) continue;
+                reportedError = ev.message;
+              }
+              queue.push(ev);
+            }
           } else if (mapped) {
+            if (mapped.type === 'error') {
+              if (mapped.message === reportedError) continue;
+              reportedError = mapped.message;
+            }
             queue.push(mapped);
           } else if (
             event.type !== 'item.started' &&
@@ -538,18 +605,17 @@ export class CodexSdkAdapter implements AgentProvider {
         }
 
       } catch (err) {
-        if (!aborted) {
+        if (!aborted && !reportedError) {
           const message = (err as Error)?.message || String(err);
-          queue.push({
-            type: 'error',
-            message: shared ? message.replaceAll(shared.key, '[redacted]') : message,
-          });
+          exitError = shared ? message.replaceAll(shared.key, '[redacted]') : message;
         }
       } finally {
         // P5 修1：done 已在 turn.completed 语义结束时推过（doneSent），
         // 这里只为「流异常结束且没到过 turn.completed」的路径兜底。
         if (!aborted && !doneSent) {
-          emitNativeReceipt();
+          const native = emitNativeReceipt();
+          if (!reportedError && native?.failure) queue.push({ type: 'error', ...native.failure });
+          else if (exitError) queue.push({ type: 'error', message: exitError });
           queue.push({ type: 'done', durationMs: Date.now() - started });
         }
         queue.close();

@@ -1,15 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { Express } from 'express';
-import db, { createSession, getMessagesBySession, getProject, getProjectTask, getSession, updateSession } from './db.js';
+import db, { createSession, getMessagesBySession, getProject, getProjectTask, getSession, updateSession, withTransaction } from './db.js';
+import { realpathSync } from 'node:fs';
+import { checkoutKey, gitWriting, occupyWorkspace, reserveGitWrite, reserveSessionMove, sessionMoving, workspaceRunning } from './workspace-activity.js';
 import { historySummary } from './history.js';
 import { isSessionWorkActive } from './run-hub.js';
-import { git, worktreeArgs, worktreeRootOf, type WorktreeBatch, type WorktreeSlot } from './worktree.js';
+import { createWorktrees, git, worktreeArgs, worktreeRootOf, type WorktreeBatch, type WorktreeSlot } from './worktree.js';
 import { changeWorkspaceIndex, commitStagedWorkspace, readWorkspaceFile, readWorkspaceIndex } from './worktree-index.js';
 import { createWorkspacePullRequest, githubOrigin, githubRepository, readPullRequestInput, registerPullRequestReview } from './worktree-pull-request.js';
 import type { ReviewWorkspace, WorkspaceChanges } from '../shared/worktree-review.js';
 
-type Owner = 'group' | 'task';
+type Owner = 'group' | 'task' | 'session';
 type Workspace = {
   id: string; owner_type: Owner; owner_id: string; agent_id: string; directory: string;
   base_dir: string; branch: string; base_commit: string; session_id: string | null; merged: number;
@@ -31,14 +33,18 @@ CREATE TABLE IF NOT EXISTS review_workspace_prs (
   repository TEXT NOT NULL, url TEXT NOT NULL
 );`);
 
-const using = new Set<string>();
 const writing = new Set<string>();
 const view = (row: Workspace): ReviewWorkspace => ({
   id: row.id, agentId: row.agent_id, directory: row.directory, branch: row.branch,
   sessionId: row.session_id, status: row.merged ? 'merged' : busy(row) ? 'running' : 'ready',
 });
 const get = (id: string) => db.prepare('SELECT * FROM review_workspaces WHERE id=?').get(id) as Workspace | undefined;
-const busy = (row: Workspace) => using.has(row.id) || (!!row.session_id && isSessionWorkActive(row.session_id));
+const busy = (row: Workspace) => workspaceRunning(row.directory) ||
+  (!!row.session_id && (sessionMoving(row.session_id) || isSessionWorkActive(row.session_id)));
+
+export function managedWorkspace(directory: string) {
+  return db.prepare('SELECT * FROM review_workspaces WHERE directory=?').get(directory) as Workspace | undefined;
+}
 
 export function rememberWorktree(owner: Owner, ownerId: string, batch: Pick<WorktreeBatch, 'baseDir'>, slot: WorktreeSlot,
   scheduleRun?: string) {
@@ -65,10 +71,9 @@ export async function recoverScheduledWorktrees(sessionId: string, runId: string
 }
 
 export function useReviewWorkspace(directory: string) {
-  const row = db.prepare('SELECT id,base_dir FROM review_workspaces WHERE directory=?').get(directory) as {id: string; base_dir: string} | undefined;
+  const row = managedWorkspace(directory);
   if (row && writing.has(row.base_dir)) throw new Error('工作树正在提交或合并，请稍后再执行');
-  if (row) using.add(row.id);
-  return () => { if (row) using.delete(row.id); };
+  return occupyWorkspace(directory, row?.session_id ?? row?.owner_id ?? '');
 }
 
 export function linkReviewWorkspace(directory: string, sessionId: string, agentId?: string) {
@@ -188,6 +193,41 @@ async function changesOf(row: Workspace): Promise<WorkspaceChanges> {
     stagedFiles: index.stagedFiles, unstagedFiles: index.unstagedFiles, hasCommits: branchHead.stdout.trim() !== row.base_commit };
 }
 
+// 从已提交快照开始。未提交改动留在原目录，创建失败不能回落到共享目录执行。
+export async function isolateSession(id: string, expectedCwd: string, baseBranch?: string, expectedHead?: string) {
+  const session = getSession(id);
+  if (!session?.cwd || !session.agent_id || session.cwd !== expectedCwd || session.kind !== 'direct' || session.archived_at) {
+    throw new Error('会话或工作目录已变更，请重新打开会话。');
+  }
+  if (isSessionWorkActive(id) || session.paused_message_id || gitWriting(session.cwd)) throw new Error('请先结束当前任务或 Git 操作。');
+  const release = reserveSessionMove(id);
+  try {
+    const root = realpathSync(session.cwd);
+    if (managedWorkspace(root)) throw new Error('当前会话已在独立工作树中。');
+    const top = await git(['rev-parse', '--show-toplevel'], root);
+    if (!top.ok || path.relative(root, realpathSync(top.stdout.trim()))) throw new Error('请选择 Git 仓库根目录。');
+    if (baseBranch && !(await git(['show-ref', '--verify', '--quiet', 'refs/heads/' + baseBranch], root)).ok) {
+      throw new Error('请选择有效的本地基准分支。');
+    }
+    const base = await git(['rev-parse', '--verify', '--end-of-options', baseBranch ? 'refs/heads/' + baseBranch + '^{commit}' : 'HEAD'], root);
+    if (!base.ok) throw new Error('请先在仓库中创建一个提交。');
+    if (!baseBranch && expectedHead && expectedHead !== base.stdout.trim()) throw new Error('当前提交已变更，请重新选择基准。');
+    const batch = await createWorktrees(root, [session.agent_id], id, undefined, base.stdout.trim());
+    const slot = batch.slots.get(session.agent_id);
+    if (!slot?.baseCommit) throw new Error(batch.failures[0]?.reason || '创建工作树失败。');
+    const current = getSession(id);
+    if (current?.cwd !== session.cwd || current.agent_id !== session.agent_id || current.archived_at) {
+      throw new Error('会话已变更，原目录未切换。工作树保留在 ' + slot.dir);
+    }
+    withTransaction(() => {
+      rememberWorktree('session', id, batch, slot);
+      linkReviewWorkspace(slot.dir, id);
+      updateSession(id, { cwd: slot.dir, sdk_session_id: null, sdk_thread_permission: null });
+    });
+    return { cwd: slot.dir, branch: slot.branch };
+  } finally { release(); }
+}
+
 export function registerWorktreeReviewRoutes(app: Express) {
   registerPullRequestReview(app, '/api/review-workspaces/:id/pull-requests', async req => {
     const row = get(req.params.id);
@@ -196,7 +236,12 @@ export function registerWorktreeReviewRoutes(app: Express) {
   });
   app.get('/api/review-workspaces', async (req, res) => {
     const { owner, id } = req.query;
-    if ((owner !== 'group' && owner !== 'task') || typeof id !== 'string') return res.status(400).json({ error: '请选择工作空间' });
+    if ((owner !== 'group' && owner !== 'task' && owner !== 'session') || typeof id !== 'string') return res.status(400).json({ error: '请选择工作空间' });
+    if (owner === 'session') {
+      const cwd = getSession(id)?.cwd;
+      const rows = db.prepare('SELECT * FROM review_workspaces WHERE session_id=? ORDER BY rowid DESC').all(id) as Workspace[];
+      return res.json({ workspaces: rows.filter(row => cwd && checkoutKey(cwd) === checkoutKey(row.directory)).map(view) });
+    }
     const getRows = () => db.prepare('SELECT * FROM review_workspaces WHERE owner_type=? AND owner_id=? ORDER BY rowid DESC').all(owner, id) as Workspace[];
     let rows = getRows();
     if (!rows.length) {
@@ -241,15 +286,20 @@ export function registerWorktreeReviewRoutes(app: Express) {
     const row = get(req.params.id);
     if (!row || row.merged) return res.status(404).json({ error: '工作树不可继续' });
     if (busy(row) || writing.has(row.base_dir)) return res.status(409).json({ error: '工作树仍在使用' });
-    if (row.session_id && getSession(row.session_id)) return res.json({ sessionId: row.session_id });
     if (await branchOf(row.directory) !== row.branch) return res.status(409).json({ error: '工作树分支已切换或移除' });
     if (busy(row) || writing.has(row.base_dir)) return res.status(409).json({ error: '工作树仍在使用' });
     const previous = get(row.id)?.session_id;
-    if (previous && getSession(previous)) return res.json({ sessionId: previous });
+    const target = previous && getSession(previous);
+    if (target) {
+      if (!target.cwd || target.archived_at || checkoutKey(target.cwd) !== checkoutKey(row.directory)) {
+        return res.status(409).json({ error: '原会话已归档或已切换工作目录，请先恢复原工作树。' });
+      }
+      return res.json({ sessionId: previous });
+    }
     const id = randomUUID();
     const at = new Date().toISOString();
     const source = row.owner_type === 'group' ? getSession(row.owner_id) : undefined;
-    createSession({ id, title: `继续工作树 · ${row.agent_id}`, kind: 'direct', model: '', agent_id: row.agent_id,
+    createSession({ id, title: `继续工作树（${row.agent_id}）`, kind: 'direct', model: '', agent_id: row.agent_id,
       sdk_session_id: null, cwd: row.directory, permission_mode: source?.permission_mode ?? 'default',
       agent_ids: null, orchestration: null, reasoning_effort: null, scenario_id: null, system_prompt: null,
       created_at: at, updated_at: at });
@@ -264,7 +314,9 @@ export function registerWorktreeReviewRoutes(app: Express) {
     if (!['commit', 'merge', 'publish', 'pr', 'stage', 'unstage'].includes(action)) return res.sendStatus(404);
     if (busy(row) || writing.has(row.base_dir)) return res.status(409).json({ error: '工作树或主仓库正在使用' });
     writing.add(row.base_dir);
+    let release: (() => void) | undefined;
     try {
+      release = action === 'merge' ? reserveGitWrite(row.directory, row.base_dir) : reserveGitWrite(row.directory);
       if (action === 'stage' || action === 'unstage') {
         const { path: filename, revision, hunkId } = req.body ?? {};
         if (typeof filename !== 'string' || !filename || typeof revision !== 'string' ||
@@ -329,6 +381,7 @@ export function registerWorktreeReviewRoutes(app: Express) {
     } catch (error) {
       res.status(409).json({ error: (error as Error).message });
     } finally {
+      release?.();
       writing.delete(row.base_dir);
     }
   });

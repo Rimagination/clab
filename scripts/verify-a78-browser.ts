@@ -95,7 +95,7 @@ function checkContracts() {
   for (const fn of [
     'browserRect(',
     'browserVisible(',
-    'browserLoad(',
+
     'browserBack(',
     'browserForward(',
     'browserReload(',
@@ -106,7 +106,13 @@ function checkContracts() {
     ok(preload.includes(fn), `契约：preload 暴露 ${fn.replace('(', '')}`);
   }
   ok(preload.includes("ipcRenderer.send('clab:browser-rect'"), '契约：browserRect 走 clab:browser-rect');
+  ok(/browserLoad:\s*process\.argv\.includes\('--clab-conversation-window'\)\s*\?\s*undefined\s*:\s*function\s*\(url\)/.test(preload),
+    '契约：主窗口提供 browserLoad，独立会话窗口禁用该入口');
   ok(preload.includes("ipcRenderer.invoke('clab:browser-load'"), '契约：browserLoad 走 clab:browser-load');
+  ok(/mainWindow\.webContents\.setWindowOpenHandler\([\s\S]*?const link = normalizeBrowserUrl\(target\);\s*if \(link\) void shell\.openExternal\(link\)/.test(main),
+    '契约：主窗口新开链接必须先通过 HTTP 和 HTTPS 校验');
+  ok(/mainWindow\.webContents\.on\('will-redirect'[\s\S]*?origin !== appOrigin\) event\.preventDefault\(\)/.test(main),
+    '契约：主窗口阻断跨来源重定向');
   ok(preload.includes("ipcRenderer.on('clab:browser-state'"), '契约：导航状态经 clab:browser-state 推送');
 
   // —— 渲染进程 ——
@@ -134,13 +140,12 @@ function checkContracts() {
 
   const panel = read('src/components/WorkspacePanel.tsx');
   ok(panel.includes("role=\"tablist\""), '契约：标签行有无障碍语义');
-  ok(panel.includes('<WorkspaceBrowser />'), '契约：浏览器标签挂了组件');
-  ok(panel.includes('<WorkspaceTerminal'), '契约：终端标签挂了组件（P4）');
-  // 没做的功能不能摆按钮。只数 role="tab"：注释里提到「终端」是在解释
-  // 为什么不摆/为什么摆，不能把它当成标签本身。
-  // P4 起终端真的做了，所以是三个：文件 / 浏览器 / 终端。
-  const tabCount = (panel.match(/role="tab"/g) || []).length;
-  ok(tabCount === 3, '契约：恰好三个标签（文件 / 浏览器 / 终端）', `实际 ${tabCount} 个`);
+  ok(/tab === 'browser' \? \(\s*<WorkspaceBrowser\b/.test(panel), '契约：浏览器标签挂了组件');
+  ok(read('src/components/TerminalDrawer.tsx').includes('<WorkspaceTerminal') && !panel.includes('<WorkspaceTerminal'), '契约：终端独立在底部');
+  const tabs = [...panel.matchAll(/role="tab"\s+aria-selected=\{tab === '([^']+)'\}/g)].map(match => match[1]);
+  ok(tabs.join(',') === 'files,git,browser' && (panel.match(/role="tab"/g) || []).length === tabs.length,
+    '契约：右栏三个标签为文件、Git 和浏览器', tabs.join(','));
+  ok(panel.includes('<WorkspaceGit ') && panel.includes('<WorktreeReview '), '契约：Git 标签提供工作区改动和审阅');
   ok(!panel.includes('>设置<'), '契约：没有设置标签（没有设置页，不摆空壳）');
 
   const header = read('src/components/ChatHeader.tsx');

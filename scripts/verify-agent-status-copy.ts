@@ -71,7 +71,7 @@ section('[1] 结论与说明必须分层');
     statusSummary: '检测到本地登录态：catex',
     statusDetail: '未校验；keyblob 文件时间 2026-11-09 10:38（仅供参考）',
   });
-  ok(c.primary === '在线 · 检测到本地登录态：catex', '主行 = 状态词 + 结论', c.primary);
+  ok(c.primary === '在线，检测到本地登录态：catex', '主行 = 状态词 + 结论', c.primary);
   ok(!/keyblob/.test(c.primary), '主行不许出现 keyblob 这类文件时间');
   ok(!!c.detail && /未校验/.test(c.detail), '文件时间/未校验降级到次级提示', c.detail ?? '(无)');
   ok(!!c.detail && /keyblob 文件时间/.test(c.detail), '文件时间只出现在次级提示里');
@@ -83,7 +83,7 @@ section('[1] 结论与说明必须分层');
     message: '已通过环境变量配置凭据（未校验）',
   });
   ok(
-    legacy.primary === '在线 · 已通过环境变量配置凭据',
+    legacy.primary === '在线，已通过环境变量配置凭据',
     '没有新字段时按旧 message 拆句，结论仍干净',
     legacy.primary
   );
@@ -101,7 +101,7 @@ section('[2] 真实检测通过后不显示陈旧提示');
     statusSummary: 'ACP 握手成功：DeepSeek Harness v1.2.3',
     statusDetail: '凭据未校验；会话创建未验证',
   });
-  ok(c.primary === '在线 · ACP 握手成功：DeepSeek Harness v1.2.3', '主行只留结论', c.primary);
+  ok(c.primary === '在线，ACP 握手成功：DeepSeek Harness v1.2.3', '主行只留结论', c.primary);
   ok(c.detail === undefined, '检测通过后「凭据未校验」不再冒充事实', c.detail ?? '(已收起)');
 
   // 失败态不能被实时状态掩盖：超时/未装这类结论必须原样出现。
@@ -189,13 +189,17 @@ section('[5] 详情页按 token 层渲染');
   );
   ok(/agentStatusCopy\(agent\)/.test(src), '状态行走 agentStatusCopy 单出口');
   ok(/data-agent-status-detail/.test(src), '次级提示带稳定锚点（闸门可定位）');
+  ok(/\(entry === 'details' \|\| view\.key !== 'ready'\) && statusCopy\.detail/.test(src),
+    '未就绪的 chat 入口也显示连接详情原因');
+  ok(/data-agent-connection-check/.test(src) && /<GroupAgentCheck/.test(src),
+    '未就绪的资料页提供单 Agent 连接状态与重新检测入口');
   ok(/data-agent-environment/.test(src), 'Antigravity 资料页显示环境状态');
   ok(
     !/agent\.installHint && !showInstallCard/.test(src),
     '接入方式下面不再挂 installHint 灰色散文'
   );
   const panel = readFileSync(path.join(ROOT, 'src/components/AgentDetailPanel.tsx'), 'utf8');
-  ok(!/data-agent-reprobe|data-agent-canary-run/.test(`${src}\n${panel}`), '资料页去掉两个手动检测按钮');
+  ok(!/data-agent-reprobe|data-agent-canary-run/.test(`${src}\n${panel}`), '资料页不使用旧的全量手动检测按钮');
   ok(/data-start-chat/.test(panel) && /entry === 'login' && agent.login/.test(panel), '资料页显示发消息或登录入口');
 }
 

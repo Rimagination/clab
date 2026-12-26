@@ -20,8 +20,10 @@
  *                         [7b] A167 补两档：prompt 态没有这一份 = `injected`（会注入），
  *                         blocked 的 = `sealed`（含敏感内容，不注入）。
  *   [8] 删除即离开    —— 删当前项 → URL 回到 /extensions，右侧不停在幽灵详情。
- *   [9] 差异检测      —— A168/P4：外部新装 → 徽章出现 → 全部应用 → 徽章消失；
- *                         冲突行**不许**有「应用」（会丢用户的编辑）。
+ *   [9] 差异检测      —— A168/P4：外部新装 → 摘要 + 审阅弹窗 → 默认勾选 / 取消部分勾选
+ *                        后同步所选 → 冲突与源消失进入「需要你决定」且只给查看 →
+ *                        「交给助理处理」进入助理会话并发出提示词（拦截 /api/chat，不调用真实模型）；
+ *                        助理正在运行时先等当前回答结束再发，不打断；刷新后不重发未发送的交接。
  *
  * ## 假环境
  *
@@ -632,14 +634,22 @@ try {
       // 肯定式：列表还在。「空态」必须是因为删掉了那一项，而不是整页崩成空白。
       ok((await page.locator('[data-ext-row]').count()) > 0, '删除后列表仍渲染真实行（空态不是整页崩掉的假象）');
 
-      // ── [9] A168 / P4：差异检测（外部新装 / 应用 / 冲突不给一键）──
+      // ── [9] A168 / P4：差异检测（摘要 / 弹窗 / 批量同步 / 交接）──
       console.log('\n[9] 差异检测（P4）');
       const openDrift = async () => {
         await page.waitForSelector('[data-ext-drift]', { timeout: 25000 });
-        if (!(await page.locator('[data-ext-drift-list]').isVisible().catch(() => false))) {
+        if (!(await page.locator('[data-ext-drift-dialog]').isVisible().catch(() => false))) {
           await page.locator('[data-ext-drift-toggle]').click();
         }
-        await page.waitForSelector('[data-ext-drift-list]', { timeout: 10000 });
+        await page.waitForSelector('[data-ext-drift-dialog]', { timeout: 10000 });
+      };
+      const waitFor = async (check, timeout = 15000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (check()) return true;
+          await new Promise(r => setTimeout(r, 100));
+        }
+        return check();
       };
 
       await page.goto(`${base}/extensions`, { waitUntil: 'domcontentloaded' });
@@ -669,21 +679,77 @@ try {
       await page.locator('[data-ext-refresh]').click();
       await openDrift();
       const total = await page.getAttribute('[data-ext-drift]', 'data-ext-drift-total');
-      ok(Number(total) >= 2, '差异提示出现且条数 ≥ 2', total);
+      ok(Number(total) >= 2, '差异摘要出现且条数 ≥ 2', total);
       ok(
-        (await page.getAttribute('[data-ext-drift-row="skill:delta"]', 'data-ext-drift-state')) === 'new',
-        'delta 显示为「新发现」'
+        (await page.locator('[data-ext-drift-decision-list]').count()) === 0,
+        '当前全是可以直接同步，不显示「需要你决定」'
       );
-      ok(await page.locator('[data-ext-drift-apply-all]').isVisible(), '多条可应用时出现「全部应用」');
+      ok(
+        (await page.getAttribute('[data-ext-drift-row="skill:delta"]', 'data-ext-drift-state')) === 'new' &&
+          (await page.getAttribute('[data-ext-drift-row="skill:delta"]', 'data-ext-drift-selected')) === '1',
+        'delta 显示为「新发现」且默认勾选'
+      );
+      ok(
+        (await page.getAttribute('[data-ext-drift-row="skill:beta"]', 'data-ext-drift-state')) === 'new' &&
+          (await page.getAttribute('[data-ext-drift-row="skill:beta"]', 'data-ext-drift-selected')) === '1',
+        'beta 也默认勾选'
+      );
+      ok(
+        (await page.locator('[data-ext-drift-apply-selected]').innerText()).includes('同步所选（2）'),
+        '底部按钮显示已选数量',
+        await page.locator('[data-ext-drift-apply-selected]').innerText()
+      );
 
-      await page.locator('[data-ext-drift-apply-all]').click();
-      await page.waitForSelector('[data-ext-drift]', { state: 'detached', timeout: 25000 });
-      ok(true, '全部应用后差异提示消失（不是「应用了但徽章还挂着」）');
+      // 取消一条，只同步所选的 delta
+      await page.locator('[data-ext-drift-check="skill:beta"]').uncheck();
+      ok(
+        (await page.getAttribute('[data-ext-drift-row="skill:beta"]', 'data-ext-drift-selected')) === '0',
+        '取消勾选 beta 后状态变为未选'
+      );
+      ok(
+        (await page.locator('[data-ext-drift-apply-selected]').innerText()).includes('同步所选（1）'),
+        '批量按钮随勾选数量更新'
+      );
+      await page.locator('[data-ext-drift-apply-selected]').click();
+      await page.waitForSelector('[data-ext-drift-row="skill:delta"]', { state: 'detached', timeout: 25000 });
+      ok(
+        (await page.locator('[data-ext-drift-result]').innerText()).includes('已同步 1 条'),
+        '只同步了所选的 1 条',
+        await page.locator('[data-ext-drift-result]').innerText().catch(() => '')
+      );
+      ok(
+        (await page.getAttribute('[data-ext-drift-row="skill:beta"]', 'data-ext-drift-state')) === 'new' &&
+          (await page.getAttribute('[data-ext-drift-row="skill:beta"]', 'data-ext-drift-selected')) === '0',
+        '未勾选的 beta 留在清单里，且没有被偷偷重新勾上'
+      );
+      drep = await json(await fetch(`${base}/api/extensions/drift`));
+      ok(
+        drep.counts?.new === 1 && drep.entries?.some(e => e.name === 'beta'),
+        '服务端差异只剩 beta',
+        JSON.stringify(drep.counts)
+      );
+
+      // 再全选剩余项并同步，弹窗提示处理完成
+      await page.locator('[data-ext-drift-select-all]').click();
+      ok(
+        (await page.getAttribute('[data-ext-drift-row="skill:beta"]', 'data-ext-drift-selected')) === '1',
+        '点击全选后 beta 重新勾选'
+      );
+      await page.locator('[data-ext-drift-apply-selected]').click();
+      await page.waitForSelector('[data-ext-drift-row="skill:beta"]', { state: 'detached', timeout: 25000 });
+      ok(
+        await page.locator('[data-ext-drift-dialog]').getByText('扩展变化已经处理完了。').isVisible(),
+        '清单清空后弹窗给出完成态'
+      );
+      await page.locator('[data-ext-drift-dialog]').getByRole('button', { name: '完成', exact: true }).click();
+      await page.waitForSelector('[data-ext-drift-dialog]', { state: 'detached', timeout: 10000 });
+      await page.waitForSelector('[data-ext-drift]', { state: 'detached', timeout: 10000 });
+      ok(true, '同步完成后关闭弹窗且摘要消失（不是「应用了但徽章还挂着」）');
       // 应用后列表由 onRefresh 异步重拉，等行真正渲染出来再断言，避免读在刷新前
       await page.waitForSelector('[data-ext-row="skill:delta"]', { state: 'visible', timeout: 25000 });
       ok(await page.locator('[data-ext-row="skill:delta"]').isVisible(), '列表里出现了 delta');
 
-      /* 冲突：本地改过 + 源又变了 ⇒ 这一行**不许**给「应用」（会丢用户的编辑） */
+      /* 冲突 + 源消失：都进入「需要你决定」，只给查看，不给勾选/同步 */
       await fetch(`${base}/api/extensions/skill/alpha`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -694,6 +760,7 @@ try {
         '---\nname: alpha\ndescription: alpha 的测试技能\n---\n\n# alpha v9\n',
         'utf8'
       );
+      fs.rmSync(path.join(FAKE_HOME, '.codex', 'skills', 'leaky'), { recursive: true, force: true });
       await page.locator('[data-ext-refresh]').click();
       await openDrift();
       ok(
@@ -701,15 +768,162 @@ try {
         'alpha 显示为「有冲突」'
       );
       ok(
-        (await page.locator('[data-ext-drift-apply="skill:alpha"]').count()) === 0,
-        '冲突行**没有**「应用」按钮（不给一键丢掉自己的编辑）'
+        (await page.getAttribute('[data-ext-drift-row="skill:leaky"]', 'data-ext-drift-state')) === 'gone',
+        'leaky 显示为「源已消失」'
       );
       ok(
-        await page.locator('[data-ext-drift-open="skill:alpha"]').isVisible(),
-        '冲突行给的是「查看」'
+        (await page.locator('[data-ext-drift-safe-list]').count()) === 0,
+        '没有可直接同步的条目时不渲染同步区'
+      );
+      ok(
+        (await page.locator('[data-ext-drift-decision-list] [data-ext-drift-row]').count()) === 2,
+        '冲突与源消失都进入决策区'
+      );
+      ok(
+        (await page.locator('[data-ext-drift-check="skill:alpha"]').count()) === 0 &&
+          (await page.locator('[data-ext-drift-check="skill:leaky"]').count()) === 0,
+        '决策项没有勾选框'
+      );
+      ok(
+        (await page.locator('[data-ext-drift-apply="skill:alpha"]').count()) === 0 &&
+          (await page.locator('[data-ext-drift-apply-selected]').count()) === 0,
+        '决策项没有「同步」按钮（不给一键丢掉自己的编辑或删库）'
+      );
+      ok(
+        await page.locator('[data-ext-drift-open="skill:alpha"]').isVisible() &&
+          await page.locator('[data-ext-drift-open="skill:leaky"]').isVisible(),
+        '冲突与源消失都只提供「查看」'
       );
       const alphaAfter = await json(await fetch(`${base}/api/extensions/skill/alpha`));
       ok(alphaAfter.item?.body === '# 我又改了一次\n', '本地正文没有被差异检测动过', alphaAfter.item?.body);
+
+      // 交给助理：进入助理会话并自动发送当前清单（拦截 /api/chat，不调用真实模型）
+      const handoffRequests = [];
+      await page.route('**/api/chat', async route => {
+        const body = route.request().postDataJSON();
+        handoffRequests.push(body);
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: '验证拦截：不调用真实模型' }),
+        });
+      });
+      await page.locator('[data-ext-drift-handoff]').click();
+      await page.waitForSelector('[data-ext-drift-dialog]', { state: 'detached', timeout: 10000 });
+      ok(
+        (await page.evaluate(() => location.pathname)) === '/chat/clab-personal-assistant',
+        '交给助理后进入「我的助理」会话',
+        await page.evaluate(() => location.pathname)
+      );
+      const gotHandoff = await waitFor(() => handoffRequests.length > 0, 20000);
+      ok(gotHandoff, '助理空闲时自动发送交接提示词');
+      const handoffBody = handoffRequests[0] ?? {};
+      ok(handoffBody.sessionId === 'clab-personal-assistant', '发送目标就是助理会话', String(handoffBody.sessionId));
+      ok(
+        typeof handoffBody.message === 'string' &&
+          handoffBody.message.includes('请帮我处理 Clab 的扩展变化') &&
+          handoffBody.message.includes('需要判断的变化') &&
+          handoffBody.message.includes('alpha') &&
+          handoffBody.message.includes('leaky') &&
+          handoffBody.message.includes('不要覆盖本地编辑或删除条目'),
+        '交接提示词包含当前清单与冲突/删除边界',
+        String(handoffBody.message).slice(0, 120)
+      );
+      await page.waitForTimeout(800);
+      ok(handoffRequests.length === 1, '交接发送失败后不会自动无限重试', `requests=${handoffRequests.length}`);
+      await page.unroute('**/api/chat');
+
+      // 助理正在运行：先占住一轮，再交接；必须等这一轮结束才发，不打断当前回答
+      const busyRequests = [];
+      let releaseBusy;
+      const busyHeld = new Promise(resolve => { releaseBusy = resolve; });
+      let holdNext = true;
+      await page.route('**/api/chat', async route => {
+        const body = route.request().postDataJSON();
+        busyRequests.push(body);
+        if (holdNext) {
+          holdNext = false;
+          await busyHeld;
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: '验证拦截：不调用真实模型' }),
+          }).catch(() => {});
+          return;
+        }
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: '验证拦截：不调用真实模型' }),
+        });
+      });
+      const composer = page.locator('t-chat-sender textarea').first();
+      await composer.waitFor({ state: 'visible', timeout: 20000 });
+      await composer.fill('先占住助理这一轮');
+      await composer.press('Enter');
+      ok(await waitFor(() => busyRequests.length === 1, 15000), '助理有一轮正在运行（拦截请求保持挂起）', `requests=${busyRequests.length}`);
+      await page.getByRole('button', { name: '扩展', exact: true }).click();
+      await page.waitForSelector('[data-ext-panel]', { timeout: 20000 });
+      await openDrift();
+      await page.locator('[data-ext-drift-handoff]').click();
+      await page.waitForSelector('[data-ext-drift-dialog]', { state: 'detached', timeout: 10000 });
+      await page.waitForTimeout(800);
+      ok(
+        busyRequests.length === 1 &&
+          (await page.evaluate(() => location.pathname)) === '/chat/clab-personal-assistant',
+        '助理运行中不立即发送交接（不打断当前回答）',
+        `requests=${busyRequests.length} path=${await page.evaluate(() => location.pathname)}`
+      );
+      releaseBusy();
+      ok(await waitFor(() => busyRequests.length >= 2, 20000), '当前回答结束后才自动发送交接提示词', `requests=${busyRequests.length}`);
+      ok(
+        typeof busyRequests[1]?.message === 'string' &&
+          busyRequests[1].message.includes('请帮我处理 Clab 的扩展变化'),
+        '延迟发送的仍是交接提示词'
+      );
+      await page.unroute('**/api/chat');
+
+      // 刷新页面：尚未发出的交接内容只活在当前页面内存里，刷新后不应自动重发
+      const reloadRequests = [];
+      let releaseReload;
+      const reloadHeld = new Promise(resolve => { releaseReload = resolve; });
+      let holdReload = true;
+      await page.route('**/api/chat', async route => {
+        const body = route.request().postDataJSON();
+        reloadRequests.push(body);
+        if (holdReload) {
+          holdReload = false;
+          await reloadHeld;
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: '验证拦截：不调用真实模型' }),
+          }).catch(() => {});
+          return;
+        }
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: '验证拦截：不调用真实模型' }),
+        });
+      });
+      const composer2 = page.locator('t-chat-sender textarea').first();
+      await composer2.waitFor({ state: 'visible', timeout: 20000 });
+      await composer2.fill('再占住助理一轮');
+      await composer2.press('Enter');
+      ok(await waitFor(() => reloadRequests.length === 1, 15000), '助理再次进入运行中', `requests=${reloadRequests.length}`);
+      await page.getByRole('button', { name: '扩展', exact: true }).click();
+      await page.waitForSelector('[data-ext-panel]', { timeout: 20000 });
+      await openDrift();
+      await page.locator('[data-ext-drift-handoff]').click();
+      await page.waitForSelector('[data-ext-drift-dialog]', { state: 'detached', timeout: 10000 });
+      await page.waitForTimeout(500);
+      ok(reloadRequests.length === 1, '刷新前交接仍在等待', `requests=${reloadRequests.length}`);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(1200);
+      ok(reloadRequests.length === 1, '刷新后不重发未发送的交接内容', `requests=${reloadRequests.length}`);
+      releaseReload();
+      await page.unroute('**/api/chat');
     } finally {
       await browser.close();
     }

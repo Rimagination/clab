@@ -11,7 +11,7 @@ import { dataDirPath } from '../paths.js';
 
 const attachmentDir = join(dataDirPath, CHAT_ATTACHMENT_IMAGE_DIRECTORY);
 
-function imageMatchesExtension(bytes: Buffer, ext: string): boolean {
+export function imageMatchesExtension(bytes: Buffer, ext: string): boolean {
   const startsWith = (hex: string) => bytes.toString('hex', 0, hex.length / 2) === hex;
   switch (ext) {
     case 'png': return startsWith('89504e470d0a1a0a');

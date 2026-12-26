@@ -50,7 +50,7 @@ const PROVIDERS: readonly ProviderContact[] = [
     docs: 'https://platform.minimax.cn/docs/api-reference/text-openai-api', region: 'cn',
   },
   {
-    id: 'siliconflow', name: '硅基流动 · SiliconFlow', keyEnv: 'SILICONFLOW_API_KEY',
+    id: 'siliconflow', name: '硅基流动 SiliconFlow', keyEnv: 'SILICONFLOW_API_KEY',
     baseUrl: 'https://api.siliconflow.cn/v1', models: ['deepseek-ai/DeepSeek-V3.2', 'Qwen/Qwen3-8B'],
     docs: 'https://docs.siliconflow.cn/docs/api/chat-completions-post', region: 'cn',
   },

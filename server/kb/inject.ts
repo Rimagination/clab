@@ -98,7 +98,7 @@ export function buildKbInjection(sessionId: string, query: string): KbInjection 
     const result = searchKnowledge({
       sessionId,
       query: clip(q, 400),
-      // 显式固定为本工作区：本项目/全部必须由用户在面板里显式开启，
+      // 显式固定为本工作区：本项目/全部必须由用户在「设置 → 知识库」显式开启，
       // 注入路径不替用户做这个决定。
       scope: 'workspace',
       excludeCurrentSession: true,

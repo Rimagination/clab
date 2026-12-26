@@ -135,6 +135,9 @@ export function resolveSdkRuntime(spec?: SdkSpec): SdkRuntime {
     if (isWorkbuddyConfigDir(configDir)) {
       env.USERPROFILE = ensureIsolatedProfile(configDir);
       env.HOME = os.homedir();
+      // 首次登录时，云端产品配置同步会卡在同一个登录刷新上，挡住 SDK 握手。
+      // 本地已有官方产品配置快照，远端同步不参与首轮启动。
+      env.CODEBUDDY_REMOTE_CONFIG_DISABLED = '1';
     }
   }
 

@@ -171,6 +171,7 @@ const d3 = drift.scanDrift();
 ok(d3.counts.new === 1, '发现 1 条新装', d3.counts.new);
 const gamma = d3.entries.find(e => e.name === 'gamma');
 ok(gamma?.state === 'new', 'gamma 是 new', gamma?.state);
+ok(gamma?.copyOnly === false, 'new 不是副本更新', gamma?.copyOnly);
 ok(gamma?.agentId === 'cursor', '来源记的是 cursor', gamma?.agentId);
 ok(String(gamma?.detail).includes('cursor'), 'detail 说清了「在哪装的」', gamma?.detail);
 ok(
@@ -184,6 +185,7 @@ fs.writeFileSync(path.join(ALPHA_DIR, 'SKILL.md'), skillText('alpha', 'alpha 的
 const d4 = drift.scanDrift();
 const alphaUpd = d4.entries.find(e => e.name === 'alpha');
 ok(alphaUpd?.state === 'updated', 'alpha 是 updated', alphaUpd?.state);
+ok(alphaUpd?.copyOnly === false, '主来源更新不是副本变化', alphaUpd?.copyOnly);
 ok(
   store.findItem('skill', 'alpha')?.body?.includes('v1') === true,
   '库里还是旧正文（差异只是报告，没有自动跟）',
@@ -196,7 +198,12 @@ fs.writeFileSync(path.join(ALPHA_DIR, 'SKILL.md'), skillText('alpha', 'alpha 的
 const d5 = drift.scanDrift();
 const alphaConf = d5.entries.find(e => e.name === 'alpha');
 ok(alphaConf?.state === 'conflict', 'alpha 变成 conflict', alphaConf?.state);
-ok(String(alphaConf?.detail).includes('改过'), 'detail 点明了「你改过这条」', alphaConf?.detail);
+ok(alphaConf?.copyOnly === false, '冲突不是副本变化', alphaConf?.copyOnly);
+ok(
+  String(alphaConf?.detail).includes('本地编辑') && String(alphaConf?.detail).includes('已更新'),
+  'detail 点明了「你改过这条」',
+  alphaConf?.detail
+);
 
 const applied5 = drift.applyDrift([{ kind: 'skill', name: 'alpha' }]);
 ok(applied5.results[0]?.outcome === 'conflict', '应用冲突项 → 结论是 conflict（不是成功）', applied5.results[0]?.outcome);
@@ -229,6 +236,7 @@ fs.rmSync(BETA_DIR, { recursive: true, force: true });
 const d7 = drift.scanDrift();
 const betaGone = d7.entries.find(e => e.name === 'beta');
 ok(betaGone?.state === 'gone', 'beta 是 gone', betaGone?.state);
+ok(betaGone?.copyOnly === false, 'gone 不是副本变化', betaGone?.copyOnly);
 ok(betaGone?.agentId === null, 'gone 没有来源 agentId', betaGone?.agentId);
 const applied7 = drift.applyDrift([{ kind: 'skill', name: 'beta' }]);
 ok(applied7.results[0]?.outcome === 'missing', '对 gone 应用 → missing（不假装成功）', applied7.results[0]?.outcome);
@@ -312,6 +320,7 @@ fs.writeFileSync(path.join(DELTA_GEMINI, 'SKILL.md'), skillText('delta', 'delta 
 const d11 = drift.scanDrift();
 const deltaDrift = d11.entries.find(e => e.name === 'delta');
 ok(deltaDrift?.state === 'updated', '副本变了 → updated', deltaDrift?.state);
+ok(deltaDrift?.copyOnly === true, '只有副本变化时标为 copyOnly', deltaDrift?.copyOnly);
 ok(deltaDrift?.agentId === 'gemini', '报的是真正变了的那个来源（gemini）', deltaDrift?.agentId);
 ok(String(deltaDrift?.detail).includes('gemini'), 'detail 指明了哪个来源变了', deltaDrift?.detail);
 ok(
@@ -351,6 +360,79 @@ ok(
   fs.readFileSync(path.join(ALPHA_DIR, 'SKILL.md'), 'utf8').includes('# alpha v4'),
   '源文件内容就是最后一次写的那份（我们从不写回源文件）'
 );
+
+section('13 批量处理弹窗与助理交接');
+
+const dialogSrc = stripComments(
+  fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'ExtensionDriftDialog.tsx'), 'utf8')
+);
+const handoffSrc = stripComments(
+  fs.readFileSync(path.join(process.cwd(), 'src', 'assistant-handoff.ts'), 'utf8')
+);
+const chatPageSrc = stripComments(
+  fs.readFileSync(path.join(process.cwd(), 'src', 'pages', 'ChatPage.tsx'), 'utf8')
+);
+const appSrc = stripComments(fs.readFileSync(path.join(process.cwd(), 'src', 'App.tsx'), 'utf8'));
+
+ok(/ExtensionDriftDialog/.test(panelSrc), '扩展栏的清单放进 ExtensionDriftDialog 弹窗');
+ok(
+  /data-ext-drift-summary/.test(panelSrc) && /data-ext-drift-toggle/.test(panelSrc),
+  '侧栏只保留摘要与「审阅」入口'
+);
+ok(!/data-ext-drift-list/.test(panelSrc), '旧的内联差异列表已移除');
+ok(
+  /const isSafe = .*state === 'new' \|\| entry\.state === 'updated'/.test(dialogSrc),
+  '可直接同步只包含 new 与 updated'
+);
+ok(/const safe = useMemo\(\(\) => report\.entries\.filter\(isSafe\)/.test(dialogSrc), '安全项与决策项分开');
+ok(
+  /new Set\(safe\.map\(keyOf\)\)/.test(dialogSrc),
+  '可直接同步默认勾选全部，决策项没有勾选框'
+);
+ok((dialogSrc.match(/type="checkbox"/g) ?? []).length === 1, '只有可直接同步行有 checkbox');
+ok(/data-ext-drift-safe-list/.test(dialogSrc) && /data-ext-drift-decision-list/.test(dialogSrc), '两段清单都有挂点');
+ok(
+  /data-ext-drift-apply-selected/.test(dialogSrc) &&
+    /safe\.filter\(entry => selected\.has\(keyOf\(entry\)\)\)/.test(dialogSrc),
+  '同步所选只提交已勾选的安全项'
+);
+ok(
+  /data-ext-drift-open/.test(dialogSrc) && !/data-ext-drift-apply="/.test(dialogSrc),
+  '决策项只提供「查看」，没有一键应用'
+);
+ok(/副本已更新/.test(dialogSrc), '副本变化单独标为「副本已更新」');
+ok(
+  /entry\.state === 'updated' && entry\.copyOnly/.test(dialogSrc),
+  '只有 updated 且 copyOnly 才显示副本标签'
+);
+ok(
+  /冲突不会覆盖你的编辑/.test(dialogSrc) && /也不会自动删除/.test(dialogSrc),
+  '弹窗写明冲突不覆盖、gone 不自动删除'
+);
+ok(/data-ext-drift-handoff/.test(dialogSrc) && /交给助理处理/.test(dialogSrc), '弹窗提供交给助理处理');
+ok(
+  /queueAssistantHandoff\(prompt\);[\s\S]{0,200}handleSelectSession\(ASSISTANT_SESSION_ID\)/.test(appSrc),
+  '交给助理先把提示词入队，再切到助理会话'
+);
+ok(
+  /peekAssistantHandoff\(\)/.test(chatPageSrc) &&
+    /currentSessionId !== ASSISTANT_SESSION_ID/.test(chatPageSrc) &&
+    /!messagesLoaded \|\| messagesFailed \|\| loading \|\| agentSwitching \|\| pausing/.test(chatPageSrc),
+  '助理空闲才发送，运行中等待当前回答结束'
+);
+ok(/takeAssistantHandoff\(next\.id\)/.test(chatPageSrc), '发送前按队列项 ID 取出，避免重复发送');
+ok(/pending\.push\(item\)/.test(handoffSrc), '交接队列按项追加');
+
+const handoff = await import('../src/assistant-handoff.ts');
+const firstHandoff = handoff.queueAssistantHandoff('处理同一份清单');
+const secondHandoff = handoff.queueAssistantHandoff('处理同一份清单');
+ok(!!firstHandoff && !!secondHandoff && firstHandoff.id !== secondHandoff.id, '重复点击相同清单会生成不同的队列项');
+ok(handoff.peekAssistantHandoff()?.id === firstHandoff?.id, '队列按先进先出发送');
+ok(handoff.takeAssistantHandoff('not-the-head') === null, '用不匹配的 ID 取不出队列头');
+ok(handoff.takeAssistantHandoff(firstHandoff!.id)?.prompt === '处理同一份清单', '成功取出第一条');
+ok(handoff.peekAssistantHandoff()?.id === secondHandoff?.id, '第二条仍在队列中');
+ok(handoff.queueAssistantHandoff('   ') === null, '空白提示词不入队');
+handoff.takeAssistantHandoff(secondHandoff!.id);
 
 /* ══════════════ 收尾 ══════════════ */
 

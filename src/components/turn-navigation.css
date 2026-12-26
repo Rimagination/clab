@@ -1,8 +1,16 @@
 .tc-turn-rail {
+  /* 线段是实心块，直接用文字色会显得比旁边细字更重；沿用「深度思考」的次级色并按比例降低浓度 */
+  --tc-turn-marker: color-mix(in srgb, var(--td-text-color-secondary) 58%, transparent);
+  --tc-turn-marker-active: color-mix(in srgb, var(--td-brand-color) 58%, transparent);
   position: absolute;
   inset: 0;
   z-index: 12;
   pointer-events: none;
+}
+
+:root.dark .tc-turn-rail {
+  --tc-turn-marker: color-mix(in srgb, var(--td-text-color-secondary) 78%, transparent);
+  --tc-turn-marker-active: color-mix(in srgb, var(--td-brand-color) 74%, transparent);
 }
 
 .tc-turn-rail-track {
@@ -10,7 +18,7 @@
   inset-inline-start: 0;
   top: 50%;
   translate: 0 -50%;
-  width: 28px;
+  width: 32px;
   max-height: calc(100% - 24px);
   overflow: auto;
   scrollbar-width: none;
@@ -22,12 +30,12 @@
   display: flex;
   align-items: center;
   width: 100%;
-  height: 18px;
-  padding-inline-start: 5px;
+  min-height: 32px;
+  padding-inline-start: 6px;
   border: 0;
   border-radius: var(--td-radius-default);
   background: transparent;
-  color: var(--td-text-color-placeholder);
+  color: var(--tc-turn-marker);
   cursor: pointer;
 }
 
@@ -40,7 +48,7 @@
   transform-origin: left;
   transition: transform 160ms ease-out, color 160ms ease-out;
 }
-.tc-turn-marker[aria-current] { color: var(--td-brand-color); }
+.tc-turn-marker[aria-current] { color: var(--tc-turn-marker-active); }
 .tc-turn-marker[aria-current] > span { transform: scaleX(0.8); }
 .tc-turn-marker:is(:hover, :focus-visible) { color: var(--td-text-color-primary); }
 .tc-turn-marker:is(:hover, :focus-visible) > span { transform: scaleX(1); }
@@ -72,56 +80,14 @@
 .tc-turn-preview strong { -webkit-line-clamp: 2; font-weight: 600; }
 .tc-turn-preview p { margin: 0.25rem 0 0; -webkit-line-clamp: 3; color: var(--td-text-color-secondary); }
 
-.tc-round-picker { min-width: 0; }
-.tc-round-picker-label { display: block; margin-block-end: 4px; font-size: var(--text-caption); color: var(--td-text-color-secondary); }
-.tc-round-picker-trigger, .tc-round-option {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  min-width: 0;
-  gap: 8px;
-  text-align: start;
-  cursor: pointer;
-}
-.tc-round-picker-trigger {
-  min-height: 36px;
-  padding: 6px 9px;
-  border: 1px solid var(--tc-edge);
-  border-radius: var(--td-radius-default);
-  background: var(--td-bg-color-component);
-}
-.tc-round-picker-trigger:disabled { opacity: 0.55; cursor: default; }
-.tc-round-picker-trigger:is(:hover, [aria-expanded="true"]) { background: var(--tc-fill-hover); }
-.tc-round-picker-trigger[aria-expanded="true"] :last-child:is(svg) { rotate: 180deg; }
-.tc-round-picker-list {
-  max-height: min(10.5rem, 32dvh);
-  margin-block-start: 4px;
-  padding: 4px;
-  overflow: auto;
-  scrollbar-gutter: stable;
-  border: 1px solid var(--tc-edge);
-  border-radius: var(--td-radius-default);
-  background: var(--td-bg-color-container);
-}
-.tc-round-option {
-  min-height: 32px;
-  padding: 5px 7px;
-  border-radius: var(--td-radius-default);
-}
-.tc-round-option:is(:hover, :focus-visible) { background: var(--tc-fill-hover); }
-.tc-round-option[aria-current] { background: var(--tc-fill-selected); }
-.tc-round-picker-trigger:focus-visible, .tc-round-option:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: -2px; }
-.tc-round-picker-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tc-round-picker time { flex: none; font-size: var(--text-caption); font-variant-numeric: tabular-nums; color: var(--td-text-color-secondary); }
-.tc-round-picker svg { flex: none; }
-
 @media (prefers-reduced-motion: reduce) {
   .tc-turn-marker > span { transition: none; }
 }
 
 @media (max-width: 640px) {
-  .tc-turn-rail-track { width: 24px; }
-  .tc-turn-marker { height: 21px; padding-inline-start: 3px; }
   .tc-turn-marker > span { width: 17px; }
-  .tc-turn-preview { inset-inline-start: 29px; }
+}
+
+@media (pointer: coarse) {
+  .tc-turn-marker { min-height: 44px; }
 }

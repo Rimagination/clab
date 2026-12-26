@@ -25,12 +25,14 @@
  * 的情况相反。`CLAB_CLAUDE_SDK_BIN` 只用于验收脚本指向桩二进制。
  */
 
+import { activeRuntime } from '../runtimeFiles.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 // P5 修2：首内容等待说明的看门狗（shared with codex-sdk / workbuddy）
 import { armWaitNote } from '../waitNote.js';
+import { loadPrefs } from '../../preferences.js';
 import type {
   CanUseTool,
   SDKMessage,
@@ -38,6 +40,8 @@ import type {
   WarmQuery,
 } from '@anthropic-ai/claude-agent-sdk';
 import { kbMcpServerSpec, KB_MCP_SERVER_NAME } from '../../kb/tool.js';
+import { clabControlChildEnv, clabStdioMcpEntry } from '../../assistant-control.js';
+import { CLAB_MCP_SERVER_NAME } from '../../../shared/assistant-control.js';
 
 /**
  * 惰性动态加载 SDK（2026-11-23 合规改造：用户自装）。
@@ -63,7 +67,7 @@ export class ClaudeSdkMissingError extends Error {
   }
 }
 
-function loadSdk(): Promise<ClaudeSdkModule> {
+export function loadSdk(): Promise<ClaudeSdkModule> {
   if (!sdkPromise) {
     const located = locateClaudeSdk();
     if (!located) {
@@ -164,7 +168,14 @@ interface ClaudeWarmEntry {
 
 
 function findStandaloneClaude(): string | null {
+  const managed = activeRuntime('claude');
+  if (managed) return managed.binary;
   return findExecutable('claude', userAgentBinDirs());
+}
+
+function wantsSuggestions(ctx: SendContext) {
+  // A warm query freezes this option before it knows which turn will claim it.
+  return !!ctx.promptSuggestion || (!ctx.prompt && loadPrefs().promptSuggestionsEnabled !== false);
 }
 
 const CLAUDE_CLI_PROBE_ARGS = [
@@ -368,7 +379,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
   }
 
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
-    const profile = effectiveClaudeCredential();
+    const profile = effectiveClaudeCredential(ctx.sharedProviderFallbackId);
     const model = profile.shared ? profile.model : ctx.model || profile.model;
     const applyProfile = (env: NodeJS.ProcessEnv) => claudeProfileEnv(env, model, profile);
     const configured = applyProfile(process.env);
@@ -393,7 +404,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
     }
     if (this.localCli && await this.resolveLocalCli()) {
       if (ctx.signal?.aborted) return;
-      const systemPrompt = withExtensionsContext(withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd), this.descriptor.id);
+      const systemPrompt = ctx.pureMode
+        ? (ctx.systemPrompt ?? '')
+        : withExtensionsContext(withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd), this.descriptor.id);
       yield* this.localCli.send({ ...ctx, systemPrompt }, applyProfile);
       return;
     }
@@ -441,13 +454,15 @@ export class ClaudeSdkAdapter implements AgentProvider {
     // 替换会把 Claude Code 自己的工具使用规范一起抹掉，模型行为会明显退化。
     // A167：技能清单叠在记忆之后（P3，只对 prompt 态 Agent 生效）。
     // A209：回答语言追加在最末；`append` 语义天然不覆盖 preset 自带的工具规范。
-    const extraPrompt = withAnswerLanguage(
-      withExtensionsContext(
-        withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd),
-        this.descriptor.id
-      ),
-      ctx.answerLanguage
-    );
+    const extraPrompt = ctx.pureMode
+      ? (ctx.systemPrompt ?? '')
+      : withAnswerLanguage(
+          withExtensionsContext(
+            withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd),
+            this.descriptor.id
+          ),
+          ctx.answerLanguage
+        );
     const warmEntry = this.takeWarm(ctx, binary, extraPrompt, apiKey, configured);
 
     void (async () => {
@@ -488,6 +503,12 @@ export class ClaudeSdkAdapter implements AgentProvider {
         const streamState = createStreamTextState();
         let doneSent = false;
         for await (const msg of q) {
+          if (msg.type === 'prompt_suggestion') {
+            ctx.promptSuggestion?.publish(msg.suggestion);
+            if (doneSent) break;
+            continue;
+          }
+          if (doneSent) continue;
           // P5 修2：首个内容事件到达 → 撤看门狗
           if (msg.type === 'assistant' || msg.type === 'stream_event') waitNote.markContent();
           const mapped = mapClaudeSdkMessage(msg, ctx, queue, streamState);
@@ -498,7 +519,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
               result?: string;
               duration_ms?: number;
               total_cost_usd?: number;
-              usage?: { input_tokens?: number; output_tokens?: number };
+              usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null;
+                cache_creation_input_tokens?: number | null };
             };
             if (r.subtype !== 'success' || r.is_error) {
               queue.push({
@@ -506,8 +528,11 @@ export class ClaudeSdkAdapter implements AgentProvider {
                 message: String(r.result ?? 'Claude 执行失败'),
               });
             }
-            tokens =
-              Number(r.usage?.input_tokens ?? 0) + Number(r.usage?.output_tokens ?? 0);
+            const input = r.usage?.input_tokens;
+            const cachedInput = r.usage?.cache_read_input_tokens ?? undefined;
+            const cacheCreationInput = r.usage?.cache_creation_input_tokens ?? 0;
+            const totalInput = input === undefined ? undefined : input + (cachedInput ?? 0) + cacheCreationInput;
+            tokens = (totalInput ?? 0) + (r.usage?.output_tokens ?? 0);
             cost = typeof r.total_cost_usd === 'number' ? r.total_cost_usd : undefined;
             // P5 修1：result = 语义整轮结束（SDK 自己的 duration_ms 更准）——
             // done **在这里推**，不等迭代器排干（与 codex-sdk 同款修正）。
@@ -518,7 +543,22 @@ export class ClaudeSdkAdapter implements AgentProvider {
                 typeof r.duration_ms === 'number' ? r.duration_ms : Date.now() - started,
               ...(tokens > 0 ? { tokens } : {}),
               ...(cost != null ? { cost } : {}),
+              outputTokens: r.usage?.output_tokens,
+              tokenBreakdown: {
+                input: totalInput,
+                generated: r.usage?.output_tokens,
+                cachedInput,
+              },
             });
+            // Close the user-facing stream now. The SDK sends at most one suggestion AFTER result.
+            if (ctx.promptSuggestion && r.subtype === 'success' && !r.is_error) {
+              const source = ctx.promptSuggestion;
+              source.nativeMode = 'claude';
+              queue.close();
+              const stop = () => (warmController ?? controller).abort();
+              source.signal.addEventListener('abort', stop, { once: true });
+              continue;
+            }
             break;
           }
         }
@@ -541,6 +581,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
         }
       } finally {
         waitNote.dispose();
+        ctx.promptSuggestion?.publish(null);
         queue.close();
       }
     })();
@@ -576,13 +617,15 @@ export class ClaudeSdkAdapter implements AgentProvider {
       }
       const binary = bundledBinary();
       if (!binary) return;
-      const extraPrompt = withAnswerLanguage(
-        withExtensionsContext(
-          withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd),
-          this.descriptor.id
-        ),
-        ctx.answerLanguage
-      );
+      const extraPrompt = ctx.pureMode
+        ? (ctx.systemPrompt ?? '')
+        : withAnswerLanguage(
+            withExtensionsContext(
+              withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd),
+              this.descriptor.id
+            ),
+            ctx.answerLanguage
+          );
       const key = this.warmKeyOf(ctx, binary, extraPrompt, apiKey, configured);
       if (this.warm?.key === key) return;
       this.closeWarm();
@@ -690,6 +733,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
       ctx.resumeToken || '',
       ctx.permissionMode || 'default',
       ...(ctx.historySearchTool ? ['history'] : []),
+      ...(ctx.clabTools ? ['clab'] : []),
+      ...(wantsSuggestions(ctx) ? ['promptSuggestions'] : []),
       ctx.sessionId,
       configured.ANTHROPIC_BASE_URL ?? '',
       configured.ANTHROPIC_API_KEY ? 'api-key' : 'bearer',
@@ -715,6 +760,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
       'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_MANTLE',
     ]) delete env[name];
     if (env.ANTHROPIC_API_KEY) delete env.ANTHROPIC_AUTH_TOKEN;
+    const clabMcp = ctx.clabTools && !ctx.conversationOnly ? clabStdioMcpEntry(ctx.sessionId) : undefined;
+    if (clabMcp) Object.assign(env, clabControlChildEnv(ctx.sessionId));
     return {
       env,
       cwd: ctx.cwd || process.cwd(),
@@ -727,9 +774,11 @@ export class ClaudeSdkAdapter implements AgentProvider {
       // P1：0.3.316 的 Options 已支持该字段；打开后才会收到 `stream_event`
       // （SDKPartialAssistantMessage），正文才能逐块而不是整条到达。
       includePartialMessages: true,
-      mcpServers: ctx.historySearchTool ? {
-        [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id),
-      } : {},
+      ...(wantsSuggestions(ctx) ? { promptSuggestions: true } : {}),
+      mcpServers: {
+        ...(ctx.historySearchTool ? { [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id) } : {}),
+        ...(clabMcp ? { [CLAB_MCP_SERVER_NAME]: clabMcp } : {}),
+      },
       systemPrompt: extraPrompt
         ? { type: 'preset', preset: 'claude_code', append: extraPrompt }
         : { type: 'preset', preset: 'claude_code' },

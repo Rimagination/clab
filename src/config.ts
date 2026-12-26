@@ -16,7 +16,7 @@ export const APP_CONFIG = {
   description: '选择一个 Agent，开始对话',
 
   /** 版本号 */
-  version: '0.1.0',
+  version: '0.2.0',
 };
 
 export default APP_CONFIG;

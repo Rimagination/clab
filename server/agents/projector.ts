@@ -476,7 +476,7 @@ export class RunProjector {
          */
         const failureKind = classifyFailure(ev.message);
         const message =
-          failureKind === 'auth'
+          failureKind === 'auth' || failureKind === 'session-missing'
             ? appendFailureAdvice(this.meta.agentId, ev.message)
             : ev.message;
         const errorKind = failureKind === 'unknown' ? undefined : failureKind;

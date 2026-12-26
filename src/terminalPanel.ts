@@ -18,10 +18,18 @@
  * 「只在桌面端可用」。**不摆一个输了命令没反应的输入框**。
  */
 
+export interface TerminalShellOption {
+  id: string;
+  label: string;
+  command: string;
+  args: string[];
+}
+
 export interface TerminalState {
   running: boolean;
   cwd: string | null;
   shell: string;
+  shellId?: string;
   exitCode: number | null;
   /** 当前是不是 PTY 通道。true → 交互式程序（vim/top/REPL）可用 */
   pty: boolean;
@@ -46,14 +54,15 @@ export interface TerminalStartResult {
 }
 
 interface ClabBridge {
-  terminalStart?(cwd: string, reuseRunning?: boolean): Promise<TerminalStartResult>;
-  terminalInput?(data: string): void;
-  terminalResize?(cols: number, rows: number): Promise<TerminalState | null>;
-  terminalKill?(): Promise<void>;
-  terminalState?(): Promise<TerminalState>;
-  terminalOutput?(): Promise<string>;
-  onTerminalData?(cb: (chunk: string) => void): () => void;
-  onTerminalState?(cb: (state: TerminalState) => void): () => void;
+  terminalShells?(): Promise<TerminalShellOption[]>;
+  terminalStart?(cwd: string, reuseRunning?: boolean, sessionId?: string, shellId?: string): Promise<TerminalStartResult>;
+  terminalInput?(data: string, sessionId?: string): void;
+  terminalResize?(cols: number, rows: number, sessionId?: string): Promise<TerminalState | null>;
+  terminalKill?(sessionId?: string, dispose?: boolean): Promise<void>;
+  terminalState?(sessionId?: string): Promise<TerminalState | null>;
+  terminalOutput?(sessionId?: string): Promise<string>;
+  onTerminalData?(cb: (chunk: string) => void, sessionId?: string): () => void;
+  onTerminalState?(cb: (state: TerminalState) => void, sessionId?: string): () => void;
 }
 
 function bridge(): ClabBridge | undefined {
@@ -65,90 +74,107 @@ export function hasTerminal(): boolean {
   return typeof bridge()?.terminalStart === 'function';
 }
 
+/** 探测本机可用 shell 选项（仅桌面端可用）。 */
+export async function listTerminalShells(): Promise<TerminalShellOption[]> {
+  const fn = bridge()?.terminalShells;
+  if (!fn) return [];
+  try {
+    const list = await fn();
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
 /** 启动 shell。失败时返回人话，界面直接显示，不让用户猜。 */
-export async function startTerminal(cwd: string, reuseRunning = false): Promise<TerminalStartResult> {
+export async function startTerminal(
+  cwd: string,
+  reuseRunning = false,
+  sessionId?: string,
+  shellId?: string
+): Promise<TerminalStartResult> {
   const fn = bridge()?.terminalStart;
   if (!fn) return { ok: false, error: '当前环境不支持终端' };
   try {
-    return (await fn(cwd, reuseRunning)) ?? { ok: false, error: '启动失败' };
+    return (await fn(cwd, reuseRunning, sessionId, shellId)) ?? { ok: false, error: '启动失败' };
   } catch {
     return { ok: false, error: '启动失败' };
   }
 }
 
 /** PTY 通道：送原始键流（含转义序列与 `\r`）。 */
-export function sendKeys(data: string): void {
+export function sendKeys(data: string, sessionId?: string): void {
   try {
-    bridge()?.terminalInput?.(data);
+    bridge()?.terminalInput?.(data, sessionId);
   } catch {
     /* shell 刚退出：主进程自己会判，这里不重复报错 */
   }
 }
 
 /** 管道版通道：送一整行命令（主进程补 `\r\n`）。 */
-export function sendLine(line: string): void {
+export function sendLine(line: string, sessionId?: string): void {
   try {
-    bridge()?.terminalInput?.(line);
+    bridge()?.terminalInput?.(line, sessionId);
   } catch {
     /* shell 刚退出：主进程自己会判，这里不重复报错 */
   }
 }
 
 /** 上报终端尺寸（PTY 重排屏幕用）。 */
-export async function resizeTerminal(cols: number, rows: number): Promise<void> {
+export async function resizeTerminal(cols: number, rows: number, sessionId?: string): Promise<void> {
   try {
-    await bridge()?.terminalResize?.(cols, rows);
+    await bridge()?.terminalResize?.(cols, rows, sessionId);
   } catch {
     /* shell 退了就白 resize 一次，无所谓 */
   }
 }
 
-export async function killTerminal(): Promise<void> {
+export async function killTerminal(sessionId?: string, dispose = false): Promise<void> {
   try {
-    await bridge()?.terminalKill?.();
+    await bridge()?.terminalKill?.(sessionId, dispose);
   } catch {
     /* 已经没了 */
   }
 }
 
-export async function getTerminalState(): Promise<TerminalState | null> {
+export async function getTerminalState(sessionId?: string): Promise<TerminalState | null> {
   const fn = bridge()?.terminalState;
   if (!fn) return null;
   try {
-    return (await fn()) ?? null;
+    return (await fn(sessionId)) ?? null;
   } catch {
     return null;
   }
 }
 
 /** 输出历史（晚来的订阅者先把这段读回去，再收增量）。 */
-export async function getTerminalOutput(): Promise<string> {
+export async function getTerminalOutput(sessionId?: string): Promise<string> {
   const fn = bridge()?.terminalOutput;
   if (!fn) return '';
   try {
-    return (await fn()) ?? '';
+    return (await fn(sessionId)) ?? '';
   } catch {
     return '';
   }
 }
 
 /** 订阅输出增量。返回取消订阅函数（React effect 清理用）。 */
-export function subscribeTerminalData(cb: (chunk: string) => void): () => void {
+export function subscribeTerminalData(cb: (chunk: string) => void, sessionId?: string): () => void {
   const fn = bridge()?.onTerminalData;
   if (!fn) return () => {};
   try {
-    return fn(cb) ?? (() => {});
+    return fn(cb, sessionId) ?? (() => {});
   } catch {
     return () => {};
   }
 }
 
 /** 订阅状态变化（跑着没有 / 退出码 / 是不是 PTY）。 */
-export function subscribeTerminalState(cb: (state: TerminalState) => void): () => void {
+export function subscribeTerminalState(cb: (state: TerminalState) => void, sessionId?: string): () => void {
   const fn = bridge()?.onTerminalState;
   if (!fn) return () => {};
   try {
-    return fn(cb) ?? (() => {});
+    return fn(cb, sessionId) ?? (() => {});
   } catch {
     return () => {};
   }

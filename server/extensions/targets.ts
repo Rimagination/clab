@@ -19,7 +19,7 @@
  * | mode | 含义 | 接通情况 |
  * |---|---|---|
  * | `native` | 该 Agent 自己就读自己的技能目录，目录里有就等于能用 | 是（事实层面） |
- * | `flag` | 需要我们传启动参数才能挂上（零写入） | 是（MCP 走 P2 的 `--mcp-config`，技能走 P5 的 `--plugin-dir`） |
+ * | `flag` | 需要我们传启动参数才能挂上（零写入） | 是（MCP 走 `--mcp-config`，技能走 `--plugin-dir` / `--skill`） |
  * | `prompt` | 我们拼系统提示注入（该适配器已有 `withMemoryContext`） | 是（P3，见 `inject.ts`） |
  * | `unsupported` | 既没有目录，也没有挂载接口 | — |
  */
@@ -29,6 +29,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 export type MountMode = 'native' | 'flag' | 'prompt' | 'unsupported';
+/** 启动参数如何把共享技能库交给 Agent；缺省 = 没有启动挂载通道 */
+export type SkillMount = 'plugin-dir' | 'skill-flag';
+/** 启动参数如何把共享 MCP 交给 Agent；缺省 = 没有启动挂载通道 */
+export type McpMount = 'mcp-config';
 
 export interface TargetSpec {
   agentId: string;
@@ -37,6 +41,10 @@ export interface TargetSpec {
   /** 技能目录绝对路径；`null` = 该 Agent 没有技能目录 */
   skillsDir: string | null;
   mode: MountMode;
+  /** 技能挂载方式（声明式，分发层按它拼参数，不再按 agentId 特判） */
+  skillMount?: SkillMount;
+  /** MCP 挂载方式（同上） */
+  mcpMount?: McpMount;
   /** 界面上那句解释，必须说人话 */
   note: string;
 }
@@ -71,14 +79,14 @@ function at(...seg: string[]): string {
 /**
  * 17 个受支持 Agent / 共享目录的完整清单。
  *
- * 顺序刻意按「能用的在前」排：有目录的 9 个 → 只有注入的 4 个 → 什么都不行的。
+ * 顺序刻意按「能用的在前」排：有目录或挂载通道的 10 个 → 只有注入的 3 个 → 什么都不行的。
  * 界面上直接按这个顺序渲染，用户第一眼看到的就是能用的。
  */
 export const TARGETS: readonly TargetSpec[] = [
-  // ── 有技能目录的 9 个 ──────────────────────────────────────────────
+  // ── 有技能目录 / 挂载通道的 10 个 ────────────────────────────────────
   { agentId: 'claude', label: 'claude', skillsDir: at('.claude', 'skills'), mode: 'prompt', note: '有技能目录。Clab 通过 Claude SDK 传入共享技能' },
-  { agentId: 'qoder', label: 'qoder', skillsDir: at('.qoder', 'skills'), mode: 'flag', note: '技能走 --plugin-dir、MCP 走 --mcp-config（P2/P5 已接通）' },
-  { agentId: 'qoder-cn', label: 'qoder-cn', skillsDir: at('.qoder-cn', 'skills'), mode: 'flag', note: '与 qoder 同构：--plugin-dir + --mcp-config（P2/P5 已接通）' },
+  { agentId: 'qoder', label: 'qoder', skillsDir: at('.qoder', 'skills'), mode: 'flag', skillMount: 'plugin-dir', mcpMount: 'mcp-config', note: '技能走 --plugin-dir、MCP 走 --mcp-config（共享库只存一份）' },
+  { agentId: 'qoder-cn', label: 'qoder-cn', skillsDir: at('.qoder-cn', 'skills'), mode: 'flag', skillMount: 'plugin-dir', mcpMount: 'mcp-config', note: '与 qoder 同构：--plugin-dir + --mcp-config（共享库只存一份）' },
   { agentId: 'gemini', label: 'gemini', skillsDir: at('.gemini', 'skills'), mode: 'unsupported', note: '只能读它自己的目录；官方 skills link 会写 ~/.gemini，违反零写入' },
   { agentId: 'codex', label: 'codex', skillsDir: at('.codex', 'skills'), mode: 'unsupported', note: '有目录；codex-sdk 尚未接提示词注入（需先验证它接受 systemPrompt）' },
   { agentId: 'cursor', label: 'cursor', skillsDir: at('.cursor', 'skills'), mode: 'unsupported', note: '有目录，未查到外部挂载接口' },
@@ -90,6 +98,7 @@ export const TARGETS: readonly TargetSpec[] = [
      「共享」，而不是被误记到某一个 Agent 名下。 */
   { agentId: 'agents', label: '共享技能（.agents）', skillsDir: at('.agents', 'skills'), mode: 'native', note: '多个 Agent 共用的技能目录（本机实测存在）' },
   { agentId: 'qwen', label: 'qwen', skillsDir: at('.qwen', 'skills'), mode: 'unsupported', note: '有技能目录；未查到外部挂载接口' },
+  { agentId: 'pi', label: 'pi', skillsDir: at('.pi', 'agent', 'skills'), mode: 'flag', skillMount: 'skill-flag', note: '技能通过 --skill 启动参数挂载共享技能库（只保存一份）' },
 
   // ── 没有技能目录，但能注入提示词的 ─────────────────────────────────
   { agentId: 'kimicode', label: 'kimicode', skillsDir: null, mode: 'prompt', note: 'HTTP 类型（开放平台），无本地目录，只能提示词注入' },
@@ -98,7 +107,6 @@ export const TARGETS: readonly TargetSpec[] = [
   // ── 什么都没有的 ────────────────────────────────────────────────────
   { agentId: 'kimicli', label: 'kimicli', skillsDir: null, mode: 'unsupported', note: '~/.kimi-code 存在但无 skills 子目录' },
   { agentId: 'hermes', label: 'hermes', skillsDir: null, mode: 'unsupported', note: '无技能目录，无挂载接口' },
-  { agentId: 'pi', label: 'pi', skillsDir: null, mode: 'unsupported', note: '无技能目录，无挂载接口' },
   { agentId: 'antigravity', label: 'antigravity', skillsDir: null, mode: 'unsupported', note: '无技能目录，无挂载接口' },
 ];
 
@@ -139,8 +147,8 @@ export function distributableTargetCount(opts: {
     if (!t.skillsDir || !fs.existsSync(t.skillsDir)) continue;
     if (present.has(t.agentId)) continue;
     if (opts.kind === 'mcp') {
-      if (t.mode === 'flag') count++;
-    } else if (t.mode === 'flag' || t.mode === 'prompt') {
+      if (t.mcpMount) count++;
+    } else if (t.skillMount || t.mode === 'prompt') {
       count++;
     }
   }
@@ -219,7 +227,7 @@ export const MATRIX_STATES: readonly MatrixStateMeta[] = [
     rank: 1,
     available: true,
     tone: 'ok',
-    hint: 'Clab 发消息时会附带共享技能的清单和路径。技能副本保存在 Clab 的数据目录。',
+    hint: 'Clab 发消息时会附带共享技能的清单和共享库路径。同一技能在 Clab 中只保存一份。',
   },
   {
     state: 'sealed',
@@ -235,7 +243,7 @@ export const MATRIX_STATES: readonly MatrixStateMeta[] = [
     rank: 3,
     available: false,
     tone: 'brand',
-    hint: 'Clab 启动该 Agent 时可通过 --plugin-dir 加载这份技能。',
+    hint: 'Clab 启动该 Agent 时通过启动参数挂载共享技能库（只保存一份，不按 Agent 复制）。',
   },
   {
     state: 'local-only',

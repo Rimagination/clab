@@ -128,7 +128,8 @@ try {
   const collaboration = page.getByRole('dialog', { name: '智能体协作' });
   const mode = collaboration.getByRole('combobox', { name: '协作模式' });
   assert.equal(await mode.getAttribute('data-value'), 'research');
-  await pickEnum(mode, 'blind-review');
+  await pickEnum(mode, 'review');
+  await pickEnum(collaboration.getByRole('combobox', { name: '评审方式' }), 'blind-review');
   await collaboration.getByRole('button', { name: '切换模式' }).waitFor();
   assert.equal(db.getSession(id).orchestration, 'research');
   await pickEnum(mode, 'research');
@@ -158,7 +159,9 @@ try {
   assert.equal(items[0].chapterId, 'ch01');
   assert.equal(items[0].decision.question, question);
   await page.goto(`${host}/attention`);
-  await page.getByRole('listitem').filter({ hasText: question }).getByRole('button').click();
+  const decisionRow = page.getByRole('listitem').filter({ hasText: question });
+  await decisionRow.locator('[data-inbox-toggle]').click();
+  await decisionRow.getByRole('button', { name: '查看并答复', exact: true }).click();
   await page.waitForURL(url => url.hash === '#book-decision-ch01');
   await page.getByText(question, { exact: true }).waitFor();
   await page.getByRole('button', { name: '按秒介绍', exact: true }).click();

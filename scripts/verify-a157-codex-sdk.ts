@@ -148,6 +148,22 @@ console.log('\n[2] 源码契约：无假审批 / 续接不传沙箱 / 映射复�
 
   ok(routing.some(l => l.includes("(def.sdk?.provider ?? 'tencent') === 'tencent'")),
     '模型路由只对 Tencent SDK 用平台默认模型');
+
+  // 原生登录态优先于环境里残留的 OPENAI_API_KEY；失败时以 stdout 终端帧为准
+  const codexSrc = read('server/agents/adapters/codex-sdk.ts');
+  ok(
+    /const native = inspectCodexCredentials\(\);[\s\S]*?if \(native\.state === 'present' \|\| native\.state === 'expired-refreshable'\)/.test(codexSrc),
+    '★ 原生 ~/.codex/auth.json 登录态优先于环境变量 OPENAI_API_KEY'
+  );
+  ok(
+    codexSrc.includes('if (!aborted && !reportedError)'),
+    '★ 已上报真实错误后不再追加通用的 Codex Exec exited 错误'
+  );
+  ok(
+    codexSrc.includes('if (ev.message === reportedError) continue;') &&
+      codexSrc.includes('if (mapped.message === reportedError) continue;'),
+    '重复的 error / turn.failed 只上报一次'
+  );
 }
 
 // ───────────────────── [3] 运行组件发现 ─────────────────────

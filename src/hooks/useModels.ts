@@ -11,6 +11,9 @@ export function useModels() {
   const [models, setModels] = useState<Model[]>([]);
   /** P0：这份平台清单的来源 / 取数时刻 / 是否校验过（老服务端为 null） */
   const [modelProvenance, setModelProvenance] = useState<Provenance | null>(null);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
   const [selectedModel, setSelectedModel] = useState<string>(() => {
     // A135：服务端注入的默认模型优先，localStorage 只是兜底（打包态每次换源）
     return bootPref('defaultModel') || localStorage.getItem(STORAGE_KEY) || '';
@@ -20,10 +23,23 @@ export function useModels() {
    *  后者不在旧清单里，刷新时绝不能被回落抹掉（A151 的教训：清单为空 ≠ 没有）。 */
   const catalogIdsRef = useRef<Set<string>>(new Set());
 
-  const fetchModels = useCallback(async () => {
+  const fetchModels = useCallback(async (force = false) => {
+    const seq = ++requestSeqRef.current;
+    setModelsLoading(true);
+    setModelsError(null);
     try {
-      const res = await api.get('/api/models');
-      const data = await res.json();
+      const res = await api.get(force ? '/api/models?refresh=1' : '/api/models');
+      let data: { models?: Model[]; defaultModel?: string; provenance?: unknown; error?: string };
+      try {
+        data = await res.json();
+      } catch {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      if (!res.ok) {
+        throw new Error(typeof data?.error === 'string' && data.error ? data.error : `HTTP ${res.status}`);
+      }
+      if (seq !== requestSeqRef.current) return;
+      if (typeof data?.error === 'string' && data.error) setModelsError(data.error);
       const list: Model[] = Array.isArray(data.models) ? data.models : [];
       setModels(list);
       // 腐败结构不许升格成「已校验」：asProvenance 只认真布尔 true
@@ -58,7 +74,12 @@ export function useModels() {
         }
       }
     } catch (error) {
+      if (seq === requestSeqRef.current) {
+        setModelsError(error instanceof Error ? error.message : String(error));
+      }
       console.error('Failed to fetch models:', error);
+    } finally {
+      if (seq === requestSeqRef.current) setModelsLoading(false);
     }
   }, [selectedModel]);
 
@@ -87,6 +108,8 @@ export function useModels() {
   return {
     models,
     modelProvenance,
+    modelsLoading,
+    modelsError,
     selectedModel,
     setSelectedModel,
     fetchModels,

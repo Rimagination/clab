@@ -9,6 +9,7 @@ import {
 import { api } from '../api';
 import { AnswerMarkdown } from './AnswerMarkdown';
 import { ResearchBookPanel } from './ResearchBookPanel';
+import { ResearchProject } from './ResearchProject';
 import { ResearchBookComparison } from './ResearchBookComparison';
 import { EnumSelect } from './EnumSelect';
 import { SettingDisclosure } from './SettingDisclosure';
@@ -57,7 +58,7 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
   const title = useId();
   const path = `/api/research/${encodeURIComponent(sessionId)}/team`;
   const [open, setLocalOpen] = useState(false);
-  const [selectedView, setView] = useState<'collaboration' | 'setup' | 'results' | 'book'>(settings ? 'collaboration' : 'setup');
+  const [selectedView, setView] = useState<'collaboration' | 'setup' | 'results' | 'book' | 'project'>(settings ? 'collaboration' : 'setup');
   const view = research ? selectedView : 'collaboration';
   const experiment = view === 'setup' || view === 'results';
   const location = useLocation();
@@ -196,9 +197,9 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
 
   const researchDefaults = <>
     {team?.profile && <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--tc-edge)] px-3 py-2">
-      <span className="font-medium">研究基础分工{team.profile.versionId ? ` · v${team.profile.versionId}` : ''}</span>
+      <span className="font-medium">研究基础分工{team.profile.versionId ? ` v${team.profile.versionId}` : ''}</span>
       <span className={`min-w-0 flex-1 break-words text-caption ${muted}`}>
-        {RESEARCH_ROLES.map(role => `${role.label} · ${RESEARCH_MODELS[team.profile!.roles[role.id]]}`).join(' / ')}
+        {RESEARCH_ROLES.map(role => `${role.label} ${RESEARCH_MODELS[team.profile!.roles[role.id]]}`).join(' / ')}
       </span>
       <button type="button" className="tc-btn-secondary" disabled={busy} onClick={() => void mutate(async () => {
         setTeam(await read<ResearchTeamState>(await send('/reset')));
@@ -209,10 +210,10 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
       <div className="grid gap-2">
         {version && <>
           <EnumSelect label="已发布的分工版本" size="field" value={String(version.id)} onChange={value => setVersionId(Number(value))}
-            options={team!.versions.map(item => ({ value: String(item.id), label: `v${item.id} · ${item.name}` }))} />
-          <p className={muted}>{RESEARCH_ROLES.map(role => `${role.label} · ${RESEARCH_MODELS[version.profile.roles[role.id]]}`).join(' / ')}</p>
-          <p className={`break-words text-caption ${muted}`}>{version.profile.models.codex} · {version.profile.models.gemini}</p>
-          <p className="text-caption">达标 {version.passed}/{version.tasks} 项 · 耗时 {duration(version.elapsedMs)} · Token {version.tokens === undefined ? '未上报' : count(version.tokens)}{version.usageIncomplete && version.tokens !== undefined ? '（统计未齐）' : ''}</p>
+            options={team!.versions.map(item => ({ value: String(item.id), label: `v${item.id} ${item.name}` }))} />
+          <p className={muted}>{RESEARCH_ROLES.map(role => `${role.label} ${RESEARCH_MODELS[version.profile.roles[role.id]]}`).join(' / ')}</p>
+          <p className={`break-words text-caption ${muted}`}>{version.profile.models.codex}，{version.profile.models.gemini}</p>
+          <p className="text-caption">达标 {version.passed}/{version.tasks} 项，耗时 {duration(version.elapsedMs)}，Token {version.tokens === undefined ? '未上报' : count(version.tokens)}{version.usageIncomplete && version.tokens !== undefined ? '（统计未齐）' : ''}</p>
           <button type="button" className="tc-btn-secondary justify-self-start" disabled={busy}
             onClick={() => void mutate(async () => {
               setTeam(await read<ResearchTeamState>(await send(`/versions/${version.id}/apply`)));
@@ -228,11 +229,11 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
     </SettingDisclosure>}
   </>;
 
-  const sectionButton = 'min-h-8 rounded-md px-2.5 py-1 text-caption hover:bg-[var(--tc-hover-chrome)] aria-pressed:bg-[var(--tc-fill-selected)] aria-pressed:font-semibold';
+  const sectionButton = 'inline-flex min-h-8 items-center rounded-md px-2.5 py-1 text-secondary hover:bg-[var(--tc-hover-chrome)] aria-pressed:bg-[var(--tc-fill-selected)] aria-pressed:font-semibold';
 
   return <>
     <button type="button" aria-haspopup="dialog" aria-label="智能体协作" title="智能体协作"
-      className={`flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-caption ${muted} hover:bg-[var(--tc-hover-chrome)]`}
+      className={`flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-secondary ${muted} hover:bg-[var(--tc-hover-chrome)]`}
       onClick={() => {
         setView(settings ? 'collaboration' : 'setup');
         setLocalOpen(true);
@@ -247,18 +248,20 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
             <h2 id={title} className="text-title font-semibold">智能体协作</h2>
             {groupTitle && <p className={`truncate text-caption ${muted}`} title={groupTitle}>{groupTitle}</p>}
           </div>
-          <button type="button" aria-label="关闭智能体协作" onClick={() => dialog.current?.close()}
+          <button type="button" aria-label="关闭智能体协作" title="关闭智能体协作" onClick={() => dialog.current?.close()}
             className="tc-icon-btn size-8 shrink-0"><X size={16} aria-hidden="true" /></button>
         </header>
         {research && (settings || showBook) && <nav aria-label="智能体协作" className="flex shrink-0 flex-wrap gap-1 border-b border-[var(--tc-edge)] px-4 py-2 sm:px-5">
           {settings && <button type="button" aria-pressed={view === 'collaboration'} className={sectionButton} onClick={() => setView('collaboration')}>协作设置</button>}
+          {settings && <button type="button" aria-pressed={view === 'project'} className={sectionButton} onClick={() => setView('project')}>研究项目</button>}
           <button type="button" aria-pressed={experiment} className={sectionButton}
-            onClick={() => setView(active ? 'results' : 'setup')}>对照实验{active && <span className="ml-1 font-normal"> · 运行中</span>}</button>
+            onClick={() => setView(active ? 'results' : 'setup')}>对照实验{active && <span className="ml-1 font-normal">运行中</span>}</button>
           {showBook && <button type="button" aria-pressed={view === 'book'} className={sectionButton} onClick={() => setView('book')}>章节</button>}
         </nav>}
-        <div ref={content} className="min-h-0 overflow-y-auto p-4 text-body sm:p-5">
+        <div ref={content} className="min-h-0 overflow-y-auto overscroll-contain p-3 text-body sm:p-4">
           {error && <p role="alert" className="mb-3 text-[var(--td-error-color)]">{error}</p>}
           {saved && <p role="status" className="mb-3">{saved}</p>}
+          {settings && view === 'project' && <ResearchProject sessionId={sessionId} />}
           {settings && <div hidden={view !== 'collaboration'} className="space-y-2.5">
             {settings}
             {research && <div className="space-y-2">
@@ -331,15 +334,15 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
                 setBatchId(value); setSelectedTask(0); setExperience(''); setVersionName(''); setError('');
               }} options={team.batches.map(item => ({
                 value: item.id,
-                label: `${new Date(item.createdAt).toLocaleString()} · ${item.status === 'running' ? '运行中' : item.status === 'stopped' ? '已停止' : '已结束'}`,
+                label: `${new Date(item.createdAt).toLocaleString()}，${item.status === 'running' ? '运行中' : item.status === 'stopped' ? '已停止' : '已结束'}`,
               }))} />
               {currentBatch?.status === 'running' && <button type="button" className="tc-btn-secondary ml-auto" disabled={busy}
                 onClick={() => void mutate(async () => { const res = await send(`/batches/${batchId}/stop`); if (!res.ok) await read(res); })}>停止本批</button>}
             </div>}
             {!currentBatch && <p className={muted}>{batchId ? '正在读取对照结果…' : '还没有对照结果。'}</p>}
             {currentBatch && <>
-              <p className={muted}><span className="font-medium">验收标准</span> · {currentBatch.criteria}</p>
-              <p className={`break-words text-caption ${muted}`}>GPT · {currentBatch.config.models.codex}　Gemini · {currentBatch.config.models.gemini}</p>
+              <p className={muted}><span className="font-medium">验收标准</span>：{currentBatch.criteria}</p>
+              <p className={`break-words text-caption ${muted}`}>GPT：{currentBatch.config.models.codex}　Gemini：{currentBatch.config.models.gemini}</p>
               {currentBatch.tasks.length > 1 && <table aria-label="整批对照" className="w-full table-fixed text-left tabular-nums">
                 <thead className={`text-caption ${muted}`}><tr className="border-b border-[var(--tc-edge)]">
                   <th scope="col" className="py-1 font-medium">整批</th><th scope="col" className="font-medium">达标</th>
@@ -369,7 +372,7 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
                   const cell = currentBatch.cells.find(item => item.variant === variant && item.taskIndex === selectedTask);
                   return cell && <section key={variant} aria-label={`组合 ${variant} 结果`} className="min-w-0 space-y-2 rounded-lg border border-[var(--tc-edge)] p-3">
                     <h3 className="font-semibold">组合 {variant}</h3>
-                    <p className={`text-caption ${muted}`}>{RESEARCH_ROLES.map(role => `${role.label} · ${RESEARCH_MODELS[currentBatch.config.variants[variant][role.id]]}`).join(' / ')}</p>
+                    <p className={`text-caption ${muted}`}>{RESEARCH_ROLES.map(role => `${role.label} ${RESEARCH_MODELS[currentBatch.config.variants[variant][role.id]]}`).join(' / ')}</p>
                     <dl className="flex flex-wrap gap-x-4 gap-y-2 border-b border-[var(--tc-edge)] pb-2 tabular-nums">
                       <div><dt className={`text-caption ${muted}`}>效果</dt><dd>{cell.assessment === 'pass' ? '达标' : cell.assessment === 'fail' ? '未达标' : cell.report ? '待验收' : ({ pending: '待运行', running: '运行中', complete: '待验收', partial: '未产出报告', failed: '未完成', stopped: '已停止' }[cell.status])}</dd></div>
                       <div><dt className={`text-caption ${muted}`}>耗时</dt><dd>{duration(cell.elapsedMs)}</dd></div>
@@ -389,7 +392,7 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
                 })}
               </div>
               {currentBatch.learned ? <div className="rounded-md border border-[var(--tc-edge)] px-3 py-2">
-                <h3 className="font-medium">已写入群记忆 · 组合 {currentBatch.learned.variant}</h3>
+                <h3 className="font-medium">已写入群记忆：组合 {currentBatch.learned.variant}</h3>
                 <p className={`whitespace-pre-wrap break-words ${muted}`}>{currentBatch.learned.text}</p>
               </div> : assessed && eligible.length > 0 && <div className="grid gap-2 rounded-lg border border-[var(--tc-edge)] p-3">
                 <div className="flex flex-wrap items-center gap-2 font-medium">验证过的组合

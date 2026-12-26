@@ -118,7 +118,7 @@ export function formatTimingTitle(summary: TimingSummary | null | undefined): st
     `服务端首字 ${ms(summary.serverFirstTokenMs)}`,
     `端到端首字 ${ms(summary.ttftMs)}`,
     `UI 平滑 ${ms(summary.uiSmoothMs)}（单列）`,
-  ].join(' · ') + agent;
+  ].join(' ') + agent;
 }
 
 // ── 分组统计出口 ────────────────────────────────────────────────────────

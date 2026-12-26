@@ -1,7 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Session, Message, PermissionMode } from '../types';
+import { Session, SessionSwitch, Message, PermissionMode } from '../types';
 import { api } from '../api';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
+import { DISCUSSION_SESSION_ID } from '../../shared/starter-group';
+import { parseOrchestrationMode } from '../../shared/orchestration';
 
 const STORAGE_KEYS = {
   sessionModels: 'sessionModels',
@@ -21,6 +23,27 @@ async function sessionResult(response: Response) {
  * 数据可能是历史遗留的坏值（空串、非 JSON），所以整个解析过程要兜住，
  * 宁可退化成空数组也不要让会话列表整体加载失败。
  */
+function parseSessionSwitches(raw: unknown): SessionSwitch[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const row = item as Record<string, unknown>;
+    if (typeof row.id !== 'string' || (row.kind !== 'model' && row.kind !== 'agent') ||
+        typeof row.createdAt !== 'string') return [];
+    return [{
+      id: row.id,
+      sessionId: typeof row.sessionId === 'string' ? row.sessionId : '',
+      kind: row.kind,
+      fromAgentId: typeof row.fromAgentId === 'string' ? row.fromAgentId : null,
+      fromModel: typeof row.fromModel === 'string' ? row.fromModel : '',
+      toAgentId: typeof row.toAgentId === 'string' ? row.toAgentId : null,
+      toModel: typeof row.toModel === 'string' ? row.toModel : '',
+      handoffSummary: typeof row.handoffSummary === 'string' ? row.handoffSummary : undefined,
+      createdAt: row.createdAt,
+    }];
+  });
+}
+
 function parseAgentIds(raw: unknown): string[] | undefined {
   if (typeof raw !== 'string' || raw.trim() === '') return undefined;
   try {
@@ -33,8 +56,9 @@ function parseAgentIds(raw: unknown): string[] | undefined {
   }
 }
 
-export function useSessions() {
+export function useSessions(discussionReady = false) {
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [discussionPending, setDiscussionPending] = useState(false);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
   const [deletedInOtherWindow, setDeletedInOtherWindow] = useState<string | null>(null);
   const channel = useRef<BroadcastChannel | null>(null);
@@ -131,8 +155,8 @@ export function useSessions() {
   }, [applyConversationChange]);
 
   // 从 API 加载会话列表
-  const fetchSessions = useCallback(async () => {
-    const request = ++listRequest.current;
+  const loadList = useCallback(async (starterOnly: boolean) => {
+    const request = starterOnly ? listRequest.current : ++listRequest.current;
     try {
       const res = await api.get('/api/sessions?includeArchived=1');
       const data = await sessionResult(res);
@@ -140,7 +164,8 @@ export function useSessions() {
       if (!Array.isArray(data.sessions)) throw new Error('会话列表格式无效');
       
       {
-        const loadedSessions: Session[] = data.sessions.map((s: any) => ({
+        const rows = starterOnly ? data.sessions.filter((s: any) => s.id === DISCUSSION_SESSION_ID) : data.sessions;
+        const loadedSessions: Session[] = rows.map((s: any) => ({
           id: s.id,
           title: s.title,
           model: s.model,
@@ -152,7 +177,7 @@ export function useSessions() {
           // 群聊会退化成一个没有成员的普通会话。
           kind: s.kind === 'group' ? 'group' : 'direct',
           agentIds: parseAgentIds(s.agent_ids),
-          orchestration: s.orchestration ?? undefined,
+          orchestration: parseOrchestrationMode(s.orchestration),
           // P4：工作目录与场景绑定必须一并还原，否则刷新后 cwd 丢失、
           // 场景标签消失（这正是 P4-1 要修的问题）。
           cwd: s.cwd ?? undefined,
@@ -166,6 +191,7 @@ export function useSessions() {
           scenarioId: s.scenario_id ?? undefined,
           systemPrompt: s.system_prompt ?? undefined,
           groupMemory: s.kind === 'group' ? s.group_memory ?? undefined : undefined,
+          groupReplyOwner: s.kind === 'group' ? s.group_reply_owner ?? undefined : undefined,
           // 置顶是持久状态，刷新后必须还原，否则「钉住的会话」每次重开都掉下来
           pinned: s.pinned === 1 || s.pinned === true,
           archivedAt: s.archived_at || undefined,
@@ -178,8 +204,16 @@ export function useSessions() {
           projectId: s.project_id ?? undefined,
           createdAt: new Date(s.created_at),
           updatedAt: s.updated_at ? new Date(s.updated_at) : undefined,
-          messages: []
+          messages: [],
+          switches: [],
         }));
+        setDiscussionPending(data.discussionPending === true);
+        if (starterOnly) {
+          // A late probe must not reset loaded histories, active streams or local drafts.
+          const starter = loadedSessions[0];
+          if (starter) setSessions(previous => previous.some(s => s.id === starter.id) ? previous : [starter, ...previous]);
+          return true;
+        }
         setSessions(loadedSessions);
         // 列表重建后所有会话的 messages 都被清空，之前的「已尝试拉取」
         // 记录必须一并作废，否则消息会再也加载不出来。
@@ -193,11 +227,15 @@ export function useSessions() {
         return true;
       }
     } catch (error) {
-      if (request === listRequest.current) setSessionsLoadFailed(true);
+      if (!starterOnly && request === listRequest.current) setSessionsLoadFailed(true);
       console.error('Failed to fetch sessions:', error);
       return false;
     }
   }, []);
+  const fetchSessions = useCallback(() => loadList(false), [loadList]);
+  useEffect(() => {
+    if (discussionPending && discussionReady) void loadList(true);
+  }, [discussionPending, discussionReady, loadList]);
 
   // 加载单个会话的消息
   //
@@ -230,6 +268,7 @@ export function useSessions() {
           providerReceipt: m.providerReceipt,
           // 群聊里这句话是哪个 Agent 说的，前端据此渲染独立气泡
           agentId: m.author_agent_id ?? undefined,
+          assistantName: m.assistant_name ?? undefined,
           timestamp: new Date(m.created_at),
           toolCalls: m.tool_calls || undefined,
           // 有序块序列（E2）。新消息只有它，老消息为 undefined → 渲染层退回旧字段
@@ -246,6 +285,7 @@ export function useSessions() {
           note: m.note || (m.role === 'assistant' && !m.author_agent_id && m.blocks?.[0]?.type === 'note') || undefined,
         }));
 
+        const switches = parseSessionSwitches(data.switches);
         const assistant = sessionId === ASSISTANT_SESSION_ID ? data.session : null;
         if (assistant) setSessionModels(prev => prev[sessionId] === assistant.model
           ? prev : { ...prev, [sessionId]: assistant.model });
@@ -256,6 +296,7 @@ export function useSessions() {
                 ...(assistant && { agentId: assistant.agent_id ?? undefined, model: assistant.model,
                   permissionMode: assistant.permission_mode ?? undefined, cwd: assistant.cwd ?? undefined }),
                 messages,
+                switches,
                 messageCount: messages.length,
                 pausedMessageId: data.session?.paused_message_id ?? null,
                 // A100：后端算好的「上一轮没有产出回复」。只在拿到响应时更新，
@@ -306,15 +347,18 @@ export function useSessions() {
     publishConversationChange({ id, patch });
   }, [publishConversationChange]);
 
-  const deleteSession = useCallback(async (sessionId: string): Promise<string | null> => {
-    const response = await api.delete(`/api/sessions/${encodeURIComponent(sessionId)}`);
-    if (response.status !== 404) await sessionResult(response);
+  const deleteSession = useCallback(async (sessionId: string, nativeTarget?: string) => {
+    const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}`;
+    const response = nativeTarget ? await api.delete(endpoint + '/native', { headers: { 'x-clab-native-session': nativeTarget } })
+      : await api.delete(endpoint);
+    const result = response.status !== 404 || nativeTarget ? await sessionResult(response) : {};
+    const deletedLibraryKeys: string[] = result.deletedLibraryKeys ?? [];
     publishConversationChange({ id: sessionId, patch: null });
-    if (selectedId.current !== sessionId) return null;
+    if (selectedId.current !== sessionId) return { navigateTo: null, deletedLibraryKeys };
 
     const next = sessionSnapshot.current.find(session => session.id !== sessionId && !session.archivedAt);
     setCurrentSessionId(next?.id ?? null);
-    return next ? `/chat/${encodeURIComponent(next.id)}` : '/';
+    return { navigateTo: next ? `/chat/${encodeURIComponent(next.id)}` : '/', deletedLibraryKeys };
   }, [publishConversationChange]);
 
   /**
@@ -340,7 +384,7 @@ export function useSessions() {
         const data = await res.json();
         const deleted: number = typeof data.deleted === 'number' ? data.deleted : 0;
         setSessions(prev =>
-          prev.map(s => (s.id === sessionId ? { ...s, messages: [], messageCount: 0 } : s))
+          prev.map(s => (s.id === sessionId ? { ...s, messages: [], switches: [], messageCount: 0 } : s))
         );
         // 清空是**已拉取**状态下的空，不是「还在路上」——
         // 不标记的话界面会退回骨架屏，等一个不会来的加载
@@ -364,6 +408,18 @@ export function useSessions() {
     setSessions(prev => prev.map(s => 
       s.id === sessionId ? { ...s, model: modelId } : s
     ));
+  }, []);
+
+  const addSessionSwitch = useCallback((sessionId: string, event: SessionSwitch) => {
+    setSessions(prev => prev.map(session => {
+      if (session.id !== sessionId) return session;
+      const existing = session.switches ?? [];
+      if (existing.some(item => item.id === event.id)) return session;
+      return {
+        ...session,
+        switches: [...existing, event].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+      };
+    }));
   }, []);
 
   // 添加新会话
@@ -549,6 +605,7 @@ export function useSessions() {
     deleteSession,
     saveConversation,
     updateSessionModel,
+    addSessionSwitch,
     addSession,
     updateSession,
     updateSessionMessages,

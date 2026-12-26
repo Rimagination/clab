@@ -17,6 +17,7 @@ import {
   type GroupStateRow,
 } from './db.js';
 import { createMemory } from './memstore/store.js';
+import { isGroupSmallTalk } from '../shared/group-intent.js';
 
 export interface BlackboardReport {
   agentId: string;
@@ -68,8 +69,13 @@ function uniqPush(target: string[], candidates: string[], cap: number): boolean 
 
 export interface DistillInput {
   userMessage: string;
-  mode: string;
+  continueTask: boolean;
   reports: BlackboardReport[];
+}
+
+export function getTaskBlackboard(sessionId: string): GroupStateRow | null {
+  const latest = getLatestGroupState(sessionId);
+  return latest?.plan && isGroupSmallTalk(latest.plan) ? null : latest;
 }
 
 /**
@@ -81,7 +87,9 @@ export function updateBlackboard(
   input: DistillInput,
   updatedBy = 'orchestrator'
 ): GroupStateRow | null {
-  const latest = getLatestGroupState(sessionId);
+  if (isGroupSmallTalk(input.userMessage) || !input.reports.length) return null;
+  const current = getTaskBlackboard(sessionId);
+  const latest = input.continueTask && !current?.resolved_at ? current : null;
   const decisions = [...(latest?.decisions ?? [])];
   const questions = [...(latest?.open_questions ?? [])];
   const notes = [...(latest?.notes ?? [])];
@@ -96,9 +104,7 @@ export function updateBlackboard(
       .join('|');
   const prevProgressSig = progressSig(progress);
 
-  // 目标：保留首个目标（黑板是任务级的，目标不该每轮漂移）；
-  // 取用户消息的第一句，避免把「请只回复:收到」这类附注写进目标。
-  const goal = sentencesOf(input.userMessage)[0] ?? input.userMessage;
+  const goal = input.userMessage.trim().split(/(?<=[。！？!?])|\n/u).find(line => line.trim()) ?? input.userMessage;
   const plan = latest?.plan ?? clip(goal || '（未命名任务）', 120);
 
   // 决策候选：用户消息 + 成功汇报
@@ -175,7 +181,7 @@ export function pinToBlackboard(
   text: string,
   by = 'user'
 ): GroupStateRow {
-  const latest = getLatestGroupState(sessionId);
+  const latest = getTaskBlackboard(sessionId);
   const clean = clip(text, 120);
   return appendGroupState({
     sessionId,
@@ -188,7 +194,19 @@ export function pinToBlackboard(
     evidence: latest?.evidence ?? [],
     progress: latest?.progress ?? [],
     stallCount: latest?.stall_count ?? 0,
+    resolvedAt: latest?.resolved_at,
     updatedBy: by,
+  });
+}
+
+export function resolveTaskBlackboard(sessionId: string, version: number): GroupStateRow | null {
+  const state = getTaskBlackboard(sessionId);
+  if (!state?.plan || state.version !== version) return null;
+  if (state.resolved_at) return state;
+  return appendGroupState({
+    sessionId, plan: state.plan, decisions: state.decisions, openQuestions: state.open_questions,
+    artifacts: state.artifacts, notes: state.notes, evidence: state.evidence, progress: state.progress,
+    resolvedAt: new Date().toISOString(), archivedAt: state.archived_at, updatedBy: 'user',
   });
 }
 
@@ -241,7 +259,7 @@ export function archiveBlackboardToMemory(
   sessionId: string,
   cwd?: string | null
 ): ArchiveResult {
-  const latest = getLatestGroupState(sessionId);
+  const latest = getTaskBlackboard(sessionId);
   if (!latest) return { ok: false, alreadyArchived: false, created: 0, skipped: 0, details: [] };
   if (latest.archived_at) {
     return { ok: true, alreadyArchived: true, created: 0, skipped: 0, details: [] };
@@ -293,7 +311,8 @@ export function archiveBlackboardToMemory(
 /** 给群聊 prompt 前置黑板。无黑板返回 null。 */
 export function buildBlackboardPrefix(sessionId: string): string | null {
   try {
-    return renderBlackboard(getLatestGroupState(sessionId));
+    const state = getTaskBlackboard(sessionId);
+    return state?.resolved_at ? null : renderBlackboard(state);
   } catch {
     return null;
   }

@@ -42,48 +42,62 @@ export class ConnectRoom {
 
   fetch(request) {
     const [, , peer] = SOCKET.exec(new URL(request.url).pathname);
-    const [client, server] = Object.values(new WebSocketPair());
+    const host = this.state.getWebSockets('host').find(socket => socket.readyState === 1);
     if (peer) {
-      if (!this.state.getWebSockets('host').some(socket => socket.readyState === 1)) {
+      if (!host) {
         return new Response('Host offline', { status: 503 });
       }
       if (this.state.getWebSockets(peer).length || this.state.getWebSockets('phone').length >= 12) {
         return new Response(null, { status: 429 });
       }
+    }
+    const [client, server] = Object.values(new WebSocketPair());
+    if (peer) {
       this.state.acceptWebSocket(server, ['phone', peer]);
-      server.serializeAttachment({ peer });
+      server.serializeAttachment({ peer, generation: host.deserializeAttachment()?.generation });
     } else {
       for (const socket of this.state.getWebSockets()) socket.close(1012, 'Host reconnected');
       this.state.acceptWebSocket(server, ['host']);
-      server.serializeAttachment({ host: true });
+      // Attach the connection generation to the sockets, so it survives room hibernation.
+      server.serializeAttachment({ host: true, generation: crypto.randomUUID() });
     }
     return new Response(null, { status: 101, webSocket: client });
   }
 
   webSocketMessage(socket, data) {
+    if (socket.readyState !== 1) return;
     if (typeof data !== 'string' || data.length > MAX_FRAME) return socket.close(1009, 'Frame too large');
     const identity = socket.deserializeAttachment();
+    const host = this.state.getWebSockets('host').find(connection => connection.readyState === 1);
+    if (!host || host.deserializeAttachment()?.generation !== identity?.generation) {
+      socket.close(1012, 'Host changed');
+      return;
+    }
     if (identity?.host) {
+      if (!identity.generation && socket !== host) return;
       let frame;
       try { frame = JSON.parse(data); } catch { return socket.close(1007, 'Invalid frame'); }
       if (!/^[a-f0-9]{32}$/.test(frame?.peer) || typeof frame.data !== 'string') return socket.close(1007, 'Invalid frame');
       for (const client of this.state.getWebSockets(frame.peer)) {
-        if (client.readyState === 1) client.send(frame.data);
+        if (client.readyState === 1 && client.deserializeAttachment()?.generation === identity.generation) client.send(frame.data);
       }
     } else if (identity?.peer) {
-      const host = this.state.getWebSockets('host').find(connection => connection.readyState === 1);
-      if (host) host.send(JSON.stringify({ peer: identity.peer, data }));
-      else socket.close(1012, 'Host offline');
+      host.send(JSON.stringify({ peer: identity.peer, data }));
     }
   }
 
   webSocketClose(socket) {
     const identity = socket.deserializeAttachment();
     if (identity?.host && !this.state.getWebSockets('host').some(other => other !== socket && other.readyState === 1)) {
-      for (const client of this.state.getWebSockets('phone')) if (client.readyState === 1) client.close(1012, 'Host offline');
+      for (const client of this.state.getWebSockets('phone')) {
+        if (client.readyState === 1 && client.deserializeAttachment()?.generation === identity.generation) client.close(1012, 'Host offline');
+      }
     } else if (identity?.peer) {
       const host = this.state.getWebSockets('host').find(connection => connection.readyState === 1);
-      host?.send(JSON.stringify({ peer: identity.peer, closed: true }));
+      if (host && host.deserializeAttachment()?.generation === identity.generation &&
+        !this.state.getWebSockets(identity.peer).some(other => other !== socket && other.readyState === 1)) {
+        host.send(JSON.stringify({ peer: identity.peer, closed: true }));
+      }
     }
   }
 

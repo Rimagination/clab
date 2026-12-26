@@ -28,7 +28,7 @@ import './lib/temp-data-dir.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveAnyLaunchTarget, isIdeLauncher } from '../server/agents/probe.js';
+import { resolveAnyLaunchTarget, isIdeLauncher, isUnresolvedShim } from '../server/agents/probe.js';
 
 let total = 0;
 const failures: string[] = [];
@@ -128,6 +128,83 @@ console.log('\nA119 纯函数：IDE 启动器守卫');
     }),
     '没有 ELECTRON_RUN_AS_NODE 时，即便入口是 cli.js 也不判'
   );
+}
+
+// ── Muse Code：自更新 PowerShell 启动器 → 活动版本二进制 ─────────
+{
+  const makeMuseShim = (opts: {
+    name: string;
+    version?: string;
+    binaryContent?: string | null;
+    skipBinary?: boolean;
+    launcher?: string;
+  }): { cmd: string; binary: string } => {
+    const root = path.join(tmp, opts.name);
+    fs.mkdirSync(root, { recursive: true });
+    const cmd = path.join(root, 'muse.cmd');
+    fs.writeFileSync(
+      cmd,
+      [
+        '@echo off',
+        'setlocal',
+        '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0.muse-launcher.ps1" %*',
+        'exit /b %ERRORLEVEL%',
+      ].join('\r\n')
+    );
+    fs.writeFileSync(
+      path.join(root, '.muse-launcher.ps1'),
+      opts.launcher ??
+        [
+          "Set-StrictMode -Version Latest",
+          "$state = Join-Path $Dir '.muse-version'",
+          '$version = ([IO.File]::ReadAllText($state)).Trim()',
+          '$binary = Join-Path $Dir "muse-bin-$version.exe"',
+        ].join('\r\n')
+    );
+    const version = opts.version ?? '1.5.5-R11585.1';
+    fs.writeFileSync(path.join(root, '.muse-version'), `${version}\n`);
+    const binary = path.join(root, `muse-bin-${version}.exe`);
+    if (!opts.skipBinary && opts.binaryContent !== null) {
+      fs.writeFileSync(binary, opts.binaryContent ?? 'MZ');
+    }
+    return { cmd, binary };
+  };
+
+  {
+    const { cmd, binary } = makeMuseShim({ name: 'muse-ok' });
+    const target = resolveAnyLaunchTarget(cmd);
+    ok(target.command === binary, 'Muse 启动器静态解析到 muse-bin-<version>.exe', target.command);
+    ok(target.prefixArgs.length === 0, 'Muse 启动目标不追加参数');
+    ok(!isUnresolvedShim(target, cmd), 'Muse 启动垫片不应被判为无法解析');
+    ok(target.problem === undefined, 'Muse 活动二进制有效时不带 problem');
+  }
+
+  {
+    const { cmd } = makeMuseShim({
+      name: 'muse-bad-version',
+      version: '..\\..\\escape',
+      skipBinary: true,
+    });
+    const target = resolveAnyLaunchTarget(cmd);
+    ok(target.command === cmd && isUnresolvedShim(target, cmd), '非法 .muse-version 不得拼出目录外路径');
+    ok(!fs.existsSync(path.join(tmp, 'escape.exe')), '非法版本未生成目录外二进制');
+  }
+
+  {
+    const { cmd, binary } = makeMuseShim({ name: 'muse-missing-binary', binaryContent: null });
+    const target = resolveAnyLaunchTarget(cmd);
+    ok(target.command === cmd && isUnresolvedShim(target, cmd), '活动版本二进制缺失时保持为未解析垫片');
+    ok(!fs.existsSync(binary), '缺失的二进制保持缺失');
+  }
+
+  {
+    const { cmd } = makeMuseShim({
+      name: 'muse-other-launcher',
+      launcher: '$binary = Join-Path $Dir "something-else.exe"',
+    });
+    const target = resolveAnyLaunchTarget(cmd);
+    ok(target.command === cmd && isUnresolvedShim(target, cmd), '非 Muse 启动器不套用 Muse 解析分支');
+  }
 }
 
 try {

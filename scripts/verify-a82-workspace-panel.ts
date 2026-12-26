@@ -23,11 +23,6 @@ const ok = (cond: boolean, name: string, extra = '') => {
 const SLEEP = (ms: number) => new Promise(r => setTimeout(r, ms));
 const root = process.cwd();
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { ...init, signal: AbortSignal.timeout(20_000) });
-  return (await res.json()) as T;
-}
-
 /* ── [A] 源码契约 ─────────────────────────────────────────────────────── */
 
 function sourceContracts() {
@@ -52,7 +47,8 @@ function sourceContracts() {
     );
     ok(/document\.body\.dataset\.resizing/.test(resizer), '契约：拖动期间挂 body[data-resizing]（禁选中 + 统一光标）');
     ok(/--tc-workspace-width/.test(resizer), '契约：宽度写进 CSS 变量（不靠每帧 setState 重渲染面板）');
-    ok(/ArrowLeft|ArrowRight/.test(resizer), '契约：键盘也能改宽度（方向键，不只依赖鼠标）');
+    ok(resizer.includes("paneWidthFromKey(event.key, currentWorkspaceWidth(), WORKSPACE_MIN, WORKSPACE_MAX, 'right')"),
+      '契约：面板使用右侧分隔条的键盘调整逻辑');
     ok(/onDoubleClick/.test(resizer), '契约：双击复位（拖坏了不用去设置里找）');
     ok(/absolute/.test(resizer) && /-ml-\[2px\]/.test(resizer), '契约：手柄绝对定位且不占布局宽度（否则面板与聊天区多一条缝）');
   }
@@ -64,23 +60,17 @@ function sourceContracts() {
 
   const panel = readFileSync(path.join(root, 'src', 'components', 'WorkspacePanel.tsx'), 'utf8');
   ok(
-    /width:\s*'var\(--tc-workspace-width,\s*300px\)'/.test(panel),
+    /width:\s*focused\s*\?[^\n]+:\s*'var\(--tc-workspace-width,\s*300px\)'/.test(panel),
     '契约：面板宽度读 CSS 变量，默认 300px'
   );
   ok(/<WorkspaceResizer \/>/.test(panel), '契约：面板里真的渲染了手柄');
 
   const header = readFileSync(path.join(root, 'src', 'components', 'ChatHeader.tsx'), 'utf8');
-  // A95：开关的渲染条件是 `onToggleWorkspace && !workspaceOpen && (`
-  // （展开态由面板栏头自己充当收起入口，头部不再留第二枚）。按字面量找的
-  // 断言必须跟着源码改 —— 旧字面量 indexOf 返回 -1，三条契约会一起红，
-  // 而报错只显示「不成立」，看不出是源码变了。
-  const toggleAt = header.indexOf('onToggleWorkspace && !workspaceOpen && (');
-  const moreAt = header.indexOf('<details ref={moreRef}');
-  const badgeAt = header.indexOf('<WorkspaceBadge');
-  ok(toggleAt > 0 && moreAt > 0 && toggleAt < moreAt, '契约：工作区开关渲染在 ⋯ 之前（DOM 顺序即视觉左右）');
-  ok(badgeAt > 0 && badgeAt < toggleAt, '契约：工作区徽标在开关左边（图标按钮成组，状态徽标在外）');
-  // 只有一处开关：DOM 里出现两次就是复制粘贴留下来的影子控件
-  ok((header.match(/onToggleWorkspace && !workspaceOpen && \(/g) ?? []).length === 1, '契约：开关只渲染一次');
+  const controls = readFileSync(path.join(root, 'src', 'components', 'ConversationPanels.tsx'), 'utf8');
+  ok(header.indexOf('<WorkspaceBadge') > 0 && header.indexOf('<WorkspaceBadge') < header.indexOf('<details ref={moreRef}'),
+    '契约：会话栏头仍有工作目录和更多操作');
+  ok(!header.includes('data-workspace-toggle') && !panel.includes('data-workspace-toggle') &&
+    (controls.match(/data-workspace-toggle=/g) ?? []).length === 1, '契约：工作区只在标题栏提供一处开关');
 }
 
 /* ── [B] 真 Electron 冒烟 ─────────────────────────────────────────────── */
@@ -127,7 +117,7 @@ function launchApp() {
 /** 面板当前宽度（px）。读 aside 自己，不读 CSS 变量 —— 要验的是布局结果。 */
 async function panelWidth(page: Page): Promise<number> {
   return page.evaluate(() => {
-    const aside = document.querySelector('aside[aria-label="工作区文件"]');
+    const aside = document.querySelector('aside[aria-label="工作区"]');
     return aside ? Math.round(aside.getBoundingClientRect().width) : -1;
   });
 }
@@ -150,6 +140,7 @@ async function runSmoke() {
 
   const fixture = mkdtempSync(path.join(tmpdir(), 'clab-a82-fixture-'));
   writeFileSync(path.join(fixture, 'readme.txt'), 'fixture');
+  writeFileSync(path.join(fixture, 'preview.html'), '<h1>Clab preview fixture</h1>');
 
   const { child, dataDir, log } = launchApp();
   let harness: Browser | null = null;
@@ -178,15 +169,27 @@ async function runSmoke() {
     if (!appPage) throw new Error('没找到应用窗口的 page');
     await appPage.waitForFunction(() => document.querySelector('nav') !== null, { timeout: 60_000 });
 
+    // 在宽屏停靠模式实测拖拽，窄屏使用定宽抽屉。
+    await appPage.evaluate(() => {
+      const bridge = (window as unknown as { clab: { windowControl: { send(action: string): void } } }).clab;
+      if (innerWidth <= 1100) bridge.windowControl.send('maximize');
+    });
+    await appPage.waitForFunction(() => innerWidth > 1100);
     const m = log().match(/地址:\s*http:\/\/127\.0\.0\.1:(\d+)/);
     if (!m) throw new Error('没从启动日志拿到 API 端口\n' + log().slice(-1500));
     const api = `http://127.0.0.1:${m[1]}`;
 
-    const { session } = await fetchJson<{ session?: { id?: string } }>(`${api}/api/sessions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'A82 冒烟', cwd: fixture }),
-    });
+    const { session } = await appPage.evaluate(async cwd => {
+      const bridge = (window as unknown as { clab: { getApiToken(): Promise<string | null> } }).clab;
+      const token = await bridge.getApiToken();
+      const res = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { 'x-clab-token': token } : {}) },
+        body: JSON.stringify({ title: 'A82 冒烟', cwd, agentId: 'codex' }),
+      });
+      if (!res.ok) throw new Error('创建会话失败 ' + res.status);
+      return res.json();
+    }, fixture);
     ok(!!session?.id, '冒烟：会话创建成功');
     if (!session?.id) throw new Error('会话没建出来');
 
@@ -201,7 +204,7 @@ async function runSmoke() {
     // 那里实测过光靠 localStorage 有时就是不灵）。
     const openPanel = async (timeout: number) => {
       try {
-        await appPage.waitForSelector('aside[aria-label="工作区文件"]', { timeout });
+        await appPage.waitForSelector('aside[aria-label="工作区"]', { timeout });
         return true;
       } catch {
         const toggle = appPage.getByRole('button', { name: /展开工作区|收起工作区/ });
@@ -211,7 +214,7 @@ async function runSmoke() {
           // getAttribute 永远返回 null，兜底点击一次都没生效过。
           if (await toggle.first().count()) await toggle.first().click();
         }
-        await appPage.waitForSelector('aside[aria-label="工作区文件"]', { timeout: 20_000 });
+        await appPage.waitForSelector('aside[aria-label="工作区"]', { timeout: 20_000 });
         return true;
       }
     };
@@ -237,8 +240,10 @@ async function runSmoke() {
     }
     // 松手前先量一次：拖动过程中就要变宽，不能等松手才跳
     const during = await panelWidth(appPage);
+    const saved = appPage.waitForResponse(response => response.url().endsWith('/api/preferences')
+      && response.request().method() === 'PATCH' && response.request().postDataJSON()?.workspaceWidth != null && response.ok());
     await appPage.mouse.up();
-    await SLEEP(200);
+    await saved;
     const w1 = await panelWidth(appPage);
     ok(w1 === 420, '冒烟：往左拖 120px 后面板变成 420px（方向没写反）', `拖动中 ${during} → 松手 ${w1}`);
     ok(during > w0, '冒烟：拖动过程中宽度就跟着变（不是松手才跳）', `${w0} → ${during}`);
@@ -269,39 +274,17 @@ async function runSmoke() {
     const w5 = await panelWidth(appPage);
     ok(w5 === 300, '冒烟：按 → 变回 300px（两个方向都在）', `实测 ${w5}`);
 
-    /* ── 按钮位置：开关紧贴 ⋯ 左侧 ──
-       A95：工作区**打开**时，栏头那枚「展开工作区」是不渲染的 —— 展开态的
-       收起入口搬到面板栏头，同一件事不说两遍。而这段冒烟此时面板正开着，
-       所以不能再「按 aria-label 抓第一个匹配」：那样抓到的是面板里的
-       「收起工作区」，它在窗口最右侧，与 ⋯ 差出整个面板宽度（实测 -332px）。
-       改成只认栏头那一枚（它有 data-workspace-toggle 标记）：在，就验紧邻；
-       不在，就验「面板确实开着」—— 两种状态都成立，缺一不可。 */
     const geom = await appPage.evaluate(() => {
-      const toggle = document.querySelector('button[data-workspace-toggle="expand"]');
-      const summary = document.querySelector('summary[aria-label="更多操作"]');
-      const aside = document.querySelector('aside[aria-label="工作区文件"]');
-      if (!summary) return { kind: 'no-summary' } as const;
-      if (!toggle) return { kind: 'collapsed-only', asideOpen: !!aside } as const;
-      const t = toggle.getBoundingClientRect();
-      const s = summary.getBoundingClientRect();
-      return { kind: 'both', toggleRight: t.right, summaryLeft: s.left } as const;
+      const controls = document.querySelector('[data-titlebar] [data-panel-layout-controls]');
+      const right = controls?.querySelector('[data-workspace-toggle="collapse"]')?.getBoundingClientRect();
+      const caption = document.querySelector('[data-caption-group]')?.getBoundingClientRect();
+      return !!right && !!caption && right.right <= caption.left && caption.left - right.right < 16;
     });
-    ok(geom?.kind !== 'no-summary', '冒烟：⋯ 菜单渲染出来了');
-    if (geom?.kind === 'both') {
-      const gap = geom.summaryLeft - geom.toggleRight;
-      ok(
-        geom.toggleRight <= geom.summaryLeft + 1 && gap < 16,
-        '冒烟：开关紧贴 ⋯ 的左侧（同一类图标按钮成组）',
-        `间距 ${Math.round(gap)}px`
-      );
-    } else if (geom?.kind === 'collapsed-only') {
-      // 面板开着 → 栏头开关理应消失。若它还在，就是「两枚收起入口」回来了
-      ok(geom.asideOpen, '冒烟：面板开着时栏头开关已让位（收起入口在面板栏头）', `aside=${geom.asideOpen}`);
-    }
+    ok(geom, '冒烟：工作区收起开关紧邻窗口控制键左侧');
 
     /* ── 面板内容没被手柄压住：文件树第一行还能点到 ── */
     const clickable = await appPage.evaluate(() => {
-      const aside = document.querySelector('aside[aria-label="工作区文件"]');
+      const aside = document.querySelector('aside[aria-label="工作区"]');
       const resizer = document.querySelector('[data-workspace-resizer]');
       if (!aside || !resizer) return false;
       const a = aside.getBoundingClientRect();
@@ -310,6 +293,37 @@ async function runSmoke() {
       return r.right <= a.left + 4;
     });
     ok(clickable, '冒烟：手柄只覆盖左边缘，不压住面板内容');
+
+    const panel = appPage.locator('aside[data-workspace-mode="docked"]');
+    await panel.getByRole('tab', { name: '文件' }).click();
+    await panel.getByText('preview.html', { exact: true }).click();
+    await panel.frameLocator('iframe[title="preview.html 预览"]').getByRole('heading', { name: 'Clab preview fixture' }).waitFor();
+    ok(true, '冒烟：普通会话可预览工作目录中的 HTML 文件');
+    await appPage.locator('[data-terminal-toggle]').click();
+    const drawer = appPage.locator('#conversation-terminal');
+    await drawer.waitFor();
+    ok(await panel.isVisible() && await drawer.isVisible(), '冒烟：终端和工作区可同时显示');
+    await appPage.waitForFunction(async id => {
+      const bridge = (window as unknown as { clab: { terminalState(id: string): Promise<{ running: boolean }> } }).clab;
+      return (await bridge.terminalState(id))?.running;
+    }, session.id, { timeout: 15_000 });
+    const terminalDir = await appPage.evaluate(async id => {
+      const bridge = (window as unknown as { clab: { terminalState(id: string): Promise<{ cwd: string }> } }).clab;
+      return (await bridge.terminalState(id)).cwd;
+    }, session.id);
+    ok(!path.relative(fixture, terminalDir), '冒烟：普通会话的独立终端在绑定目录中运行', terminalDir);
+    const terminal = drawer.locator('[data-terminal-host] .xterm');
+    await terminal.waitFor({ timeout: 15_000 });
+    await terminal.click();
+    await appPage.keyboard.type('echo CLABQ7');
+    await appPage.keyboard.press('Enter');
+    await appPage.waitForFunction(() => Array.from(document.querySelectorAll('.xterm-rows > div'))
+      .some(row => row.textContent?.trim() === 'CLABQ7'), undefined, { timeout: 15_000 });
+    await drawer.getByRole('button', { name: '搜索终端输出' }).click();
+    await drawer.locator('[data-terminal-search] input').fill('CLABQ7');
+    await drawer.getByRole('button', { name: '引用终端选区' }).click();
+    const draft = await appPage.locator('t-chat-sender textarea').inputValue();
+    ok(draft.endsWith('> CLABQ7'), '冒烟：只把选中的终端文字放进会话草稿');
   } catch (e) {
     let pageDump = '';
     try {

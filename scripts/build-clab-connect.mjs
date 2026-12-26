@@ -10,7 +10,7 @@ await build({
   entryPoints: ['connect/client.ts'],
   outfile: 'connect/dist/client.js',
   bundle: true,
-  loader: { '.png': 'dataurl', '.svg': 'dataurl' },
+  loader: { '.png': 'dataurl', '.svg': 'dataurl', '.webp': 'dataurl' },
   minify: true,
   target: 'es2022',
   format: 'esm',

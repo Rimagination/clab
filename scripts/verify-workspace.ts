@@ -209,7 +209,9 @@ async function main() {
 
     const appSrc = read('src/App.tsx');
     ok(appSrc.includes('cwd={currentSession.cwd}'), '契约：App.tsx 把会话 cwd 传给栏头');
-    ok(appSrc.includes('onCwdChange={cwd => void setSessionCwd(currentSession.id, cwd).catch'), '契约：App.tsx 把新会话的目录入口接到 setSessionCwd 并提示保存错误');
+    const cwdHandler = appSrc.slice(appSrc.indexOf('onCwdChange={'), appSrc.indexOf('workspaceOpen={showWorkspace}'));
+    ok(cwdHandler.includes('setSessionCwd(currentSession.id, cwd).catch') && cwdHandler.includes('MessagePlugin.error') &&
+      cwdHandler.includes('updateConversation(currentSession.id, { cwd })'), '契约：目录变更提示保存错误，打开工作区的草稿同步目录到主机');
 
     const sessionsSrc = read('src/hooks/useSessions.ts');
     ok(sessionsSrc.includes('const setSessionCwd = useCallback'), '契约：useSessions 提供 setSessionCwd');

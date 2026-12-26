@@ -2,7 +2,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  max-width: min(240px, 100%);
+  max-width: min(300px, 100%);
   min-width: 0;
   height: 32px;
   padding-inline: 8px;
@@ -77,6 +77,28 @@
 
 .group-composer-option:is(:hover, :focus-visible, [aria-selected='true']) {
   background: var(--tc-hover-chrome);
+}
+
+.group-composer-models {
+  width: min(352px, calc(100% - 24px));
+  container-type: inline-size;
+}
+
+.group-composer-models .group-composer-model-choice {
+  width: 54%;
+  justify-content: flex-end;
+}
+
+@container (max-width: 270px) {
+  .group-composer-models .group-composer-model-choice {
+    width: 49%;
+    padding-inline: 4px;
+  }
+
+  .group-composer-models .group-composer-option {
+    gap: 4px;
+    padding-inline: 4px;
+  }
 }
 
 .group-composer-search {

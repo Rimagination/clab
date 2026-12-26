@@ -218,6 +218,45 @@ async function serverRoundTrip(): Promise<void> {
     assert.equal(checked?.lastCanary, undefined);
   });
 
+  await checkAsync('Muse：核对授权域名和显示码，分段提示触发浏览器启动，退出清除代码', async () => {
+    const muse = findDef('muse-code')!;
+    const original = muse.login!;
+    assert.deepEqual(original.args, ['login']);
+    const fixture = (host: string, code: string) => {
+      // The Windows PTY puts a cursor-position escape (not a newline) after the code.
+      const prompt = 'Open this page to sign in:\r\nhttps://' + host +
+        '/oauth/device/?code=TEST-CODE\r\nconfirm this code matches:\r\n  ' + code + '\x1b[6;1H';
+      muse.login = { ...original, command: node, args: ['-e',
+        'process.stdout.write(' + JSON.stringify(prompt) + ');' +
+        'setTimeout(()=>process.stdout.write("Press Enter to open it in your browser:"),80);' +
+        'process.stdin.once("data",()=>setTimeout(()=>process.exit(42),400));' +
+        'setTimeout(()=>process.exit(43),1600);',
+      ] };
+      startLogin('muse-code');
+    };
+    try {
+      fixture('auth.meta.com', 'TEST-CODE');
+      const waiting = await waitState(s => !!s.verificationCode, 4000);
+      assert.equal(waiting.verificationCode, 'TEST-CODE');
+      assert.equal(waiting.browserAuthUrl, 'https://auth.meta.com/oauth/device/?code=TEST-CODE');
+      assert.equal(waiting.output, '');
+      const opened = await waitState(s => !s.running, 4000);
+      assert.equal(opened.exitCode, 42);
+      assert.equal(opened.verificationCode, undefined);
+      assert.equal(opened.browserAuthUrl, undefined);
+      for (const [domain, code] of [['wrong.invalid', 'TEST-CODE'], ['auth.meta.com', 'DIFF-CODE']]) {
+        fixture(domain, code);
+        const rejected = await waitState(s => !s.running || !!s.verificationCode, 4000);
+        assert.equal(rejected.exitCode, 43);
+        assert.equal(rejected.verificationCode, undefined);
+        assert.equal(rejected.browserAuthUrl, undefined);
+      }
+    } finally {
+      stopLogin('muse-code');
+      muse.login = original;
+    }
+  });
+
   await checkAsync('Qoder：复用已确认登录，只在缺少授权时打开官方页面', async () => {
     const qoder = findDef('qoder')!;
     const originalLogin = qoder.login!;

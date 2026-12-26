@@ -13,7 +13,7 @@
  * **管道版没有删**，它降级成兜底：`node-pty` 是原生模块，万一 `.node` 加载失败
  * （打包时 asarUnpack 漏配、升级 Electron 后 ABI 不兼容、平台没有预编译件），
  * 终端应该退化到「至少能敲命令」，而不是整个标签点不动。界面会**如实显示当前
- * 是哪一版** —— 用户看到「管道版 · 无 TTY」就知道 vim 跑不了，不靠踩。
+ * 是哪一版** —— 用户看到「管道版 无 TTY」就知道 vim 跑不了，不靠踩。
  *
  * ## node-pty 为什么不需要在本机构建
  *
@@ -42,9 +42,10 @@
  * 所以这里留一个滚动尾巴，晚来的订阅者先把历史读回去。
  */
 
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 
 /** 输出历史尾巴上限。再老的内容对「回来看看刚才输了什么」没有意义。 */
 const OUTPUT_TAIL_BYTES = 64 * 1024;
@@ -53,16 +54,25 @@ const OUTPUT_TAIL_BYTES = 64 * 1024;
 const DEFAULT_COLS = 80;
 const DEFAULT_ROWS = 24;
 
+export interface TerminalShellOption {
+  id: string;
+  label: string;
+  command: string;
+  args: string[];
+}
+
 export interface TerminalState {
   running: boolean;
   cwd: string | null;
   /** 实际选中的 shell（cmd.exe / 用户 shell），给界面显示用 */
   shell: string;
+  /** shell 配置 id（如 cmd / powershell / pwsh / git-bash / wsl / bash / zsh） */
+  shellId?: string;
   /** 进程退出码。null = 还在跑 / 没启动过 */
   exitCode: number | null;
   /**
    * 当前是不是 PTY 通道。界面据此说话：true → 交互式程序可用；
-   * false → 「管道版 · 无 TTY」。**不写死 false** —— 这一版已经有 PTY 了，
+   * false → 「管道版 无 TTY」。**不写死 false** —— 这一版已经有 PTY 了，
    * 写死就等于逼着界面说谎。
    */
   pty: boolean;
@@ -76,14 +86,110 @@ const IDLE: TerminalState = {
   running: false,
   cwd: null,
   shell: '',
+  shellId: '',
   exitCode: null,
   pty: false,
   cols: DEFAULT_COLS,
   rows: DEFAULT_ROWS,
 };
 
+function findExecutableOnPath(names: string[]): string | null {
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      try {
+        if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+      } catch {
+        /* 忽略不可访问的 PATH 目录 */
+      }
+    }
+  }
+  return null;
+}
+
+function firstExistingFile(candidates: string[]): string | null {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+    } catch {
+      /* 忽略 */
+    }
+  }
+  return null;
+}
+
+let cachedShells: TerminalShellOption[] | null = null;
+
+/** 探测本机可用的 shell 列表（纯文件存在性检查，不额外起子进程）。 */
+export function listAvailableShells(): TerminalShellOption[] {
+  if (cachedShells) return cachedShells;
+  const shells: TerminalShellOption[] = [];
+
+  if (process.platform === 'win32') {
+    shells.push({ id: 'cmd', label: 'CMD', command: 'cmd.exe', args: ['/q'] });
+
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+
+    const pwsh =
+      findExecutableOnPath(['pwsh.exe']) ||
+      firstExistingFile([path.join(programFiles, 'PowerShell', '7', 'pwsh.exe')]);
+    if (pwsh) {
+      shells.push({ id: 'pwsh', label: 'PowerShell 7', command: pwsh, args: ['-NoLogo'] });
+    }
+
+    const powershell =
+      firstExistingFile([
+        path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ]) || findExecutableOnPath(['powershell.exe']);
+    if (powershell) {
+      shells.push({ id: 'powershell', label: 'PowerShell', command: powershell, args: ['-NoLogo'] });
+    }
+
+    const gitBash = firstExistingFile([
+      path.join(programFiles, 'Git', 'bin', 'bash.exe'),
+      path.join(programFiles, 'Git', 'usr', 'bin', 'bash.exe'),
+      path.join(programFilesX86, 'Git', 'bin', 'bash.exe'),
+    ]);
+    if (gitBash) {
+      shells.push({ id: 'git-bash', label: 'Git Bash', command: gitBash, args: ['--login', '-i'] });
+    }
+
+    const wsl = firstExistingFile([path.join(systemRoot, 'System32', 'wsl.exe')]);
+    if (wsl) {
+      shells.push({ id: 'wsl', label: 'WSL', command: wsl, args: [] });
+    }
+  } else {
+    const addPosix = (id: string, label: string, command: string) => {
+      if (shells.some(item => item.id === id || item.command === command)) return;
+      if (firstExistingFile([command])) {
+        shells.push({ id, label, command, args: [] });
+      }
+    };
+    addPosix('bash', 'Bash', '/bin/bash');
+    const envShell = process.env.SHELL;
+    if (envShell) {
+      const base = path.basename(envShell);
+      addPosix(base, base, envShell);
+    }
+    addPosix('zsh', 'Zsh', '/bin/zsh');
+    addPosix('sh', 'sh', '/bin/sh');
+    if (!shells.length) {
+      shells.push({ id: 'bash', label: 'Bash', command: '/bin/bash', args: [] });
+    }
+  }
+
+  cachedShells = shells;
+  return shells;
+}
+
 /**
- * 选 shell。Windows 用 cmd.exe；POSIX 尊重 $SHELL，macOS 缺省用 zsh。
+ * 选 shell。默认行为：Windows 用 cmd.exe /q，POSIX 尊重 $SHELL，macOS 缺省用 zsh；
+ * 当用户指定有效的 shellId 时按已探测列表返回对应配置。
  *
  * ## cmd 为什么带 `/q`
  *
@@ -100,10 +206,19 @@ const IDLE: TerminalState = {
  * 但两个通道用同一个 pickShell()，多带一个 `/q` 在 PTY 下无害（PTY 里的 cmd
  * 一样认这个参数），所以不分开写 —— 少一处会分叉的真相。
  */
-export function pickShell(shell: string | undefined = process.env.SHELL): { command: string; args: string[] } {
-  if (process.platform === 'win32') return { command: 'cmd.exe', args: ['/q'] };
-  const command = shell?.startsWith('/') ? shell : process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash';
-  return { command, args: [] };
+export function pickShell(
+  shellId?: string,
+  envShell: string | undefined = process.env.SHELL
+): { id: string; command: string; args: string[] } {
+  if (shellId && shellId !== 'default') {
+    const matched = listAvailableShells().find(item => item.id === shellId);
+    if (matched) return { id: matched.id, command: matched.command, args: matched.args };
+  }
+  if (process.platform === 'win32') return { id: 'cmd', command: 'cmd.exe', args: ['/q'] };
+  const command = envShell?.startsWith('/') ? envShell : process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash';
+  const matched = listAvailableShells().find(item => item.command === command);
+  if (matched) return { id: matched.id, command: matched.command, args: matched.args };
+  return { id: path.basename(command), command, args: [] };
 }
 
 /* ── node-pty 懒加载 ─────────────────────────────────────────────────────── */
@@ -149,7 +264,10 @@ function loadPty(): NodePty | null {
 }
 
 export class TerminalSession {
-  constructor(private readonly environment: NodeJS.ProcessEnv = process.env) {}
+  constructor(
+    private readonly environment: NodeJS.ProcessEnv = process.env,
+    private readonly options: { preferBundledConpty?: boolean } = {},
+  ) {}
   private child: ChildProcessWithoutNullStreams | null = null;
   private pty: import('node-pty').IPty | null = null;
   private state: TerminalState = { ...IDLE };
@@ -181,7 +299,7 @@ export class TerminalSession {
    * @returns 失败时返回一句人话 —— 调用方（前端）要能显示「为什么没起来」，
    *          而不是看到一个点了没反应的按钮。
    */
-  start(cwd: string, reuseRunning = false): { ok: true; reused?: true } | { ok: false; error: string } {
+  start(cwd: string, reuseRunning = false, shellId?: string): { ok: true; reused?: true } | { ok: false; error: string } {
     if (typeof cwd !== 'string' || !cwd) {
       return { ok: false, error: '没有指定工作目录' };
     }
@@ -198,7 +316,10 @@ export class TerminalSession {
       return { ok: false, error: `工作目录不存在或不是目录：${cwd}` };
     }
 
-    if (reuseRunning && this.state.running && this.state.cwd === cwd) return { ok: true, reused: true };
+    const picked = pickShell(shellId, this.environment.SHELL);
+    if (reuseRunning && this.state.running && this.state.cwd === cwd && (!shellId || this.state.shellId === picked.id)) {
+      return { ok: true, reused: true };
+    }
 
     // 先杀旧的：两个 shell 交错输出，用户分不清哪行是谁打的
     this.kill();
@@ -207,16 +328,18 @@ export class TerminalSession {
     const gen = ++this.generation;
 
     const pty = loadPty();
-    if (pty) return this.startPty(pty, cwd, gen);
-    return this.startPipe(cwd, gen);
+    if (pty) return this.startPty(pty, cwd, gen, picked);
+    return this.startPipe(cwd, gen, picked);
   }
 
   private startPty(
     pty: NodePty,
     cwd: string,
-    gen: number
+    gen: number,
+    picked: { id: string; command: string; args: string[] },
+    useConptyDll = process.platform === 'win32' && this.options.preferBundledConpty === true,
   ): { ok: true } | { ok: false; error: string } {
-    const { command, args } = pickShell(this.environment.SHELL);
+    const { id: shellId, command, args } = picked;
     let proc: import('node-pty').IPty;
     try {
       proc = pty.spawn(command, args, {
@@ -225,14 +348,16 @@ export class TerminalSession {
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,
         cwd,
-        env: { ...this.environment, ...(process.platform === 'win32' ? { PROMPT: '$S' } : {}) },
+        env: shellId === 'cmd' ? { ...this.environment, PROMPT: '$S' } : { ...this.environment },
         // Windows 10+ 上 ConPTY 是默认；显式写出来，换平台时不靠隐式判断
         useConpty: process.platform === 'win32' ? true : undefined,
+        useConptyDll,
       });
     } catch (e) {
+      if (useConptyDll && /conpty\.dll/i.test(String(e))) return this.startPty(pty, cwd, gen, picked, false);
       // PTY 起不来（比如 ConPTY 被安全软件拦）就退管道版，别让标签点不动
       console.warn(`[Terminal] PTY 启动失败，降级为管道版：${(e as Error).message}`);
-      return this.startPipe(cwd, gen);
+      return this.startPipe(cwd, gen, picked);
     }
 
     this.pty = proc;
@@ -241,7 +366,8 @@ export class TerminalSession {
     this.state = {
       running: true,
       cwd,
-      shell: command,
+      shell: path.basename(command),
+      shellId,
       exitCode: null,
       pty: true,
       cols: proc.cols || DEFAULT_COLS,
@@ -266,14 +392,16 @@ export class TerminalSession {
 
     // 开场白：说清楚这是什么、在哪跑。没有它，用户面对一个空面板不知道
     // 该不该输入，也不确定 cwd 对不对。
-    this.emit(`\x1b[2m[终端] PTY · ${command} · cwd=${cwd}\x1b[0m\r\n`);
+    this.emit(`\x1b[2m[终端] PTY ${command}（cwd=${cwd}）\x1b[0m\r\n`);
     return { ok: true };
   }
 
-  private startPipe(cwd: string, gen: number): { ok: true } | { ok: false; error: string } {
-    // args 必须真的传下去：pickShell() 算了半天，spawn 收一个 [] 就全废了
-    //（这个 bug 在 A80 首发版里真实存在过 —— cmd 因此一直在双重回显）
-    const { command, args } = pickShell(this.environment.SHELL);
+  private startPipe(
+    cwd: string,
+    gen: number,
+    picked: { id: string; command: string; args: string[] }
+  ): { ok: true } | { ok: false; error: string } {
+    const { id: shellId, command, args } = picked;
     let child: ChildProcessWithoutNullStreams;
     try {
       child = spawn(command, args, {
@@ -286,7 +414,7 @@ export class TerminalSession {
         // 看着像 shell 串行了。提示符由渲染进程的自回显负责显示，cmd 这边压成
         // 一个空格即可（实测 PROMPT='' 会回退默认值，$S 才有效）。
         // 只影响这个子进程的环境，不动用户自己终端的 PROMPT。
-        env: { ...this.environment, ...(process.platform === 'win32' ? { PROMPT: '$S' } : {}) },
+        env: shellId === 'cmd' ? { ...this.environment, PROMPT: '$S' } : { ...this.environment },
       });
     } catch (e) {
       return { ok: false, error: `启动 ${command} 失败：${e instanceof Error ? e.message : String(e)}` };
@@ -298,7 +426,8 @@ export class TerminalSession {
     this.state = {
       running: true,
       cwd,
-      shell: command,
+      shell: path.basename(command),
+      shellId,
       exitCode: null,
       pty: false,
       cols: DEFAULT_COLS,
@@ -327,7 +456,7 @@ export class TerminalSession {
       this.finish(typeof code === 'number' ? code : null);
     });
 
-    this.emit(`[终端] ${command} · cwd=${cwd}\r\n[终端] 管道版：无 TTY —— vim / top / 交互式提示不可用\r\n\r\n`);
+    this.emit(`[终端] ${command}（cwd=${cwd}）\r\n[终端] 管道版：无 TTY —— vim / top / 交互式提示不可用\r\n\r\n`);
     return { ok: true };
   }
 

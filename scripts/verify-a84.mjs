@@ -1,18 +1,14 @@
 /**
- * A84 验收 —— 「控件别自带底色」与「工作区开关搬家」。
- *
- * 用户这一轮提的是四件**互相矛盾着**的事：
- *   [1] 工作区**没展开**时，展开按钮留在聊天头部 ⋯ 左边（保持图一）；
- *       一旦展开，这枚按钮要**挪到**工作区栏头原「×」的位置，且不要 × 图标。
- *       —— 同一枚图标，两种状态各只有一个落点，不能两处同时在。
+ * A84 验收 —— 会话标题栏的面板开关与控件底色。
+ *   [1] 三个开关固定在窗口按钮左侧，收起和展开后位置相同，箭头指向下一次移动方向。
  *   [2] 权限菜单（默认 / 自动编辑 / 只读 / 全放行）的图标**不要灰底方块**。
- *   [3] 红框里那些控件（工作区徽标 / ⋯ / 搜索胶囊 / 加号）也不要底色。
+ *   [3] 红框里那些控件（工作区徽标 / ⋯ / 搜索按钮 / 加号）也不要底色。
  *   [4] 全局：除了**选中回显态**，任何控件都不该有常驻底色。
  *
  * 这类要求最容易「改了一半」——代码里删了 backgroundColor，可 hover 类名
  * 还在、或者另一个文件里有一份同样的写法没删。所以这里不看截图：
  *   · 用**计算样式**断言 alpha（`transparent` / `rgba(0,0,0,0)` 都算无底色）；
- *   · 用**坐标**断言按钮真的换了位置（而不是复制了一份）；
+ *   · 用坐标验证按钮始终在原位；
  *   · 用**全站扫描**兜住「还有别的地方漏了」——这一条才是 [4] 的本体，
  *     它不认名单，凡是「只有图标、没有文字、又不是选中态」的按钮，一律要求透明。
  *
@@ -166,76 +162,46 @@ const bgOf = (sel, nth = 0) =>
     [sel, nth]
   );
 
-// ============= [1] 工作区开关：未展开留在头部，展开后搬到栏头 =============
-console.log('\n[1] 工作区开关：未展开在聊天头部，展开后搬到工作区栏头');
-
+// ============= [1] 标题栏控制会话面板 =============
+console.log('\n[1] 会话面板开关');
 await go('/chat/s1');
-
+const controls = page.locator('[data-titlebar] [data-panel-layout-controls]');
+const order = await controls.locator('button').evaluateAll(buttons =>
+  buttons.map(button => button.querySelector('svg')?.getAttribute('class')).join(' '));
+ok(/lucide-square-menu.*lucide-panel-bottom-open.*lucide-panel-right-open/.test(order), '从左到右为详情、向上展开终端、向左展开工作区', order);
 const expandBtn = await bgOf('[data-workspace-toggle="expand"]');
-const moreBtn = await bgOf('[data-chat-more] > summary');
-ok(!!expandBtn, '未展开时聊天头部有「展开工作区」按钮', expandBtn && JSON.stringify(expandBtn.rect));
-ok(!!moreBtn, '聊天头部的「⋯」还在');
-ok(
-  !!expandBtn && !!moreBtn && expandBtn.rect.right <= moreBtn.rect.x + 1,
-  '展开按钮在「⋯」**左侧**（图一的布局不变）',
-  expandBtn && moreBtn ? `toggle.right=${expandBtn.rect.right} ≤ more.x=${moreBtn.rect.x}` : ''
-);
-ok(!!expandBtn && alphaOf(expandBtn.bg) === 0, '未展开时这枚按钮**没有常驻底色**', expandBtn?.bg);
-ok(
-  (await page.locator('[data-workspace-toggle="collapse"]').count()) === 0,
-  '未展开时栏头那个「收起」按钮不存在（不能两处同时出现）'
-);
-
-// 点开展开
-await page.locator('[data-workspace-toggle="expand"]').click();
-await page.waitForTimeout(600);
+const caption = await bgOf('[data-caption-group]');
+ok(expandBtn && caption && expandBtn.rect.right <= caption.rect.x &&
+  caption.rect.x - expandBtn.rect.right <= 16, '右栏按钮紧邻窗口控制键左侧');
+ok(!!expandBtn && alphaOf(expandBtn.bg) === 0, '未展开时开关无底色', expandBtn?.bg);
+ok(await page.locator('[data-chat-more] > summary').count() === 1, '聊天头部保留更多操作');
+const side = page.locator('[data-sidebar-toggle]');
+ok(await side.locator('.lucide-panel-left-close').count() === 1, '左栏展开时箭头指向左边');
+await side.click();
+ok(await side.locator('.lucide-panel-left-open').count() === 1 && await side.getAttribute('aria-expanded') === 'false', '收起后箭头指向右边');
+await side.click();
+const details = controls.locator('[data-thread-panel-toggle]');
+await details.click();
+ok((await page.locator('#conversation-details').innerText()).includes(CWD), '详情显示当前工作目录');
+await page.keyboard.press('Escape');
+ok(await details.getAttribute('aria-expanded') === 'false', 'Esc 收起详情');
+const right = controls.locator('[data-right-panel-toggle]');
+await right.click();
+await page.locator('[data-workspace-mode]').waitFor();
+await page.mouse.move(5, 5);
+await page.waitForTimeout(220);
+const collapseBtn = await bgOf('[data-workspace-toggle="collapse"]');
+ok(expandBtn && collapseBtn && expandBtn.rect.x === collapseBtn.rect.x && expandBtn.rect.y === collapseBtn.rect.y,
+  '右栏开关在展开后原位不动');
+ok(collapseBtn && alphaOf(collapseBtn.bg) > 0 && await right.getAttribute('aria-expanded') === 'true', '展开时按钮高亮');
+ok(await right.locator('.lucide-panel-right-close').count() === 1, '收起右栏箭头向右');
+ok(await page.locator('[data-workspace-toggle]').count() === 1 && !await page.locator('[data-workspace-mode] .lucide-x').count(),
+  '会话和工作区没有重复的收起按钮');
+await right.click();
+await page.locator('[data-workspace-mode]').waitFor({state: 'hidden'});
+ok(await right.locator('.lucide-panel-right-open').count() === 1, '点击后收起面板，展开箭头恢复向左');
 await page.mouse.move(5, 5);
 await page.waitForTimeout(200);
-
-const afterExpand = await page.evaluate(() => {
-  const q = s => document.querySelector(s);
-  const collapse = q('[data-workspace-toggle="collapse"]');
-  const panel = q('[aria-label="工作区文件"]');
-  const r = el => {
-    const b = el.getBoundingClientRect();
-    return { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), right: Math.round(b.right) };
-  };
-  return {
-    hasExpand: !!q('[data-workspace-toggle="expand"]'),
-    collapse: collapse ? { rect: r(collapse), bg: getComputedStyle(collapse).backgroundColor } : null,
-    // 图标语义：lucide-react 会写 `class="lucide lucide-panel-right"`。
-    // 靠类名而不是靠「有没有 svg」——后者分不出 PanelRight 和 ×。
-    icon: collapse?.querySelector('svg')?.getAttribute('class') ?? null,
-    hasXIcon: !!q('[aria-label="工作区文件"] svg.lucide-x'),
-    hasXButton: !!q('[aria-label="工作区文件"] [aria-label="关闭工作区"]'),
-    panel: panel ? r(panel) : null,
-  };
-});
-
-ok(!afterExpand.hasExpand, '展开后聊天头部的「展开工作区」按钮**消失**了');
-ok(!!afterExpand.collapse, '展开后工作区栏头出现「收起工作区」按钮');
-ok(/lucide-panel-right/.test(afterExpand.icon ?? ''), '收起入口用的是同一枚 PanelRight 图标', afterExpand.icon);
-ok(!afterExpand.hasXIcon, '栏头里**没有 × 图标**（用户明确不要）');
-ok(!afterExpand.hasXButton, '栏头里没有「关闭工作区」的 × 按钮残留');
-ok(!!afterExpand.collapse && alphaOf(afterExpand.collapse.bg) === 0, '收起按钮也没有常驻底色', afterExpand.collapse?.bg);
-ok(
-  !!afterExpand.collapse && !!afterExpand.panel && afterExpand.panel.right - afterExpand.collapse.rect.right >= 0 && afterExpand.panel.right - afterExpand.collapse.rect.right <= 40,
-  '收起按钮贴在工作区栏头**最右侧**（就是原来 × 的位置）',
-  afterExpand.collapse && afterExpand.panel
-    ? `panel.right=${afterExpand.panel.right} − btn.right=${afterExpand.collapse.rect.right} = ${afterExpand.panel.right - afterExpand.collapse.rect.right}px`
-    : ''
-);
-
-// 点回去：状态必须可逆，且聊天头部的按钮要回来
-await page.locator('[data-workspace-toggle="collapse"]').click();
-await page.waitForTimeout(600);
-await page.mouse.move(5, 5);
-await page.waitForTimeout(200);
-const back = await page.evaluate(() => ({
-  expand: !!document.querySelector('[data-workspace-toggle="expand"]'),
-  collapse: !!document.querySelector('[data-workspace-toggle="collapse"]'),
-}));
-ok(back.expand && !back.collapse, '点「收起」后回到未展开态，按钮也回到聊天头部');
 
 // ============= [2] 权限图标：不要灰底方块 =============
 console.log('\n[2] 权限菜单图标：去掉彩色淡底方块');
@@ -311,13 +277,13 @@ ok(
 await page.keyboard.press('Escape');
 await page.waitForTimeout(300);
 
-// ============= [3] 红框控件：工作区徽标 / ⋯ / 搜索胶囊 / 加号 =============
+// ============= [3] 红框控件：工作区徽标 / ⋯ / 搜索按钮 / 加号 =============
 console.log('\n[3] 图四那几个控件：常态无底色');
 
 const targets = [
   ['工作区徽标', '[data-workspace-badge] > summary'],
   ['聊天头部 ⋯', '[data-chat-more] > summary'],
-  ['会话栏搜索胶囊', 'header .rounded-full'],
+  ['会话栏搜索按钮', 'header .tc-sidebar-search button[aria-keyshortcuts]'],
   ['会话栏加号', '[data-conversation-add]'],
 ];
 for (const [label, sel] of targets) {

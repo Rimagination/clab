@@ -197,7 +197,7 @@ export function WorkbuddyProfileSettings({ onChanged }: WorkbuddyProfileSettings
       )}
       {state.drift.length > 0 && (
         <p className="text-xs leading-5" style={{ color: 'var(--td-warning-color)' }} data-wb-drift>
-          {t('settings.wbProfile.drift')} ·{' '}
+          {t('settings.wbProfile.drift')}：
           {state.drift.map(d => `${d.field}: ${d.hardcoded} → ${d.official}`).join('；')}
         </p>
       )}
@@ -276,13 +276,13 @@ export function WorkbuddyProfileSettings({ onChanged }: WorkbuddyProfileSettings
                   className="block truncate text-xs leading-5"
                   style={{ color: 'var(--td-text-color-placeholder)' }}
                 >
-                  {p.endpoint} · {p.environment} ·{' '}
+                  {p.endpoint} {p.environment}，
                   {p.keyblobAt
                     ? t('settings.wbProfile.keyblobAt', { time: timeLabel(p.keyblobAt) })
                     : t('settings.wbProfile.noKeyblob')}
                   {active && state.customModels.length > 0 &&
-                    ` · ${t('settings.wbProfile.customModels', { count: state.customModels.length })}`}
-                  {!p.detected && ` · ${t('settings.wbProfile.notDetected')}`}
+                    `，${t('settings.wbProfile.customModels', { count: state.customModels.length })}`}
+                  {!p.detected && `${t('settings.wbProfile.notDetected')}`}
                 </span>
               </span>
               <button

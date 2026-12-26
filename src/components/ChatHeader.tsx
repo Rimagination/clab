@@ -1,19 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { FeatureDialog } from './FeatureDialog';
-import { MoreHorizontal, PanelRightOpen, CalendarClock, Forward, IdCard, PencilLine, Trash2 } from 'lucide-react';
+import { CalendarClock, IdCard, MoreHorizontal } from 'lucide-react';
 import { PanelHeader } from './PanelHeader';
 import { ClabAvatar } from './ClabAvatar';
 import { StatusDot } from './StatusDot';
 import { AgentDetailModal } from './AgentDetailModal';
-import { ConfirmDialog } from './ConfirmDialog';
-import { RemarkDialog } from './RemarkDialog';
 import { ScheduleDialog } from './ScheduleDialog';
 import { ImReplyBinding } from './ImReplyBinding';
 import { WechatBinding } from './WechatBinding';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
 import { WorkspaceBadge } from './WorkspaceBadge';
-import { TurnRecordsButton } from './TurnRecords';
-import { KbScopeChip } from './kb/KbScopeChip';
 import { MENU_ITEM_CLASS } from './menuItem';
 import { agentStatusViewOf, type RegisteredAgent } from '../types';
 import { useAgentRemarks } from '../agentRemarks';
@@ -45,12 +41,6 @@ interface ChatHeaderProps {
   cwd?: string;
   /** A63：换工作目录。'' = 清空回默认。不传则栏头不渲染工作区徽标 */
   onCwdChange?: (cwd: string) => void;
-  /** A77：工作区文件面板是否展开 */
-  workspaceOpen?: boolean;
-  /** A77：展开 / 收起工作区文件面板。不传则不渲染开关（窄屏单栏模式） */
-  onToggleWorkspace?: () => void;
-  onRename?: (title: string) => void;
-  onDelete: () => void;
   /**
    * N-1：这是不是一条「还没开始」的空壳会话（新建会话页）。
    * true 时顶栏显示「新会话」、不显示 Agent 状态 —— 正文正在让用户选 Agent，
@@ -63,7 +53,7 @@ interface ChatHeaderProps {
   sessionId?: string;
   /** 会话标题 */
   sessionTitle?: string;
-  onForward?: () => void;
+  onOpenSession: (id: string, messageId?: string) => void;
 }
 
 /**
@@ -81,9 +71,7 @@ interface ChatHeaderProps {
  *     名字 + 状态点已经说清「在跟谁说话」。
  *   - **模型选择移出头**：输入框底部本来就有模型下拉（ChatInput 的
  *     footer-prefix），头部再放一个同功能按钮是冗余控件。
- *   - **详情 / 删除收进「⋯」**：两个低频操作不值得常驻右侧。
- *     菜单用原生 details/summary（与群聊的模式选择同一手法）——
- *     点外面自动收起，不用自己管 outside-click。
+ *   - 会话管理统一放在会话列表右键菜单，顶栏只保留当前会话的工具。
  *
  * ## 详情是弹窗，不是抽屉
  *
@@ -98,19 +86,13 @@ export function ChatHeader({
   isNewChatShell = false,
   cwd,
   onCwdChange,
-  workspaceOpen,
-  onToggleWorkspace,
-  onRename,
-  onDelete,
   onBack,
   sessionId,
   sessionTitle,
-  onForward,
+  onOpenSession,
 }: ChatHeaderProps) {
   const { t } = useTranslation();
   const [showDetail, setShowDetail] = useState(false);
-  const [renameOpen, setRenameOpen] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   // A224：定时任务管理（⋯ 菜单入口）
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [imOpen, setImOpen] = useState(false);
@@ -219,43 +201,7 @@ export function ChatHeader({
       }
       actions={
         <>
-          {sessionId && !isNewChatShell && <TurnRecordsButton key={sessionId} sessionId={sessionId} />}
-          {/* A63：工作区徽标。最左 —— 它表达的是「当前在哪儿干活」，
-              是随时要看的状态；删除是低频操作，继续躲在 ⋯ 里。 */}
           {onCwdChange && <WorkspaceBadge cwd={cwd} onChange={onCwdChange} />}
-          {/* 知识库入口：范围是会话级状态，和「在哪儿干活」一样需要随时看到 */}
-          {sessionId && <KbScopeChip sessionId={sessionId} sessionTitle={sessionTitle} />}
-          {/* A82（需求）：工作区开关紧贴「⋯」的**左侧**。
-
-              原先它在整行最左边，和 ⋯ 之间隔着工作区徽标 —— 两个都是
-              28px 的图标按钮，却被一条文字徽标隔开，看着像两组无关的控件。
-              现在右侧这一组是「面板开关 + 更多」，内容状态徽标在它们左边：
-              同一类的东西挨着，人才不用在脑子里给它们分组。
-
-              A84（需求）：**面板展开后这里不再出现这个按钮** ——
-              展开态下同一枚按钮已经搬到工作区栏头的原「×」位置，由它自己
-              充当收起入口。两处同时留一个「收起工作区」，等于同一件事说两遍；
-              而且栏头的那个离面板本体更近，符合「收起谁就点谁」的直觉。
-              另外去掉它常驻的 --tc-active-chrome 底色：这个按钮从来不是
-              「选中项」，只是一个开关，常驻底色会让人误读成已激活状态。 */}
-          {onToggleWorkspace && !workspaceOpen && (
-            <button
-              type="button"
-              onClick={onToggleWorkspace}
-              title={t('chat.expandWorkspace')}
-              aria-label={t('chat.expandWorkspace')}
-              aria-expanded="false"
-              data-workspace-toggle="expand"
-              /* S1-1（审查报告）：这个开关原来只有一枚图标（含义全靠悬停
-                  title），新用户不知道它是干什么的。改成图标 + 文字（与群聊
-                  头部的「工作流」按钮同规格），一眼可读；窄宽下的退化交给
-                  kb-ui.css 的容器查询（<900px 隐藏文字）。 */
-              className="tc-pane-button tc-pane-button--label"
-            >
-              <PanelRightOpen size={16} strokeWidth={1.75} aria-hidden="true" />
-              <span data-workspace-toggle-label>{t('chat.workspaceLabel')}</span>
-            </button>
-          )}
           <details ref={moreRef} className="relative" data-chat-more>
           <summary
             className="flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-lg bg-transparent transition-colors hover:bg-[var(--tc-hover-chrome)]"
@@ -274,13 +220,6 @@ export function ChatHeader({
                        「点了 ⋯ 没反应」。 */
             data-clab-overlay
           >
-            {onRename && <button type="button" className={MENU_ITEM_CLASS} onClick={() => {
-              closeMore();
-              setRenameOpen(true);
-            }}>
-              <PencilLine size={14} aria-hidden="true" />
-              {t('chat.rename')}
-            </button>}
             <button
               type="button"
               onClick={() => {
@@ -293,7 +232,7 @@ export function ChatHeader({
               <IdCard size={14} />
               {t('chat.agentDetail')}
             </button>
-            {/* A224：定时任务。低频配置，收在「⋯」里与详情/删除同一层；
+            {/* A224：定时任务。低频配置，收在「⋯」里与详情同一层；
                 有 sessionId 才渲染（新建空壳会话还没落库，没有可挂任务的对象） */}
             {sessionId && (
               <button
@@ -314,33 +253,6 @@ export function ChatHeader({
               closeMore();
               setImOpen(true);
             }}>IM 续办</button>}
-            {onForward && (
-              <button
-                type="button"
-                onClick={() => {
-                  closeMore();
-                  onForward();
-                }}
-                className={MENU_ITEM_CLASS}
-                style={{ color: 'var(--td-text-color-primary)' }}
-                data-chat-handoff
-              >
-                <Forward size={14} />
-                {t('chat.handoff')}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                closeMore();
-                setConfirmDelete(true);
-              }}
-              className={MENU_ITEM_CLASS}
-              style={{ color: 'var(--td-error-color)' }}
-            >
-              <Trash2 size={14} />
-              {t('chat.deleteChat')}
-            </button>
           </div>
         </details>
         </>
@@ -348,17 +260,12 @@ export function ChatHeader({
     >
       {/* 详情改成浮层弹窗：不再往下顶消息区，点空白即关 */}
       <AgentDetailModal open={showDetail} agent={agent} onClose={() => setShowDetail(false)} />
-      {onRename && <RemarkDialog open={renameOpen} field="title" name={title} value={title}
-        onCancel={() => setRenameOpen(false)}
-        onSave={next => {
-          setRenameOpen(false);
-          if (next !== title) onRename(next);
-        }} />}
 
       {/* A224：定时任务管理。入口菜单已挡掉无 sessionId 的场景 */}
       {sessionId && (
         <ScheduleDialog
           open={scheduleOpen}
+          onOpenSession={onOpenSession}
           session={{ id: sessionId, title: sessionTitle || agent?.name || '', kind: 'direct' }}
           onClose={() => setScheduleOpen(false)}
         />
@@ -368,21 +275,6 @@ export function ChatHeader({
           {sessionId === ASSISTANT_SESSION_ID ? <WechatBinding /> : <ImReplyBinding key={sessionId} owner="session" id={sessionId} expanded />}
         </div>
       </FeatureDialog>}
-
-      {/* 删除确认：与会话列表同一个对话框（两步确认，不误删） */}
-      <ConfirmDialog
-        open={confirmDelete}
-        title={t('chat.deleteTitle')}
-        confirmText={t('chat.delete')}
-        danger
-        onConfirm={() => {
-          setConfirmDelete(false);
-          onDelete();
-        }}
-        onCancel={() => setConfirmDelete(false)}
-      >
-        {t('chat.deleteDesc')}
-      </ConfirmDialog>
     </PanelHeader>
   );
 }

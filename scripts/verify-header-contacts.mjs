@@ -3,7 +3,7 @@
  *
  * 覆盖两件事：
  *   1. 聊天头部（一对一 / 群聊）：52px 单行、无头像、无模型按钮，
- *      详情与删除收进「⋯」菜单（删除走两步确认）；
+ *      「⋯」菜单显示会话工具，删除从会话列表右键菜单进入；
  *   2. 通讯录：搜索胶囊和添加菜单，群聊统一从聊天进入。
  *
  * 全部离线：静态服务器托管 dist/ + Playwright 拦 /api/** 喂夹具。
@@ -362,19 +362,20 @@ ok((await header.getByText('WorkBuddy', { exact: true }).count()) >= 1, '标题�
 ok((await header.getByText('在线', { exact: false }).count()) >= 1, '状态在位（· 在线）');
 ok((await page.locator('[data-chat-more] summary').count()) === 1, '有「⋯」更多按钮');
 
-// ⋯ 菜单：A224/A226 起是四项（详情 / 定时任务 / 转交给… / 删除）
+// 顶栏菜单随会话能力变化。整段会话从列表右键转发，单条消息从悬停操作栏转发。
 await page.locator('[data-chat-more] summary').click();
 await page.waitForTimeout(250);
-const menuItems = page.locator('[data-chat-more] .absolute button');
-ok((await menuItems.count()) === 4, '菜单里恰好四项（详情 / 定时任务 / 转交给… / 删除）', `count=${await menuItems.count()}`);
-ok((await menuItems.nth(0).innerText()).includes('详情'), '第一项是详情');
-ok((await menuItems.nth(1).innerText()).includes('定时任务'), '第二项是定时任务（A224）');
-ok((await menuItems.nth(2).innerText()).includes('转交给'), '第三项是转交给…（A226）');
-ok((await menuItems.nth(3).innerText()).includes('删除'), '第四项是删除');
+const moreMenu = page.locator('[data-chat-more-menu]');
+const menuAction = name => moreMenu.getByRole('button', { name, exact: true });
+for (const name of ['Agent 详情', '定时任务', 'IM 续办']) {
+  ok(await menuAction(name).isVisible(), '更多操作保留' + name);
+}
+ok(await moreMenu.getByText(/转发会话|删除会话|永久删除|访客分享|重命名/).count() === 0, '更多操作不重复会话右键菜单');
+ok(await moreMenu.getByText(/多方案对比|引用其他会话|迁移会话/).count() === 0, '更多操作不重复输入框快捷命令');
 await shot('verify-header-more');
 
 // 详情 → 弹窗（不再撑高头部），菜单收起
-await menuItems.nth(0).click();
+await menuAction('Agent 详情').click();
 await page.waitForTimeout(300);
 const detail = page.getByRole('dialog');
 ok((await detail.count()) === 1, 'Agent 详情以弹窗呈现');
@@ -398,18 +399,44 @@ await page.waitForTimeout(250);
 ok((await page.getByRole('dialog').count()) === 0, '点空白处弹窗消失');
 ok((await header.boundingBox())?.height <= 58, '关闭后头部仍是 52px');
 
-// 删除 → 两步确认（ConfirmDialog），取消不删
-await page.locator('[data-chat-more] summary').click();
-await page.waitForTimeout(200);
-await page.locator('[data-chat-more] .absolute button').nth(3).click();
+// 列表右键删除需要二次确认，取消后保留当前会话。
+const directRow = page.locator('[data-conversation-item="s1"]');
+await directRow.click({ button: 'right' });
+ok(await page.locator('[data-menu-item="rename"]').isVisible(), '会话右键菜单保留重命名');
+await page.locator('[data-menu-item="share"]').click();
+await page.locator('[data-menu-item="guest"]').click();
+const guestOwner = page.locator('[data-guest-owner]');
+await guestOwner.waitFor();
+ok(await guestOwner.getByText('访客分享', { exact: true }).isVisible(), '右键分享可以打开访客分享');
+await page.keyboard.press('Escape');
+await guestOwner.waitFor({ state: 'hidden' });
+await directRow.click({ button: 'right' });
+await page.getByRole('menuitem', { name: '永久删除', exact: true }).click();
 await page.waitForTimeout(250);
 const dialog = page.getByRole('dialog');
 ok((await dialog.count()) === 1, '删除弹两步确认框');
-ok((await dialog.getByText('不可恢复', { exact: false }).count()) >= 1, '确认框说明后果');
+ok(await dialog.getByText('会话消息和相关记录将被删除，无法恢复').isVisible(), '确认框说明后果');
 await dialog.getByRole('button', { name: '取消' }).click();
 await page.waitForTimeout(200);
 ok((await page.getByRole('dialog').count()) === 0, '取消后确认框关闭');
 ok(page.url().endsWith('/chat/s1'), '取消后还在原会话（没被删）');
+
+const forwardDialog = page.locator('[data-handoff-dialog]');
+await directRow.click({ button: 'right' });
+await page.getByRole('menuitem', { name: '转发会话', exact: true }).click();
+await forwardDialog.waitFor();
+ok(await forwardDialog.getByText('转发会话', { exact: true }).isVisible() &&
+  await forwardDialog.locator('.handoff-source blockquote').count() === 0, '右键转发整段单聊');
+await page.keyboard.press('Escape');
+await forwardDialog.waitFor({ state: 'hidden' });
+const reply = page.locator('#msg-m2');
+await reply.locator(':is([data-flow-answer], .tc-bubble-assistant)').last().hover();
+await reply.getByRole('button', { name: '转发', exact: true }).click();
+await forwardDialog.waitFor();
+ok(await forwardDialog.getByText('转发这条消息', { exact: true }).isVisible() &&
+  await forwardDialog.locator('.handoff-source blockquote').innerText() === MESSAGES[1].content, '悬停转发单条回复');
+await page.keyboard.press('Escape');
+await forwardDialog.waitFor({ state: 'hidden' });
 
 // 模型选择仍在输入框底部（回归：从头显移除，不能整个丢掉）
 //
@@ -439,12 +466,18 @@ ok((await gHeader.locator('img').count()) >= 2, '成员头像堆叠在位（群�
   const text = await status.innerText();
   ok(/2\s*人\s*2\s*在线/.test(text) && await status.getAttribute('data-online') === 'true', '群名后的状态显示总人数和在线人数', text.replace(/\n/g, ' '));
 }
-const settingsTrigger = gHeader.locator('[data-chat-more]');
-ok((await settingsTrigger.count()) === 1, '群聊设置收进右上角「⋯」');
+const settingsTrigger = page.locator('[data-titlebar] [data-right-panel-toggle]');
+ok((await settingsTrigger.count()) === 1, '群聊设置使用标题栏右侧面板开关');
 await settingsTrigger.click();
-const modePicker = page.locator('[data-group-settings]').getByRole('button', { name: /消息怎么分派/ });
-ok((await modePicker.innerText()).includes('分派'), '群设置显示当前工作模式');
+const groupPanel = page.locator('[data-group-settings]');
+await groupPanel.waitFor();
+ok(await groupPanel.isVisible() && await settingsTrigger.getAttribute('aria-expanded') === 'true', '右栏显示群聊设置');
 await settingsTrigger.click();
+await groupPanel.waitFor({ state: 'hidden' });
+await gHeader.getByRole('button', { name: '智能体协作', exact: true }).click();
+const modePicker = page.getByRole('dialog', { name: '智能体协作' }).getByRole('combobox', { name: '协作模式' });
+ok(await modePicker.getAttribute('data-value') === 'dispatch' && !!(await modePicker.innerText()).trim(), '智能体协作显示当前工作模式');
+await page.keyboard.press('Escape');
 await shot('verify-group-header');
 
 // ============= [3] 通讯录（QQ 式）=============
@@ -502,16 +535,19 @@ for (const title of ['在线', '待处理', '未接入']) {
 }
 await shot('verify-contacts');
 
-// 名册里的可用 Agent 直接开聊，资料页有独立入口。
+// 名册里点可用 Agent 的行打开名片，发起新会话走显式「新对话」入口。
 await page.locator('[data-agent-row="workbuddy"]').click();
-await page.waitForURL(/\/chat\//);
-ok((await page.locator('[data-agent-detail-page]').count()) === 0, '可用 Agent 的行直接打开会话');
-await page.locator('nav button[aria-label="通讯录"]').click();
+await page.waitForURL(u => u.pathname === '/contacts' && u.searchParams.get('agent') === 'workbuddy');
+await page.locator('[data-agent-detail-page]').waitFor();
+ok(true, '可用 Agent 的行点击打开名片（不直接跳历史会话）');
+ok((await page.locator('[data-agent-new-chat="workbuddy"]').count()) === 1, '行上保留显式的「新对话」入口');
 
 // ============= [3b] 资料页：没有页标题，只有返回键（A23 用户要求）=============
 console.log('\n[3b] 通讯录资料页：去掉「详细资料」标题、资料区上提');
 {
-  await page.locator('button[title^="查看 "]').first().click();
+  await page.locator('[data-detail-back]').click();
+  await page.waitForTimeout(400);
+  await page.locator('[data-agent-profile]').first().click();
   await page.waitForTimeout(500);
 
   ok((await page.getByText('详细资料', { exact: true }).count()) === 0, '页头不再有「详细资料」文案');
@@ -543,7 +579,7 @@ console.log('\n[3b] 通讯录资料页：去掉「详细资料」标题、资料
 }
 
 // 已有群聊和建群入口统一在聊天页。
-await page.locator('nav button[aria-label="聊天"]').click();
+await page.locator('nav button[aria-label="会话"]').click();
 await page.locator('[data-conversation-item="g1"] > [role="button"]').click();
 await page.waitForURL('**/chat/g1');
 ok(page.url().endsWith('/chat/g1'), '从聊天列表打开已有群聊');

@@ -127,6 +127,10 @@ async function verify(root) {
     console.log('Clab relay verified: TLS, pairing, SSE, workspace write, revocation and host disconnect.');
 
     const statusPath = localOrigin + '/api/remote-access';
+    if (process.argv.includes('--loopback-only')) {
+      console.log('PASS loopback-only mode, external interface binding skipped.');
+      return;
+    }
     const initial = await (await http(statusPath)).json();
     assert.equal((await http(statusPath, json('PUT', { enabled: true, lanAddress: '203.0.113.17' }))).status, 400);
     const privateInterface = initial.lan.interfaces.find(item => /^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(item.address));
@@ -161,6 +165,7 @@ async function verify(root) {
     assert.equal(lanIssued.status, 200);
     const lanUrl = new URL((await lanIssued.json()).url);
     assert.equal(lanUrl.origin, lan.origin);
+    assert.equal(new URLSearchParams(lanUrl.hash.slice(1)).get('sha256'), lan.lan.fingerprint.replaceAll(':', ''));
     assert.equal((await requestLan(lanUrl.pathname)).text, 'Clab on the original host');
     const lanCode = new URLSearchParams(lanUrl.hash.slice(1)).get('pair');
     const direct = await requestLan('/api/remote/pair', json('POST', { code: lanCode, name: 'LAN browser' }, { Origin: lan.origin }));
@@ -195,7 +200,7 @@ if (process.argv[2] === '--child') {
     const identity = await lanCertificate(join(root, 'relay-fixture'), '127.0.0.1');
     const cert = join(root, 'cert.pem');
     await Promise.all([writeFile(cert, identity.cert), writeFile(join(root, 'key.pem'), identity.key, { mode: 0o600 })]);
-    const child = spawnSync(process.execPath, ['--import', 'tsx', fileURLToPath(import.meta.url), '--child'], {
+    const child = spawnSync(process.execPath, ['--import', 'tsx', fileURLToPath(import.meta.url), '--child', ...process.argv.slice(2)], {
       env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, CLAB_RELAY_TEST_ROOT: root, CLAB_DATA_DIR: root }, stdio: 'inherit', timeout: 30_000,
     });
     assert.equal(child.status, 0, child.error?.message);

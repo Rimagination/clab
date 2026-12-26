@@ -1,6 +1,7 @@
 name: 发布更新资产
 
-# 打 tag `vX.Y.Z` 时构建三件套并挂到同一个 Release：
+# 打 tag `vX.Y.Z` 时构建安装包和更新资产并挂到同一个 Release：
+#   · Clab-<version>-x64-setup.exe —— 首装和 0.1.0 手动升级
 #   · app-<version>.asar               —— 代码层替换用
 #   · Clab-<version>-x64-full.zip —— 运行时版本不一致时的完整包
 #   · latest.json                      —— 已签名的更新清单
@@ -27,6 +28,12 @@ on:
         description: '发布渠道（stable / beta）'
         required: false
         default: 'stable'
+        type: choice
+        options: [stable, beta]
+      verify_only:
+        description: '仅验证已发布的 Windows 安装和更新，不构建或上传'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -37,9 +44,22 @@ concurrency:
 
 jobs:
   release:
+    if: ${{ inputs.verify_only != true }}
     name: 构建并发布（windows-latest）
     runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      npm_config_registry: https://registry.npmjs.org/
     steps:
+      - name: 检查更新签名配置
+        shell: pwsh
+        env:
+          KEY_CONFIGURED: ${{ secrets.CLAB_UPDATE_PRIVATE_KEY != '' }}
+        run: |
+          if ($env:KEY_CONFIGURED -ne 'true') {
+            throw '请先在 Actions Secrets 配置与客户端公钥对应的 CLAB_UPDATE_PRIVATE_KEY。'
+          }
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -59,8 +79,10 @@ jobs:
 
       - name: 解析版本号
         shell: pwsh
+        env:
+          REQUESTED_CHANNEL: ${{ github.event.inputs.channel || 'stable' }}
         run: |
-          $ref = "${{ github.ref_name }}"
+          $ref = $env:GITHUB_REF_NAME
           $pkgVersion = node -p "require('./package.json').version"
           if ($ref -like 'v*') {
             $version = $ref.Substring(1)
@@ -79,11 +101,14 @@ jobs:
             exit 1
           }
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $channel = if ($version.Contains('-')) { 'beta' } else { $env:REQUESTED_CHANNEL }
+          "UPDATE_CHANNEL=$channel" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "发布版本：v$version"
 
       - name: 构建渲染层与主进程
         run: |
           npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build:electron
 
       # 打包前置自检：electron-builder 在 CI 上失败时只会甩一句
@@ -130,6 +155,9 @@ jobs:
           $code = $LASTEXITCODE
           Write-Host '::endgroup::'
           exit $code
+
+      - name: 从同一目录生成 Windows 安装包
+        run: node scripts/build-installer.mjs --prepackaged release/win-unpacked --win nsis --publish never
 
       - name: 上传打包日志（失败时）
         if: failure()
@@ -218,10 +246,14 @@ jobs:
         run: |
           npm run update:build -- --version $env:VERSION `
             --notes-file release-notes.md `
-            --channel "${{ github.event.inputs.channel || 'stable' }}" `
+            --channel $env:UPDATE_CHANNEL `
             --repo "${{ github.repository }}" `
             --out release/update
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 核对待发布的应用版本和包内文件
+        run: node scripts/check-update-archive.mjs "release/update/app-$env:VERSION.asar"
+        shell: pwsh
 
       - name: 上传到 Release
         shell: pwsh
@@ -230,15 +262,52 @@ jobs:
         run: |
           $tag = "v$env:VERSION"
           $assets = @(
+            "release/Clab-$env:VERSION-x64-setup.exe",
             'release/update/latest.json',
             "release/update/app-$env:VERSION.asar",
             "release/update/Clab-$env:VERSION-x64-full.zip"
           )
-          gh release view $tag *> $null
+          # 已安装的老版本固定读 /releases/latest，测试包不能占用正式发布入口。
+          $beta = $env:UPDATE_CHANNEL -eq 'beta'
+          $existing = gh release view $tag --json isPrerelease --jq '.isPrerelease' 2>$null
           if ($LASTEXITCODE -eq 0) {
+            if (($existing -eq 'true') -ne $beta) { throw "发布渠道与已有 $tag 不一致" }
             Write-Host "Release $tag 已存在，覆盖上传资产"
             gh release upload $tag @assets --clobber
+          } elseif ($beta) {
+            gh release create $tag --prerelease --title "Clab v$env:VERSION" --notes-file release-notes.md @assets
           } else {
             gh release create $tag --title "Clab v$env:VERSION" --notes-file release-notes.md @assets
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  verify-published:
+    needs: release
+    if: ${{ always() && github.repository == 'Rimagination/clab' && github.ref == 'refs/tags/v0.2.0' && (needs.release.result == 'success' || inputs.verify_only == true) }}
+    name: Windows 正式版安装与跨版本更新
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 安装离线测试依赖
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        env:
+          npm_config_registry: https://registry.npmjs.org/
+      - name: 从公开发布页下载安装程序并验证旧版升级
+        run: node scripts/check-published-windows.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-upgrade-evidence
+          path: ${{ runner.temp }}/clab-release-proof/*.png
+          if-no-files-found: ignore
+          retention-days: 14

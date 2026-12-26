@@ -1,0 +1,320 @@
+.kb-settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-width: 0;
+}
+
+.kb-settings-intro {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--td-text-color-secondary);
+}
+
+.kb-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.kb-settings-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.kb-settings-section-head > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.kb-settings-section-head .tc-section-title {
+  margin: 0;
+}
+
+.kb-settings-section-head .kb-section-desc {
+  margin: 4px 0 0;
+}
+
+.kb-settings-section-head > .tc-icon-btn {
+  flex: none;
+}
+
+.kb-settings-panel .kb-stats {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.kb-settings-panel .kb-stat {
+  min-width: 0;
+}
+
+.kb-settings-panel .kb-stat-value {
+  font-size: var(--text-body);
+}
+
+.kb-settings-loading {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--td-text-color-secondary);
+}
+
+.kb-settings-panel .kb-inline-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.kb-settings-panel .kb-inline-actions {
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 0;
+}
+
+.kb-settings-panel .kb-notice {
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.kb-settings-panel .kb-notice .kb-inline-actions {
+  margin-top: 8px;
+}
+
+.kb-settings-panel .kb-row-actions {
+  align-items: center;
+}
+
+.kb-settings-panel .kb-empty {
+  align-items: flex-start;
+  padding: 14px;
+  background: var(--tc-surface-content);
+}
+
+.kb-settings-panel .kb-empty-title {
+  font-size: 14px;
+}
+
+.kb-settings-panel .kb-empty-text {
+  margin-bottom: 10px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.kb-settings-panel .kb-feedback {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.kb-settings-empty {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--td-text-color-secondary);
+}
+
+.clab-setting-surface > .kb-settings-empty {
+  padding: 11px 14px;
+}
+
+.tc-btn-secondary.kb-danger-action {
+  border-color: color-mix(in srgb, var(--td-error-color) 45%, transparent);
+  color: var(--td-error-color);
+}
+
+.tc-btn-secondary.kb-danger-action:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--td-error-color) 10%, transparent);
+}
+
+.kb-policy-control {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---------- 本机资料源 ---------- */
+
+.kb-settings-panel .kb-bindings {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 0;
+  border: 1px solid var(--tc-edge-strong);
+  border-radius: var(--td-radius-medium);
+  background: var(--tc-surface-content);
+  overflow: hidden;
+}
+
+.kb-settings-panel .kb-bindings > .kb-settings-empty {
+  padding: 11px 14px;
+}
+
+.kb-settings-panel .kb-settings-source-tools {
+  padding: 6px 14px;
+  border-top: 1px solid var(--tc-edge);
+}
+
+.kb-settings-panel .kb-binding {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 0;
+  border-top: 1px solid var(--tc-edge);
+}
+
+.kb-settings-panel .kb-bindings > .kb-binding:first-child {
+  border-top: 0;
+}
+
+.kb-settings-panel .kb-binding-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.kb-settings-panel .kb-binding-head b {
+  font-size: var(--text-body);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.kb-settings-panel .kb-binding-path {
+  overflow-wrap: anywhere;
+}
+
+.kb-settings-panel .kb-binding .kb-inline-actions {
+  margin-top: 4px;
+}
+
+.kb-settings-panel .kb-binding-warnings summary {
+  cursor: pointer;
+}
+
+.kb-settings-panel .kb-binding-warnings p {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.kb-settings-panel .kb-binding-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  gap: 8px 12px;
+  min-width: 0;
+  padding: 14px;
+  border: 0;
+  border-top: 1px solid var(--tc-edge);
+}
+
+.kb-settings-panel .kb-binding-form > * {
+  min-width: 0;
+}
+
+.kb-settings-panel .kb-binding-form .kb-settings-subtitle {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--td-text-color-primary);
+}
+
+.kb-settings-panel .kb-binding-form label,
+.kb-settings-panel .kb-binding-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--td-text-color-secondary);
+}
+
+.kb-settings-panel .kb-binding-form label:last-of-type {
+  grid-column: 1 / -1;
+}
+
+.kb-settings-panel .kb-binding-form .kb-binding-actions {
+  grid-column: 1 / -1;
+  margin-top: 2px;
+}
+
+.kb-settings-panel .kb-binding-form .kb-input {
+  width: 100%;
+}
+
+/* ---------- 已排除的会话 ---------- */
+
+.kb-settings-panel .kb-excluded-row {
+  align-items: flex-start;
+}
+
+.kb-excluded-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.kb-excluded-title .clab-setting-row__heading {
+  overflow-wrap: anywhere;
+}
+
+.kb-settings-panel .kb-excluded-row .kb-session-error {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--td-text-color-secondary);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.kb-settings-panel .kb-excluded-row .clab-setting-row__control {
+  padding-top: 2px;
+}
+
+/* ---------- 助手主动检索 ---------- */
+
+.kb-settings-panel .kb-agent-list {
+  display: block;
+  max-height: none;
+  overflow: visible;
+}
+
+.kb-settings-panel .kb-agent-unsupported {
+  color: var(--td-text-color-secondary);
+}
+
+@media (max-width: 520px) {
+  .kb-settings-panel {
+    gap: 20px;
+  }
+
+  .kb-settings-section-head {
+    gap: 8px;
+  }
+
+  .kb-settings-panel .kb-notice .kb-inline-actions,
+  .kb-settings-panel .kb-binding-form .kb-binding-actions {
+    align-items: stretch;
+  }
+}
+
+@media (pointer: coarse) {
+  .kb-settings-panel .kb-link {
+    min-height: 44px;
+  }
+}

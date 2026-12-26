@@ -297,9 +297,9 @@ function bindDocument(): () => void {
 export function installAnswerLinkDecor(root: HTMLElement): () => void {
   installed += 1;
   const unbind = installed === 1 ? bindDocument() : () => {};
-  const observedShadows = new Set<ShadowRoot>();
+  const observers = new Map<ShadowRoot, MutationObserver>();
   const pendingShadows = new Set<ShadowRoot>();
-  const observers: MutationObserver[] = [];
+  let containerChanged = true;
   let raf = 0;
 
   const decorate = (scope: ParentNode) => {
@@ -308,28 +308,33 @@ export function installAnswerLinkDecor(root: HTMLElement): () => void {
   };
 
   const observeShadow = (sr: ShadowRoot) => {
-    if (observedShadows.has(sr)) return;
-    observedShadows.add(sr);
+    if (observers.has(sr)) return;
     const mo = new MutationObserver(() => {
       pendingShadows.add(sr);
       schedule();
     });
     mo.observe(sr, { childList: true, subtree: true, characterData: true, attributeFilter: ['href'] });
-    observers.push(mo);
+    observers.set(sr, mo);
+    pendingShadows.add(sr);
   };
 
   const scan = () => {
     // 本容器里没有走 shadow 的部分（链接卡 / 证据块）也要扫：推测标签在
     // 正文里，卡片标题里也可能出现。
-    decorate(root);
-    root.querySelectorAll('t-chat-md-content').forEach(host => {
-      const sr = (host as HTMLElement).shadowRoot;
-      if (sr) {
-        observeShadow(sr);
-        // 已验收的报告会原位替换正文，影子根仍可复用。
-        decorate(sr);
+    if (containerChanged) {
+      containerChanged = false;
+      for (const [shadow, observer] of observers) {
+        if (root.contains(shadow.host)) continue;
+        observer.disconnect();
+        observers.delete(shadow);
+        pendingShadows.delete(shadow);
       }
-    });
+      decorate(root);
+      root.querySelectorAll('t-chat-md-content').forEach(host => {
+        if (host.shadowRoot) observeShadow(host.shadowRoot);
+      });
+    }
+    // An in-place Markdown update can reuse its shadow root. Only revisit changed roots.
     for (const sr of pendingShadows) {
       if (sr.host.isConnected) decorate(sr);
     }
@@ -345,7 +350,7 @@ export function installAnswerLinkDecor(root: HTMLElement): () => void {
   };
 
   schedule();
-  const containerMo = new MutationObserver(schedule);
+  const containerMo = new MutationObserver(() => { containerChanged = true; schedule(); });
   containerMo.observe(root, { childList: true, subtree: true, attributeFilter: ['href'] });
 
   return () => {

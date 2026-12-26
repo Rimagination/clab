@@ -29,7 +29,7 @@ export function notifyDesktop(request: PermissionRequest, sessionTitle: string):
     sessionId: request.sessionId,
     // 文案不写完整命令：Windows 通知有长度上限，且系统层不该带上用户的路径。
     // 「要执行 Bash」已经够用户判断「要不要切回去看」。
-    title: `Clab · ${sessionTitle} 等待授权`,
+    title: `Clab：${sessionTitle} 等待授权`,
     body: `要执行「${request.toolName}」，不回复会自动拒绝`,
   });
 }

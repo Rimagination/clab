@@ -29,18 +29,40 @@ export const ORCHESTRATION_META: Record<
   OrchestrationMode,
   { label: string; description: string }
 > = {
-  dispatch: { label: '自动分派', description: '由主控 Agent 判断该谁做，派发并汇总结果' },
-  broadcast: { label: '多方案对比', description: '多位成员独立完成同一任务，各交一份完整方案供比较' },
-  relay: { label: '接力', description: '串行流水线，前一个的输出作为后一个的输入' },
-  debate: { label: '辩论', description: '正反方多轮交替发言，最后收敛' },
-  mention: { label: '点名回复', description: '只唤醒被 @ 提到的 Agent' },
-  leader: { label: '并行分工', description: '主控拆分任务，成员各做一部分，再汇总为一份结果' },
-  supervisor: { label: '分工与验收', description: '主控规划分工+验收标准，成员并行执行，主控逐项验收（失败返工一次）后汇总' },
-  'ai-cross': { label: '跨厂商交叉验证', description: '一位成员执行，另一家模型厂商的成员独立复核' },
-  'blind-review': { label: '盲审', description: '不同厂商的模型各自审阅同一份原稿，隔离群聊上下文和彼此回复' },
-  review: { label: '评审', description: '把同一份原稿分别交给成员检查事实、结构和语言' },
+  dispatch: { label: '智能协作', description: '根据问题和团队分工，自动安排单人答复、自由讨论、任务分工或评审' },
+  discussion: { label: '自由讨论', description: '成员独立思考、相互质询和回应，协调人汇总共识与分歧' },
+  broadcast: { label: '各自作答', description: '全体可用成员分别在群里提交完整答案' },
+  relay: { label: '顺序接力', description: '按群成员顺序交接，每人接着上一位的结果处理' },
+  debate: { label: '正反辩论', description: '前两位成员分任正反方，轮流辩论后由主审总结' },
+  leader: { label: '分工完成', description: '按能力和依赖分工，成员可以提问或转交，主控汇总结果' },
+  supervisor: { label: '分工与验收', description: '由未参与执行的成员逐项验收，未通过的任务可返工一次并复验' },
+  'ai-cross': { label: '跨厂商复核', description: '一位成员执行，另一家模型厂商的成员独立复核结果' },
+  'blind-review': { label: '跨厂商盲审', description: '至少两家厂商的模型各自审阅完整原稿，彼此隔离' },
+  review: { label: '分项评审', description: '分别检查原稿的事实、结构和语言，评审之间彼此隔离' },
   research: { label: '深度研究', description: '规划研究问题，分头查阅原文，按证据缺口补查并生成带引用的报告' },
 };
+
+const modeMetaEn: typeof ORCHESTRATION_META = {
+  dispatch: { label: 'Smart collaboration', description: 'Choose who replies and how to work together based on each request and the team’s roles' },
+  discussion: { label: 'Open discussion', description: 'Members share initial views, challenge one another and summarize where they agree and disagree' },
+  debate: { label: 'Debate', description: 'The first two members argue opposite sides before a judge sums up' },
+  leader: { label: 'Divide work', description: 'Assign tasks by skill and dependencies, then combine the results' },
+  supervisor: { label: 'Divide and verify', description: 'An independent reviewer checks each task and can request one revision' },
+  relay: { label: 'Relay', description: 'Each member builds on the previous result in group order' },
+  broadcast: { label: 'Separate answers', description: 'All available members post their own complete answer here' },
+  'ai-cross': { label: 'Cross-provider check', description: 'One member does the work and a different provider checks the result' },
+  review: { label: 'Review by aspect', description: 'Check facts, structure and language in separate reviews' },
+  'blind-review': { label: 'Blind review', description: 'Models from at least two providers review the full text in isolation' },
+  research: { label: 'Deep research', description: 'Plan the research, verify sources and fill evidence gaps before writing a report with citations' },
+};
+
+export function groupModeMeta(mode: OrchestrationMode, en: boolean) {
+  return (en ? modeMetaEn : ORCHESTRATION_META)[mode];
+}
+
+export function groupModeLabel(mode: OrchestrationMode, en: boolean) {
+  return groupModeMeta(mode, en).label;
+}
 
 export interface Model {
   modelId: string;
@@ -96,16 +118,16 @@ export interface Model {
  *
  * 现在由后端明确给出 source：
  *   · `catalog`      —— CLI 枚举出来的，可选可切（opencode / qoder / codex / cursor）
- *   · `agent-config` —— 从 Agent 自己的配置文件读出来的，**只读**（zcode）
+ *   · `agent-config` —— 从 Agent 自己的配置文件读出来的（ZCode 按轮 overlay 切换，Kimi Code 走 --model）
+ *   · `manual`       —— 没有枚举命令，但接受 `--model`，让用户手动填
  *   · `unknown`      —— 真拿不到，维持原文案
  *
- * `selectable: false` 必须一路透到界面：能看、能知道现在用的是哪个，
- * 但点了不会生效的事一律不做。
+ * `selectable: false` 时清单只用于展示；能切换的来源必须由后端显式声明。
  */
 export interface AgentModelSource {
   /**
    * - `catalog`      CLI 枚举出来的（能跑什么，判据是 CLI 自己）
-   * - `agent-config` Agent 自己配置文件里的（只读，本应用说了不算）
+   * - `agent-config` Agent 自己配置文件里的（能否切换由后端 selectable 声明）
    * - `manual`       没有清单，但它接受 `--model` ⇒ 让用户手动填名字
    * - `unknown`      既没清单也不接受 model（模型由 Agent 自己决定）
    */
@@ -119,10 +141,12 @@ export interface AgentModelSource {
    * 只读是列表 + 灰掉的行，手动是一个输入框。
    */
   manual?: boolean;
-  /** 只读时界面底部那句解释（为什么不能在这里切） */
+  /** 清单底部的边界说明（切换范围 / 不改写配置） */
   note?: string;
-  /** 只读时用来高亮「当前用的是哪一条」 */
+  /** 配置来源清单里用于高亮当前选择的模型 */
   currentModel?: string;
+  sharedProvider?: { name: string; model: string; automatic: boolean; available: boolean };
+  loading?: boolean;
   /** P0：这份模型清单的来源 / 更新时间 / 是否真的从服务方取到 */
   provenance?: Provenance;
 }
@@ -189,10 +213,13 @@ export interface MessageDelivery {
 }
 
 export interface Message {
+  /** Live only. History and exports never carry the predicted text. */
+  suggestionRunId?: string;
   providerReceipt?: TurnProviderReceipt;
   id: string;
   role: 'user' | 'assistant';
   groupPhase?: string;
+  assistantName?: string;
   content: string;  // 保留用于兼容，存储纯文本摘要
   model?: string;
   timestamp: Date;
@@ -265,6 +292,18 @@ export interface Message {
   kbRefs?: import('../shared/blocks').KbCitationRef[];
 }
 
+export interface SessionSwitch {
+  id: string;
+  sessionId: string;
+  kind: 'model' | 'agent';
+  fromAgentId: string | null;
+  fromModel: string;
+  toAgentId: string | null;
+  toModel: string;
+  handoffSummary?: string;
+  createdAt: string;
+}
+
 export interface Session {
   id: string;
   title: string;
@@ -299,6 +338,7 @@ export interface Session {
    */
   systemPrompt?: string;
   groupMemory?: string;
+  groupReplyOwner?: string;
   permissionMode?: PermissionMode;
   /**
    * 置顶。空闲时归入会话列表的置顶区。
@@ -308,6 +348,8 @@ export interface Session {
   createdAt: Date;
   updatedAt?: Date;
   messages: Message[];
+  /** 会话时间线上的模型 / Agent 切换记录（仅单聊）。 */
+  switches?: SessionSwitch[];
   /** 'direct' 一对一（默认）| 'group' 群聊 */
   kind?: SessionKind;
   /** 群聊成员 Agent id 列表 */
@@ -620,6 +662,13 @@ export interface RegisteredAgent {
    * 与后端 `server/agents/types.ts` 的 `AgentDescriptor.custom` 同源。
    */
   custom?: boolean;
+  /** 搜索/添加的 ACP Agent 来源；registry 条目移除时会清理受管运行组件 */
+  customAcp?: {
+    source: 'registry' | 'local';
+    registryAgentId?: string;
+    registryVersion?: string;
+    distribution?: 'binary' | 'npx' | 'uvx';
+  };
   capabilities: AgentCapability[];
   /**
    * 过程能力清单（A111）。缺省（undefined）= 后端没声明，界面按「未知」处理，
@@ -663,6 +712,7 @@ export interface RegisteredAgent {
     command: string;
     args?: string[];
     acpMethodId?: string;
+    ptyRequired?: boolean;
     note?: string;
     checkedAt: string;
     checkedFrom: string;
@@ -1313,6 +1363,8 @@ export interface ExtensionDriftEntry {
   /** 提供新内容的 Agent；`gone` 时为 null */
   agentId: string | null;
   sourcePath: string | null;
+  /** 只有非主来源的副本变了，正文仍以主来源为准 */
+  copyOnly?: boolean;
   /** 后端拼好的一句话，前端直接显示 */
   detail: string;
 }

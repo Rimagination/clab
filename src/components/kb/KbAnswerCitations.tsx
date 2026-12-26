@@ -62,7 +62,7 @@ export function kbCellText(text: string, refs: InlineReferences | null, plain: (
   markerParts(text, refs, (value, key) => nodes.push(<span key={key}>{plain(value)}</span>),
     (id, number, key) => nodes.push(<button key={key} type="button" className="kb-inline-cite" data-kb-inline={id}
       aria-label={refs.label(id)} onClick={event => {
-        // Return from an expanded modal table to the evidence dock.
+        // Return from an expanded modal table to the answer sources dialog.
         event.currentTarget.closest<HTMLDialogElement>('dialog[open]')?.close();
         refs.open(id);
       }}>{number}</button>));

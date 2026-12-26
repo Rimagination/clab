@@ -72,7 +72,7 @@ import {
   Package,
   ExternalLink,
 } from 'lucide-react';
-import appIcon from '../assets/app-icon.png';
+import { accentLogoFor, useAccentPreset } from '../accentPreset';
 import UpdateCard from './UpdateCard';
 import { useTranslation, type MessageKey } from '../i18n';
 
@@ -181,11 +181,11 @@ const THIRD_PARTY: Array<{ name: string; license: string; licenseKey?: MessageKe
   { name: '@tencent-ai/agent-sdk', license: 'MIT', holder: 'Tencent（含内嵌 CodeBuddy CLI）' },
   // 内嵌子包，2026-10-31 起随安装包分发（+约 109MB）。它自述「许可见 README.md」
   // 而 README 没随包发布 —— 页面上如实写「条款缺失」，不替它编一个许可。
-  { name: '@tencent-ai/codebuddy-code', license: '', licenseKey: 'settings.about.licenseMissing', holder: 'Tencent · 内嵌于 agent-sdk/cli' },
+  { name: '@tencent-ai/codebuddy-code', license: '', licenseKey: 'settings.about.licenseMissing', holder: 'Tencent，内嵌于 agent-sdk/cli' },
   // 2026-10-31：三个 SDK 通道接入后，随包分发的直接依赖多了三项。
   // Claude 那条是**专有许可**，不是 MIT/Apache —— 页面上必须写清楚，
   // 否则读者会以为安装包里全是宽松许可。
-  { name: '@anthropic-ai/claude-agent-sdk', license: '', licenseKey: 'settings.about.licenseProprietary', holder: 'Anthropic PBC · © All rights reserved（含 claude.exe）' },
+  { name: '@anthropic-ai/claude-agent-sdk', license: '', licenseKey: 'settings.about.licenseProprietary', holder: 'Anthropic PBC，© All rights reserved（含 claude.exe）' },
   { name: '@openai/codex-sdk', license: 'Apache-2.0', holder: 'OpenAI（含平台二进制）' },
   { name: 'express', license: 'MIT', holder: 'TJ Holowaychuk 等贡献者' },
   { name: 'node-pty', license: 'MIT', holder: 'Christopher Jeffrey / Microsoft' },
@@ -202,6 +202,7 @@ const THIRD_PARTY: Array<{ name: string; license: string; licenseKey?: MessageKe
 
 export default function AboutPanel() {
   const { t } = useTranslation();
+  const [accent] = useAccentPreset();
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [licenseError, setLicenseError] = useState('');
 
@@ -220,7 +221,7 @@ export default function AboutPanel() {
   }, []);
 
   const buildLine = info
-    ? `Electron ${info.electron} · Node ${info.node} · ${info.platform} ${info.arch}`
+    ? `Electron ${info.electron}，Node ${info.node}，${info.platform} ${info.arch}`
     : t('settings.about.buildLoading');
 
   return (
@@ -230,7 +231,7 @@ export default function AboutPanel() {
           组间通栏分割线。组标题用 tc-section-title（与外观 / 登录配置的
           分组标题同款）；隐私组的组标题由带图标的「隐私」眉标承担
           （verify:a141 按这三条眉标文案 + 图标定位，不能改名拆掉）。 */}
-      <h2 className="tc-section-title">{t('settings.about.groupAbout')}</h2>
+      <h2 className="sr-only">{t('settings.about.groupAbout')}</h2>
 
       {/* 内层包一层的理由：verify:a141 断言「身份焦点是其父元素的第一个
           子节点」—— 组标题必须在 hero 的父元素之外。 */}
@@ -243,7 +244,7 @@ export default function AboutPanel() {
             锚点原位保留。 */}
         <header className="tc-about-hero" data-about-version-line>
           <div className="tc-about-tile">
-            <img src={appIcon} alt="" />
+            <img src={accentLogoFor(accent)} alt="" data-about-logo={accent} />
           </div>
           <div className="tc-about-name">
             {info?.name || 'Clab'}
@@ -389,7 +390,7 @@ export default function AboutPanel() {
               </p>
             )}
           </details>
-          <p className="tc-about-foot">Copyright © 2026 catex-lab · Clab</p>
+          <p className="tc-about-foot">Copyright © 2026 catex-lab（Clab）</p>
         </section>
       </div>
 

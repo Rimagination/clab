@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useTranslation } from '../i18n';
 
 interface RemarkDialogProps {
   open: boolean;
@@ -27,6 +28,7 @@ interface RemarkDialogProps {
  *      不给「空备注」这种半状态，否则显示逻辑要多一条分支。
  */
 export function RemarkDialog({ open, field, name, value, onSave, onCancel }: RemarkDialogProps) {
+  const { t } = useTranslation();
   const [draft, setDraft] = useState(value);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -61,8 +63,8 @@ export function RemarkDialog({ open, field, name, value, onSave, onCancel }: Rem
 
   if (!open) return null;
 
-  const label = field === 'title' ? '会话名称' : field === 'section' ? '分区名称' : '备注';
-  const title = field === 'title' ? '重命名会话' : field === 'section' ? '新建分区' : '修改备注';
+  const label = field === 'title' ? t('chat.actions.conversationTitle') : field === 'section' ? t('chat.actions.sectionName') : t('chat.actions.remark');
+  const title = field === 'title' ? t('chat.actions.renameTitle') : field === 'section' ? t('chat.actions.newSectionTitle') : t('chat.actions.editRemark');
   const cannotSave = !!field && !draft.trim();
   const submit = () => { if (!cannotSave) onSave(draft.trim()); };
 
@@ -90,7 +92,7 @@ export function RemarkDialog({ open, field, name, value, onSave, onCancel }: Rem
         </h2>
         {!field && (
           <p className="mt-1 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
-            原名：{name}。备注只在本机生效，留空保存即恢复原名。
+            {t('chat.actions.remarkHelp', { name })}
           </p>
         )}
 
@@ -122,7 +124,7 @@ export function RemarkDialog({ open, field, name, value, onSave, onCancel }: Rem
             onClick={onCancel}
             className="tc-btn-secondary"
           >
-            取消
+            {t('settings.common.cancel')}
           </button>
           <button
             type="button"
@@ -136,7 +138,7 @@ export function RemarkDialog({ open, field, name, value, onSave, onCancel }: Rem
               color: 'var(--tc-on-brand)',
             }}
           >
-            保存
+            {t('settings.credential.save')}
           </button>
         </div>
       </div>

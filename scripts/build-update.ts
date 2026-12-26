@@ -32,7 +32,9 @@ import { spawnSync } from 'node:child_process';
 import {
   canonicalManifestBody,
   isValidVersion,
+  verifyManifestSignature,
 } from '../shared/update-manifest.js';
+import { UPDATE_PUBLIC_KEY_BASE64 } from '../electron/updater/config.js';
 import {
   UPDATE_REPO_SLUG,
   UPDATE_SCHEMA_VERSION,
@@ -193,6 +195,9 @@ const manifest: UpdateManifest = {
   signature: '',
 };
 manifest.signature = sign(null, Buffer.from(canonicalManifestBody(manifest), 'utf8'), privateKey).toString('base64');
+if (!verifyManifestSignature(manifest, UPDATE_PUBLIC_KEY_BASE64).ok) {
+  fail('签名与客户端信任的更新公钥不匹配。请检查原发布私钥，勿直接换钥。');
+}
 
 const manifestPath = path.join(outDir, 'latest.json');
 fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');

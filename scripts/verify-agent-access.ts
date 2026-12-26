@@ -319,30 +319,47 @@ async function collect(
   }
 }
 
-// ── 5b. Logo 契约：icon 必须在 AGENT_LOGOS 里有对应条目 ──────────
+// ── 5b. Logo 契约：icon 必须能被 getAgentLogo 解析到条目 ──────────
 //
 // 为什么守这条：`getAgentLogo()` 取不到就静默退回「首字母色块」，
 // 不会报错、不会警告 —— 新增 Agent 时漏了 logo，只有人眼能发现。
-// 这里直接读前端源码里的 key 表（不能 import：那个文件 import 了 png 资源，
-// Node 侧解析不了），把「定义表的 icon」与「logo 表的 key」对上。
+// 这里直接读前端源码里的 key 表（不能 import：那些文件 import 了 png 资源，
+// Node 侧解析不了），并模拟 `getAgentLogo` 的解析顺序：
+//   id → agentBrands[id] ?? id → brandLogos（sources.json）或 AGENT_LOGOS；
+//   取不到时再按 icon 查 brandLogos / AGENT_LOGOS。
 {
-  const src = fs.readFileSync(new URL('../src/agentLogos.ts', import.meta.url), 'utf8');
-  const body = src.slice(src.indexOf('AGENT_LOGOS'), src.indexOf('/** 按 key 取 logo'));
-  // key 既可以是裸标识符（workbuddy:）也可以是带引号的（'deepseek-harness':）——
-  // id 含连字符时必须带引号，解析器要两种都认。
-  const keys = new Set(
-    [...body.matchAll(/^\s{2}(?:'([^']+)'|([A-Za-z0-9_]+)):\s*\{/gm)].map(m => m[1] ?? m[2])
+  const basicSrc = fs.readFileSync(new URL('../src/basicAgentLogos.ts', import.meta.url), 'utf8');
+  const basicBody = basicSrc.slice(basicSrc.indexOf('export const AGENT_LOGOS'), basicSrc.indexOf('};'));
+  const basicKeys = new Set(
+    [...basicBody.matchAll(/^\s{2}(?:'([^']+)'|([A-Za-z0-9_]+)):\s*\{/gm)].map(m => m[1] ?? m[2])
   );
-  ok(keys.size >= 10, 'AGENT_LOGOS 解析出条目', `${keys.size} 个`);
+  const brandSources = JSON.parse(
+    fs.readFileSync(new URL('../src/assets/brand-logos/sources.json', import.meta.url), 'utf8')
+  ) as Record<string, { file: string; source: string }>;
+  const brandKeys = new Set(Object.keys(brandSources));
+
+  const logoSrc = fs.readFileSync(new URL('../src/agentLogos.ts', import.meta.url), 'utf8');
+  const mapBody = logoSrc.slice(logoSrc.indexOf('const agentBrands'), logoSrc.indexOf('};', logoSrc.indexOf('const agentBrands')));
+  const agentBrands = new Map<string, string>();
+  for (const m of mapBody.matchAll(/(?:'([^']+)'|([A-Za-z0-9_]+)):\s*'([^']+)'/g)) {
+    agentBrands.set(m[1] ?? m[2], m[3]);
+  }
+  const hasLogoKey = (key?: string) => !!key && (brandKeys.has(key) || basicKeys.has(key));
+  const resolves = (id: string, icon?: string) =>
+    hasLogoKey(agentBrands.get(id) ?? id) || hasLogoKey(icon);
+
+  ok(basicKeys.size >= 10, 'AGENT_LOGOS 解析出条目', `${basicKeys.size} 个`);
+  ok(brandKeys.size >= 10, 'brandLogos 解析出条目', `${brandKeys.size} 个`);
+  ok(resolves('qoder-cn', 'qoder'), '肯定式：品牌映射能解析（qoder-cn → qoder）');
 
   for (const d of AGENT_DEFS) {
     const icon = d.descriptor.icon;
     if (!icon) continue;
-    ok(keys.has(icon), `${d.descriptor.id} 的 icon「${icon}」在 AGENT_LOGOS 里存在`);
+    ok(resolves(d.descriptor.id, icon), `${d.descriptor.id} 的 icon「${icon}」能被 getAgentLogo 解析到`);
   }
 
   // 新引入的位图资源必须真的落到磁盘上（空文件/坏下载只有浏览器会暴露）
-  for (const f of ['pi.png', 'antigravity.png']) {
+  for (const f of ['pi.png', 'antigravity.png', 'deveco.png']) {
     const p = new URL(`../src/assets/agent-logos/${f}`, import.meta.url);
     const exists = fs.existsSync(p) && fs.statSync(p).size > 500;
     ok(exists, `logo 资源 ${f} 存在且非空`);

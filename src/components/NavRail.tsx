@@ -2,7 +2,9 @@ import {
   MessageCircle,
   Users,
   Settings,
-  FolderKanban,
+  Download,
+  RotateCcw,
+  CircleAlert,
   Database,
   Lightbulb,
   BarChart3,
@@ -12,14 +14,33 @@ import type { ReactElement } from 'react';
 import { Tooltip } from 'tdesign-react';
 import { useTranslation } from '../i18n';
 import { ExtensionIcon } from './ExtensionIcon';
+import { useUpdateNotice } from '../hooks/useAppUpdate';
 
-export type NavKey = 'chats' | 'projects' | 'memory' | 'insights' | 'contacts' | 'extensions' | 'attention';
+export type NavKey = 'chats' | 'memory' | 'insights' | 'contacts' | 'extensions' | 'attention';
 
-function NavHint({ label, children }: { label: string; children: ReactElement }) {
-  return <Tooltip content={label} placement="right" attach="body" delay={[130, 0]} zIndex={45}
+function NavHint({ label, children, disabled = false }: { label: string; children: ReactElement; disabled?: boolean }) {
+  return <Tooltip content={label} placement="right" attach="body" delay={[130, 0]} zIndex={45} disabled={disabled}
     showArrow={false} overlayClassName="tc-nav-tooltip">
     {children}
   </Tooltip>;
+}
+
+function UpdateShortcut({ className }: { className: string }) {
+  const { t } = useTranslation();
+  const { phase, label, open } = useUpdateNotice();
+  if (!label) return null;
+  const Icon = phase === 'ready' ? RotateCcw : phase === 'error' ? CircleAlert : Download;
+  const hint = t('settings.update.shortcut', { status: label });
+  return (
+    <NavHint label={hint}>
+      <button type="button" className={`${className} relative`} data-nav-update={phase}
+        aria-label={hint} onClick={open}>
+        <Icon aria-hidden="true" />
+        {phase !== 'downloading' && <span aria-hidden="true"
+          className="absolute right-1 top-1 size-1.5 rounded-full bg-[var(--td-brand-color)]" />}
+      </button>
+    </NavHint>
+  );
 }
 
 interface NavRailProps {
@@ -42,16 +63,16 @@ export function NavRail({
   attentionCount = 0,
 }: NavRailProps) {
   const { t } = useTranslation();
+
   const navigationGroups: Array<Array<{ key: NavKey; icon: typeof MessageCircle; label: string }>> = [
     [
       { key: 'chats', icon: MessageCircle, label: t('nav.chats') },
       { key: 'attention', icon: Inbox, label: t('nav.attention') },
-      { key: 'projects', icon: FolderKanban, label: t('nav.projects') },
       { key: 'contacts', icon: Users, label: t('nav.contacts') },
     ],
     [
       { key: 'memory', icon: Lightbulb, label: t('nav.memory') },
-      { key: 'insights', icon: BarChart3, label: t('nav.insights') },
+      { key: 'insights', icon: BarChart3, label: t('insights.usage.title') },
       { key: 'extensions', icon: ExtensionIcon, label: t('nav.extensions') },
     ],
   ];
@@ -63,13 +84,13 @@ export function NavRail({
       className={`flex shrink-0 flex-col items-center overflow-y-auto py-2 ${compact ? 'w-[48px]' : 'w-[56px]'}`}
     >
       {navigationGroups.map(items => (
-        <div className="tc-nav-group flex flex-col items-center gap-1" key={items[0].key}>
+        <div className="tc-nav-group flex flex-col items-center gap-1.5" key={items[0].key}>
           {items.map(({ key, icon: Icon, label }) => (
             <NavHint label={label} key={key}>
               <button
                 type="button"
                 onClick={() => onNavigate(key)}
-                aria-label={key === 'attention' && attentionCount ? `${label} · ${attentionCount}` : label}
+                aria-label={key === 'attention' && attentionCount ? `${label}（${attentionCount}）` : label}
                 aria-current={active === key ? 'page' : undefined}
                 className={`${buttonClass} relative`}
               >
@@ -84,7 +105,7 @@ export function NavRail({
         </div>
       ))}
 
-      <div className="mt-auto flex flex-col items-center gap-1 pt-3">
+      <div className="mt-auto flex flex-col items-center gap-1.5 pt-3.5">
         <NavHint label={t(knowledgeDisabled ? 'nav.knowledgeDisabled' : 'nav.knowledge')}>
           <span className={knowledgeDisabled ? 'inline-flex cursor-not-allowed' : 'inline-flex'}>
             <button
@@ -100,6 +121,7 @@ export function NavRail({
             </button>
           </span>
         </NavHint>
+        <UpdateShortcut className={buttonClass} />
         <NavHint label={t('nav.settings')}>
           <button
             type="button"

@@ -120,6 +120,16 @@ async function newPage({ models = MODELS } = {}) {
     if (/\/api\/agent-credentials/.test(url)) return json({ credentials: [] });
     if (/\/api\/agents(\/|$)/.test(url) && !/probe/.test(url)) return json({ agents: AGENTS });
     if (/\/api\/memory/.test(url)) return json({ core: '', user: '', skills: [], budget: { used: 0, limit: 800 } });
+    if (/\/api\/kb\/status/.test(url)) return json({
+      initialized: true, chunkCount: 12, sessionCount: 2, sizeBytes: 2048,
+      lastBackfillAt: '2026-12-24T00:00:00.000Z',
+      scopePolicy: { allowProject: false, allowAll: false },
+      policy: { allowProject: false, allowAll: false },
+      optedOut: 0, disabledSessionCount: 0,
+      disabledByReason: { user: 0, autoFailure: 0 }, disabledSessions: [],
+    });
+    if (/\/api\/kb\/tool-policy/.test(url)) return json({ maxPerTurn: 2, agents: [] });
+    if (/\/api\/knowledge\/sources/.test(url)) return json({ sources: [] });
     if (/\/api\/permission-rules/.test(url)) return json({ rules: [] });
     if (/\/api\/models/.test(url)) return json({ models });
     if (/\/api\/user-profile/.test(url)) return json({ nickname: '', avatar: '' });
@@ -784,7 +794,7 @@ console.log('\n[6] 输入区四颗选择器的箭头统一 14px');
   });
   ok(rail && rail.width === 56, '导航条宽 56px（44px 按钮 + 两侧 6px）', `实测 ${rail?.width}px`);
   ok(rail && rail.knowledge, '导航条有全局知识库入口');
-  const requiredNames = ['聊天', '项目', '记忆', '评估', '通讯录', '扩展', '知识库', '设置'];
+  const requiredNames = ['会话', '需要我', '通讯录', '记忆', '用量与性能', '扩展', '知识库', '设置'];
   ok(rail && rail.items.length === requiredNames.length, '导航条包含八个入口', rail ? `${rail.items.length} 个` : '无');
   ok(
     rail && requiredNames.every(name => rail.items.some(item => item.name === name)),
@@ -818,8 +828,8 @@ console.log('\n[6] 输入区四颗选择器的箭头统一 14px');
     rail ? [...new Set(rail.items.map(item => (item.icon ? item.icon.vectorEffect : '无')))].join(' | ') : '无'
   );
   ok(
-    rail && rail.items.every(item => item.icon && item.icon.effective === 1.6),
-    '所有导航图标的有效描边均为 1.6 CSS px',
+    rail && rail.items.every(item => item.icon && item.icon.effective === 1.75),
+    '所有导航图标的有效描边均为 1.75 CSS px（--tc-icon-stroke）',
     rail ? [...new Set(rail.items.map(item => (item.icon ? item.icon.effective : 0)))].map(v => v.toFixed(2)).join(' | ') : '无'
   );
   const railSrc = await readFile(join(ROOT, 'src/components/NavRail.tsx'), 'utf8');
@@ -841,10 +851,17 @@ console.log('\n[6] 输入区四颗选择器的箭头统一 14px');
   const knowledgeDisabled = await page.locator('[data-nav-knowledge]').isDisabled();
   ok(!knowledgeDisabled, '有会话时知识库入口可点');
   await page.locator('[data-nav-knowledge]').click();
-  await page.waitForSelector('[data-kb-panel]', { timeout: 8000 });
-  ok(true, '点击知识库入口打开知识库面板');
+  await page.waitForSelector('[data-settings-modal]', { timeout: 8000 });
+  await page.waitForSelector('[data-settings-panel="knowledge"] [data-kb-index-section]', { timeout: 8000 });
+  const knowledgeRoute = await page.evaluate(() => `${location.pathname}${location.search}`);
+  ok(
+    knowledgeRoute === '/settings?section=knowledge',
+    '点击知识库入口直接打开设置的知识库分区',
+    knowledgeRoute
+  );
+  ok(true, '知识库入口进入设置中的资料源与索引设置');
   await page.keyboard.press('Escape');
-  await page.locator('[data-kb-panel]').waitFor({ state: 'detached', timeout: 8000 });
+  await page.locator('[data-settings-modal]').waitFor({ state: 'detached', timeout: 8000 });
 
   await ctx.close();
 }

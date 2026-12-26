@@ -149,7 +149,7 @@ export function ResearchBookPanel({ sessionId, focusChapter }: { sessionId: stri
                     </dl>
                   )}
                   {!!chapter.instructions?.length && <div className="grid gap-1 text-caption">
-                    <h4 className="font-medium">群聊编辑要求 · 稿件 {chapter.sourceVersion?.slice(0, 8)}</h4>
+                    <h4 className="font-medium">群聊编辑要求（稿件 {chapter.sourceVersion?.slice(0, 8)}</h4>
                     <ul className="grid gap-1">
                       {chapter.instructions.map(instruction => <li key={instruction.messageId}
                         className={`whitespace-pre-wrap break-words ${muted}`}>{instruction.text}</li>)}
@@ -162,17 +162,17 @@ export function ResearchBookPanel({ sessionId, focusChapter }: { sessionId: stri
                       if (!step && !owner && (key === 'layout' || key === 'imageSearch')) return null;
                       const status = step?.status === 'done' ? '完成' : step?.status === 'running' ? '进行中' : step?.error ? '失败' : '待运行';
                       return <li key={key} className="grid gap-1 sm:grid-cols-[11rem_1fr]">
-                        <span>{BOOK_STAGES[key]}{owner ? ' · ' + conversationAgentLabel(owner) : ''}</span><span className={muted}>{status}
-                          {step?.attempts?.some(attempt => attempt.kind === 'short') ? ' · 已用短请求重试' : ''}
-                          {step?.error ? ` · ${step.error}` : ''}</span>
+                        <span>{BOOK_STAGES[key]}{owner ? ' ' + conversationAgentLabel(owner) : ''}</span><span className={muted}>{status}
+                          {step?.attempts?.some(attempt => attempt.kind === 'short') ? '，已用短请求重试' : ''}
+                          {step?.error ? `：${step.error}` : ''}</span>
                       </li>;
                     })}
                   </ul>
                   <div className="flex flex-wrap gap-2">
                     {chapter.artifacts.map(artifact => <button key={artifact} type="button" className="tc-btn-secondary"
-                      onClick={() => void download(chapter, artifact)}><Download size={13} aria-hidden="true" />
+                      onClick={() => void download(chapter, artifact)}><Download size={14} aria-hidden="true" />
                       {artifact === 'after' && chapter.status !== 'complete' ? '候选修订稿' : ARTIFACTS[artifact]}</button>)}
-                    {canAdvance && <button type="button" className={`text-caption ${muted}`} onClick={() => setOpened('')}>收起</button>}
+                    {canAdvance && <button type="button" className={`inline-flex h-8 items-center text-secondary ${muted}`} onClick={() => setOpened('')}>收起</button>}
                   </div>
                   {chapter.status === 'complete' && <BookChangesPanel path={`${path}/${chapter.id}`} onAdopted={withFigure => {
                     revision.current++;

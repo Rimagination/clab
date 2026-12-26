@@ -31,6 +31,8 @@ import { readConfigFile, writeConfigFile } from './config-file.js';
 import { isCloseBehavior, type CloseBehavior } from '../shared/close-behavior.js';
 import { isAnswerLanguage, type AnswerLanguage } from '../shared/answer-language.js';
 import { isInterfaceLanguage, type InterfaceLanguage } from '../shared/interface-language.js';
+import { isAccentPreset, type AccentPreset } from '../shared/accent-preset.js';
+import { isPureModeAgentEnabled, normalizePureModeAgents } from '../shared/pure-mode.js';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
@@ -97,6 +99,8 @@ export interface Prefs {
    * 但缺键不会写文件，保持既有用户的 preferences.json 不变。
    */
   interfaceLanguage?: InterfaceLanguage;
+  /** 主题色预设：默认 `graphite`（石墨），缺键等同于未设过、回落默认。 */
+  accentPreset?: AccentPreset;
   /**
    * 真实健康度检测（canary，P1）的总开关。
    *
@@ -105,8 +109,16 @@ export interface Prefs {
    * 尊重在意这一点的用户）。显式 false 才关；null = 回到默认开。
    */
   canaryEnabled?: boolean;
+  promptSuggestionsEnabled?: boolean;
+  sendWithModifier?: boolean;
+  /** 仅在用户显式指定后，允许把最近一问一答交给这个共享服务补充预测。 */
+  promptSuggestionProviderId?: string;
   /** 兼容旧客户端读写的过程面板布局。 */
   processPanel?: ProcessPanelPrefs;
+  /** 纯净模式逐 Agent 开关；缺键按 shared/pure-mode.ts 默认（Pi 开、其余关）。 */
+  pureModeAgents?: Record<string, boolean>;
+  /** 名片设置的逐 Agent 新会话默认模型（只影响 Clab 新开会话，不改写 CLI 自身配置）。 */
+  agentDefaultModels?: Record<string, string>;
 }
 
 export type LinkOpenMode = 'system' | 'in-app';
@@ -166,6 +178,22 @@ function qoderModelOverridesOf(value: unknown): Record<string, boolean> | undefi
   return Object.fromEntries(entries);
 }
 
+function agentDefaultModelsOf(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value);
+  if (entries.length > 200) return undefined;
+  const out: Array<[string, string]> = [];
+  for (const [rawKey, rawVal] of entries) {
+    const key = rawKey.trim();
+    if (!key || key.length > 100 || /[\u0000-\u001f]/.test(key)) return undefined;
+    if (typeof rawVal !== 'string') return undefined;
+    const model = rawVal.trim();
+    if (!model || model.length > MAX_MODEL_ID_LEN) return undefined;
+    out.push([key, model]);
+  }
+  return Object.fromEntries(out);
+}
+
 let cached: Prefs | null = null;
 
 function filePath(): string {
@@ -203,9 +231,19 @@ export function normalizePrefs(input: unknown): Prefs {
   if (isLinkOpenMode(o.linkOpenMode)) out.linkOpenMode = o.linkOpenMode;
   if (isAnswerLanguage(o.answerLanguage)) out.answerLanguage = o.answerLanguage;
   if (isInterfaceLanguage(o.interfaceLanguage)) out.interfaceLanguage = o.interfaceLanguage;
+  if (isAccentPreset(o.accentPreset)) out.accentPreset = o.accentPreset;
   if (typeof o.canaryEnabled === 'boolean') out.canaryEnabled = o.canaryEnabled;
+  if (typeof o.sendWithModifier === 'boolean') out.sendWithModifier = o.sendWithModifier;
+  if (typeof o.promptSuggestionsEnabled === 'boolean') out.promptSuggestionsEnabled = o.promptSuggestionsEnabled;
+  if (typeof o.promptSuggestionProviderId === 'string' && /^[a-f0-9-]{36}$/i.test(o.promptSuggestionProviderId)) {
+    out.promptSuggestionProviderId = o.promptSuggestionProviderId;
+  }
   // 过程面板曾经在这里漏判：写入成功、重启后注入值却没有它，偏好看起来「存不上」。
   if (isProcessPanelPrefs(o.processPanel)) out.processPanel = o.processPanel;
+  const pureModeAgents = normalizePureModeAgents(o.pureModeAgents);
+  if (pureModeAgents) out.pureModeAgents = pureModeAgents;
+  const agentDefaultModels = agentDefaultModelsOf(o.agentDefaultModels);
+  if (agentDefaultModels) out.agentDefaultModels = agentDefaultModels;
   const g = o.glow as Record<string, unknown> | undefined;
   if (g && typeof g === 'object') {
     const size = isIntIn(g.size, PREFS_LIMITS.glowSize) ? g.size : null;
@@ -267,11 +305,43 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
         else if (isProcessPanelPrefs(v)) patch.processPanel = v;
         else return { ok: false, error: 'processPanel 必须是 { mode, x?, y?, minX?, minY?, lastMode? }，mode 为 right/top/floating/minimized' };
         break;
+      case 'sendWithModifier':
+        if (v === null || typeof v === 'boolean') patch.sendWithModifier = v;
+        else return { ok: false, error: 'sendWithModifier 必须是布尔值' };
+        break;
+      case 'promptSuggestionsEnabled':
+        if (v === null || typeof v === 'boolean') patch.promptSuggestionsEnabled = v;
+        else return { ok: false, error: 'promptSuggestionsEnabled 必须是布尔值' };
+        break;
+      case 'promptSuggestionProviderId':
+        if (v === null || (typeof v === 'string' && /^[a-f0-9-]{36}$/i.test(v))) patch.promptSuggestionProviderId = v;
+        else return { ok: false, error: '请选择有效的建议模型服务' };
+        break;
       case 'canaryEnabled':
         if (v === null) patch.canaryEnabled = null;
         else if (typeof v === 'boolean') patch.canaryEnabled = v;
         else return { ok: false, error: `canaryEnabled 只能是布尔值，收到 ${JSON.stringify(v)}` };
         break;
+      case 'agentDefaultModels': {
+        if (v === null) {
+          patch.agentDefaultModels = null;
+          break;
+        }
+        const map = agentDefaultModelsOf(v);
+        if (!map) return { ok: false, error: 'agentDefaultModels 必须是 agentId 到模型名的映射（模型名非空且 ≤200 字）' };
+        patch.agentDefaultModels = map;
+        break;
+      }
+      case 'pureModeAgents': {
+        if (v === null) {
+          patch.pureModeAgents = null;
+          break;
+        }
+        const map = normalizePureModeAgents(v);
+        if (!map) return { ok: false, error: 'pureModeAgents 必须是 agentId 到布尔值的映射' };
+        patch.pureModeAgents = map;
+        break;
+      }
       case 'theme':
         if (v === null) patch.theme = null;
         else if (isTheme(v)) patch.theme = v;
@@ -359,6 +429,16 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
           };
         }
         break;
+      case 'accentPreset':
+        if (v === null) patch.accentPreset = null;
+        else if (isAccentPreset(v)) patch.accentPreset = v;
+        else {
+          return {
+            ok: false,
+            error: `accentPreset 只能是 graphite / tsinghua / wechat / claude / ocean，收到 ${JSON.stringify(v)}`,
+          };
+        }
+        break;
       case 'glow': {
         if (v === null) {
           patch.glow = null;
@@ -398,13 +478,17 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
 }
 
 /** 合并补丁并落盘。`null` = 清掉该项；`undefined` = 不动 */
+export function isPureModeEnabled(agentId: string | null | undefined): boolean {
+  return isPureModeAgentEnabled(agentId, loadPrefs().pureModeAgents);
+}
+
 export function savePrefs(patch: PrefsPatch): Prefs {
   const next = readPreferenceDocument();
   for (const key of Object.keys(patch) as (keyof Prefs)[]) {
     const v = patch[key];
     if (v === null) delete next[key];
     else if (v !== undefined) {
-      if (key === 'glow' || key === 'processPanel' || key === 'qoderModelOverrides') {
+      if (key === 'glow' || key === 'processPanel' || key === 'qoderModelOverrides' || key === 'agentDefaultModels') {
         const old = next[key];
         const kept = old && typeof old === 'object' && !Array.isArray(old) ? { ...old } as Record<string, unknown> : {};
         if (key === 'processPanel') for (const field of ['mode', 'x', 'y', 'minX', 'minY', 'lastMode']) delete kept[field];

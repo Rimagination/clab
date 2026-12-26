@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, ChevronRight } from 'lucide-react';
+import { useTranslation } from '../i18n';
 
 export interface ContextMenuItem {
   key: string;
@@ -52,7 +53,8 @@ const EDGE_PADDING = 8;
  * 用 `mousedown` 的 **capture** 阶段监听：列表行的点击在冒泡阶段处理，
  * 不拦下来会出现「菜单已关，但顺手把底下的会话也打开了」。
  */
-export function ContextMenu({ x, y, items, onClose, label = '会话操作' }: ContextMenuProps) {
+export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
+  const { t } = useTranslation();
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
   const [submenuKey, setSubmenuKey] = useState<string>();
@@ -160,7 +162,7 @@ export function ContextMenu({ x, y, items, onClose, label = '会话操作' }: Co
     <div
       ref={ref}
       role="menu"
-      aria-label={submenu?.label ?? label}
+      aria-label={submenu?.label ?? label ?? t('chat.actions.contextMenu')}
       className="tc-glass fixed z-50 max-h-[calc(100dvh-16px)] min-w-[168px] max-w-[calc(100vw-16px)] overflow-auto rounded-lg py-1"
       style={{
         left: pos.left,

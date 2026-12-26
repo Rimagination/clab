@@ -179,7 +179,7 @@ function ResumeDialog({
             {recommendedFresh ? [freshButton, continueButton] : [continueButton, freshButton]}
             <button
               type="button"
-              className="inline-flex h-8 shrink-0 items-center rounded px-2 text-caption"
+              className="inline-flex h-8 shrink-0 items-center rounded px-2 text-secondary"
               style={{ color: 'var(--td-text-color-secondary)' }}
               onClick={() => onChoose('skip')}
             >
@@ -241,11 +241,11 @@ export function ResumeNotice({ info, onChoose }: ResumeNoticeProps) {
               style={{ color: 'var(--td-text-color-secondary)' }}
               title={info.reason}
             >
-              · {info.reason}
+              {info.reason}
             </span>
             <button
               type="button"
-              className="inline-flex h-8 shrink-0 items-center rounded px-2 text-caption"
+              className="inline-flex h-8 shrink-0 items-center rounded px-2 text-secondary"
               style={{ color: 'var(--td-brand-color)' }}
               onClick={() => setOpen(true)}
             >

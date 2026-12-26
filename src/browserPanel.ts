@@ -20,12 +20,20 @@
  * 而浏览器视图没有任何 Web 等价物。
  */
 
+import type { DesignElementPick } from '../shared/design-mode';
+import type { PreviewFrame, PreviewTab, TabAction } from '../shared/browser-tabs';
+
+export type { DesignElementPick };
+
 export interface BrowserNavState {
+  tabs?: PreviewTab[];
+  activeTab?: string;
   url: string;
   title: string;
   canGoBack: boolean;
   canGoForward: boolean;
   loading: boolean;
+  designMode?: boolean;
 }
 
 /** P3：人机同屏状态（远程调试端口）。只回答「开着没有」，不给 ws 端点。 */
@@ -37,15 +45,22 @@ export interface CdpInfo {
 }
 
 interface ClabBridge {
+  browserTab?(action: TabAction, id?: string, url?: string): Promise<boolean>;
+  browserRecord?(id: string, enabled: boolean): Promise<boolean>;
+  browserFrame?(id: string): Promise<PreviewFrame | null>;
+  browserWorkspace?(sessionId?: string): void;
   browserRect?(rect: { x: number; y: number; width: number; height: number }): void;
   browserVisible?(visible: boolean): void;
   browserLoad?(url: string): Promise<boolean>;
+  browserClosePage?(): void;
   browserBack?(): Promise<void>;
   browserForward?(): Promise<void>;
   browserReload?(): Promise<void>;
   browserDevtools?(): Promise<void>;
   browserState?(): Promise<BrowserNavState>;
   onBrowserState?(cb: (state: BrowserNavState) => void): () => void;
+  browserDesignMode?(enabled: boolean): Promise<boolean>;
+  onBrowserDesignPick?(cb: (pick: DesignElementPick) => void): () => void;
   cdpInfo?(): Promise<CdpInfo>;
 }
 
@@ -53,9 +68,33 @@ function bridge(): ClabBridge | undefined {
   return (window as unknown as { clab?: ClabBridge }).clab;
 }
 
+export const LAST_BROWSER_URL_KEY = 'clab.workspace-last-url';
+
+export function closeBrowserPage(isolated: boolean): void {
+  if (!isolated) {
+    try {
+      localStorage.removeItem(LAST_BROWSER_URL_KEY);
+    } catch {
+      /* Storage may be disabled. */
+    }
+  }
+  bridge()?.browserClosePage?.();
+}
+
 /** 当前环境有没有浏览器预览视图（即是否跑在 Electron 里）。 */
 export function hasBrowserView(): boolean {
   return typeof bridge()?.browserLoad === 'function';
+}
+
+export function selectBrowserWorkspace(sessionId?: string): void {
+  bridge()?.browserWorkspace?.(sessionId);
+}
+
+export const changeTab = (action: TabAction, id: string) => bridge()?.browserTab?.(action,id);
+export const recordTab = (id: string,enabled: boolean) => bridge()?.browserRecord?.(id,enabled);
+export const readFrame = (id: string) => bridge()?.browserFrame?.(id);
+export function openPreviewLink(url: string) {
+  return bridge()?.browserTab?.('link', undefined, url) ?? loadUrl(url);
 }
 
 /**
@@ -137,6 +176,28 @@ export async function getNavState(): Promise<BrowserNavState | null> {
 /** 订阅导航状态。返回取消订阅函数（React effect 清理用）。 */
 export function subscribeNavState(cb: (state: BrowserNavState) => void): () => void {
   const fn = bridge()?.onBrowserState;
+  if (!fn) return () => {};
+  try {
+    return fn(cb) ?? (() => {});
+  } catch {
+    return () => {};
+  }
+}
+
+/** 开关浏览器 Design Mode 元素拾取。 */
+export async function setBrowserDesignMode(enabled: boolean): Promise<boolean> {
+  const fn = bridge()?.browserDesignMode;
+  if (!fn) return false;
+  try {
+    return (await fn(enabled)) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** 订阅 Design Mode 拾取完成事件。 */
+export function subscribeDesignPick(cb: (pick: DesignElementPick) => void): () => void {
+  const fn = bridge()?.onBrowserDesignPick;
   if (!fn) return () => {};
   try {
     return fn(cb) ?? (() => {});

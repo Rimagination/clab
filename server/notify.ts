@@ -219,7 +219,7 @@ export function notifyWorkflowResult(sessionId: string, title: string, status: s
   const origin = config.workflowBaseUrl?.replace(/\/+$/, '');
   const link = taskId ? projectTaskConnectUrl(taskId) : origin ? `${origin}/remote/chat/${encodeURIComponent(sessionId)}` : '';
   const action = taskId ? '回到原任务' : '继续原会话';
-  const text = [`【Clab】${title.slice(0, 150)} · ${status}`, link ? `${action}：${link}` : '打开 Clab 查看结果'].join('\n');
+  const text = [`【Clab】${title.slice(0, 150)}（${status}）`, link ? `${action}：${link}` : '打开 Clab 查看结果'].join('\n');
   void postJson(config.url, wrapForKind(config.kind, text, 'workflow_result'));
 }
 

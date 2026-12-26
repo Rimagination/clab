@@ -24,13 +24,16 @@
  * 不做「后台继续登录」的隐式行为。
  */
 
+import { activeRuntime } from './runtimeFiles.js';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { stripVTControlCharacters } from 'node:util';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import { findDef } from './definitions.js';
 import { JsonRpcStdio, resolveAcpBin } from './adapters/acp.js';
 import { expandPath, findExecutable, findOpenCodeCli, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget, userAgentBinDirs } from './probe.js';
 import { registry } from './registry.js';
+import { antigravityNetworkEnv } from './antigravityNetwork.js';
 
 const OUTPUT_TAIL_BYTES = 64 * 1024;
 
@@ -43,6 +46,7 @@ export interface LoginRunnerState {
   exitCode: number | null;
   rechecking: boolean;
   browserAuthUrl?: string;
+  verificationCode?: string;
   connectionVerified?: boolean;
   checkingExisting?: boolean;
   browserFailure?: 'launchFailed' | 'networkFailed' | 'expired';
@@ -84,7 +88,7 @@ function setState(patch: Partial<LoginRunnerState>): void {
 
 export function getLoginState(): LoginRunnerState {
   // Qoder 只需要浏览器交互，进程输出包含一次性授权地址。
-  return state.agentId === 'qoder' ? { ...state, output: '' } : state;
+  return state.agentId === 'qoder' || state.agentId === 'muse-code' ? { ...state, output: '' } : state;
 }
 
 export function subscribeLoginOutput(cb: (chunk: string) => void): () => void {
@@ -99,7 +103,7 @@ export function writeLogin(data: string): void {
 export function stopLogin(agentId?: string, attemptId?: string): void {
   if (attemptId && attemptId !== activeAttemptId) return;
   if (current && (!agentId || current.agentId === agentId)) {
-    setState({ running: false, browserAuthUrl: undefined });
+    setState({ running: false, browserAuthUrl: undefined, verificationCode: undefined });
     current.kill();
   }
 }
@@ -121,8 +125,9 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
   }
   const acpMethodId = def.login.acpMethodId;
   const qoderCli = agentId === 'qoder';
+  const museCli = agentId === 'muse-code';
   const probedPath = acpMethodId || qoderCli || agentId === 'claude' ? registry.get(agentId)?.status.binaryPath : undefined;
-  const binPath = probedPath ?? (agentId === 'opencode' ? findOpenCodeCli() :
+  const binPath = activeRuntime(agentId)?.binary ?? probedPath ?? (agentId === 'opencode' ? findOpenCodeCli() :
     findExecutable(command, [...(def.extraPaths ?? []).map(expandPath), ...userAgentBinDirs()]));
   const target = binPath ? resolveAnyLaunchTarget(binPath) : null;
   if (acpMethodId && (!target || !binPath || target.problem || isUnresolvedShim(target, binPath))) {
@@ -145,6 +150,7 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
     exitCode: null,
     pty: false,
     browserAuthUrl: undefined,
+    verificationCode: undefined,
     browserFailure: undefined,
     connectionVerified: undefined,
     checkingExisting: qoderCli,
@@ -155,6 +161,18 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
   const append = (text: string) => {
     if (!isCurrent()) return;
     pushOutput(text);
+    if (museCli && state.running && !state.browserAuthUrl) {
+      // The CLI emits an OSC terminal title and may split the prompt across chunks.
+      // Only acknowledge the browser-launch prompt, never the approval itself.
+      const plain = stripVTControlCharacters(outputTail.replace(/\x1b\]0;[^\x07]*\x07/g, ''));
+      const url = plain.match(/https:\/\/auth\.meta\.com\/oauth\/device\/\?code=([A-Za-z0-9-]{6,16})(?=\s)/);
+      const code = plain.match(/confirm this code matches:\s*([A-Z0-9]{4}-[A-Z0-9]{4})(?=\s|Press Enter)/i)?.[1];
+      if (url && code && url[1].replaceAll('-', '') === code.replaceAll('-', '') &&
+          plain.includes('Press Enter to open it in your browser')) {
+        setState({ browserAuthUrl: url[0], verificationCode: code });
+        current?.write(current.kind === 'pty' ? '\r' : '\n');
+      }
+    }
     if (qoderCli && state.running && !state.browserAuthUrl) {
       // 等完整一行，避免 stdout 分块时打开缺了一段参数的授权地址。
       const match = outputTail.match(/^[ \t]*(https:\/\/qoder\.com\/device\/selectAccounts\?[^\s<>"']+)[ \t]*\r?\n/m);
@@ -166,13 +184,13 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
     if (!isCurrent() || finished) return;
     finished = true;
     const recheck = code === 0 || (!qoderCli && !acpMethodId && !def.acp?.probeSession);
-    if (qoderCli && code !== 0 && !state.browserFailure) {
+    if ((qoderCli || museCli) && code !== 0 && !state.browserFailure) {
       if (/\b(expired|timed out)\b/i.test(outputTail)) setState({ browserFailure: 'expired' });
       else if (/\b(ENOTFOUND|ECONNREFUSED|ECONNRESET|network error|failed to fetch|certificate)\b/i.test(outputTail)) {
         setState({ browserFailure: 'networkFailed' });
       }
     }
-    setState({ running: false, exitCode: code, rechecking: recheck, checkingExisting: false, browserAuthUrl: undefined });
+    setState({ running: false, exitCode: code, rechecking: recheck, checkingExisting: false, browserAuthUrl: undefined, verificationCode: undefined });
     current = null;
     if (!acpMethodId) {
       append(`\r\n[进程已退出（退出码 ${code ?? '未知'}）${recheck ? '，正在自动复检…' : ''}]\r\n`);
@@ -182,7 +200,7 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
       .then(info => {
         if (!isCurrent()) return;
         const status = info?.status.availability;
-        if (qoderCli || acpMethodId) setState({ connectionVerified: status === 'ready' });
+        if (qoderCli || museCli || acpMethodId) setState({ connectionVerified: status === 'ready' });
         if (status === 'ready') {
           if (!acpMethodId) append('[可以回到 Clab 发消息]\r\n');
         } else if (status === 'needs-auth') {
@@ -254,7 +272,8 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
     launchEnv.FORCE_COLOR = '0';
   }
 
-  if (!qoderCli) {
+  const startInteractive = (env: NodeJS.ProcessEnv): { started: boolean; pty: boolean } | { error: string } => {
+    let ptyFailure = '';
     try {
       // 动态 require：node-pty 是原生模块，加载失败走管道兜底（terminal.ts 同款取舍）。
       // 用 createRequire 而不是静态 import：node-pty 无 ESM 入口；它是 N-API 模块，
@@ -273,7 +292,7 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
         cols: 100,
         rows: 30,
         cwd: os.tmpdir(),
-        env: launchEnv as Record<string, string>,
+        env: env as Record<string, string>,
       });
       proc.onData(chunk => append(typeof chunk === 'string' ? chunk : String(chunk)));
       proc.onExit(e => onExit(e.exitCode));
@@ -285,10 +304,27 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
       };
       setState({ pty: true });
       return { started: true, pty: true };
-    } catch {
-      /* 落到管道版 */
+    } catch (err) {
+      ptyFailure = ((err as Error)?.message || String(err)).slice(0, 300);
+      console.warn('[LoginRunner] PTY 不可用:', ptyFailure);
     }
-  }
+    // 静默降级会表现成「点了登录，弹窗一片空白」——失败原因必须进输出。
+    if (ptyFailure) pushOutput(`\r\n[交互终端不可用：${ptyFailure}]\r\n`);
+    if (def.login?.ptyRequired) {
+      const cmdLine = [command, ...args].join(' ');
+      pushOutput(
+        `\r\n[该登录流程必须交互式终端，无 TTY 的管道模式不会显示菜单。` +
+        `请在外部终端执行 ${cmdLine} 完成登录，回到应用后点「重新探测」。]\r\n`
+      );
+      setState({ running: false, exitCode: -1, pty: false });
+      current = null;
+      return {
+        error: `无法启动交互式终端（${ptyFailure}）；请在外部终端运行 ${cmdLine} 完成登录`,
+      };
+    }
+    if (ptyFailure) pushOutput('\r\n[已降级为管道版；交互菜单不可用。]\r\n');
+    return { started: startPipe(env), pty: false };
+  };
 
   // Qoder 只通过浏览器交互。其他 Agent 的管道模式保留输入输出。
   const onLaunchError = (err: Error) => {
@@ -297,11 +333,11 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
     append(`\r\n[拉起失败：${err.message}]\r\n`);
     onExit(-1);
   };
-  const startPipe = (): boolean => {
+  const startPipe = (env: NodeJS.ProcessEnv = launchEnv): boolean => {
     try {
       const child: ChildProcess = spawn(launchCommand, launchArgs, {
         cwd: os.tmpdir(),
-        env: launchEnv,
+        env,
         shell: false,
         windowsHide: qoderCli,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -340,5 +376,12 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
     })();
     return { started: true, pty: false };
   }
-  return { started: startPipe(), pty: false };
+  if (agentId === 'antigravity') {
+    current = { agentId, kind: 'pipe', write: () => undefined, kill: () => onExit(-1) };
+    void antigravityNetworkEnv(launchEnv).then(env => {
+      if (isCurrent() && !finished) startInteractive(env);
+    }).catch(onLaunchError);
+    return { started: true, pty: false };
+  }
+  return startInteractive(launchEnv);
 }

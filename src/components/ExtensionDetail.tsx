@@ -425,7 +425,7 @@ export function ExtensionDetail({
             style={{ color: 'var(--td-text-color-secondary)' }}
             data-ext-back
           >
-            <ChevronLeft size={18} />
+            <ChevronLeft size={16} />
           </button>
         )}
         <ExtensionLogoTile item={item} />
@@ -445,8 +445,8 @@ export function ExtensionDetail({
             data-ext-subtitle
           >
             {kindLabel}
-            {item.sourceCount > 0 ? ` · ${item.sourceCount} 个来源` : ''}
-            {item.locallyModified ? ' · 本地改过' : ''}
+            {item.sourceCount > 0 ? ` ${item.sourceCount} 个来源` : ''}
+            {item.locallyModified ? '，本地改过' : ''}
           </p>
         </div>
 
@@ -489,7 +489,7 @@ export function ExtensionDetail({
               <button
                 type="button"
                 onClick={() => void acceptSource()}
-                className="shrink-0 rounded-md px-2 py-1 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+                className="inline-flex h-8 shrink-0 items-center rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
                 style={{ color: 'var(--td-brand-color)', border: '1px solid var(--tc-edge-strong)' }}
                 data-ext-accept-source
               >
@@ -507,7 +507,7 @@ export function ExtensionDetail({
             title="挂载能力"
             subtitle={
               matrix.length > 0
-                ? `${availableCount} 可用 · ${unavailableCount} 不可用`
+                ? `${availableCount} 可用，${unavailableCount} 不可用`
                 : undefined
             }
             subtitleAttr="data-ext-matrix-summary"
@@ -564,7 +564,7 @@ export function ExtensionDetail({
                     type="button"
                     aria-pressed={active}
                     onClick={() => setMatrixFilter(key)}
-                    className="rounded-full px-2.5 py-1 text-caption transition-colors"
+                    className="inline-flex h-8 items-center rounded-full px-3 text-secondary transition-colors"
                     style={{
                       color: active ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
                       backgroundColor: active ? 'var(--tc-fill-selected)' : 'var(--td-bg-color-component)',
@@ -605,7 +605,7 @@ export function ExtensionDetail({
                       data-ext-matrix-group-toggle
                     >
                       <ChevronRight
-                        size={12}
+                        size={14}
                         className={isCollapsed ? undefined : 'rotate-90'}
                         style={{ color: 'var(--td-text-color-placeholder)' }}
                       />
@@ -671,7 +671,7 @@ export function ExtensionDetail({
                                 key={spec.agentId}
                                 className="ext-matrix-row"
                                 title={`${rowMeta?.hint ?? ''}${spec.note ? `（${spec.note}）` : ''}${
-                                  agentView ? ` · Agent 状态：${agentView.label}` : ''
+                                  agentView ? `，Agent 状态：${agentView.label}` : ''
                                 }`}
                                 data-ext-matrix-row={spec.agentId}
                                 data-ext-matrix-state={state}
@@ -724,7 +724,7 @@ export function ExtensionDetail({
                                   <span data-ext-matrix-label>{rowMeta?.label ?? state}</span>
                                   {present && (
                                     <Check
-                                      size={12}
+                                      size={14}
                                       className="shrink-0"
                                       style={{ color: 'var(--td-text-color-placeholder)' }}
                                       data-ext-matrix-present
@@ -761,11 +761,11 @@ export function ExtensionDetail({
                   else MessagePlugin.warning('复制失败');
                 }}
                 title="复制全部来源路径"
-                className="flex h-7 items-center gap-1 rounded-md px-2 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+                className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
                 style={{ color: 'var(--td-text-color-secondary)' }}
                 data-ext-copy-paths
               >
-                <Copy size={12} />
+                <Copy size={14} />
                 复制路径
               </button>
             ) : undefined
@@ -796,11 +796,11 @@ export function ExtensionDetail({
                   type="button"
                   onClick={() => void revertNormalize()}
                   disabled={norm.applying}
-                  className="flex h-7 items-center gap-1 rounded-md px-2.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-50"
                   style={{ color: 'var(--td-text-color-secondary)', border: '1px solid var(--tc-edge-strong)' }}
                   data-ext-revert-normalize
                 >
-                  <Undo2 size={12} />
+                  <Undo2 size={14} />
                   回滚到原文
                 </button>
               ) : norm.preview?.changed ? (
@@ -808,11 +808,11 @@ export function ExtensionDetail({
                   type="button"
                   onClick={() => void applyNormalize()}
                   disabled={picked.size === 0 || norm.applying}
-                  className="flex h-7 items-center gap-1 rounded-md px-2.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-50"
                   style={{ color: 'var(--td-brand-color)', border: '1px solid var(--tc-edge-strong)' }}
                   data-ext-apply-normalize
                 >
-                  <Check size={12} />
+                  <Check size={14} />
                   {norm.applying ? '应用中' : `接受选中的 ${picked.size} 条`}
                 </button>
               ) : undefined
@@ -845,14 +845,13 @@ export function ExtensionDetail({
                   {(['home-path', 'tool-name'] as const).map(r =>
                     norm.preview!.summary[r] > 0 ? (
                       <span key={r}>
-                        {' · '}
+                        {' '}
                         {EXT_NORMALIZE_RULE_LABEL[r]} {norm.preview!.summary[r]}
                       </span>
                     ) : null
                   )}
                   <span style={{ color: 'var(--td-text-color-placeholder)' }}>
-                    {' '}
-                    · 勾选后点「接受」，只改勾中的那几条
+                    ，勾选后点「接受」，只改勾中的那几条
                   </span>
                 </p>
                 <ul
@@ -917,11 +916,11 @@ export function ExtensionDetail({
                 type="button"
                 onClick={() => void save()}
                 disabled={!dirty || saving}
-                className="flex h-7 items-center gap-1 rounded-md px-2.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-50"
                 style={{ color: 'var(--td-brand-color)', border: '1px solid var(--tc-edge-strong)' }}
                 data-ext-save
               >
-                <Save size={12} />
+                <Save size={14} />
                 {saving ? '保存中' : '保存'}
               </button>
             </div>
@@ -933,7 +932,7 @@ export function ExtensionDetail({
             style={{ backgroundColor: 'var(--td-bg-color-component)' }}
             data-ext-copy-notice
           >
-            <Info size={13} className="mt-0.5 shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
+            <Info size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
             <p className="text-caption leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
               保存只更新 <strong>Clab 中的副本</strong>。各 Agent 继续使用自己的源文件。
             </p>
@@ -976,17 +975,13 @@ export function ExtensionDetail({
             onChange={e => setDraft(e.target.value)}
             spellCheck={false}
             placeholder={isMcp ? '{\n  "command": "npx",\n  "args": []\n}' : '（这份技能没有正文）'}
-            className="min-h-[240px] w-full resize-y rounded-lg px-3 py-2 font-mono text-caption leading-6 outline-none"
-            style={{
-              color: 'var(--td-text-color-primary)',
-              backgroundColor: 'var(--td-bg-color-component)',
-              border: '1px solid var(--tc-edge-strong)',
-            }}
+            className="tc-input min-h-[240px] w-full resize-y px-3 py-2 font-mono text-caption leading-6"
+            style={{ color: 'var(--td-text-color-primary)' }}
             data-ext-editor-input
           />
           <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            {draft.length} 字符 · 本地第 {revision} 版
-            {isMcp ? ' · 保存时会校验 JSON 合法性' : ''}
+            {draft.length} 字符，本地第 {revision} 版
+            {isMcp ? '，保存时会校验 JSON 合法性' : ''}
           </p>
         </Section>
 
@@ -1162,11 +1157,11 @@ function SourceRow({ source }: { source: ExtensionSourceRef }) {
           onClick={() => revealInFolder(source.path)}
           title="在文件夹中显示"
           aria-label="在文件夹中显示"
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
           style={{ color: 'var(--td-text-color-secondary)' }}
           data-ext-reveal
         >
-          <FolderOpen size={12} />
+          <FolderOpen size={14} />
         </button>
       )}
     </li>

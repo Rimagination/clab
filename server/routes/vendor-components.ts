@@ -8,6 +8,9 @@
  * 路由参数只接受白名单 id，拒绝任何自由字符串（防路径拼接）。
  */
 import type { Express } from 'express';
+import { createRuntimeManager } from '../agents/managedRuntimes.js';
+import { registry } from '../agents/registry.js';
+import { runHub } from '../run-hub.js';
 import {
   cancelVendorComponentDownload,
   isVendorComponentId,
@@ -17,6 +20,30 @@ import {
 } from '../agents/vendorComponents.js';
 
 export function registerVendorComponentRoutes(app: Express): void {
+  const runtimes = createRuntimeManager({
+    busy: () => runHub.activeRuns().length > 0,
+    installed: id => !!registry.get(id)?.status.installed,
+    probe: async id => !!(await registry.probeOne(id, true))?.status.installed,
+  });
+  app.get('/api/agent-runtimes', (_req, res) => {
+    res.json({ runtimes: runtimes.list() });
+  });
+  app.post('/api/agent-runtimes/:id/:action', (req, res) => {
+    const { id, action } = req.params;
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '') ||
+        req.get('sec-fetch-site') === 'cross-site' || req.get('x-clab-runtime') !== '1') {
+      return res.sendStatus(403);
+    }
+    if (!registry.hasAgent(id) || (action !== 'install' && action !== 'update' && action !== 'cancel' && action !== 'check')) {
+      return res.sendStatus(404);
+    }
+    try {
+      runtimes.start(id, action);
+      return res.status(202).json({ runtimes: runtimes.list() });
+    } catch (error) {
+      return res.status(409).json({ error: (error as Error).message });
+    }
+  });
   /** 全部组件的安装/下载状态。界面轮询这一个接口拿进度。 */
   app.get('/api/vendor-components', (_req, res) => {
     res.json({ components: listVendorComponentStatuses() });

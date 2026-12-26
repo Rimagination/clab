@@ -1,5 +1,5 @@
 {
-  "_readme": "A151 [2]/[3]/[6] 用的固定 HOME 文件树（ZCode + Kimi Code），形状对齐 server/agents/agentConfigModels.ts 的 readZcodeModels() / readKimiModels()。闸门把它写进临时 HOME 再起一个专用服务端，避免读入本机 ~/.zcode / ~/.kimi-code 的真实配置（换机器 / 用户没装这两家时结果必须一致）。刻意让 rollout 里的当前模型不在配置清单里，这样「补一行 runtime 且明说不在清单」这条分支也会被跑到；.kimi-code/config.toml 只有 default_model 一行，用来钉「只读默认值、不改配置」。",
+  "_readme": "A151 [2]/[3]/[6] 用的固定 HOME 文件树（ZCode + Kimi Code），形状对齐 server/agents/agentConfigModels.ts 的 readZcodeModels() / readKimiModels()。ZCode 的自定义 provider 带可执行的 api/access，provider-b 与 provider-a 各有一个同名模型 fixture-custom-01，用来钉「同名多 provider 按复合键区分」；account:* 与 builtin:* 不进入可选清单；rollout 带 providerId + modelId，指向 fixture-provider-a / fixture-custom-03，用来钉当前选中项与编码。.kimi-code/config.toml 只有 default_model 一行，用来钉「只读默认值、不改配置」。",
   "files": [
     {
       "path": ".zcode/v2/config.json",
@@ -17,13 +17,22 @@
     {
       "path": ".zcode/v2/provider_config.json",
       "json": {
+        "schemaVersion": 1,
         "config": {
+          "defaultModelSelection": {
+            "providerId": "fixture-provider-a",
+            "modelId": "fixture-custom-01"
+          },
           "providerConfigRules": {
             "providerRules": [
               {
                 "providerId": "fixture-provider-a",
                 "providerName": "Fixture Provider A",
+                "enabled": false,
                 "config": {
+                  "group": "standard-personal",
+                  "access": { "type": "api-key", "apiKey": "fixture-a-key" },
+                  "api": { "type": "openai-chat-completions", "baseUrl": "https://fixture-a.example/v1" },
                   "personalModelIds": [
                     "fixture-custom-01",
                     "fixture-custom-02",
@@ -36,30 +45,35 @@
               {
                 "providerId": "fixture-provider-b",
                 "providerName": "Fixture Provider B",
+                "enabled": true,
                 "config": {
-                  "personalModelIds": ["fixture-custom-06"]
+                  "group": "standard-personal",
+                  "access": { "type": "api-key", "apiKey": "fixture-b-key" },
+                  "api": { "type": "openai-chat-completions", "baseUrl": "https://fixture-b.example/v1" },
+                  "personalModelIds": ["fixture-custom-06", "fixture-custom-01"]
+                }
+              },
+              {
+                "providerId": "account:fixture-start-plan",
+                "config": {
+                  "personalModelIds": ["fixture-plan-model"],
+                  "modelOrder": ["fixture-plan-model"]
                 }
               }
             ]
-          }
-        }
-      }
-    },
-    {
-      "path": ".zcode/v2/coding-plan-cache.json",
-      "json": {
-        "entryStatus": {
-          "updatedAt": 1750000000000,
-          "items": {
-            "builtin:zai-coding-plan": { "status": "available", "reason": "" },
-            "builtin:bigmodel-start-plan": { "status": "unavailable", "reason": "coding_plan_not_entitled" }
+          },
+          "modelConfigRules": {
+            "providerModelRules": [
+              { "providerId": "fixture-provider-a", "modelId": "fixture-custom-02", "config": { "enabled": false } }
+            ],
+            "manualProviderModelRules": []
           }
         }
       }
     },
     {
       "path": ".zcode/cli/rollout/model-io-fixture.jsonl",
-      "text": "{\"model\":{\"modelId\":\"fixture-runtime-current\"}}\n"
+      "text": "{\"model\":{\"providerId\":\"fixture-provider-a\",\"modelId\":\"fixture-custom-03\"}}\n"
     },
     {
       "path": ".kimi-code/config.toml",

@@ -3,7 +3,7 @@
  *
  * ## 为什么需要这一层
  *
- * 固定五种编排模式（dispatch / broadcast / relay / debate / mention）覆盖不了
+ * 内置编排模式覆盖不了
  * 「先派 A 查，再让 B 和 C 并行改，最后 D 汇总」这类真实流程。做法是
  * **让主 agent 写一段 TypeScript，类型检查后在沙箱里跑**，原语是一等公民：
  * 组合方式不再受我们预设的模式集合限制。
@@ -170,7 +170,7 @@ export async function runWorkflow(
   }
 
   // ---- 原语（每个都记 step、都和截止时间赛跑）----
-  const withDeadline = async <T,>(fn: () => Promise<T>, step: Omit<WorkflowStep, 'durationMs' | 'ok' | 'error'>): Promise<T> => {
+  const timedStep = async <T,>(fn: () => Promise<T>, step: Omit<WorkflowStep, 'durationMs' | 'ok' | 'error'>): Promise<T> => {
     const t0 = Date.now();
     const remaining = deadline - Date.now();
     /**
@@ -205,6 +205,14 @@ export async function runWorkflow(
     } finally {
       if (timer) clearTimeout(timer);
     }
+  };
+
+  const withDeadline = <T,>(fn: () => Promise<T>, step: Pick<WorkflowStep, 'name' | 'args'>): Promise<T> => {
+    const pending = timedStep(fn, step);
+    // The script can return without awaiting a member. Its late rejection must
+    // not terminate the host. Awaiting the original promise still throws.
+    void pending.catch(() => {});
+    return pending;
   };
 
   const ctx: WorkflowContext = {

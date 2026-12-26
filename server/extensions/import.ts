@@ -766,7 +766,7 @@ export function rebuildTargets(itemId: string, kind: string): void {
   if (kind !== 'skill') return;
   const present = new Set(listSources(itemId).map(s => s.agentId));
   for (const t of TARGETS) {
-    upsertTarget(itemId, t.agentId, t.mode, present.has(t.agentId), `${MODE_LABEL[t.mode]}${t.note ? ` · ${t.note}` : ''}`);
+    upsertTarget(itemId, t.agentId, t.mode, present.has(t.agentId), `${MODE_LABEL[t.mode]}${t.note ? `（${t.note}）` : ''}`);
   }
 }
 

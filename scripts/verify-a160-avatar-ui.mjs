@@ -108,8 +108,13 @@ const browser = await chromium.launch({ executablePath: CHROME, headless: true }
 
 const requests = [];
 
-async function newPage() {
+async function newPage({ authenticatedProfile = false } = {}) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+  if (authenticatedProfile) {
+    await ctx.addInitScript(() => {
+      window.clab = { getApiToken: async () => 'avatar-fixture-token', setTheme: () => {} };
+    });
+  }
   await ctx.route('**/api/**', async route => {
     const url = route.request().url();
     const method = route.request().method();
@@ -122,6 +127,15 @@ async function newPage() {
     }
     if (/\/api\/agents(\?|$)/.test(url)) return json({ agents: agentFixtures(state.logoUrl) });
     if (url.includes('/api/avatars')) {
+      if (method === 'GET' && new URL(url).pathname === UPLOADED) {
+        const userImage = state.avatarImage === UPLOADED;
+        const authorized = route.request().headers()['x-clab-token'] === 'avatar-fixture-token';
+        if (userImage && !authorized) return route.fulfill({ status: 401 });
+        const kind = userImage ? 'user' : 'agent';
+        const uploaded = requests.findLast(item => item.path === 'avatar-post' && item.kind === kind);
+        if (!uploaded) return route.fulfill({ status: 404 });
+        return route.fulfill({ contentType: 'image/webp', body: Buffer.from(uploaded.dataUrl.split(',')[1], 'base64') });
+      }
       if (method === 'POST') {
         const body = JSON.parse(route.request().postData() || '{}');
         requests.push({ path: 'avatar-post', ...body });
@@ -231,9 +245,11 @@ console.log('\n[1]-[4] Agent Logo：入口、上传、全界面生效、恢复�
   const listSrc = await page.locator('[data-agent-row="workbuddy"] [data-agent-avatar-image]').first().getAttribute('src');
   ok(listSrc === UPLOADED, '通讯录列表同步换成新 Logo', String(listSrc));
 
-  // 恢复默认
+  // 恢复默认（「恢复默认 Logo」收在「技术与管理」内嵌折叠行里）
   await page.locator('[data-agent-profile="workbuddy"]').first().click();
   await page.waitForTimeout(600);
+  const techFold = page.locator('[data-profile-fold="tech"]');
+  if (!(await techFold.evaluate(el => el.open))) await techFold.locator('> summary').click();
   await page.locator('[data-agent-logo-reset]').click();
   await page.waitForTimeout(700);
   const del = requests.find(r => r.path === 'agent-logo-delete');
@@ -252,7 +268,7 @@ console.log('\n[5] 我的资料：图片优先于预设，移除后回到预设'
 {
   state.avatarImage = '';
   requests.length = 0;
-  const { ctx, page } = await newPage();
+  const { ctx, page } = await newPage({ authenticatedProfile: true });
   await page.goto(base + '/settings', { waitUntil: 'networkidle' });
   await page.waitForTimeout(900);
   await page.locator('[data-settings-section="profile"]').click();
@@ -266,9 +282,11 @@ console.log('\n[5] 我的资料：图片优先于预设，移除后回到预设'
   ok(!!post && typeof post.dataUrl === 'string' && post.dataUrl.startsWith('data:image/webp'),
     '用户头像也走同一套 WebP 上传', post ? post.dataUrl.slice(0, 30) : 'none');
 
-  await page.waitForTimeout(500);
-  const img = await page.locator('[data-user-avatar="image"] img').first().getAttribute('src');
-  ok(img === UPLOADED, '大头像换成上传图', String(img));
+  const avatarImage = page.locator('[data-user-avatar="image"] img').first();
+  await avatarImage.waitFor();
+  await avatarImage.evaluate(img => img.decode());
+  const loaded = await avatarImage.evaluate(img => img.src.startsWith('blob:') && img.naturalWidth === 320);
+  ok(loaded, '头像通过鉴权读取并正确解码为 320×320 图片');
   ok(await page.locator('[data-user-avatar-remove]').count() === 1, '上传后出现「移除图片」');
 
   await page.locator('[data-user-avatar-remove]').click();

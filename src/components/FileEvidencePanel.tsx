@@ -159,7 +159,7 @@ export function FileEvidencePanel({ sessionId, messageId, onStateChange }: FileE
           }}
         />
         <span className="tc-verify-title" style={{ color: head.color }}>
-          {t('chat.evidence.title')} · {head.text}
+          {t('chat.evidence.title')}：{head.text}
         </span>
         <span className="tc-verify-meta" data-file-evidence-meta>
           {metaText}

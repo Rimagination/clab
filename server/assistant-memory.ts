@@ -38,6 +38,12 @@ export function asksForAssistantMemory(text: string): boolean {
   return /还记得|记得我|让你记|记过|记住的|记下的|记住了什么|记下了什么|有哪些.{0,6}记忆|已保存.*记忆|回忆一下|我的.{0,12}偏好/u.test(text);
 }
 
+const wordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+const genericWords = new Set([
+  '一下', '一个', '以后', '优先', '使用', '偏好', '喜欢', '帮忙', '怎样', '怎么', '提供', '相关', '记住', '需要', '默认',
+  'about', 'always', 'could', 'from', 'help', 'please', 'prefer', 'should', 'that', 'this', 'what', 'when', 'with', 'would', 'your',
+]);
+
 function keywords(text: string): Set<string> {
   const normalized = text.normalize('NFKC').toLowerCase();
   const words = new Set(normalized.match(/[a-z0-9]{2,}/g) ?? []);
@@ -48,14 +54,26 @@ function keywords(text: string): Set<string> {
   return words;
 }
 
+function topicWords(text: string): string[] {
+  return Array.from(wordSegmenter.segment(text.normalize('NFKC').toLowerCase()))
+    .filter(({ isWordLike, segment }) => isWordLike && /^(?:\p{Script=Han}{2,}|[a-z][a-z0-9]{3,})$/u.test(segment) && !genericWords.has(segment))
+    .map(({ segment }) => segment);
+}
+
 /** User phrases choose a bounded subset of active, private records for this reply. */
 export function recallAssistantMemory(query: string): string[] {
   const asking = asksForAssistantMemory(query);
-  const hints = keywords(query.slice(0, 1200));
+  const text = query.slice(0, 1200);
+  const hints = keywords(text);
+  const topics = new Set(topicWords(text));
   const listRequest = asking && /记住了什么|记下了什么|有哪些.{0,6}记忆|已保存的.{0,6}记忆/u.test(query);
   try {
     const rows = listMemories({ ...assistantMemoryScope, status: 'active', limit: 500 });
-    const matches = rows.map(row => ({ row, rank: [...keywords(row.claim)].filter(term => hints.has(term)).length }));
+    const matches = rows.map(row => {
+      const overlap = [...keywords(row.claim)].filter(term => hints.has(term) && !genericWords.has(term)).length;
+      const topicMatch = topics.size > 0 && topicWords(row.claim).some(word => topics.has(word));
+      return { row, rank: overlap + Number(topicMatch) };
+    });
     const threshold = asking || /用什么|怎么写|什么格式|哪种/u.test(query) ? 1 : 2;
     return matches.filter(({ rank }) => listRequest || rank >= threshold)
       .sort((a, b) => b.rank - a.rank).slice(0, 4).map(({ row }) => row.claim.slice(0, 300));

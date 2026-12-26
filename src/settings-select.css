@@ -136,6 +136,7 @@
   width: 100%;
   min-width: 0;
   margin: 0;
+  height: 32px;
 }
 
 .clab-select[data-disabled] {
@@ -424,12 +425,11 @@
 
 /* 登录配置右上「刷新」：次级描边按钮。
    参考图（1.5× 截图）实测按钮 105×46px、图标 19px、文字 18px、左右内边距 18px，
-   换算到 CSS px：70×30.7 → 高 30、图标 13、字 12、内边距 12；圆角取参考图约
-   6px 全分辨率像素并归到我们既有 6px 档。只作用于这一颗按钮。
-   热区：30px 高（≥ 24px 可访问性下限），不靠负 margin 缩视觉。 */
+   换算到 CSS px：70×30.7 → 归到 32px 控件档、图标 14、字 12、内边距 12；圆角取参考图约
+   6px 全分辨率像素并归到我们既有 6px 档。只作用于这一颗按钮。 */
 .t-button--variant-outline.clab-refresh-login {
-  height: 30px !important;
-  min-height: 30px !important;
+  height: 32px !important;
+  min-height: 32px !important;
   padding: 0 12px !important;
   border-radius: 6px !important;
   font-size: 12px !important;
@@ -443,8 +443,8 @@
 
 .clab-refresh-login .t-button__icon svg,
 .clab-refresh-login svg {
-  width: 13px !important;
-  height: 13px !important;
+  width: 14px !important;
+  height: 14px !important;
 }
 
 /* hover 保持中性：不跟随全局 outline 的品牌色描边，只抬一层底色。 */

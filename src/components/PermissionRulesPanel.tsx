@@ -129,39 +129,43 @@ export function PermissionRulesPanel() {
         {rules.map((rule, i) => (
           <div
             key={i}
-            className="flex flex-wrap items-center gap-2 rounded-lg p-3"
+            className="rounded-lg p-3"
             style={{ backgroundColor: 'var(--td-bg-color-container)' }}
           >
-            <Input
-              value={rule.tool}
-              onChange={v => patch(i, { tool: v })}
-              placeholder={t('settings.permission.toolPlaceholder')}
-              style={{ width: en ? 180 : 150 }}
-              tips={t('settings.permission.toolTips')}
-            />
-            <Input
-              value={rule.match ?? ''}
-              onChange={v => patch(i, { match: v })}
-              placeholder={t('settings.permission.matchPlaceholder')}
-              style={{ width: en ? 250 : 220 }}
-            />
-            <EnumSelect<PermissionRule['decision']> label={t('settings.permission.title')} size="compact"
-              value={rule.decision} onChange={decision => patch(i, { decision })}
-              options={[{ value: 'deny', label: t(DECISION_KEY.deny) }, { value: 'allow', label: t(DECISION_KEY.allow) }]} />
-            <Input
-              value={rule.note ?? ''}
-              onChange={v => patch(i, { note: v })}
-              placeholder={t('settings.permission.notePlaceholder')}
-              style={{ flex: 1, minWidth: 140 }}
-            />
-            <Button
-              shape="circle"
-              theme="danger"
-              variant="text"
-              onClick={() => setRules(prev => prev.filter((_, idx) => idx !== i))}
-            >
-              <Trash2 size={14} />
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                value={rule.tool}
+                onChange={v => patch(i, { tool: v })}
+                placeholder={t('settings.permission.toolPlaceholder')}
+                style={{ width: en ? 160 : 140 }}
+              />
+              <Input
+                value={rule.match ?? ''}
+                onChange={v => patch(i, { match: v })}
+                placeholder={t('settings.permission.matchPlaceholder')}
+                style={{ flex: '1 1 140px', minWidth: 110 }}
+              />
+              <EnumSelect<PermissionRule['decision']> label={t('settings.permission.title')} size="compact"
+                value={rule.decision} onChange={decision => patch(i, { decision })}
+                options={[{ value: 'deny', label: t(DECISION_KEY.deny) }, { value: 'allow', label: t(DECISION_KEY.allow) }]} />
+              <Input
+                value={rule.note ?? ''}
+                onChange={v => patch(i, { note: v })}
+                placeholder={t('settings.permission.notePlaceholder')}
+                style={{ flex: '1 1 120px', minWidth: 100 }}
+              />
+              <Button
+                shape="circle"
+                theme="danger"
+                variant="text"
+                aria-label={t('settings.permission.deleteRule')}
+                title={t('settings.permission.deleteRule')}
+                onClick={() => setRules(prev => prev.filter((_, idx) => idx !== i))}
+              >
+                <Trash2 size={14} />
+              </Button>
+            </div>
+            <p className="tc-hint mt-2">{t('settings.permission.toolTips')}</p>
           </div>
         ))}
       </div>

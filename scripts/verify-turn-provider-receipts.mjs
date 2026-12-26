@@ -55,9 +55,9 @@ try {
   assert.equal(JSON.stringify([...stored.values()]).includes('secret-fixture'), false);
   const render = id => renderToStaticMarkup(createElement(ProviderReceipt, { receipt: stored.get(id) }));
   assert.match(render(completed.messageId), /套餐 fixture-plan/);
-  assert.match(render(failed.messageId), /没有调用权限 · HTTP 403/);
+  assert.match(render(failed.messageId), /没有调用权限 HTTP 403/);
   assert.match(render(failed.messageId), /回报模型 未回报/);
-  assert.match(render(thrown.messageId), /余额不足 · HTTP 402/);
+  assert.match(render(thrown.messageId), /余额不足 HTTP 402/);
   assert.match(render(skipped.messageId), /未发起模型调用/);
   for (const [message, kind] of [
     ['API Error: 402 Insufficient Balance', 'balance'], ['HTTP 402', 'payment'], ['403 Forbidden', 'permission'],

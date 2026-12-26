@@ -7,6 +7,24 @@ function label(value: unknown): string | undefined {
   if (typeof value === 'string' && value.trim() && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value)) return value.trim();
 }
 
+/** OpenCode accepts provider/model when Clab passes -m. The provider is the configured route. */
+export function openCodeRouteReceipt(model: unknown): Partial<TurnProviderReceipt> | undefined {
+  const requestedModel = label(model);
+  const match = requestedModel?.match(/^([a-z0-9][a-z0-9._-]*)\/.+$/i);
+  if (!match) return;
+  return { source: 'agent', providerName: match[1] === 'opencode' ? 'OpenCode' : match[1], requestedModel };
+}
+
+export function workBuddyMessageReceipt(input: unknown): Partial<TurnProviderReceipt> | undefined {
+  const packet = input as { type?: string; role?: string; isSidechain?: boolean; parent_tool_use_id?: string;
+    providerData?: { model?: unknown; requestModelId?: unknown; skipRun?: boolean } } | null;
+  if (!packet || packet.isSidechain || packet.parent_tool_use_id || packet.providerData?.skipRun) return;
+  if (packet.type !== 'assistant' && (packet.type !== 'message' || packet.role !== 'assistant')) return;
+  const requestedModel = label(packet.providerData?.requestModelId);
+  const reportedModel = label(packet.providerData?.model);
+  if (requestedModel || reportedModel) return { requestedModel, reportedModel };
+}
+
 function zcodeRoute(home: string, id: string): Partial<TurnProviderReceipt> {
   let providerName = id;
   let providerHost: string | undefined;

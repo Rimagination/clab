@@ -255,8 +255,8 @@ try {
       });
 
       await page.goto(`${base}/settings`, { waitUntil: 'domcontentloaded' });
-      // A28 之后设置默认落在「我的资料」；关闭行为三选在「外观」分区。
-      await page.locator('[data-settings-section="appearance"]').first().click();
+      // 关闭窗口和链接行为都在「常规」。
+      await page.locator('[data-settings-section="profile"]').first().click();
       await page.waitForSelector('[data-close-behavior-setting]', { timeout: 15000 });
 
       const opts = await page.evaluate(() => {
@@ -373,7 +373,7 @@ try {
       // 外部点击关闭：点左侧分区导航（在面板外、弹窗内）
       await page.locator('[data-close-behavior-select]').click();
       await page.waitForTimeout(150);
-      await page.locator('[data-settings-section="appearance"]').first().click();
+      await page.locator('[data-settings-section="profile"]').first().click();
       await page.waitForTimeout(150);
       const outside = await page.evaluate(() => {
         const trigger = document.querySelector('[data-close-behavior-select]') as HTMLElement;

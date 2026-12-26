@@ -250,7 +250,7 @@ export function executeKbSearchTool(
   }
   if (!isKbToolEnabled(agent)) {
     throw new ToolInputError(
-      `知识库检索工具未开启（Agent: ${agent}）。该工具默认关闭，请在「知识库」面板的「Agent 主动检索」中为本 Agent 打开开关。`
+      `知识库检索工具未开启（Agent: ${agent}）。该工具默认关闭，请在「设置 → 知识库」的「助手主动检索」中为本 Agent 打开开关。`
     );
   }
   if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
@@ -331,7 +331,7 @@ function toolDefinition() {
   return {
     name: KB_MCP_TOOL_NAME,
     description:
-      '只读检索本机跨 Agent 历史会话知识库。默认范围为本工作区；project/all 需用户在面板显式开启。' +
+      '只读检索本机跨 Agent 历史会话知识库。默认范围为本工作区；project/all 需用户在「设置 → 知识库」显式开启。' +
       '只返回脱敏后的摘要与片段，不会返回完整原文。',
     inputSchema: {
       type: 'object',
@@ -434,7 +434,7 @@ function assertEvidenceToolAllowed(agentId: string | undefined): string {
   }
   if (!isKbToolEnabled(agent)) {
     throw new ToolInputError(
-      `证据检索工具未开启（Agent: ${agent}）。该工具默认关闭，请在「知识库」面板的「Agent 主动检索」中为本 Agent 打开开关。`
+      `证据检索工具未开启（Agent: ${agent}）。该工具默认关闭，请在「设置 → 知识库」的「助手主动检索」中为本 Agent 打开开关。`
     );
   }
   return agent;

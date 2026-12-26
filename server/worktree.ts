@@ -3,7 +3,7 @@
  *
  * ## 它解决什么问题
  *
- * 群聊的 broadcast / mention / leader 模式是**并行**的（orchestrator.ts 的 Promise.all）：
+ * 群聊的广播、多人点名和分工任务可能并行执行：
  * 几个成员同时改同一个仓库的同一批文件，后写的覆盖先写的——这不是体验问题，
  * 是群聊形态的硬伤。业界对这个问题的通用答案是 git worktree：每个并行执行体
  * 一个独立检出（共享同一份仓库对象库，不像 clone 那样整份拷贝），跑完把产出
@@ -192,6 +192,7 @@ export async function createWorktrees(
   agentIds: string[],
   sessionId: string,
   recovered = new Map<string, WorktreeSlot>(),
+  startPoint = 'HEAD',
 ): Promise<WorktreeBatch> {
   const root = worktreeRootOf(sessionId);
   const hadLeftovers = await pathExists(root);
@@ -212,7 +213,7 @@ export async function createWorktrees(
     const key = `${agentId}-${randomUUID().slice(0, 6)}`.replace(/[^a-zA-Z0-9-]/g, '');
     const dir = path.join(root, key);
     const branch = `clab/wt/${key}`;
-    const r = await git(['worktree', 'add', '-b', branch, dir, 'HEAD'], baseDir);
+    const r = await git(['worktree', 'add', '-b', branch, dir, startPoint], baseDir);
     if (r.ok) {
       const head = await git(['rev-parse', 'HEAD'], dir);
       batch.slots.set(agentId, { agentId, dir, branch, baseCommit: head.ok ? head.stdout.trim() : undefined });
@@ -235,6 +236,28 @@ export type MergeOutcome =
 
 export function worktreeArgs(args: string[]) {
   return [...args, '--', ...HYDRATE_EXCLUDES];
+}
+
+/** Check the whole batch before merging its first branch. Declared write sets
+ * are advisory. Include untracked files and both sides of a rename. */
+export async function teamWorkspaceIssue(batch: WorktreeBatch, display: (id: string) => string) {
+  const owners = new Map<string, string>();
+  for (const slot of batch.slots.values()) {
+    const head = await git(['rev-parse', 'HEAD'], slot.dir);
+    if (!head.ok || !slot.baseCommit || head.stdout.trim() !== slot.baseCommit)
+      return display(slot.agentId) + ' 的工作树基准已变化，请先核对分支上的提交。';
+    const state = await git(worktreeArgs(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']), slot.dir);
+    if (!state.ok) return '无法核对 ' + display(slot.agentId) + ' 的文件改动。';
+    for (const record of state.stdout.split('\0')) {
+      if (!record) continue;
+      const file = record.slice(3);
+      const key = process.platform === 'win32' ? file.toLowerCase() : file;
+      const other = owners.get(key);
+      if (other && other !== slot.agentId) return display(other) + ' 和 ' + display(slot.agentId) +
+        ' 都改动了 ' + file.replace(/[\r\n\t]/g, ' ').slice(0, 180) + '，存在合并冲突风险。';
+      owners.set(key, slot.agentId);
+    }
+  }
 }
 
 /**

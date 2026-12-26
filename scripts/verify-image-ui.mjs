@@ -158,6 +158,7 @@ let imageSettings = {
   provider: '智谱 CogView', keySource: null, model: 'cogview-3-flash', size: '1024x1024',
 };
 let settingsRequest;
+let loginChecks = 0;
 
 await ctx.route('**/api/**', async route => {
   const url = route.request().url();
@@ -172,6 +173,12 @@ await ctx.route('**/api/**', async route => {
     return route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' });
   }
 
+  if (pathname === '/api/shared-providers') return json({ providers: [], bindings: {} });
+  if (pathname === '/api/agent-credentials') return json({ credentials: [] });
+  if (pathname === '/api/check-login') {
+    loginChecks++;
+    return json({ isLoggedIn: false, method: 'none' });
+  }
   if (pathname === '/api/image/settings') {
     if (route.request().method() === 'PUT') {
       settingsRequest = route.request().postDataJSON();
@@ -183,7 +190,7 @@ await ctx.route('**/api/**', async route => {
     imagePrompt = route.request().postDataJSON().prompt;
     if (imageOutcome === 'missing-key') {
       return route.fulfill({ status: 400, contentType: 'application/json',
-        body: JSON.stringify({ error: '未配置智谱 API Key。请在 Clab「设置 → 生图」中配置。' }) });
+        body: JSON.stringify({ error: '未配置智谱 API Key。请在 Clab「设置 → 账号与服务 → 智谱图像生成」中配置。' }) });
     }
     const events = [{ type: 'init', sessionId: 'img1', assistantMessageId: 'image-' + imageOutcome, model: imageSettings.model }];
     if (imageOutcome === 'failed') events.push({ type: 'error', message: '生图服务不可达' });
@@ -312,8 +319,24 @@ ok(textPrompt === textDraft && await input.inputValue() === textDraft, '普通�
 await shot('image-chat');
 
 console.log('\n[7] 设置页配置');
+await page.goto(base + '/settings?section=login');
+await page.locator('[data-image-service]').waitFor();
+ok(await page.locator('[data-settings-section="image"]').count() === 0, '生图不占一级导航');
+ok(!await page.locator('[data-image-service]').evaluate(el => el.open), '默认折叠图像服务');
+await page.locator('.settings-find input').fill('生图');
+await page.locator('.settings-find input').press('Enter');
+await page.locator('[data-image-service] #image-api-key').waitFor();
+ok(await page.locator('[data-image-service]').evaluate(el => el.open), '搜索能直达智谱图像服务');
+ok(loginChecks === 0, '打开生图配置不触发 WorkBuddy CLI 登录探测');
+await Promise.all([
+  page.waitForResponse('**/api/check-login'),
+  page.locator('[data-credential-toggle="workbuddy"]').click(),
+]);
+ok(loginChecks === 1, '展开 WorkBuddy 时才探测登录状态');
 await page.goto(base + '/settings?section=image');
-const panel = page.locator('[data-settings-panel="image"]');
+const panel = page.locator('[data-settings-panel="login"] [data-image-service]');
+await panel.waitFor();
+ok(await panel.evaluate(el => el.open), '兼容旧链接，自动展开智谱图像生成');
 const keyInput = panel.locator('input[type="password"]');
 await keyInput.fill('fixture-image-key');
 await panel.getByRole('combobox', { name: '尺寸' }).click();

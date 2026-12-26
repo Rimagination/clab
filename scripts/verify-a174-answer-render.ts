@@ -9,8 +9,8 @@
  *      / `data:` 只要漏一个，就是一次脚本注入；主进程 `shell.openExternal`
  *      更是把非 http(s) 直接交给操作系统。所以白名单必须**可穷举地**测。
  *   ② **切分不误伤正文**：切分是行级的，一旦判定过宽，普通句子会被吞进
- *      卡片、或代码块被拆散 —— 用户的「原文」就被改写了。这里用「不足 3
- *      条仍是行内」「非命令围栏原样保留」「流式期间未闭合不转卡」三条钉住。
+ *      卡片、或代码块被拆散 —— 用户的「原文」就被改写了。这里用「句中链接
+ *      仍是行内」「非命令围栏原样保留」「流式期间未闭合不转卡」三条钉住。
  *   ③ **接线**：图标 / 提示 / 两种打开方式都跨了进程与 shadow 边界，纯函数
  *      测不到，只能静态确认「线确实接上了」。
  *
@@ -21,6 +21,7 @@
 import './lib/temp-data-dir.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import postcss from 'postcss';
 
 import {
   MAX_TABLE_ROWS,
@@ -39,6 +40,9 @@ import {
 } from '../src/answer/renderPlan.js';
 import { normalizePrefs, validatePrefsPatch } from '../server/preferences.js';
 import { chatVideoFile } from '../shared/chat-video.js';
+import { resourceInfo } from '../src/answer/resources.js';
+import { validVideoId } from '../shared/video-preview.js';
+import { chatDocumentFile } from '../shared/chat-media.js';
 import { chatImageFile } from '../shared/markdown-image.js';
 
 let pass = 0;
@@ -206,7 +210,7 @@ section('代码改动卡：路径 + 区间 + 增删');
 
 /* ══════════════ ④ planAnswer 切分 ══════════════ */
 
-section('切分：不足 3 条仍是行内，≥3 条成卡');
+section('切分：独立资源成卡，正文和引用编号保持行内');
 
 {
   const two = [
@@ -216,9 +220,31 @@ section('切分：不足 3 条仍是行内，≥3 条成卡');
     '共两条。',
   ].join('\n');
   const segs = planAnswer(two);
-  ok(!segs.some(s => s.kind === 'links'), '两条链接保持行内（不进卡网格）');
-  ok(segs.every(s => s.kind === 'md'), '整段仍是一块 markdown');
-  ok(countHttpLinks(segs) === 2, '行内链接计数正确');
+  ok(segs[1]?.kind === 'links' && segs[1].items.length === 2, '两条链接合并到同一网格');
+  ok(segs[0]?.kind === 'md' && segs[2]?.kind === 'md' && countHttpLinks(segs) === 2, '保留前后正文和计数');
+  ok(planAnswer('详见[网页](https://example.org/)。\n[1](https://a.org)\n[S1](https://a.org)\n    https://example.org')
+    .every(s => s.kind === 'md'), '行内链接、引用编号和缩进代码不转卡');
+  const card = (url: string) => resourceInfo(parseLinkLine(url)!);
+  ok(card('https://x.org/a.PDF?download=1').kind === 'pdf' && card('https://x.org/q1.xlsx#t').kind === 'sheet'
+    && card('https://x.org/deck.pptx').kind === 'slides', '按路径识别文档类型');
+  ok(card('https://arxiv.org/abs/2601.01885').brand === 'arXiv' && !card('https://arxiv.org.example.com/').brand,
+    '站点识别匹配域名边界');
+  ok(card('https://youtu.be/abcde123456?t=1').video?.id === 'abcde123456'
+    && card('https://www.bilibili.com/video/BV1234567890/').video?.provider === 'bilibili'
+    && !card('https://www.youtube.com/').video && !card('https://notyoutube.com/watch?v=abcde123456').video
+    && !validVideoId('youtube', 'example.com') && !validVideoId('bilibili', '../foo'), '只给明确的视频链接匹配封面');
+  const doc = '[表格](<file:///D:/output/数据 表.xlsx>)';
+  const group = planAnswer(doc + '\n\nhttps://x.org/q1.pdf', { localFiles: true });
+  ok(group[0].kind === 'links' && group[0].items[0].localFile === 'D:/output/数据 表.xlsx' &&
+    group[0].items.length === 2 && countHttpLinks(group) === 1, '本地文档和外链合并，不把本地路径计为外链');
+  const song = '- **音频**：[播客](<out/episode 1.mp3>)';
+  const clip = planAnswer(song, { localFiles: true })[0];
+  ok(clip.kind === 'audio' && clip.label === '播客' && clip.source === 'out/episode 1.mp3', '本地音频显示播放条');
+  ok(planAnswer(song, { localFiles: true, streaming: true })[0].kind === 'md' &&
+    planAnswer('~~~md\n' + song + '\n~~~', { localFiles: true })[0].kind === 'md', '流式和代码示例不触发媒体加载');
+  ok(planAnswer(doc)[0].kind === 'md' && planAnswer(doc, { streaming: true, localFiles: true })[0].kind === 'md'
+    && !chatDocumentFile('file://remote/share/a.pdf') && !chatDocumentFile('a/%2e%2e/a.xlsx') &&
+    !chatDocumentFile('a.pdf.exe') && !chatDocumentFile('a.exe:foo.pdf'), '仅为已保存消息中的受支持文档提供下载');
 }
 
 {
@@ -238,7 +264,7 @@ section('切分：不足 3 条仍是行内，≥3 条成卡');
     '- [四](https://d.example.com)',
   ].join('\n');
   const segs = planAnswer(mixed);
-  ok(!segs.some(s => s.kind === 'links'), '混入伪协议后整组不转卡（宁可退化成行内）');
+  ok(segs.some(s => s.kind === 'md' && s.text.includes('javascript:')) && countHttpLinks(segs) === 3, '伪协议保留为原文，独立的有效链接正常显示');
   // 伪协议那一行仍留在 markdown 原文里（不能改用户原文），但**卡片里绝不会有**
   ok(
     segs.every(s => s.kind !== 'links' || s.items.every(it => sanitizeHttpUrl(it.url) !== null)),
@@ -505,7 +531,18 @@ section('接线：主进程 / preload / 装饰 / 设置项');
 
   const css = read('src/index.css');
   const cssStart = css.indexOf('A174：回答内容分级渲染');
-  const cssBlock = cssStart >= 0 ? css.slice(cssStart) : '';
+  // Later sections include the theme token definitions themselves. Keep checking the
+  // complete answer section plus any answer overrides (e.g. touch target sizes).
+  const end = css.indexOf('/* ===== D3：', cssStart);
+  const cssEnd = end < 0 ? css.length : end;
+  const answerRules = [cssStart >= 0 ? css.slice(cssStart, cssEnd) : ''];
+  postcss.parse(css).walkRules(rule => {
+    if ((rule.source?.start?.offset ?? 0) >= cssEnd &&
+        /\.tc-answer-|\.chat-markdown|\[data-answer-|::part\(md_a\)/.test(rule.selector)) {
+      answerRules.push(rule.toString());
+    }
+  });
+  const cssBlock = answerRules.join('\n');
   ok(cssBlock.includes('::part(md_a)'), '行内链接走 ::part(md_a)，不改 Cherry 内部');
   const mdARule = cssBlock.slice(cssBlock.indexOf('::part(md_a)'), cssBlock.indexOf('::part(md_a):hover'));
   ok(/text-decoration:\s*underline/.test(mdARule), '行内链接保留下划线（没有把可点性抹掉）');

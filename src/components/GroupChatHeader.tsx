@@ -1,33 +1,25 @@
 import { useRef, useState, type ReactNode } from 'react';
-import { Forward, Pencil, SlidersHorizontal } from 'lucide-react';
+import { Pencil } from 'lucide-react';
 import { GroupAvatar } from './UserAvatar';
 import { PanelHeader } from './PanelHeader';
-import { TurnRecordsButton } from './TurnRecords';
-import type { Message, RegisteredAgent } from '../types';
-import { useTranslation } from '../i18n';
+import type { RegisteredAgent } from '../types';
 
 interface GroupChatHeaderProps {
-  sessionId?: string;
   title: string;
   members: RegisteredAgent[];
-  messages: readonly Message[];
   collaboration?: ReactNode;
   onlineCount: number;
   onRename: (title: string) => void;
   onShowAgentDetail: (agentId: string) => void;
-  settingsOpen: boolean;
-  onSettingsOpenChange: (open: boolean) => void;
   onBack?: () => void;
   groupAvatar?: string;
   groupAvatarImage?: string;
-  onForward?: () => void;
 }
 
 export function GroupChatHeader({
-  sessionId, title, members, messages, collaboration, onlineCount, onRename, onShowAgentDetail, settingsOpen,
-  onSettingsOpenChange, onBack, groupAvatar, groupAvatarImage, onForward,
+  title, members, collaboration, onlineCount, onRename, onShowAgentDetail,
+  onBack, groupAvatar, groupAvatarImage,
 }: GroupChatHeaderProps) {
-  const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const settled = useRef(false);
@@ -93,27 +85,7 @@ export function GroupChatHeader({
           <Pencil size={12} aria-hidden="true" className="shrink-0 text-[var(--td-text-color-placeholder)] opacity-0 group-hover/name:opacity-100" />
         </button>
       )}
-      actions={
-        <>
-        {collaboration}
-        {sessionId && <TurnRecordsButton key={`records-${sessionId}`} sessionId={sessionId} group={{ messages, members }} />}
-        {onForward && <button type="button" className="tc-pane-button" data-chat-handoff
-          aria-label={t('chat.handoff')} title={t('chat.handoff')} onClick={onForward}>
-          <Forward size={16} strokeWidth={1.75} aria-hidden="true" />
-        </button>}
-        <button
-          type="button"
-          onClick={() => onSettingsOpenChange(!settingsOpen)}
-          data-chat-more
-          title="群聊设置"
-          aria-label="群聊设置"
-          aria-expanded={settingsOpen}
-          className="tc-pane-button aria-expanded:bg-[var(--tc-fill-selected)]"
-        >
-          <SlidersHorizontal size={16} strokeWidth={1.75} aria-hidden="true" />
-        </button>
-        </>
-      }
+      actions={collaboration}
     />
   );
 }

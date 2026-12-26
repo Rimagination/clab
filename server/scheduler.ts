@@ -25,17 +25,18 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { dataDirPath } from './paths.js';
 import { nextScheduleAt, readScheduleTiming } from './schedule-time.js';
-import { getMessage, getSession } from './db.js';
+import { createSession, getMessage, getSession, type DbSession } from './db.js';
+import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
 import { isSessionWorkActive } from './run-hub.js';
 import { isProjectTaskSessionReserved } from './project-task-runs.js';
 import { deliverConversationTurn, type ConversationTurnTarget, type TurnServer } from './conversation-turn.js';
-import { MAX_SCHEDULE_STEPS, scheduledStepError, type ScheduleArtifact, type ScheduleAttention, type ScheduleRun, type ScheduleStepRun, type ScheduleTiming } from '../shared/schedule.js';
+import { MAX_SCHEDULE_STEPS, type ScheduleArtifact, type ScheduleAttention, type ScheduleOptions, type ScheduleRun, type ScheduleStepRun, type ScheduleTiming } from '../shared/schedule.js';
 import { scheduleArtifactsForAttempt } from './turn-files.js';
 import { notifyWorkflowResult } from './notify.js';
 import { validateDirectory } from './workspaceDir.js';
-import { pruneScheduleReceipts, readCompletedScheduleStep, removeScheduleReceipts, reserveScheduleStep, setScheduleReservation } from './schedule-receipts.js';
+import { pruneScheduleReceipts, readCompletedScheduleStep, removeScheduleReceipts, reserveScheduleStep, scheduleReplyError, SCHEDULE_FAILURE_PROMPT, setScheduleReservation } from './schedule-receipts.js';
 
-export interface ScheduleTask {
+export interface ScheduleTask extends ScheduleOptions {
   id: string;
   /** 目标会话（direct = 单聊，group = 群聊） */
   sessionId: string;
@@ -118,7 +119,7 @@ export function listSchedules(sessionId?: string): ScheduleTask[] {
   return sessionId ? all.filter(t => t.sessionId === sessionId) : all;
 }
 
-export interface CreateScheduleInput {
+export interface CreateScheduleInput extends ScheduleOptions {
   sessionId: string;
   prompt: string;
   steps?: unknown;
@@ -127,6 +128,21 @@ export interface CreateScheduleInput {
   enabled?: boolean;
   catchUp?: boolean;
   agentId?: string;
+}
+
+function scheduleOptions(input: ScheduleOptions, sessionId: string, kind: string): ScheduleOptions {
+  const { name, mode, notifyOnFailureOnly } = input;
+  if (name !== undefined && (typeof name !== 'string' || name.trim().length > 80)) throw new Error('任务名称不能超过 80 字');
+  if (mode !== undefined && mode !== 'thread' && mode !== 'standalone') throw new Error('请选择有效的会话方式');
+  if (mode === 'standalone' && (kind !== 'direct' || sessionId === ASSISTANT_SESSION_ID)) {
+    throw new Error('请用普通单聊作为独立运行的配置来源');
+  }
+  if (notifyOnFailureOnly !== undefined && typeof notifyOnFailureOnly !== 'boolean') throw new Error('通知设置无效');
+  return {
+    ...(name !== undefined && { name: name.trim() || undefined }),
+    ...(mode !== undefined && { mode }),
+    ...(notifyOnFailureOnly !== undefined && { notifyOnFailureOnly }),
+  };
 }
 
 function parseSteps(value: unknown): string[] | undefined {
@@ -159,6 +175,9 @@ export function createSchedule(
   }
 
   const kind = session.kind === 'group' ? 'group' : 'direct';
+  let options: ScheduleOptions;
+  try { options = scheduleOptions(input, input.sessionId, kind); }
+  catch (error) { return { error: (error as Error).message }; }
   let agentIds: string[] | undefined;
   let orchestration: string | undefined;
   if (kind === 'group') {
@@ -172,6 +191,7 @@ export function createSchedule(
   }
 
   const task: ScheduleTask = {
+    ...options,
     id: `sched-${randomUUID().replace(/-/g, '').slice(0, 8)}`,
     sessionId: input.sessionId,
     sessionKind: kind,
@@ -194,12 +214,14 @@ export function createSchedule(
 
 export function updateSchedule(
   id: string,
-  patch: { prompt?: string; steps?: unknown; cron?: string; timing?: unknown; enabled?: boolean; catchUp?: boolean }
+  patch: ScheduleOptions & { prompt?: string; steps?: unknown; cron?: string; timing?: unknown; enabled?: boolean; catchUp?: boolean }
 ): ScheduleTask | { error: string } | null {
   const all = readStore();
   const i = all.findIndex(t => t.id === id);
   if (i < 0) return null;
   const next = { ...all[i] };
+  try { Object.assign(next, scheduleOptions(patch, next.sessionId, next.sessionKind)); }
+  catch (error) { return { error: (error as Error).message }; }
   if (patch.steps !== undefined) {
     try { next.steps = parseSteps(patch.steps); }
     catch (error) { return { error: (error as Error).message }; }
@@ -275,7 +297,7 @@ export function artifactsForScheduleRun(task: ScheduleTask, run: StoredRun): Sch
   }
   const files = new Map<string, ScheduleArtifact>();
   for (const { attemptId, step } of steps) {
-    for (const { id, path: filePath, size, root } of scheduleArtifactsForAttempt(task.sessionId, attemptId)) {
+    for (const { id, path: filePath, size, root } of scheduleArtifactsForAttempt(run.sessionId ?? task.sessionId, attemptId)) {
       const key = root + '\0' + filePath;
       if (!files.has(key)) files.set(key, { id, path: filePath, size, step });
     }
@@ -290,8 +312,8 @@ export function scheduleAttention(): ScheduleAttention[] {
     return runs.filter(run => !answered.has(run.id) && (run.status === 'error' || run.trigger === 'resume'))
       .map(run => ({ task, run }));
   }).sort((a, b) => b.run.startedAt - a.run.startedAt).slice(0, 50);
-  return visible.map(({ task, run }) => ({ taskId: task.id, sessionTitle: getSession(task.sessionId)?.title ?? '定时任务',
-    title: (run.input?.prompt ?? task.prompt).split(/\r?\n/)[0].slice(0, 100),
+  return visible.map(({ task, run }) => ({ taskId: task.id, sessionTitle: getSession(run.sessionId ?? task.sessionId)?.title ?? '定时任务',
+    title: task.name || (run.input?.prompt ?? task.prompt).split(/\r?\n/)[0].slice(0, 100),
     run: scheduleRunView(run), artifacts: artifactsForScheduleRun(task, run).slice(0, 100) }));
 }
 
@@ -325,13 +347,14 @@ export function startScheduler(deps: TurnServer): void {
           if (step?.attemptId) activeReceipts.add(step.attemptId);
           continue;
         }
-        const receipt = step?.attemptId && readCompletedScheduleStep(task.sessionId, step.attemptId);
+        const sessionId = run.sessionId ?? task.sessionId;
+        const receipt = step?.attemptId && readCompletedScheduleStep(sessionId, step.attemptId);
         if (step && receipt) Object.assign(step, receipt, { status: 'ok' });
         else if (step) Object.assign(step, { status: 'error', finishedAt: now,
-          messageId: savedMessage(task.sessionId, step.messageId, step.attemptId), error: 'Clab 已关闭，本步执行中断' });
+          messageId: savedMessage(sessionId, step.messageId, step.attemptId), error: 'Clab 已关闭，本步执行中断' });
         const success = run.steps?.every(entry => entry.status === 'ok');
         saveRun(task, { ...run, status: success ? 'ok' : 'error', finishedAt: now,
-          messageId: savedMessage(task.sessionId, step?.messageId, run.messageId, run.id),
+          messageId: savedMessage(sessionId, step?.messageId, run.messageId, run.id),
           error: success ? undefined : 'Clab 已关闭，本轮执行中断' });
       }
     }
@@ -370,6 +393,21 @@ export function resumeScheduleRun(id: string, runId: string) {
   return fire(id, 'resume', runId);
 }
 
+// Copy execution settings only. No native thread, messages, handoff,
+// paused turn, queue or assistant tools travel to the new conversation.
+function standaloneSession(source: DbSession, task: ScheduleTask, startedAt: number): DbSession {
+  const now = new Date(startedAt);
+  const label = task.name || task.prompt.split(/\r?\n/)[0].trim().slice(0, 40);
+  const stamp = now.toLocaleString('sv-SE', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  return {
+    id: randomUUID(), title: `${label} ${stamp}`, kind: 'direct', sdk_session_id: null,
+    agent_id: task.agentId ?? source.agent_id, model: source.model, reasoning_effort: source.reasoning_effort,
+    cwd: source.cwd, project_id: source.project_id, permission_mode: source.permission_mode,
+    system_prompt: source.system_prompt, scenario_id: source.scenario_id, agent_ids: null, orchestration: null,
+    created_at: now.toISOString(), updated_at: now.toISOString(),
+  };
+}
+
 function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { run: ScheduleRun } | { status: number; error: string } {
   const deps = server;
   if (!deps) return { status: 503, error: '定时任务服务尚未启动' };
@@ -380,9 +418,15 @@ function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { ru
   if (trigger === 'resume' && (!previous || previous.status !== 'error' || task.runs?.some(run => run.resumedFrom === runId))) {
     return { status: 409, error: '该轮无法续跑，请查看最新的续跑记录' };
   }
-  const session = getSession(task.sessionId);
+  // A resume belongs to the failed run, even if the task has since changed mode.
+  const standalone = !previous && task.mode === 'standalone';
+  const session = getSession(previous?.sessionId ?? task.sessionId);
   const problem = !session || session.archived_at ? '会话已归档或不存在'
-    : [...running.values()].includes(session.id) || isSessionWorkActive(session.id) || isProjectTaskSessionReserved(session.id)
+    : running.has(id) ? '该定时任务正在执行'
+    : standalone && (session.kind !== 'direct' || session.id === ASSISTANT_SESSION_ID ||
+        (task.agentId && task.agentId !== session.agent_id)) ? '来源会话的类型或 Agent 已变更，请重新选择会话'
+    : standalone && session.cwd && validateDirectory(session.cwd) === 'not-found' ? '来源会话的工作目录不可用'
+    : !standalone && ([...running.values()].includes(session.id) || isSessionWorkActive(session.id) || isProjectTaskSessionReserved(session.id))
       ? '该会话已有任务在执行' : undefined;
   if (problem && (trigger === 'manual' || trigger === 'resume')) return { status: session ? 409 : 404, error: problem };
 
@@ -410,6 +454,9 @@ function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { ru
   if (previous && input.cwd && validateDirectory(input.cwd) === 'not-found') {
     return { status: 409, error: '原工作目录不可用，请恢复目录后续跑。' };
   }
+  const { name, notifyOnFailureOnly } = task;
+  const destination = standalone ? standaloneSession(session, task, run.startedAt) : session;
+  run.sessionId = destination.id;
   run.input = input;
   const prompts = [input.prompt, ...(input.steps ?? [])];
   run.steps = prompts.map((_, index) => {
@@ -418,11 +465,11 @@ function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { ru
   });
   saveRun(task, run);
   writeStore(tasks);
-  running.set(id, session.id);
-  setScheduleReservation(session.id, run.id);
-  void executeSteps(deps, session, run.steps)
+  running.set(id, destination.id);
+  setScheduleReservation(destination.id, run.id);
+  void executeSteps(deps, destination, run.steps)
     .catch(error => console.error('[Scheduler] 保存运行结果失败', error))
-    .finally(() => { setScheduleReservation(session.id); running.delete(id); });
+    .finally(() => { setScheduleReservation(destination.id); running.delete(id); });
   return { run: scheduleRunView(run) };
 
   async function executeSteps(connection: TurnServer, original: NonNullable<typeof session>, steps: StoredStep[]) {
@@ -445,12 +492,13 @@ function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { ru
         prompts.length > 1 ? `执行定时任务第 ${index + 1} / ${prompts.length} 步。只执行本步。` : '',
         priorError && `上次失败信息（作为诊断资料）：${priorError.slice(0, 1000)}`,
         context,
-        prompts.length > 1 ? '如果本步执行失败或无法完成，在答复中另起一行写 CLAB_SCHEDULE_BLOCKED: 原因，让调度器停在本步。' : '',
+        kind === 'group' ? SCHEDULE_FAILURE_PROMPT : '',
         prompts.length > 1 ? `本步指令：\n${prompts[index]}`
           : recovering ? `原任务指令：\n${prompts[index]}` : prompts[index],
       ].filter(Boolean).join('\n\n');
       let result: { error?: string; messageId?: string };
       try {
+        if (standalone && index === 0) createSession(original);
         reserveScheduleStep(original.id, attemptId);
         const session = getSession(original.id);
         if (!session || session.archived_at || session.cwd !== original.cwd || session.kind !== original.kind ||
@@ -469,7 +517,7 @@ function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { ru
       } catch (error) { result = { error: (error as Error).message }; }
       const receipt = readCompletedScheduleStep(original.id, attemptId);
       const reply = result.messageId ? getMessage(result.messageId) : undefined;
-      const error = receipt ? undefined : result.error ?? scheduledStepError(reply?.content ?? '');
+      const error = receipt ? undefined : result.error ?? scheduleReplyError(reply);
       Object.assign(step, {
         status: error ? 'error' : 'ok', finishedAt: receipt?.finishedAt ?? Date.now(), error,
         messageId: savedMessage(original.id, receipt?.messageId, result.messageId, step.messageId, attemptId),
@@ -481,7 +529,9 @@ function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { ru
       removeScheduleReceipts([attemptId]);
       if (!saved) return;
       if (finished) {
-        notifyWorkflowResult(original.id, original.title, error ? '定时任务失败' : '定时任务已完成');
+        if (error || !notifyOnFailureOnly) {
+          notifyWorkflowResult(original.id, name || original.title, error ? '定时任务失败' : '定时任务已完成');
+        }
         return;
       }
     }

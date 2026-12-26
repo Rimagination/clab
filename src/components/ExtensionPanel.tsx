@@ -3,29 +3,15 @@ import { AlertCircle, Download, RefreshCw, Search, ShieldAlert, Pencil } from 'l
 import { ExtensionSwitch } from './ExtensionSwitch';
 import { ExtensionIcon } from './ExtensionIcon';
 import { ExtensionLogoTile } from './ExtensionLogoTile';
+import { ExtensionDriftDialog } from './ExtensionDriftDialog';
 import { EmptyState } from './EmptyState';
 import { InfoHint, type InfoHintItem } from './InfoHint';
 import {
-  EXT_DRIFT_LABEL,
-  type ExtensionDriftState,
   type ExtensionKind,
   type ExtensionListItem,
   type ExtensionStats,
 } from '../types';
 import { useExtensionDrift } from '../hooks/useExtensions';
-
-/**
- * 差异四态的取色。
- *
- * `updated` 用品牌色而不是绿色：绿色在这栏里已经被 `×N`（来源数）和
- * 「已就位」占用了，再借一次会让「源变了」看起来像「一切正常」。
- */
-const DRIFT_COLOR: Record<ExtensionDriftState, string> = {
-  new: 'var(--tc-status-ok)',
-  updated: 'var(--td-brand-color)',
-  conflict: 'var(--tc-status-warn)',
-  gone: 'var(--td-text-color-placeholder)',
-};
 
 /** 来源 chip 的短名；注册表之外的新目录原样显示 id，不猜。 */
 const EXT_SOURCE_LABEL: Record<string, string> = {
@@ -58,6 +44,7 @@ interface ExtensionPanelProps {
   onRefresh: () => void;
   onToggleEnabled: (kind: ExtensionKind, name: string, enabled: boolean) => void;
   onToggleKindEnabled: (kind: ExtensionKind, enabled: boolean) => void;
+  onHandoffToAssistant: (prompt: string) => void;
   compact?: boolean;
 }
 
@@ -95,6 +82,7 @@ export function ExtensionPanel({
   onRefresh,
   onToggleEnabled,
   onToggleKindEnabled,
+  onHandoffToAssistant,
   compact = false,
 }: ExtensionPanelProps) {
   const [keyword, setKeyword] = useState('');
@@ -106,27 +94,15 @@ export function ExtensionPanel({
   const drift = useExtensionDrift();
   const [driftOpen, setDriftOpen] = useState(false);
   const driftCounts = drift.report?.counts;
-  /** 能一键跟上的：`new` / `updated`。`conflict` 不在里面（会丢用户的编辑），`gone` 也不在。 */
-  const applicable = useMemo(
-    () => (drift.report?.entries ?? []).filter(e => e.state === 'new' || e.state === 'updated'),
-    [drift.report]
-  );
-  /** 徽章上只放得下「N 处变化」，分类明细进 title —— 侧栏就这么宽，塞不下四段文案 */
-  const driftBreakdown = useMemo(() => {
-    if (!driftCounts) return '';
-    const parts: string[] = [];
-    if (driftCounts.new) parts.push(`新发现 ${driftCounts.new}`);
-    if (driftCounts.updated) parts.push(`源已更新 ${driftCounts.updated}`);
-    if (driftCounts.conflict) parts.push(`有冲突 ${driftCounts.conflict}`);
-    if (driftCounts.gone) parts.push(`源已消失 ${driftCounts.gone}`);
-    return parts.join(' · ');
-  }, [driftCounts]);
+  const safeCount = (driftCounts?.new ?? 0) + (driftCounts?.updated ?? 0);
+  const decisionCount = (driftCounts?.conflict ?? 0) + (driftCounts?.gone ?? 0);
 
   const applyDrift = async (entries: Array<{ kind: string; name: string }>) => {
     const results = await drift.apply(entries);
     // 只有真写进去了才重拉列表 —— `conflict` / `missing` 什么都没改，
     // 重拉一次会让列表闪一下却没变化。
     if (results?.some(r => r.outcome === 'added' || r.outcome === 'updated')) onRefresh();
+    return results;
   };
 
   /** 栏头的「重新读取」= 列表 + 差异一起刷新。分开两个按钮只会让人猜哪个管什么。 */
@@ -249,7 +225,7 @@ export function ExtensionPanel({
             </span>
             {it.locallyModified && !rowDisabled && (
               <Pencil
-                size={11}
+                size={14}
                 className="shrink-0"
                 style={{ color: 'var(--td-brand-color)' }}
                 data-ext-badge-local
@@ -262,7 +238,7 @@ export function ExtensionPanel({
                 className="flex shrink-0 items-center gap-0.5"
                 style={{ color: 'var(--tc-status-warn)' }}
               >
-                <ShieldAlert size={11} data-ext-badge-blocked />
+                <ShieldAlert size={14} data-ext-badge-blocked />
                 <span className="text-caption" data-ext-badge-blocked-text>
                   敏感
                 </span>
@@ -359,7 +335,7 @@ export function ExtensionPanel({
           style={{ color: 'var(--td-text-color-secondary)' }}
           data-ext-refresh
         >
-          <RefreshCw size={15} className={loading ? 'animate-spin' : undefined} />
+          <RefreshCw size={16} className={loading ? 'animate-spin' : undefined} />
         </button>
         <button
           type="button"
@@ -367,11 +343,11 @@ export function ExtensionPanel({
           disabled={importing}
           title="从本机 Agent 目录导入技能和 MCP 到 Clab"
           aria-label="从本机 Agent 导入"
-          className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-60"
+          className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-60"
           style={{ color: 'var(--td-brand-color)' }}
           data-ext-import
         >
-          <Download size={15} className={importing ? 'animate-pulse' : undefined} />
+          <Download size={14} className={importing ? 'animate-pulse' : undefined} />
           {importing ? '导入中' : '导入'}
         </button>
       </header>
@@ -379,7 +355,7 @@ export function ExtensionPanel({
       {/* ── 差异提示（A168 / P4）──────────────────────────────────────
           只在「真扫到了变化」时出现。没有变化时一个字都不占 ——
           常驻一条「一切正常」的横幅会把真正要紧的提示淹掉。
-          侧栏很窄，所以徽章只放总数，明细收进「查看」。 */}
+          侧栏只放摘要与审阅入口，清单进了弹层（长清单在窄栏里铺不开）。 */}
       {driftCounts && driftCounts.total > 0 && (
         <div className="shrink-0 px-3 pt-2" data-ext-drift data-ext-drift-total={driftCounts.total}>
           <div
@@ -394,91 +370,47 @@ export function ExtensionPanel({
               <span
                 className="min-w-0 flex-1 truncate text-body"
                 style={{ color: 'var(--td-text-color-primary)' }}
-                title={driftBreakdown}
+                title={`可直接同步 ${safeCount} 条，需要你决定 ${decisionCount} 条`}
                 data-ext-drift-summary
               >
                 {driftCounts.total} 处变化
               </span>
               <button
                 type="button"
-                onClick={() => setDriftOpen(v => !v)}
-                className="shrink-0 rounded-md px-1.5 py-0.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+                onClick={() => setDriftOpen(true)}
+                className="inline-flex h-8 shrink-0 items-center rounded-md px-2 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
                 style={{ color: 'var(--td-brand-color)' }}
                 data-ext-drift-toggle
               >
-                {driftOpen ? '收起' : '查看'}
+                审阅
               </button>
             </div>
-
-            {driftOpen && (
-              <div className="mt-2" data-ext-drift-list>
-                <ul className="space-y-1.5">
-                  {(drift.report?.entries ?? []).map(e => (
-                    <li
-                      key={`${e.kind}:${e.name}`}
-                      className="flex items-start gap-1.5"
-                      data-ext-drift-row={`${e.kind}:${e.name}`}
-                      data-ext-drift-state={e.state}
-                    >
-                      <span className="shrink-0 text-caption" style={{ color: DRIFT_COLOR[e.state] }}>
-                        {EXT_DRIFT_LABEL[e.state]}
-                      </span>
-                      <span
-                        className="min-w-0 flex-1 text-caption leading-5"
-                        style={{ color: 'var(--td-text-color-secondary)' }}
-                      >
-                        <span style={{ color: 'var(--td-text-color-primary)' }}>{e.name}</span>
-                        {' · '}
-                        {e.detail}
-                      </span>
-                      {e.state === 'new' || e.state === 'updated' ? (
-                        <button
-                          type="button"
-                          disabled={drift.applying}
-                          onClick={() => void applyDrift([{ kind: e.kind, name: e.name }])}
-                          className="shrink-0 rounded-md px-1.5 py-0.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50"
-                          style={{ color: 'var(--td-brand-color)' }}
-                          data-ext-drift-apply={`${e.kind}:${e.name}`}
-                        >
-                          应用
-                        </button>
-                      ) : (
-                        /* 冲突和「源已消失」都不该一键处理：前者会丢用户的编辑，
-                           后者要用户先看一眼再决定删不删。只给一个「查看」。 */
-                        <button
-                          type="button"
-                          onClick={() => onSelect(e.kind, e.name)}
-                          className="shrink-0 rounded-md px-1.5 py-0.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                          style={{ color: 'var(--td-text-color-secondary)' }}
-                          data-ext-drift-open={`${e.kind}:${e.name}`}
-                        >
-                          查看
-                        </button>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-                {applicable.length > 1 && (
-                  <button
-                    type="button"
-                    disabled={drift.applying}
-                    onClick={() => void applyDrift(applicable.map(e => ({ kind: e.kind, name: e.name })))}
-                    className="mt-2 w-full rounded-md py-1 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50"
-                    style={{ color: 'var(--td-brand-color)' }}
-                    data-ext-drift-apply-all
-                  >
-                    {drift.applying ? '应用中…' : `全部应用（${applicable.length}）`}
-                  </button>
-                )}
-                {drift.error && (
-                  <p className="mt-1 text-caption" style={{ color: 'var(--td-error-color)' }} data-ext-drift-error>
-                    {drift.error}
-                  </p>
-                )}
-              </div>
-            )}
+            <p
+              className="mt-1 pl-5 text-caption"
+              style={{ color: 'var(--td-text-color-secondary)' }}
+              data-ext-drift-breakdown
+            >
+              {decisionCount > 0 ? `可直接同步 ${safeCount} 条，需要你决定 ${decisionCount} 条` : `可直接同步 ${safeCount} 条`}
+            </p>
           </div>
         </div>
+      )}
+      {driftOpen && drift.report && (
+        <ExtensionDriftDialog
+          report={drift.report}
+          applying={drift.applying}
+          error={drift.error}
+          onApply={applyDrift}
+          onClose={() => setDriftOpen(false)}
+          onOpenEntry={(kind, name) => {
+            setDriftOpen(false);
+            onSelect(kind, name);
+          }}
+          onHandoff={prompt => {
+            setDriftOpen(false);
+            onHandoffToAssistant(prompt);
+          }}
+        />
       )}
 
       {total > 0 && sourceAgents.length > 1 && (
@@ -488,8 +420,9 @@ export function ExtensionPanel({
         >
           <button
             type="button"
+            aria-pressed={agentFilter === ''}
             onClick={() => setAgentFilter('')}
-            className="shrink-0 rounded-full px-2.5 py-1 text-caption"
+            className="inline-flex h-8 shrink-0 items-center rounded-full px-3 text-secondary"
             style={{
               backgroundColor: agentFilter === '' ? 'var(--tc-fill-selected)' : 'transparent',
               color: agentFilter === '' ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
@@ -502,8 +435,9 @@ export function ExtensionPanel({
             <button
               key={s.agentId}
               type="button"
+              aria-pressed={agentFilter === s.agentId}
               onClick={() => setAgentFilter(s.agentId)}
-              className="shrink-0 rounded-full px-2.5 py-1 text-caption"
+              className="inline-flex h-8 shrink-0 items-center rounded-full px-3 text-secondary"
               style={{
                 backgroundColor:
                   agentFilter === s.agentId ? 'var(--tc-fill-selected)' : 'transparent',
@@ -571,7 +505,7 @@ export function ExtensionPanel({
             <button
               type="button"
               onClick={() => setKeyword('')}
-              className="mt-1.5 inline-flex text-caption underline"
+              className="mt-1.5 inline-flex h-8 items-center text-secondary underline"
               style={{ color: 'var(--td-brand-color)' }}
               data-ext-clear-search
             >
@@ -625,7 +559,7 @@ export function ExtensionPanel({
           data-ext-footer
         >
           <span className="min-w-0 flex-1 truncate" data-ext-footer-summary>
-            {stats ? `${stats.skillCount} 个技能 · ${stats.mcpCount} 个 MCP` : `${total} 条`}
+            {stats ? `${stats.skillCount} 个技能，${stats.mcpCount} 个 MCP` : `${total} 条`}
           </span>
           {stats && <InfoHint label="扩展统计说明" title="扩展统计" items={statHintItems} />}
         </div>
@@ -690,7 +624,7 @@ function GroupLabel({
             title={`${disabledCount} 条已关闭，不参与分发或注入`}
             data-ext-group-disabled
           >
-            · 关 {disabledCount}
+            关 {disabledCount}
           </span>
         )}
       </div>
@@ -714,7 +648,7 @@ function GroupLabel({
               : `一键启用全部${label}（共 ${distributableCount} 条可分发，零目标的跳过）`
         }
         disabled={noneDistributable}
-        size={13}
+        size={14}
         dataAttrs={{ 'data-ext-group-toggle': '', 'data-enabled': allEnabled ? '1' : '0' }}
       />
     </div>

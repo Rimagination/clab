@@ -82,7 +82,7 @@ export function describeSdkModel(m: SdkRawModel): string | undefined {
   if (zh) parts.push(zh);
   const ctx = fmtContext(m.maxAllowedSize ?? m.maxInputTokens);
   if (ctx) parts.push(`上下文 ${ctx}`);
-  return parts.length ? parts.join(' · ') : undefined;
+  return parts.length ? parts.join('，') : undefined;
 }
 
 /**

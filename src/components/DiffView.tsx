@@ -40,7 +40,7 @@ export function DiffView({ hunks }: DiffViewProps) {
     <div className="tc-diffview" data-diffview={createOnly ? 'create' : 'replace'}>
       {createOnly && (
         <div className="tc-diffview-note" data-diffview-note>
-          新建 / 整文件写入 · 工具入参里没有旧内容，只能显示新增
+          新建 / 整文件写入：工具入参里没有旧内容，只能显示新增
         </div>
       )}
       {hunks.map((hunk, hi) => (

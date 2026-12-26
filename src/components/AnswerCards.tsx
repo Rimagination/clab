@@ -1,8 +1,7 @@
 /**
- * A174：回答正文里的三种「块级」呈现。
+ * A174：回答正文的证据、代码改动、表格与图表。
  *
- * 这三种块的判定在 `src/answer/renderPlan.ts`（纯逻辑），这里只管画：
- *   · 链接卡网格 —— 连续 ≥3 条同类链接，2×2 等宽网格，整卡可点
+ * 块的判定在 src/answer/renderPlan.ts，链接和文件见 AnswerResources。
  *   · 证据块 —— 命令输出折成单行摘要，可展开
  *   · 代码改动卡 —— 路径 + 行区间 + 增删行数，整卡可点
  *
@@ -10,8 +9,8 @@
  * `--text-*` / `--font-mono`），浅深两套主题同一份样式，不写彩色。
  */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, Check, ChevronDown, Copy, FileText, Link2, Maximize2, X } from 'lucide-react';
-import type { AnswerChartData, AnswerLinkItem, AnswerTableSegment, TableAlign } from '../answer/renderPlan';
+import { ArrowUpRight, Check, ChevronDown, Copy, FileText, Maximize2, X } from 'lucide-react';
+import type { AnswerChartData, AnswerTableSegment, TableAlign } from '../answer/renderPlan';
 import { isCitationLabel, MAX_TABLE_ROWS, sanitizeHttpUrl } from '../answer/renderPlan';
 import { openAnswerLink } from '../answer/linkRouter';
 import { tableClipboardFormats } from '../answer/tableClipboard';
@@ -34,41 +33,6 @@ function toAbsolutePath(filePath: string, cwd?: string | null): string | null {
   if (/^[A-Za-z]:\//.test(normalized) || normalized.startsWith('/')) return normalized;
   if (!cwd) return null;
   return `${cwd.replace(/\\/g, '/').replace(/\/+$/, '')}/${normalized}`;
-}
-
-/* ── 链接卡网格 ──────────────────────────────────────────────────────── */
-
-export function AnswerLinkCards({ items }: { items: AnswerLinkItem[] }) {
-  return (
-    <div className="tc-answer-links" data-answer-links={items.length}>
-      {items.map((item, idx) => (
-        <a
-          key={`${item.url}#${idx}`}
-          className="tc-answer-linkcard"
-          href={item.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          data-answer-link-card
-          data-clab-url={item.url}
-          onClick={ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            void openAnswerLink(item.url);
-          }}
-        >
-          <span className="tc-answer-linkcard-host">
-            <Link2 size={11} aria-hidden="true" />
-            {item.host}
-          </span>
-          <span className="tc-answer-linkcard-title">{item.label}</span>
-          <span className="tc-answer-linkcard-action">
-            打开
-            <ArrowUpRight size={11} aria-hidden="true" />
-          </span>
-        </a>
-      ))}
-    </div>
-  );
 }
 
 /* ── 证据块 ──────────────────────────────────────────────────────────── */
@@ -98,7 +62,7 @@ export function AnswerEvidence({
         <span className="tc-answer-evidence-kicker">命令输出</span>
         <span className="tc-answer-evidence-cmd">{command}</span>
         <span className="tc-answer-evidence-meta">
-          {at ? `${at} · ` : ''}
+          {at ? `${at} ` : ''}
           {lines} 行
         </span>
       </button>
@@ -442,7 +406,7 @@ export function AnswerTableCard({ table }: { table: AnswerTableSegment }) {
           aria-expanded={expanded}
           onClick={() => setExpanded(v => !v)}
         >
-          <ChevronDown size={13} aria-hidden="true" className="tc-answer-table-fold-caret" />
+          <ChevronDown size={14} aria-hidden="true" className="tc-answer-table-fold-caret" />
           {expanded ? '收起' : `展开全部 ${table.rows.length} 行`}
         </button>
       ) : null}
@@ -491,7 +455,7 @@ export function AnswerChartCard({ table, chart }: { table: AnswerTableSegment; c
         aria-expanded={showData}
         onClick={() => setShowData(v => !v)}
       >
-        <ChevronDown size={13} aria-hidden="true" className="tc-answer-chart-caret" />
+        <ChevronDown size={14} aria-hidden="true" className="tc-answer-chart-caret" />
         {showData ? '收起表格' : `查看表格（${table.rows.length} 行）`}
       </button>
       {showData ? <AnswerTableCard table={table} /> : null}

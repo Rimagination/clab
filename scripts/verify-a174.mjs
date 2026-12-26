@@ -395,7 +395,7 @@ try {
       };
     });
     ok(ev.cmd === 'npm run verify:a174-answer-render', '摘要里是命令行本身', ev.cmd);
-    ok(/\d{2}:\d{2}\s*·\s*\d+\s*行/.test(ev.meta.replace(/\s+/g, ' ')), '摘要里带时间与行数', ev.meta);
+    ok(/^\d{2}:\d{2}\s+\d+\s*行$/.test(ev.meta.trim()), '摘要里带时间与行数', ev.meta);
     ok(ev.open === '0' && !ev.body, '默认折叠，正文不占位');
     ok(ev.headHeight < 40, '折叠时只有一行摘要的高度', `${Math.round(ev.headHeight)}px`);
 
@@ -719,7 +719,7 @@ try {
     const { ctx, page, pageErrors } = await newPage(browser);
     await page.setDefaultTimeout(120000);
     await page.goto(`${BASE}/settings`, { waitUntil: 'domcontentloaded', timeout: 120000 });
-    await page.locator('[data-settings-section="appearance"]').click();
+    await page.locator('[data-settings-section="profile"]').click();
     await page.waitForSelector('[data-link-open-setting]', { timeout: 60000 });
     await page.waitForSelector('[data-link-open-select]', { timeout: 60000 });
     ok((await page.locator('[data-link-open-setting]').count()) === 1, '设置页有「链接打开方式」区块');
@@ -731,7 +731,7 @@ try {
           .querySelector('[data-link-open-option][aria-selected="true"]')
           ?.getAttribute('data-link-open-option') ?? ''
     );
-    ok(beforeSel === 'system', '默认选中系统浏览器（不改变老行为）', beforeSel);
+    ok(beforeSel === 'system', '显示夹具中已选择的系统浏览器', beforeSel);
     // 自绘下拉：点开面板再点选项（原生 selectOption 不再适用）
     await page.locator('[data-link-open-select]').click();
     await page.waitForTimeout(200);

@@ -30,6 +30,7 @@ import traeLogo from './assets/agent-logos/trae.svg';
 import piLogo from './assets/agent-logos/pi.png';
 import antigravityLogo from './assets/agent-logos/antigravity.png';
 import deepseekHarnessLogo from './assets/agent-logos/deepseek-harness.svg';
+import devecoLogo from './assets/agent-logos/deveco.png';
 
 export interface AgentLogo {
   /** Vite 解析后的资源地址 */
@@ -48,6 +49,8 @@ export interface AgentLogo {
   fit: 'contain' | 'cover';
   /** Per-side inset as a fraction of the avatar width. */
   inset?: number;
+  /** 单色图形：用 CSS mask 以 currentColor 填充，随深浅主题和所在行文字色变化 */
+  mono?: boolean;
   /** 品牌主色 */
   hex?: string;
   /** 原始页面，便于核对 */
@@ -176,5 +179,12 @@ export const AGENT_LOGOS: Record<string, AgentLogo> = {
     // 品牌色取 DSH 产品主色（与 descriptor.color 同源），用于兜底色块与强调
     hex: '#378ADD',
     source: '用户提供：DeepSeek Harness 官方 logomark-mono.svg（E:\\aiapp\\LOGO\\）',
+  },
+  deveco: {
+    src: devecoLogo,
+    tile: 'none',
+    fit: 'cover',
+    hex: '#9460FF',
+    source: 'https://developer.huawei.com/allianceCmsResource/resource/HUAWEI_Developer_VUE/images/DevEcocode-1784601043696.png',
   },
 };

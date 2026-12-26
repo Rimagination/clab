@@ -1,0 +1,77 @@
+.research-project,
+.research-project .rp-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.research-project { line-height: 1.6; }
+.research-project .rp-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.research-project .rp-choose { flex: 1; min-width: 0; }
+.research-project .rp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 8px; }
+.research-project .rp-muted,
+.research-project .rp-version { color: var(--td-text-color-secondary); font-size: var(--text-secondary); }
+.research-project .rp-version { font-family: ui-monospace, monospace; }
+.research-project .rp-tab {
+  font-size: var(--text-secondary);
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: var(--td-radius-default);
+}
+.research-project .rp-tab:hover { background: var(--tc-hover-chrome); }
+.research-project .rp-tab[aria-pressed="true"] { background: var(--tc-fill-selected); font-weight: 600; }
+.research-project .rp-footer { border-top: 1px solid var(--tc-edge); padding-top: 12px; }
+.research-project .rp-box {
+  border-radius: var(--td-radius-medium);
+  border: 1px solid var(--tc-edge);
+  padding: 10px 12px;
+  min-width: 0;
+}
+.research-project .rp-check,
+.research-project summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 0;
+  min-height: 32px;
+  cursor: pointer;
+}
+.research-project .rp-check input,
+.research-project summary svg { flex-shrink: 0; margin-top: 4px; }
+.research-project summary::-webkit-details-marker { display: none; }
+.research-project details[open] > summary > svg { transform: rotate(90deg); }
+.research-project textarea,
+.research-project pre {
+  width: 100%;
+  min-width: 0;
+  background: var(--tc-surface-content);
+  border-radius: var(--td-radius-medium);
+  border: 1px solid var(--tc-edge-strong);
+  padding: 8px 10px;
+  color: inherit;
+  resize: vertical;
+}
+.research-project pre {
+  background: var(--tc-surface-chrome);
+  border-color: var(--tc-edge);
+  font-size: var(--text-secondary);
+  max-height: 300px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.research-project blockquote { border-left: 2px solid var(--tc-edge-strong); padding-left: 12px; }
+.research-project [role="alert"] { color: var(--td-error-color); }
+.research-project :is(button, summary, textarea, input, a):focus-visible {
+  outline: 2px solid var(--td-brand-color);
+  outline-offset: 1px;
+}
+@media (pointer: coarse) {
+  .research-project :is(.rp-tab, .rp-check, summary, button, a) { min-height: 44px; min-width: 44px; }
+}

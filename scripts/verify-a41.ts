@@ -298,28 +298,26 @@ console.log('\n[9] 运行时依赖审计：server 的裸引入必须都在 depen
   // devDependencies；electron 主进程打包用 `packages: 'external'`，运行时才
   // require —— 于是**开发态全绿、打包版一启动就崩**（卡在「注册完 Agent 后、
   // Web 就绪前」， verify:package 启动超时）。审计把这类事故变成确定性失败。
-  const { execSync } = await import('node:child_process');
-  const { readFileSync } = await import('node:fs');
+  const { isBuiltin } = await import('node:module');
+  const { readFileSync, readdirSync } = await import('node:fs');
+  const { preProcessFile } = await import('typescript');
   const repo = process.cwd(); // 仓库根：脚本总是从 clab 目录跑
-  const bare = new Set(
-    execSync(
-      `grep -rhoE "from '[a-z@][^'.][^']*'" server shared electron --include=*.ts || true`,
-      { cwd: repo, encoding: 'utf8' }
-    )
-      .split('\n')
-      .map(s => s.trim().replace(/^from '/, '').replace(/'$/, ''))
-      .filter(Boolean)
-      // `node:` 前缀是 Node 内置模块，走的是内置解析，不需要进 dependencies
-      .filter(m => !m.startsWith('node:'))
-  );
-  const nodeBuiltins = new Set([
-    'child_process', 'crypto', 'fs', 'fs/promises', 'http', 'https', 'tls', 'net',
-    'os', 'path', 'stream', 'electron', 'url', 'events', 'util', 'buffer', 'zlib',
-    'sqlite', 'vm', 'readline', 'string_decoder',
-  ]);
+  const bare = new Set<string>();
+  for (const dir of ['server', 'shared', 'electron']) {
+    for (const file of readdirSync(path.join(repo, dir), { recursive: true })) {
+      if (!file.endsWith('.ts')) continue;
+      const source = readFileSync(path.join(repo, dir, file), 'utf8');
+      for (const { fileName } of preProcessFile(source).importedFiles) {
+        if (fileName.startsWith('.') || isBuiltin(fileName)) continue;
+        // npm lists the package root for a subpath such as @a2a-js/sdk/client.
+        const name = fileName.split('/').slice(0, fileName.startsWith('@') ? 2 : 1).join('/');
+        if (name !== 'electron') bare.add(name);
+      }
+    }
+  }
   const pkg = JSON.parse(readFileSync(path.join(repo, 'package.json'), 'utf8'));
   const runtimeDeps = new Set(Object.keys(pkg.dependencies ?? {}));
-  const missing = [...bare].filter(m => !nodeBuiltins.has(m) && !runtimeDeps.has(m));
+  const missing = [...bare].filter(m => !runtimeDeps.has(m));
   ok(missing.length === 0, 'server/shared/electron 的裸引入都在 dependencies 中', missing.length ? missing.join(', ') : '无缺失');
   ok(runtimeDeps.has('typescript'), 'typescript 在 dependencies（workflow.ts 编译要用）');
 }

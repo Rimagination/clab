@@ -56,7 +56,7 @@ export const MENU_ITEM_SM_CLASS =
 
 /**
  * 纯文字菜单项：没有图标，只有一行字，行高 34px
- * （聊天头部「Agent 详情 / 删除会话」）。
+ * （聊天头部「Agent 详情 / 定时任务」）。
  */
 export const MENU_ITEM_TEXT_CLASS =
   'mx-1 block w-[calc(100%_-_8px)] rounded-lg px-2 py-2 text-left text-body transition-colors hover:bg-[var(--tc-hover-chrome)]';

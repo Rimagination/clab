@@ -1,13 +1,10 @@
 import type {
   KbBackfillResult,
-  KbScope,
   KbScopePolicy,
-  KbSearchResult,
   KbSessionPatchResult,
   KbSessionSummary,
   KbStatus,
   KbToolPolicy,
-  NativeKbSearchResult,
   KnowledgeBinding,
 } from './types';
 import { api } from '../../api';
@@ -72,32 +69,6 @@ export function patchKbToolEnabled(agentId: string, enabled: boolean): Promise<K
   return request<KbToolPolicy>('/api/kb/tool-policy', {
     method: 'PATCH',
     body: JSON.stringify({ agentId, enabled }),
-  });
-}
-
-export function searchKb(options: {
-  query: string;
-  sessionId: string;
-  scope: KbScope;
-  topK?: number;
-}, signal?: AbortSignal): Promise<KbSearchResult> {
-  return request<KbSearchResult>('/api/kb/search', {
-    method: 'POST',
-    body: JSON.stringify({ ...options, forComposer: true }),
-    signal,
-  });
-}
-
-export function searchNativeKb(options: {
-  query: string;
-  sourceIds: string[];
-  sessionId?: string;
-  limit?: number;
-}, signal?: AbortSignal): Promise<NativeKbSearchResult> {
-  return request<NativeKbSearchResult>('/api/knowledge/native-search', {
-    method: 'POST',
-    body: JSON.stringify({ ...options, forComposer: !!options.sessionId, forPreview: true }),
-    signal,
   });
 }
 
@@ -168,21 +139,5 @@ export async function fetchSessionSummaries(signal?: AbortSignal): Promise<KbSes
       }));
   } catch {
     return [];
-  }
-}
-
-/** Agent 名称映射，只取 id/name，不碰任何凭据字段。 */
-export async function fetchAgentNames(signal?: AbortSignal): Promise<Record<string, string>> {
-  try {
-    const data = await request<{ agents?: Array<Record<string, unknown>> }>('/api/agents', { signal });
-    const out: Record<string, string> = {};
-    for (const agent of data.agents ?? []) {
-      if (typeof agent.id === 'string' && typeof agent.name === 'string') {
-        out[agent.id] = agent.name;
-      }
-    }
-    return out;
-  } catch {
-    return {};
   }
 }

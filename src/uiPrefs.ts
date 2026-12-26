@@ -26,6 +26,7 @@
  * 详见 `src/prefs.ts` 顶部注释。
  */
 import { bootPref, pushPrefs } from './prefs';
+import { applyAccentPreset, readAccentPreset } from './accentPreset';
 
 const TRANSPARENCY_KEY = 'clab.transparency';
 const SIDEBAR_KEY = 'clab.sidebar-width';
@@ -308,6 +309,7 @@ export function applyUiPrefs() {
   const ws = readWorkspaceWidth();
   if (ws !== null) applyWorkspaceWidth(ws);
   applyGlow(readGlow());
+  applyAccentPreset(readAccentPreset());
 }
 
 /* ── 鼠标光斑（A28）──────────────────────────────────────────────

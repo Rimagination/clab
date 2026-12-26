@@ -31,7 +31,7 @@ export function classifyProviderFailure(message: string, httpStatus?: number, pr
   const text = (code ?? '') + ' ' + original;
   let kind: ProviderFailure['kind'] = 'unknown';
   if (/insufficient[\s_-]*(?:account[\s_-]*)?(?:balance|credits?|funds)|(?:credit|account) balance (?:is )?too low|余额不足|欠费/i.test(text)) kind = 'balance';
-  else if (/insufficient[_ -]quota|quota[_ -](?:exceeded|exhausted)|额度(?:不足|用尽|已耗尽)/i.test(text)) kind = 'quota';
+  else if (/insufficient[_ -]quota|quota[_ -](?:exceeded|exhausted)|usage_limit_exceeded|hit your usage limit|额度(?:不足|用尽|已耗尽)/i.test(text)) kind = 'quota';
   else if (status === 402) kind = 'payment';
   else if (status === 403 || /permission_denied|permission_error|access_denied|无(?:权|权限)(?:调用|访问)(?:模型|接口)|没有(?:模型|调用)权限|(?:model|provider|api).{0,60}(?:permission denied|access denied|not permitted)/i.test(text)) kind = 'permission';
   else if (status === 401 || /invalid[_ -]api[_ -]key|authentication[_ -](?:failed|error)|invalid[_ -]token|密钥无效/i.test(text)) kind = 'authentication';

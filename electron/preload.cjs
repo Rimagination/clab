@@ -83,6 +83,12 @@ contextBridge.exposeInMainWorld('clab', {
     ipcRenderer.send('clab:set-theme', mode);
   },
 
+  /** 把主题色预设同步给主进程，切换任务栏/窗口/Dock 的原生螃蟹图标。 */
+  setAccentPreset(preset) {
+    if (!['graphite', 'tsinghua', 'wechat', 'claude', 'ocean'].includes(preset)) return;
+    ipcRenderer.send('clab:set-accent-preset', preset);
+  },
+
   /**
    * A63：打开系统目录选择对话框，返回用户选中的目录绝对路径。
    *
@@ -276,9 +282,25 @@ contextBridge.exposeInMainWorld('clab', {
   },
 
   /** @returns {Promise<boolean>} false = 协议不在白名单（只放行 http/https） */
-  browserLoad(url) {
+  browserWorkspace(sessionId) {
+    ipcRenderer.send('clab:browser-workspace', sessionId);
+  },
+
+  browserLoad: process.argv.includes('--clab-conversation-window') ? undefined : function (url) {
     if (typeof url !== 'string') return Promise.resolve(false);
     return ipcRenderer.invoke('clab:browser-load', url);
+  },
+  browserClosePage() {
+    ipcRenderer.send('clab:browser-close-page');
+  },
+  browserTab(action, id, url) {
+    return ipcRenderer.invoke('clab:browser-tab', action, id, url);
+  },
+  browserRecord(id, enabled) {
+    return ipcRenderer.invoke('clab:browser-record', id, enabled);
+  },
+  browserFrame(id) {
+    return ipcRenderer.invoke('clab:browser-frame', id);
   },
 
   browserBack() {
@@ -312,6 +334,16 @@ contextBridge.exposeInMainWorld('clab', {
     return () => ipcRenderer.removeListener('clab:browser-state', handler);
   },
 
+  browserDesignMode(enabled) {
+    return ipcRenderer.invoke('clab:browser-design-mode', enabled === true);
+  },
+
+  onBrowserDesignPick(cb) {
+    const handler = (_e, pick) => cb(pick);
+    ipcRenderer.on('clab:browser-design-pick', handler);
+    return () => ipcRenderer.removeListener('clab:browser-design-pick', handler);
+  },
+
   /**
    * P3：人机同屏状态（远程调试端口开着没有、预览视图的 target 认出来没有）。
    *
@@ -329,48 +361,52 @@ contextBridge.exposeInMainWorld('clab', {
    * `terminalStart` 只接受绝对路径，且由主进程校验目录真的存在 ——
    * 前端传什么就信什么，等于把「能在哪执行命令」交给被约束方。
    */
-  terminalStart(cwd, reuseRunning = false) {
+  terminalShells() {
+    return ipcRenderer.invoke('clab:terminal-shells');
+  },
+
+  terminalStart(cwd, reuseRunning = false, sessionId, shellId) {
     if (typeof cwd !== 'string') return Promise.resolve({ ok: false, error: 'cwd 参数不合法' });
-    return ipcRenderer.invoke('clab:terminal-start', cwd, reuseRunning === true);
+    return ipcRenderer.invoke('clab:terminal-start', cwd, reuseRunning === true, sessionId, shellId);
   },
 
   /**
    * 输入。PTY 模式下传**原始键流**（xterm 的 onData 原样转过来，含方向键
    * 转义与 `\r`）；管道版模式下传一整行命令文本。主进程按当前通道分派。
    */
-  terminalInput(data) {
+  terminalInput(data, sessionId) {
     if (typeof data !== 'string') return;
-    ipcRenderer.send('clab:terminal-input', data);
+    ipcRenderer.send('clab:terminal-input', data, sessionId);
   },
 
   /** 改尺寸（PTY 重排屏幕用）。返回最新状态，省得渲染进程再查一次。 */
-  terminalResize(cols, rows) {
+  terminalResize(cols, rows, sessionId) {
     if (typeof cols !== 'number' || typeof rows !== 'number') return Promise.resolve(null);
-    return ipcRenderer.invoke('clab:terminal-resize', { cols, rows });
+    return ipcRenderer.invoke('clab:terminal-resize', { cols, rows }, sessionId);
   },
 
-  terminalKill() {
-    return ipcRenderer.invoke('clab:terminal-kill');
+  terminalKill(sessionId, dispose = false) {
+    return ipcRenderer.invoke('clab:terminal-kill', sessionId, dispose === true);
   },
 
-  terminalState() {
-    return ipcRenderer.invoke('clab:terminal-state');
+  terminalState(sessionId) {
+    return ipcRenderer.invoke('clab:terminal-state', sessionId);
   },
 
   /** 输出历史：先读回这段，再订阅增量（用户可能先敲了命令才切到这个标签） */
-  terminalOutput() {
-    return ipcRenderer.invoke('clab:terminal-output');
+  terminalOutput(sessionId) {
+    return ipcRenderer.invoke('clab:terminal-output', sessionId);
   },
 
   /** 订阅输出增量与状态变化，各自返回取消订阅函数 */
-  onTerminalData(cb) {
-    const handler = (_e, chunk) => cb(chunk);
+  onTerminalData(cb, sessionId) {
+    const handler = (_e, chunk, id) => { if (sessionId === id) cb(chunk); };
     ipcRenderer.on('clab:terminal-data', handler);
     return () => ipcRenderer.removeListener('clab:terminal-data', handler);
   },
 
-  onTerminalState(cb) {
-    const handler = (_e, state) => cb(state);
+  onTerminalState(cb, sessionId) {
+    const handler = (_e, state, id) => { if (sessionId === id) cb(state); };
     ipcRenderer.on('clab:terminal-state', handler);
     return () => ipcRenderer.removeListener('clab:terminal-state', handler);
   },

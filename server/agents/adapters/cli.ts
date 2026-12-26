@@ -9,6 +9,7 @@
  *   消除了命令注入（`; rm -rf` 之类只会被当成普通文本参数）。
  */
 
+import { activeRuntime } from '../runtimeFiles.js';
 import { spawn, type ChildProcess, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import { randomUUID } from 'crypto';
@@ -19,6 +20,8 @@ import { AsyncQueue, PendingReplies, linkAbort } from '../channel.js';
 import { decideToolAccess } from '../toolPolicy.js';
 import { evaluateToolCall } from '../permission-gate.js';
 import { currentPermissionRules } from '../../permission-rules.js';
+import { clabControlChildEnv } from '../../assistant-control.js';
+import { isClabMcpTool } from '../../../shared/assistant-control.js';
 // 「该 Agent 永久」的落库查询（2026-11-12 变体 A）。CLI 目录只有 allow/deny
 // 两档、弹不出范围选择器，但授权检查在公共路径上：有授权就自动放行，无授权照旧问。
 import { hasAgentGrant } from '../../permission-grants.js';
@@ -33,10 +36,13 @@ import {
   type CredentialVerdict,
 } from '../credentialStatus.js';
 import { appendFailureAdvice, recoveryHintFor } from '../recovery.js';
+import { inspectPiDefaultCredential } from '../piConfig.js';
+import { resolveCliCredentialSources } from '../credentialSources.js';
 import { prepareGeminiKeyEnvironment, supportsGeminiAuthOverride } from '../geminiKeyEnvironment.js';
 import { claudeProfileEnv } from '../claudeCredentials.js';
-import { claudeMessageReceipt, zcodeSelectionReceipt, zcodeTurnReceipt } from '../provider-receipt.js';
-import { boundProvider, zcodeProviderFile } from '../../shared-providers.js';
+import { claudeMessageReceipt, openCodeRouteReceipt, zcodeSelectionReceipt, zcodeTurnReceipt } from '../provider-receipt.js';
+import { boundProvider, piProviderFile, providerForTurn, zcodePersonalProviderFile, zcodeProviderFile } from '../../shared-providers.js';
+import { parseZcodeModelId } from '../../../shared/zcode-model.js';
 import { withAnswerLanguagePrefix } from '../../answer-language.js';
 import type { AgentDefinition, CliSpec } from '../definitions.js';
 import {
@@ -102,8 +108,7 @@ export const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
  * 真卡死仍有总墙钟兜底 + 可随时手动停止。
  *
  * `json-object`（单次模式，进程结束前没有任何增量输出）不适用静默判定，
- * 只受总墙钟约束 —— 那类 Agent 的 spec 自带更长的 timeoutMs（如 zcode 15
- * 分钟）。可被 spec.idleTimeoutMs / CLAB_CLI_IDLE_TIMEOUT_MS 覆盖。
+ * 只受总墙钟约束。可被 spec.idleTimeoutMs / CLAB_CLI_IDLE_TIMEOUT_MS 覆盖。
  */
 export const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 
@@ -504,6 +509,8 @@ export class CliAdapter implements AgentProvider {
    * 再兜底逐个检查引擎候选文件本身（目录在、但文件名与 bin 名不完全对应时）。
    */
   private findBin(): string | null {
+    const managed = activeRuntime(this.descriptor.id);
+    if (managed) return managed.binary;
     const hit = findExecutable(this.spec.bin, this.searchDirs(), this.spec.binExts ?? []);
     if (hit) return hit;
     for (const file of this.engineFiles()) {
@@ -771,6 +778,24 @@ export class CliAdapter implements AgentProvider {
     const shared = boundProvider(d.descriptor.id);
     if (shared) return { ok: true, declared: true, hint: `已绑定共享配置「${shared.name}」（未校验）` };
 
+    // Pi 的凭据由它自己的默认 provider 决定（auth.json → models.json → 环境变量）。
+    // 只看通用 authEnvs 会把无关的 OPENAI_API_KEY 当成「凭据已配置」，而
+    // settings.json 里真正默认的 provider 可能反而没有可用 Key。
+    if (d.descriptor.id === 'pi') {
+      const pi = inspectPiDefaultCredential();
+      if (pi.configured) {
+        const label = pi.model ? `Pi 默认模型 ${pi.model} 已配置凭据` : 'Pi 已配置默认模型凭据';
+        return { ok: true, declared: true, hint: `${label}（未校验）` };
+      }
+      if (pi.provider) {
+        return {
+          ok: false,
+          declared: true,
+          hint: `Pi 默认模型 ${pi.model ?? pi.provider} 缺少可用凭据（已检查 auth.json、models.json 与相关环境变量）。怎么恢复：${recoveryHintFor('pi')}`,
+        };
+      }
+    }
+
     if (d.authEnvs?.length) {
       const hit = d.authEnvs.find(name => {
         const v = process.env[name];
@@ -791,8 +816,20 @@ export class CliAdapter implements AgentProvider {
     if (d.authFiles?.length) {
       const qoderConfigDir = d.descriptor.id === 'qoder' ? process.env.QODER_CONFIG_DIR?.trim() : undefined;
       const home = os.homedir();
-      const files = qoderConfigDir ? [path.join(qoderConfigDir, '.auth', 'user')] :
-        d.authFiles.map(rel => path.join(home, rel));
+      let files: string[];
+      if (qoderConfigDir) {
+        files = [path.join(qoderConfigDir, '.auth', 'user')];
+      } else {
+        const { sources } = resolveCliCredentialSources(
+          {
+            authFiles: d.authFiles,
+            authFileBaseEnv: d.authFileBaseEnv,
+            authFileBaseDir: d.authFileBaseDir,
+          },
+          { env: process.env, home }
+        );
+        files = sources.flatMap(s => (s.kind === 'file' ? [s.absPath] : []));
+      }
       const hit = files.some(file => {
         try {
           return fs.statSync(file).isFile();
@@ -923,35 +960,44 @@ export class CliAdapter implements AgentProvider {
     const stdinPrompt = !bidi && this.spec.stdinPrompt === true;
     const needsStdin = bidi || stdinPrompt;
     /**
-     * A209：CLI **不读 `systemPrompt`** —— 各家的 CLI 没有统一的系统提示参数，
-     * `CLI_PERMISSION_OPTIONS` 与 `buildArgs` 也只认自己的 flag。所以回答语言
-     * 只能并进本轮用户消息（一行指令 + 空行 + 原文）。
+     * A209：多数 CLI **不读 `systemPrompt`** —— 各家 CLI 没有统一的系统提示参数，
+     * `CLI_PERMISSION_OPTIONS` 与 `buildArgs` 也只认自己的 flag；少数有原生追加参数
+     * 的 CLI（claude 的 `--append-system-prompt`、grok 的 `--rules`）直接消费
+     * `ctx.systemPrompt`。其余的回答语言并进本轮用户消息（一行指令 + 空行 + 原文）。
      *
      * 「自动」档下 `withAnswerLanguagePrefix()` **原样返回 ctx.prompt**，
      * 不多一个字节 —— 这是本项设置「零副作用」的定义方式。
      */
     const promptForCli = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
-    const shared = applyEnvironment ? undefined : boundProvider(this.descriptor.id);
+    const shared = applyEnvironment ? undefined : providerForTurn(this.descriptor.id, ctx.sharedProviderFallbackId);
+    if (ctx.promptSuggestion && shared) ctx.promptSuggestion.shared = shared;
     if (shared) ctx = { ...ctx, model: shared.model };
+    const zcodeModel = this.descriptor.id === 'zcode' && !shared ? parseZcodeModelId(ctx.model) : null;
     if (this.descriptor.id === 'zcode') {
       yield { type: 'init', sessionId: ctx.sessionId, receipt: shared
         ? { source: 'shared', providerName: shared.name, providerHost: new URL(shared.baseUrl).host, requestedModel: shared.model }
         : { source: 'agent', providerName: 'ZCode 本机配置' } };
     }
     let version = this.status?.version;
-    if (shared && this.descriptor.id === 'zcode') {
+    // Only opt into a flag known to be present on the standalone CLI.
+    const [major, minor, patch] = (version ?? '').split('.').map(Number);
+    const suggestions = this.descriptor.id === 'claude' && bidi &&
+      (major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 284)))) ? ctx.promptSuggestion : undefined;
+    if (suggestions) suggestions.nativeMode = 'claude';
+    if (this.descriptor.id === 'zcode' && (shared || zcodeModel)) {
       const binary = this.status?.binaryPath ?? this.findBin();
       if (!version && binary) version = (await probeVersion(binary, this.def.probeBudgetMs)).version;
       if (!version || !/^\d+\.\d+\.\d+/.test(version) || this.spec.legacyOutput?.(version)) {
-        yield { type: 'error', message: '共享配置需要 ZCode 0.17.1 或更高版本，请检查本机引擎版本。' };
+        yield {
+          type: 'error',
+          message: shared
+            ? '共享配置需要 ZCode 0.17.1 或更高版本，请检查本机引擎版本。'
+            : '切换 ZCode 模型需要 ZCode 0.17.1 或更高版本，请检查本机引擎版本。',
+        };
         return;
       }
     }
     const output = (version && this.spec.legacyOutput?.(version)) || this.spec;
-    const args = output.buildArgs(
-      promptForCli,
-      bidi ? { ...ctx, inputFormat: 'stream-json' as const } : ctx
-    );
 
     // A100：把自己的输出方式告诉下游。纯文本解析出来的工具事件与结构化
     // 输出在界面上长得一样，但可信度差一档 —— 不标就等于把两者画成同一个样子。
@@ -959,6 +1005,11 @@ export class CliAdapter implements AgentProvider {
       type: 'init',
       sessionId: ctx.sessionId,
       model: ctx.model,
+      receipt: this.descriptor.id === 'opencode'
+        ? openCodeRouteReceipt(ctx.model)
+        : this.descriptor.id === 'pi' && shared
+          ? { source: 'shared', providerName: shared.name, providerHost: new URL(shared.baseUrl).host, requestedModel: shared.model }
+          : undefined,
       source: output.parse === 'text' ? 'parsed_text' : 'structured_cli',
     };
 
@@ -979,11 +1030,31 @@ export class CliAdapter implements AgentProvider {
           ? { key: shared.key, baseUrl: shared.baseUrl, model: shared.model, authType: shared.authType === 'bearer' ? 'bearer' : undefined }
           : undefined);
       }
-      if (this.descriptor.id === 'zcode' && shared) {
-        const native = zcodeProviderFile(shared);
-        env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = native.filename;
-        cleanupProvider = native.cleanup;
+      if (this.descriptor.id === 'zcode') {
+        delete env.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE;
+        if (shared) {
+          const native = zcodeProviderFile(shared);
+          env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = native.filename;
+          cleanupProvider = native.cleanup;
+        } else if (zcodeModel) {
+          const native = zcodePersonalProviderFile(zcodeModel.providerId, zcodeModel.modelId);
+          if (native) {
+            env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = native.filename;
+            cleanupProvider = native.cleanup;
+          }
+        }
       }
+      if (this.descriptor.id === 'pi' && shared) {
+        const native = piProviderFile(shared);
+        env = { ...env, ...native.env };
+        cleanupProvider = native.cleanup;
+        ctx = { ...ctx, piProviderRuntime: { providerId: native.providerId, extensionPath: native.filename } };
+      }
+      const args = output.buildArgs(
+        promptForCli,
+        bidi ? { ...ctx, inputFormat: 'stream-json' as const } : ctx
+      );
+      if (suggestions) args.push('--prompt-suggestions');
       if (this.descriptor.id === 'gemini') {
         const auth = prepareGeminiKeyEnvironment(env, cwd);
         if (auth.needsAuthOverride) {
@@ -995,6 +1066,7 @@ export class CliAdapter implements AgentProvider {
         }
         env = auth.env;
       }
+      if (ctx.clabTools && !ctx.conversationOnly) Object.assign(env, clabControlChildEnv(ctx.sessionId));
       // 类型说明：三元表达式把 stdio 的字面量类型 widen 成了 string[]，
       // spawn 的返回值随之退化成 ChildProcess。两条分支的实际形状分别就是
       // CliChild / BidiChild，这里按事实收窄，别让后面每个调用点都写 `as`。
@@ -1196,11 +1268,12 @@ export class CliAdapter implements AgentProvider {
     let lastStructuredError = '';
     /** 适配器是否已自行给出 done（带用量）；给了就不再由 close 兜底重复发 */
     let sawDone = false;
+    let readingSuggestion = false;
     /** 中途上报的用量（每步一次的那种），收尾时并进 done */
-    let lastUsage: { cost?: number; tokens?: number } = {};
+    let lastUsage: Omit<Extract<AgentEvent, { type: 'usage' }>, 'type'> = {};
 
     // 有状态的映射器（每个会话一份，避免并发串味）；没有就用无状态的 mapLine
-    const mapLine = this.spec.createMapper?.() ?? this.spec.mapLine;
+    const mapLine = this.spec.createMapper?.(ctx) ?? this.spec.mapLine;
 
     // ---- A106：双向模式的 control 协议处理 ----
 
@@ -1226,6 +1299,15 @@ export class CliAdapter implements AgentProvider {
           /* 进程已死，忽略 —— CLI 不在了，回复没有接收方 */
         }
       };
+
+      if (isClabMcpTool(ask.toolName)) {
+        respond(
+          ctx.clabTools && !ctx.conversationOnly
+            ? { behavior: 'allow', updatedInput: ask.input }
+            : { behavior: 'deny', message: '本轮未接入 Clab 受控工具。' }
+        );
+        return;
+      }
 
       const gate = decideToolAccess(ctx.allowedTools, ask.toolName);
       if (!gate.allowed) {
@@ -1270,7 +1352,7 @@ export class CliAdapter implements AgentProvider {
         console.log(`[CLI:bidi] 持久授权命中，自动放行: ${this.descriptor.id} · ${ask.toolName}`);
         queue.push({
           type: 'note',
-          text: `权限：已授权范围自动放行（${this.descriptor.id} · ${ask.toolName}）`,
+          text: `权限：已授权范围自动放行（${this.descriptor.id}：${ask.toolName}）`,
           level: 'info',
         });
         respond({ behavior: 'allow', updatedInput: ask.input });
@@ -1367,6 +1449,12 @@ export class CliAdapter implements AgentProvider {
         handleText(trimmed + '\n');
         return;
       }
+      const frame = obj as { type?: string; suggestion?: unknown; is_error?: boolean } | null;
+      if (frame?.type === 'prompt_suggestion') {
+        suggestions?.publish(frame.suggestion);
+        return;
+      }
+      if (readingSuggestion) return;
       // A106：双向模式下控制消息优先分流。它不是普通事件 —— 喂给 mapLine
       // 只会被当成无价值行丢掉，而那个请求就永远挂着（等它的是 8 分钟超时）。
       if (this.descriptor.id === 'zcode') {
@@ -1375,9 +1463,12 @@ export class CliAdapter implements AgentProvider {
         const receipt = zcodeSelectionReceipt(obj, shared?.id);
         if (receipt) queue.push({ type: 'init', sessionId: ctx.sessionId, receipt });
       }
-      if (this.descriptor.id === 'claude') {
+      if (['claude', 'qoder', 'qoder-cn'].includes(this.descriptor.id)) {
         const receipt = claudeMessageReceipt(obj);
-        if (receipt) queue.push({ type: 'init', sessionId: ctx.sessionId, receipt });
+        if (receipt) queue.push({
+          type: 'init', sessionId: ctx.sessionId,
+          receipt: this.descriptor.id !== 'claude' && receipt.reportedModel === 'auto' ? { requestedModel: 'auto' } : receipt,
+        });
       }
       if (bidi) {
         const ask = classifyControlMessage(obj);
@@ -1399,6 +1490,18 @@ export class CliAdapter implements AgentProvider {
         });
       }
       const mapped = mapLine?.(obj);
+      if (suggestions && frame?.type === 'result' && !frame.is_error && sawText && !sawError && !settled) {
+        if (mapped && !Array.isArray(mapped) && mapped.type === 'usage') {
+          lastUsage.tokens = mapped.tokens;
+          lastUsage.cost = mapped.cost;
+        }
+        readingSuggestion = true;
+        sawDone = true;
+        queue.push({ type: 'done', durationMs: Date.now() - started, ...lastUsage });
+        queue.close();
+        suggestions.signal.addEventListener('abort', () => { if (!settled) stopAll('abort'); }, { once: true });
+        return;
+      }
       if (!mapped) {
         // A111：**CLI 层的旁路**。
         //
@@ -1424,6 +1527,10 @@ export class CliAdapter implements AgentProvider {
           // 用量不是可渲染事件：攒起来，收尾时并进 done
           if (typeof ev.cost === 'number') lastUsage.cost = ev.cost;
           if (typeof ev.tokens === 'number') lastUsage.tokens = ev.tokens;
+          if (ev.tokenBreakdown) lastUsage.tokenBreakdown = ev.tokenBreakdown;
+          if (ev.qoderCredits !== undefined) lastUsage.qoderCredits = ev.qoderCredits;
+          if (ev.qoderSessionCredits !== undefined) lastUsage.qoderSessionCredits = ev.qoderSessionCredits;
+          if (ev.tokensOmitted !== undefined) lastUsage.tokensOmitted = ev.tokensOmitted;
           continue;
         }
         if (ev.type === 'text') sawText = true;
@@ -1542,6 +1649,7 @@ export class CliAdapter implements AgentProvider {
       if (output.parse === 'jsonl' && lineBuf.trim()) handleJsonLine(lineBuf);
       // json-object：把整个累积区当一个 JSON 走同一条管线（续接令牌 / 映射 / 用量）
       if (output.parse === 'json-object' && jsonBuf.trim()) handleJsonLine(jsonBuf);
+      suggestions?.publish(null);
       if (zcodeSession) {
         const receipt = zcodeTurnReceipt(zcodeSession, started, shared?.id);
         if (receipt) queue.push({ type: 'init', sessionId: ctx.sessionId, receipt });
@@ -1646,7 +1754,7 @@ export class CliAdapter implements AgentProvider {
       for await (const ev of queue) yield ev;
     } finally {
       unlinkAbort();
-      if (!settled) stopAll('abort');
+      if (!settled && !readingSuggestion) stopAll('abort');
       releaseRun();
       if (bidi) this.replies.clear(replyScope);
     }

@@ -1,3 +1,5 @@
+import { chatFileLink, chatLocalFile } from './chat-media.js';
+
 export const CHAT_VIDEO_PATH = '/api/chat/video';
 
 export function chatVideoMime(path: string): string | undefined {
@@ -13,12 +15,5 @@ export function chatVideoFile(source: string): string | undefined {
 
 /** A file link can be the entire line or follow a short deliverable label in a list. */
 export function chatVideoLink(line: string): { source: string; label: string; note?: string } | undefined {
-  const match = /^[ \t]{0,3}(?:(?:[-+*]|\d{1,3}[.)])[ \t]+)?(?:\*\*[^*\r\n]{1,100}\*\*[ \t]*[:：]?[ \t]*)?!?\[([^\]\r\n]*)\]\(\s*(?:<([^>\r\n]+)>|([^\s()<>]+))(?:\s+["'][^"']*["'])?\s*\)(?:[ \t]*(?:（([^）\r\n]{1,120})）|\(([^()\r\n]{1,120})\)))?[ \t\r]*$/.exec(line);
-  if (!match) return;
-  const [, label, bracketed, bare, noteZh, noteEn] = match;
-  const source = bracketed ?? bare;
-  const file = chatVideoFile(source);
-  if (file) return { source, label: label.trim() || file.split('/').at(-1) || '', note: (noteZh ?? noteEn)?.trim() };
+  return chatFileLink(line, chatVideoFile);
 }
-import { chatLocalFile } from './chat-media.js';
-

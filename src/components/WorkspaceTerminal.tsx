@@ -1,5 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Eraser, Play, Square, TerminalSquare } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Eraser,
+  Play,
+  Plus,
+  Search,
+  Square,
+  TerminalSquare,
+  X,
+} from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -8,6 +18,7 @@ import {
   getTerminalState,
   hasTerminal,
   killTerminal,
+  listTerminalShells,
   resizeTerminal,
   sendKeys,
   sendLine,
@@ -15,12 +26,16 @@ import {
   subscribeTerminalData,
   subscribeTerminalState,
   terminalTypography,
+  type TerminalShellOption,
   type TerminalState,
 } from '../terminalPanel';
 import { DetailEmptyState } from './DetailEmptyState';
+import { EnumSelect } from './EnumSelect';
+import { useTranslation } from '../i18n';
+import { CompactButton } from './CompactButton';
 
 /**
- * P4：工作区面板的「终端」标签。
+ * P4：工作区面板的「终端」标签（支持多标签页、Shell 切换、终端内搜索与链接点击）。
  *
  * ## 两个通道，界面据此说话
  *
@@ -28,43 +43,77 @@ import { DetailEmptyState } from './DetailEmptyState';
  * vim / top / `python` REPL 都能跑。为 false 是**管道版兜底**（`node-pty`
  * 加载失败时的降级）：`<pre>` 显示纯文本，界面上常驻「管道版 · 无 TTY」。
  *
- * 那句常驻说明不是免责声明，是**使用说明** —— 摆一个看起来像终端、实际跑不了
- * vim 的东西却不讲，就是假控件。反过来，PTY 可用时也如实说，不冒充。
+ * ## 多标签页与主进程池的对应
  *
- * ## 输出为什么要「历史 + 增量」两段拿
- *
- * 用户先敲几条命令，再切到文件标签看一眼，回来时不该看到一片空白。
- * 所以挂载时先读一次历史，再订阅增量。只订阅增量的话，切走再回来
- * 之前的内容就永久丢了。
- *
- * ## xterm 就绪前的那段缓冲
- *
- * xterm 是异步建起来的（要 IPC 读历史），这期间到达的输出不能丢、也不能
- * 重复。做法：就绪前的块进 `pending`，历史写完后立刻补写，然后才认增量。
- *
- * ## 重启不清屏
- *
- * 用户退出 shell 再启动，屏幕上保留上一场的滚动内容 —— 和真终端一致，
- * 也避免「清屏」与「新 shell 的开场白」抢顺序（两者都是异步推送，
- * 谁先到不确定，清了就可能把开场白擦掉）。边界由开场白那一行标出来。
+ * 第一个标签复用会话的 `sessionId`，普通会话和项目任务均按会话隔离，
+ * 保持与既有终端状态与校验脚本完全兼容；新增标签分配独立 ID（`<scope>_t<n>`），
+ * 由主进程 `taskTerminals` 池独立管理，关闭标签时一并回收进程。
  */
 
 const IDLE: TerminalState = {
   running: false,
   cwd: null,
   shell: '',
+  shellId: '',
   exitCode: null,
   pty: false,
   cols: 80,
   rows: 24,
 };
 
-/**
- * 去掉最常见的 CSI 转义序列。
- *
- * 管道版没有终端语义，颜色码对它是纯噪音：留着 `[32m` 这类字符，输出区就是
- * 一片乱码 —— 而用户没有任何办法知道那是颜色码而不是内容。
- */
+const MAX_TERMINAL_TABS = 6;
+const SHELL_PREF_KEY = 'clab.workspace-terminal-shell';
+const URL_PATTERN = /https?:\/\/[^\s<>"'`)\]]+/g;
+
+interface TerminalTabItem {
+  id: string;
+  label: string;
+  terminalId?: string;
+}
+
+interface WorkspaceTabRecord {
+  tabs: TerminalTabItem[];
+  activeId: string;
+  seq: number;
+}
+
+const workspaceTabs = new Map<string, WorkspaceTabRecord>();
+
+function readPreferredShell(): string {
+  try {
+    return localStorage.getItem(SHELL_PREF_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function savePreferredShell(shellId: string): void {
+  try {
+    if (shellId) localStorage.setItem(SHELL_PREF_KEY, shellId);
+    else localStorage.removeItem(SHELL_PREF_KEY);
+  } catch {
+    /* 隐私模式忽略 */
+  }
+}
+
+function getTabRecord(scopeKey: string, rootTerminalId?: string): WorkspaceTabRecord {
+  let existing = workspaceTabs.get(scopeKey);
+  if (!existing) {
+    existing = {
+      tabs: [{ id: 'tab-1', label: '终端 1', terminalId: rootTerminalId }],
+      activeId: 'tab-1',
+      seq: 1,
+    };
+    workspaceTabs.set(scopeKey, existing);
+  }
+  return existing;
+}
+
+function makeExtraTerminalId(scopeKey: string, seq: number): string {
+  const safe = scopeKey.replace(/[^a-z0-9_-]/gi, '').slice(0, 64) || 'ws';
+  return `${safe}_t${seq}`;
+}
+
 function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
 }
@@ -86,157 +135,108 @@ function readTerminalTheme(): {
   };
 }
 
-interface WorkspaceTerminalProps {
-  /** 会话绑定的工作目录。null = 未绑定，面板给指引而不是乱起一个 shell */
-  cwd?: string | null;
+interface BufferMatch {
+  line: number;
+  col: number;
+  length: number;
 }
 
-export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
+function findXtermMatches(term: Terminal, query: string): BufferMatch[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const buffer = term.buffer.active;
+  const matches: BufferMatch[] = [];
+  for (let y = 0; y < buffer.length; y += 1) {
+    const line = buffer.getLine(y);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    const lower = text.toLowerCase();
+    let offset = 0;
+    while (offset <= lower.length - needle.length) {
+      const idx = lower.indexOf(needle, offset);
+      if (idx < 0) break;
+      matches.push({ line: y, col: idx, length: needle.length });
+      offset = idx + needle.length;
+    }
+  }
+  return matches;
+}
+
+interface WorkspaceTerminalProps {
+  onInsert?: (text: string) => void;
+  /** 会话绑定的工作目录。null = 未绑定，面板给指引而不是乱起一个 shell */
+  cwd?: string | null;
+  sessionId?: string;
+}
+
+export function WorkspaceTerminal({ cwd, sessionId, onInsert }: WorkspaceTerminalProps) {
   const available = hasTerminal();
-  const [state, setState] = useState<TerminalState>(IDLE);
-  const [output, setOutput] = useState('');
-  const [line, setLine] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const preRef = useRef<HTMLPreElement>(null);
-  const hostRef = useRef<HTMLDivElement>(null);
+  const scopeKey = sessionId ? `task_${sessionId}` : 'default';
+  const [record, setRecord] = useState<WorkspaceTabRecord>(() => getTabRecord(scopeKey, sessionId));
+  const [shells, setShells] = useState<TerminalShellOption[]>([]);
+  const [preferredShell, setPreferredShell] = useState<string>(() => readPreferredShell());
+  const [runningMap, setRunningMap] = useState<Record<string, boolean>>({});
 
-  /** 最新状态的镜像：数据订阅只挂一次，不能靠闭包里的旧 state */
-  const stateRef = useRef(state);
-  stateRef.current = state;
+  useEffect(() => {
+    setRecord({ ...getTabRecord(scopeKey, sessionId) });
+  }, [scopeKey, sessionId]);
 
-  /** xterm 实例与就绪标记。`ready` 之前到达的输出进 `pending`。 */
-  const termRef = useRef<Terminal | null>(null);
-  const readyRef = useRef(false);
-  const pendingRef = useRef('');
-
-  // 状态：先拉一次当前态，再订阅变化
   useEffect(() => {
     if (!available) return;
-    void getTerminalState().then(s => s && setState(s));
-    return subscribeTerminalState(setState);
-  }, [available]);
-
-  // 输出：历史一段 + 增量一段。PTY 模式下走 xterm，管道版走 <pre>。
-  useEffect(() => {
-    if (!available) return;
-    return subscribeTerminalData(chunk => {
-      const term = termRef.current;
-      if (readyRef.current && term) {
-        term.write(chunk);
-      } else if (stateRef.current.pty) {
-        pendingRef.current += chunk;
-      } else {
-        setOutput(prev => prev + chunk);
-      }
-    });
-  }, [available]);
-
-  // 管道版：自动滚动到底部。终端不看最新输出就没有意义
-  useEffect(() => {
-    const el = preRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [output]);
-
-  // 进来自动起一个 shell。用户点「终端」标签就是要敲命令的，
-  // 再让他点一次「启动」是多一下不必要的确认。
-  //
-  // 同目录的 shell 在折叠和切标签后继续运行。只有显式启动才要求重开。
-  useEffect(() => {
-    if (!available || !cwd) return;
     let cancelled = false;
-    setOutput('');
-    setLine('');
-    setError(null);
-    void startTerminal(cwd, true).then(async res => {
-      if (cancelled) return;
-      if (!res.ok) {
-        setError(res.error ?? '启动失败');
-        return;
-      }
-      if (!res.reused || (await getTerminalState())?.pty) return;
-      const history = await getTerminalOutput();
-      if (!cancelled && history) setOutput(current => history.endsWith(current) ? history : history + current);
+    void listTerminalShells().then(list => {
+      if (!cancelled) setShells(list);
     });
     return () => {
       cancelled = true;
     };
-  }, [available, cwd]);
+  }, [available]);
 
-  /**
-   * PTY 通道：建 xterm、接键流、跟住容器尺寸。
-   *
-   * 依赖里**没有** `state.running`：shell 退出时不能把 xterm 拆掉，
-   * 否则最后一块屏幕（含退出码那行）跟着消失。重启也不拆 —— 见文件头注释。
-   */
-  useEffect(() => {
-    if (!available || !state.pty) return;
-    const host = hostRef.current;
-    if (!host) return;
+  const activeTab = record.tabs.find(item => item.id === record.activeId) ?? record.tabs[0];
 
-    const term = new Terminal({
-      ...terminalTypography(host),
-      cursorBlink: true,
-      scrollback: 5000,
-      convertEol: false,
-      theme: readTerminalTheme(),
+  const updateRecord = useCallback(
+    (updater: (prev: WorkspaceTabRecord) => WorkspaceTabRecord) => {
+      const current = getTabRecord(scopeKey, sessionId);
+      const next = updater(current);
+      workspaceTabs.set(scopeKey, next);
+      setRecord({ ...next });
+    },
+    [scopeKey, sessionId]
+  );
+
+  const addTab = () => {
+    if (record.tabs.length >= MAX_TERMINAL_TABS) return;
+    updateRecord(prev => {
+      const nextSeq = prev.seq + 1;
+      const nextTab: TerminalTabItem = {
+        id: `tab-${nextSeq}`,
+        label: `终端 ${nextSeq}`,
+        terminalId: makeExtraTerminalId(scopeKey, nextSeq),
+      };
+      return {
+        tabs: [...prev.tabs, nextTab],
+        activeId: nextTab.id,
+        seq: nextSeq,
+      };
     });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    term.open(host);
-    try {
-      fit.fit();
-    } catch {
-      /* 容器还没布局好（宽度为 0）时 fit 会抛；ResizeObserver 会再调一次 */
-    }
-    termRef.current = term;
-
-    const sub = term.onData(data => sendKeys(data));
-
-    // 历史先写，再补就绪前的缓冲，然后才认增量 —— 顺序不能反
-    void getTerminalOutput().then(history => {
-      if (termRef.current !== term) return; // 期间被卸载/重建了
-      if (history) term.write(history);
-      if (pendingRef.current) {
-        term.write(pendingRef.current);
-        pendingRef.current = '';
-      }
-      readyRef.current = true;
-      void resizeTerminal(term.cols, term.rows);
-    });
-
-    const ro = new ResizeObserver(() => {
-      try {
-        fit.fit();
-      } catch {
-        return;
-      }
-      void resizeTerminal(term.cols, term.rows);
-    });
-    ro.observe(host);
-
-    return () => {
-      ro.disconnect();
-      sub.dispose();
-      readyRef.current = false;
-      termRef.current = null;
-      pendingRef.current = '';
-      term.dispose();
-    };
-  }, [available, state.pty]);
-
-  const submit = () => {
-    const cmd = line.trim();
-    if (!cmd || !state.running) return;
-    sendLine(cmd);
-    // 管道版自己回显：cmd 的 stdin 是管道时它不回显，不补这一行用户看不见
-    // 自己敲了什么。PTY 通道**不补** —— 那边的回显是真的终端回显，补了就是两遍。
-    if (!state.pty) {
-      setOutput(prev => `${prev}${state.cwd ?? ''}> ${cmd}\r\n`);
-    }
-    setLine('');
   };
 
-  const prettyOutput = useMemo(() => stripAnsi(output), [output]);
+  const closeTab = (tab: TerminalTabItem) => {
+    if (record.tabs.length <= 1) return;
+    void killTerminal(tab.terminalId, tab.terminalId !== undefined && tab.terminalId !== sessionId);
+    updateRecord(prev => {
+      const idx = prev.tabs.findIndex(item => item.id === tab.id);
+      if (idx < 0 || prev.tabs.length <= 1) return prev;
+      const nextTabs = prev.tabs.filter(item => item.id !== tab.id);
+      const nextActive =
+        prev.activeId === tab.id ? nextTabs[Math.max(0, idx - 1)].id : prev.activeId;
+      return { ...prev, tabs: nextTabs, activeId: nextActive };
+    });
+  };
+
+  const handleRunningChange = useCallback((tabId: string, running: boolean) => {
+    setRunningMap(prev => (prev[tabId] === running ? prev : { ...prev, [tabId]: running }));
+  }, []);
 
   if (!available) {
     return (
@@ -263,18 +263,374 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {/* 状态行：跑着没有、用的什么 shell、哪个通道 */}
+    <div className="flex min-h-0 flex-1 flex-col" data-workspace-terminal>
+      {/* 多终端标签条 */}
+      <div className="tc-term-tabs" role="group" aria-label="终端实例">
+        {record.tabs.map(tab => {
+          const isActive = tab.id === activeTab.id;
+          const isRunning = runningMap[tab.id];
+          return (
+            <div key={tab.id} className={`tc-term-tab${isActive ? ' is-active' : ''}`} data-terminal-tab={tab.id}>
+              <button
+                type="button"
+                aria-pressed={isActive}
+                onClick={() => updateRecord(prev => ({ ...prev, activeId: tab.id }))}
+                className="flex items-center gap-1.5"
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{
+                    backgroundColor: isRunning ? 'var(--td-success-color)' : 'var(--td-text-color-placeholder)',
+                  }}
+                />
+                <span>{tab.label}</span>
+              </button>
+              {record.tabs.length > 1 && (
+                <button
+                  type="button"
+                  className="tc-term-tab-close"
+                  aria-label={`关闭 ${tab.label}`}
+                  title={`关闭 ${tab.label}`}
+                  onClick={() => closeTab(tab)}
+                >
+                  <X size={14} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          );
+        })}
+        {record.tabs.length < MAX_TERMINAL_TABS && (
+          <button
+            type="button"
+            onClick={addTab}
+            title="新建终端"
+            aria-label="新建终端"
+            data-terminal-add-tab
+            className="tc-icon-btn size-8 shrink-0"
+            style={{ color: 'var(--td-text-color-secondary)' }}
+          >
+            <Plus size={14} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      <TerminalPane
+        key={activeTab.id}
+        onInsert={onInsert}
+        tabId={activeTab.id}
+        cwd={cwd}
+        sessionId={activeTab.terminalId}
+        shells={shells}
+        preferredShell={preferredShell}
+        onSelectShell={nextShell => {
+          setPreferredShell(nextShell);
+          savePreferredShell(nextShell);
+        }}
+        onRunningChange={handleRunningChange}
+      />
+    </div>
+  );
+}
+
+function TerminalPane({
+  tabId,
+  onInsert,
+  cwd,
+  sessionId,
+  shells,
+  preferredShell,
+  onSelectShell,
+  onRunningChange,
+}: {
+  tabId: string;
+  onInsert?: (text: string) => void;
+  cwd: string;
+  sessionId?: string;
+  shells: TerminalShellOption[];
+  preferredShell: string;
+  onSelectShell: (shellId: string) => void;
+  onRunningChange: (tabId: string, running: boolean) => void;
+}) {
+  const available = hasTerminal();
+  const [state, setState] = useState<TerminalState>(IDLE);
+  const [output, setOutput] = useState('');
+  const [line, setLine] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [selection, setSelection] = useState('');
+  const en = useTranslation().locale === 'en';
+  const [searchQuery, setSearchQuery] = useState('');
+  const [matchIndex, setMatchIndex] = useState(0);
+  const [matchCount, setMatchCount] = useState(0);
+
+  const preRef = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    setSelection('');
+    if (!onInsert || state.pty) return;
+    const update = () => {
+      const s = window.getSelection();
+      setSelection(s && preRef.current?.contains(s.anchorNode) && preRef.current.contains(s.focusNode)
+        ? s.toString().slice(0, 8001) : '');
+    };
+    document.addEventListener('selectionchange', update);
+    return () => document.removeEventListener('selectionchange', update);
+  }, [state.pty, !!onInsert]);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const preferredShellRef = useRef(preferredShell);
+  preferredShellRef.current = preferredShell;
+
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const termRef = useRef<Terminal | null>(null);
+  const readyRef = useRef(false);
+  const pendingRef = useRef('');
+
+  useEffect(() => {
+    onRunningChange(tabId, state.running);
+  }, [onRunningChange, state.running, tabId]);
+
+  useEffect(() => {
+    if (!available) return;
+    void getTerminalState(sessionId).then(s => s && setState(s));
+    return subscribeTerminalState(setState, sessionId);
+  }, [available, sessionId]);
+
+  useEffect(() => {
+    if (!available) return;
+    return subscribeTerminalData(chunk => {
+      const term = termRef.current;
+      if (readyRef.current && term) {
+        term.write(chunk);
+      } else if (stateRef.current.pty) {
+        pendingRef.current += chunk;
+      } else {
+        setOutput(prev => prev + chunk);
+      }
+    }, sessionId);
+  }, [available, sessionId]);
+
+  useEffect(() => {
+    const el = preRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [output]);
+
+  // 自动挂载沿用相同目录的终端，exit 后等待用户显式启动。
+  useEffect(() => {
+    if (!available || !cwd) return;
+    let cancelled = false;
+    setOutput('');
+    setLine('');
+    setError(null);
+    const chosenShell = preferredShellRef.current;
+    const starting = chosenShell
+      ? startTerminal(cwd, true, sessionId, chosenShell)
+      : startTerminal(cwd, true, sessionId);
+    void starting.then(async res => {
+      if (cancelled) return;
+      if (!res.ok) {
+        setError(res.error ?? '启动失败');
+        return;
+      }
+      if (!res.reused || (await getTerminalState(sessionId))?.pty) return;
+      const history = await getTerminalOutput(sessionId);
+      if (!cancelled && history) {
+        setOutput(current => (history.endsWith(current) ? history : history + current));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [available, cwd, sessionId]);
+
+  /** PTY 通道：建 xterm、接键流、注册链接点击、跟住容器尺寸。 */
+  useEffect(() => {
+    if (!available || !state.pty) return;
+    const host = hostRef.current;
+    if (!host) return;
+
+    const term = new Terminal({
+      ...terminalTypography(host),
+      cursorBlink: true,
+      scrollback: 5000,
+      convertEol: false,
+      theme: readTerminalTheme(),
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+    try {
+      fit.fit();
+    } catch {
+      /* 容器还没布局好（宽度为 0）时 fit 会抛；ResizeObserver 会再调一次 */
+    }
+    termRef.current = term;
+    const selectionChange = term.onSelectionChange(() => setSelection(term.getSelection().slice(0, 8001)));
+
+    const sub = term.onData(data => sendKeys(data, sessionId));
+
+    // 注册可点击 HTTP/HTTPS 链接，直接交由系统浏览器打开
+    const linkProvider = term.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        const lineObj = term.buffer.active.getLine(bufferLineNumber - 1);
+        if (!lineObj) return callback(undefined);
+        const text = lineObj.translateToString(true);
+        const links: Array<{
+          range: { start: { x: number; y: number }; end: { x: number; y: number } };
+          text: string;
+          activate: () => void;
+        }> = [];
+        URL_PATTERN.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = URL_PATTERN.exec(text)) !== null) {
+          const url = m[0];
+          links.push({
+            range: {
+              start: { x: m.index + 1, y: bufferLineNumber },
+              end: { x: m.index + url.length, y: bufferLineNumber },
+            },
+            text: url,
+            activate() {
+              const clab = (window as unknown as { clab?: { externalOpen?: (u: string) => Promise<boolean> } }).clab;
+              void clab?.externalOpen?.(url);
+            },
+          });
+        }
+        callback(links.length ? links : undefined);
+      },
+    });
+
+    void getTerminalOutput(sessionId).then(history => {
+      if (termRef.current !== term) return;
+      if (history) term.write(history);
+      if (pendingRef.current) {
+        term.write(pendingRef.current);
+        pendingRef.current = '';
+      }
+      readyRef.current = true;
+      void resizeTerminal(term.cols, term.rows, sessionId);
+    });
+
+    const ro = new ResizeObserver(() => {
+      try {
+        fit.fit();
+      } catch {
+        return;
+      }
+      void resizeTerminal(term.cols, term.rows, sessionId);
+    });
+    ro.observe(host);
+
+    return () => {
+      ro.disconnect();
+      linkProvider.dispose();
+      selectionChange.dispose();
+      sub.dispose();
+      readyRef.current = false;
+      termRef.current = null;
+      pendingRef.current = '';
+      term.dispose();
+    };
+  }, [available, state.pty, sessionId]);
+
+  const submit = () => {
+    const cmd = line.trim();
+    if (!cmd || !state.running) return;
+    sendLine(cmd, sessionId);
+    // 管道版自己回显：cmd 的 stdin 是管道时它不回显，不补这一行用户看不见自己敲了什么。
+    if (!state.pty) {
+      setOutput(prev => `${prev}${state.cwd ?? ''}> ${cmd}\r\n`);
+    }
+    setLine('');
+  };
+
+  const prettyOutput = useMemo(() => stripAnsi(output), [output]);
+
+  const runSearch = useCallback(
+    (query: string, direction: 1 | -1 | 0 = 0) => {
+      const needle = query.trim();
+      if (!needle) {
+        setMatchCount(0);
+        setMatchIndex(0);
+        termRef.current?.clearSelection();
+        return;
+      }
+      if (stateRef.current.pty && termRef.current) {
+        const term = termRef.current;
+        const matches = findXtermMatches(term, needle);
+        setMatchCount(matches.length);
+        if (!matches.length) {
+          setMatchIndex(0);
+          term.clearSelection();
+          return;
+        }
+        const nextIdx =
+          direction === 0
+            ? matches.length - 1
+            : (matchIndex + direction + matches.length) % matches.length;
+        setMatchIndex(nextIdx);
+        const hit = matches[nextIdx];
+        term.scrollToLine(Math.max(0, hit.line - 2));
+        term.select(hit.col, hit.line, hit.length);
+        setSelection(term.getSelection().slice(0, 8001));
+      } else {
+        const lower = prettyOutput.toLowerCase();
+        const target = needle.toLowerCase();
+        let count = 0;
+        let offset = 0;
+        while (offset <= lower.length - target.length) {
+          const idx = lower.indexOf(target, offset);
+          if (idx < 0) break;
+          count += 1;
+          offset = idx + target.length;
+        }
+        setMatchCount(count);
+        setMatchIndex(count ? (direction === 0 ? count - 1 : (matchIndex + direction + count) % count) : 0);
+      }
+    },
+    [matchIndex, prettyOutput]
+  );
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    searchInputRef.current?.focus();
+    searchInputRef.current?.select();
+  }, [searchOpen]);
+
+  const currentShellId =
+    state.shellId || preferredShell || shells[0]?.id || '';
+
+  const handleSwitchShell = (nextShellId: string) => {
+    if (!nextShellId || nextShellId === currentShellId) return;
+    onSelectShell(nextShellId);
+    setError(null);
+    void startTerminal(cwd, false, sessionId, nextShellId).then(res => {
+      if (!res.ok) setError(res.error ?? '启动失败');
+    });
+  };
+
+  return (
+    <div
+      className="relative flex min-h-0 flex-1 flex-col"
+      onKeyDown={event => {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+          event.preventDefault();
+          setSearchOpen(true);
+        }
+      }}
+    >
+      {/* 状态行：运行态、Shell 切换、通道标识、搜索与控制 */}
       <div
-        className="flex h-7 shrink-0 items-center gap-1.5 px-2.5 text-caption"
+        className="flex min-h-[30px] shrink-0 flex-wrap items-center gap-1.5 px-2.5 py-0.5 text-caption"
         style={{
           borderBottom: '1px solid var(--tc-hairline)',
-          color: 'var(--td-text-color-placeholder)',
+          color: 'var(--td-text-color-secondary)',
         }}
       >
         <span
-          className="h-1.5 w-1.5 rounded-full"
-          style={{ backgroundColor: state.running ? '#1D9E75' : '#999999' }}
+          className="h-1.5 w-1.5 shrink-0 rounded-full"
+          style={{ backgroundColor: state.running ? 'var(--td-success-color)' : 'var(--td-text-color-placeholder)' }}
         />
         <span className="truncate">
           {state.running
@@ -283,23 +639,49 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
               ? '未启动'
               : `已退出（${state.exitCode}）`}
         </span>
-        {/* 通道标识：能跑交互式程序就说能跑，不能就说不能 */}
-        <span className="ml-auto shrink-0">{state.pty ? 'PTY · 交互式可用' : '管道版 · 无 TTY'}</span>
+
+        {shells.length > 1 && (
+          <EnumSelect
+            label="切换终端 Shell"
+            size="compact"
+            align="start"
+            value={currentShellId}
+            onChange={handleSwitchShell}
+            options={shells.map(item => ({ value: item.id, label: item.label }))}
+            triggerAttrs={{ 'data-terminal-shell-select': '' }}
+          />
+        )}
+
+        <span className="ml-auto shrink-0">{state.pty ? 'PTY 交互式可用' : '管道版 无 TTY'}</span>
+
+        <button
+          type="button"
+          onClick={() => setSearchOpen(open => !open)}
+          title="搜索终端输出（Ctrl+F）"
+          aria-label="搜索终端输出"
+          aria-pressed={searchOpen}
+          className="tc-icon-btn h-8 w-8 shrink-0"
+          style={{ color: 'var(--td-text-color-secondary)' }}
+        >
+          <Search size={14} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+
         {!state.running && (
           <button
             type="button"
             onClick={() => {
               setError(null);
-              void startTerminal(cwd).then(res => {
+              const targetShell = currentShellId || undefined;
+              void startTerminal(cwd, false, sessionId, targetShell).then(res => {
                 if (!res.ok) setError(res.error ?? '启动失败');
               });
             }}
             title="启动 shell"
             aria-label="启动 shell"
-            className="flex h-6 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-[var(--tc-hover-chrome)]"
+            className="flex h-8 items-center gap-1 rounded-md px-2 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
             style={{ color: 'var(--td-text-color-secondary)' }}
           >
-            <Play size={12} />
+            <Play size={14} strokeWidth={1.75} aria-hidden="true" />
             启动
           </button>
         )}
@@ -311,24 +693,96 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
           }}
           title="清空输出"
           aria-label="清空输出"
-          className="flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="tc-icon-btn h-8 w-8 shrink-0"
           style={{ color: 'var(--td-text-color-secondary)' }}
         >
-          <Eraser size={12} />
+          <Eraser size={14} strokeWidth={1.75} aria-hidden="true" />
         </button>
         {state.running && (
           <button
             type="button"
-            onClick={() => void killTerminal()}
+            onClick={() => void killTerminal(sessionId)}
             title="结束 shell"
             aria-label="结束 shell"
-            className="flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
+            className="tc-icon-btn h-8 w-8 shrink-0"
             style={{ color: 'var(--td-text-color-secondary)' }}
           >
-            <Square size={12} />
+            <Square size={14} strokeWidth={1.75} aria-hidden="true" />
           </button>
         )}
       </div>
+
+      {/* Resizing xterm clears its selection. Keep this action outside the terminal's layout flow. */}
+      {onInsert && selection.trim() && <div className="tc-glass absolute bottom-10 right-2 z-10 flex max-w-full flex-wrap items-center gap-2 rounded-lg px-2 py-1 shadow-popup">
+        <CompactButton variant="outline" onMouseDown={event => event.preventDefault()} onClick={() => {
+          const text = selection.slice(0, 8000).split(/\r?\n/).map(line => '> ' + line).join('\n');
+          onInsert((en ? 'Terminal output for reference only' : '终端输出，仅供参考') + '\n' + text);
+          termRef.current?.clearSelection();
+          setSelection('');
+        }}>{en ? 'Quote terminal selection' : '引用终端选区'}</CompactButton>
+        {selection.length > 8000 && <span className="text-secondary">{en ? 'First 8,000 characters' : '只引用前 8000 字符'}</span>}
+      </div>}
+      {searchOpen && (
+        <div className="tc-term-search" data-terminal-search>
+          <input
+            ref={searchInputRef}
+            value={searchQuery}
+            onChange={event => {
+              const next = event.currentTarget.value;
+              setSearchQuery(next);
+              runSearch(next, 0);
+            }}
+            onKeyDown={event => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                runSearch(searchQuery, event.shiftKey ? -1 : 1);
+              } else if (event.key === 'Escape') {
+                event.preventDefault();
+                setSearchOpen(false);
+                termRef.current?.clearSelection();
+              }
+            }}
+            placeholder="搜索终端输出"
+            aria-label="搜索终端输出关键字"
+            className="tc-input h-8 min-w-0 flex-1 px-2 text-secondary"
+          />
+          <span className="shrink-0 text-caption tabular-nums text-[var(--td-text-color-secondary)]">
+            {searchQuery.trim() ? (matchCount ? `${matchIndex + 1}/${matchCount}` : '无匹配') : ''}
+          </span>
+          <button
+            type="button"
+            className="tc-icon-btn size-8 shrink-0"
+            aria-label="上一个匹配"
+            title="上一个匹配"
+            disabled={!matchCount}
+            onClick={() => runSearch(searchQuery, -1)}
+          >
+            <ChevronUp size={14} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="tc-icon-btn size-8 shrink-0"
+            aria-label="下一个匹配"
+            title="下一个匹配"
+            disabled={!matchCount}
+            onClick={() => runSearch(searchQuery, 1)}
+          >
+            <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="tc-icon-btn size-8 shrink-0"
+            aria-label="关闭搜索"
+            title="关闭搜索"
+            onClick={() => {
+              setSearchOpen(false);
+              termRef.current?.clearSelection();
+            }}
+          >
+            <X size={14} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {error && (
         <div
@@ -339,8 +793,6 @@ export function WorkspaceTerminal({ cwd }: WorkspaceTerminalProps) {
         </div>
       )}
 
-      {/* PTY 通道：xterm 自己就是输入与输出。没有下面的输入行 ——
-          摆一个只能发一整行、方向键和 Ctrl+C 全过不去的输入框，那才是假控件。 */}
       {state.pty ? (
         <div
           ref={hostRef}

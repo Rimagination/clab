@@ -77,7 +77,7 @@ for (const id of ids) {
   parts.push(`上下文 ${fmtContext(m.limit?.context ?? 0)}`);
   if (mods.length) parts.push(mods.join('/'));
   if (reason) parts.push(reason);
-  const desc = parts.join(' · ');
+  const desc = parts.join('，');
   total++;
   if (isFree) free++;
   const raw = {

@@ -132,7 +132,7 @@ export function registerConversationForwardRoutes(app: Express, getServer: () =>
     const id = randomUUID();
     const now = new Date().toISOString();
     const target: db.DbSession = existing ?? {
-      id: randomUUID(), title: `${source.title} · ${agent!.name}`, kind: 'direct' as const,
+      id: randomUUID(), title: `${source.title}（${agent!.name}）`, kind: 'direct' as const,
       agent_id: agent!.id, model: model || '', cwd: source.cwd, project_id: source.project_id,
       sdk_session_id: null, agent_ids: null, orchestration: null,
       reasoning_effort: null, scenario_id: null, system_prompt: null,

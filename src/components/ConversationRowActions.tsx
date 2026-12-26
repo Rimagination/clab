@@ -26,13 +26,13 @@ export function ConversationRowActions({ pinned, archived, running, onPin, onArc
   return <div className="tc-conversation-row-actions">
     {!archived && <button type="button" className="tc-icon-btn" aria-label={pinLabel} title={pinLabel} aria-disabled={pending}
       onClick={() => void run(() => onPin(!pinned))}>
-      <PinIcon size={15} aria-hidden="true" />
+      <PinIcon size={14} aria-hidden="true" />
     </button>}
     <button type="button" className="tc-icon-btn" aria-label={archiveLabel} aria-disabled={running || pending}
       title={running ? t('chat.actions.archiveRunning') : archiveLabel} onClick={() => {
         if (!running) void run(() => onArchive(!archived));
       }}>
-      <ArchiveIcon size={15} aria-hidden="true" />
+      <ArchiveIcon size={14} aria-hidden="true" />
     </button>
   </div>;
 }

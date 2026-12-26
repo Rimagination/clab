@@ -24,11 +24,15 @@ import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import { CHAT_VIDEO_PATH } from '../shared/chat-video.js';
+import { CHAT_AUDIO_PATH } from '../shared/chat-media.js';
+import { resolveLocale } from '../shared/interface-language.js';
+import { ACCENT_PRESET_DEFAULT, isAccentPreset, type AccentPreset } from '../shared/accent-preset.js';
 import { loadPrefs } from '../server/preferences.js';
+import { systemLocaleTag } from '../server/system-locale.js';
 import { decideCloseAction } from './close-policy.js';
 import { updater } from './updater/index.js';
 import { browserPanel, normalizeBrowserUrl, runBrowserSmoke } from './browser-view.js';
-import { terminal, type TerminalState } from './terminal.js';
+import { listAvailableShells, terminal, TerminalSession, type TerminalState } from './terminal.js';
 import { listExternalEditors, openInExternalEditor, setCustomExternalEditor, setDefaultExternalEditor } from './external-editor.js';
 import { harnessManager } from './harness-manager.js';
 import { requestWorkBuddyQuota } from './workbuddy-quota-client.js';
@@ -125,10 +129,17 @@ enableCdp();
  * 显式设置一次，两种形态就一致了。appId 必须与 electron-builder.yml 保持一致。
  */
 if (process.platform === 'win32') {
-  app.setAppUserModelId('com.catexlab.clab');
+  app.setAppUserModelId(app.isPackaged ? 'com.catexlab.clab' : 'com.catexlab.clab.dev');
 }
 
 let mainWindow: BrowserWindow | null = null;
+const taskTerminals = new Map<string, TerminalSession>();
+
+function closeWorkspaceTerminals() {
+  terminal.kill();
+  for (const instance of taskTerminals.values()) instance.kill();
+  taskTerminals.clear();
+}
 let startupWindowShown = false;
 const conversationWindows = new Set<BrowserWindow>();
 
@@ -168,15 +179,15 @@ function hasTrustedAppFrame(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
   }
 }
 
-function isConversationWindowSender(event: IpcMainInvokeEvent): boolean {
+function isConversationWindowSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
   const window = BrowserWindow.fromWebContents(event.sender);
   return !!window && conversationWindows.has(window) && hasTrustedAppFrame(event);
 }
 
-function authenticateChatVideoRequests(): void {
+function authenticateChatMediaRequests(): void {
   // Native media elements request byte ranges themselves and cannot set the API header.
   electronSession.defaultSession.webRequest.onBeforeSendHeaders(
-    { urls: [`*://*${CHAT_VIDEO_PATH}*`] },
+    { urls: [CHAT_VIDEO_PATH, CHAT_AUDIO_PATH].map(path => `*://*${path}*`) },
     (details, callback) => {
       const headers = details.requestHeaders;
       const contents = details.webContents;
@@ -185,7 +196,7 @@ function authenticateChatVideoRequests(): void {
           (win === mainWindow || conversationWindows.has(win)) &&
           details.frame === contents.mainFrame && details.frame.url.startsWith(`${appOrigin}/`)) {
         const target = new URL(details.url);
-        if (target.origin === appOrigin && target.pathname === CHAT_VIDEO_PATH) {
+        if (target.origin === appOrigin && [CHAT_VIDEO_PATH, CHAT_AUDIO_PATH].includes(target.pathname)) {
           const token = harnessManager.getToken();
           if (token) headers[CLAB_TOKEN_HEADER] = token;
         }
@@ -389,6 +400,55 @@ function watchSystemTheme() {
 /** 当前生效的主题模式。初始为 system，等前端首帧 IPC 到达后更新 */
 let currentThemeMode: ThemeMode = 'system';
 
+function initialAccentPreset(): AccentPreset {
+  try {
+    const saved = loadPrefs().accentPreset;
+    return isAccentPreset(saved) ? saved : ACCENT_PRESET_DEFAULT;
+  } catch {
+    return ACCENT_PRESET_DEFAULT;
+  }
+}
+
+/** 当前生效的主题色预设：建窗口时即作为任务栏/窗口图标，前端首帧与切换时经 IPC 同步 */
+let currentAccentPreset: AccentPreset = initialAccentPreset();
+
+function windowIconPath(preset: AccentPreset): string {
+  if (process.platform === 'win32') {
+    const ico = join(__dirname, `icon-${preset}.ico`);
+    if (existsSync(ico)) return ico;
+  } else {
+    const png = join(__dirname, `icon-${preset}.png`);
+    if (existsSync(png)) return png;
+  }
+  return join(__dirname, 'icon.png');
+}
+
+// Windows Explorer 任务栏在窗口 AppUserModelID 命中开始菜单快捷方式（Clab.lnk）时，
+// 优先画快捷方式/exe 图标并忽略 setIcon（实测 setIcon、setAppDetails 图标均无效）。
+// 给窗口一个独立且不随预设变化的 AppUserModelID：图标完全交给 setIcon，
+// 切换预设时任务栏按钮原位更新、不重排；dev 再加后缀避免与已安装版混在同一组。
+function applyWindowTaskbarIdentity(win: BrowserWindow): void {
+  if (process.platform !== 'win32' || win.isDestroyed()) return;
+  win.setAppDetails({ appId: app.isPackaged ? 'com.catexlab.clab.win' : 'com.catexlab.clab.win.dev' });
+}
+
+function applyNativeAccentIcon(preset: AccentPreset): boolean {
+  currentAccentPreset = preset;
+  const image = nativeImage.createFromPath(windowIconPath(preset));
+  if (image.isEmpty()) {
+    console.warn(`[AccentIcon] 主题色图标缺失或无法解析：preset=${preset}（先跑 node scripts/make-accent-taskbar-icons.mjs）`);
+    return false;
+  }
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (win.isDestroyed()) continue;
+    applyWindowTaskbarIdentity(win);
+    win.setIcon(image);
+  }
+  if (process.platform === 'darwin' && app.dock) app.dock.setIcon(image);
+  console.log(`[AccentIcon] 窗口/任务栏图标已切换 preset=${preset}`);
+  return true;
+}
+
 /**
  * 把「是否最大化」推给渲染进程。
  *
@@ -426,7 +486,7 @@ function registerIpc() {
     if (local === true) target.searchParams.set('conversation', id);
     const win = new BrowserWindow({
       width: 1080, height: 720, minWidth: 720, minHeight: 520, show: false,
-      autoHideMenuBar: true, title: 'Clab', icon: join(__dirname, 'icon.png'),
+      autoHideMenuBar: true, title: 'Clab', icon: windowIconPath(currentAccentPreset),
       ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const } : {}),
       backgroundColor: SURFACE_CONTENT[resolvedMode(currentThemeMode)],
       webPreferences: {
@@ -435,6 +495,7 @@ function registerIpc() {
         additionalArguments: ['--clab-conversation-window'],
       },
     });
+    applyWindowTaskbarIdentity(win);
     conversationWindows.add(win);
     win.on('closed', () => conversationWindows.delete(win));
     win.once('ready-to-show', () => win.show());
@@ -471,6 +532,15 @@ function registerIpc() {
       `[Theme] 原生主题 themeSource=${nativeTheme.themeSource} bg=${WINDOW_GLASS ? TRANSPARENT_BG : bg}` +
         ` caption=self`
     );
+  });
+
+  ipcMain.on('clab:set-accent-preset', (event, preset: unknown) => {
+    if (!isTrustedIpcSender(event) && !isConversationWindowSender(event)) {
+      rejectUntrustedIpc(event, 'clab:set-accent-preset');
+      return;
+    }
+    if (!isAccentPreset(preset)) return;
+    applyNativeAccentIcon(preset);
   });
 
   // 三个窗口按钮（TitleBar.tsx）的动作。无边框窗口里没有系统按钮，
@@ -715,8 +785,7 @@ function registerIpc() {
   });
   ipcMain.handle('clab:custom-external-editor', async event => {
     if (rejectUntrustedIpc(event, 'clab:custom-external-editor') || !mainWindow) return null;
-    const language = loadPrefs().interfaceLanguage;
-    const english = language === 'en' || ((!language || language === 'system') && app.getLocale().startsWith('en'));
+    const english = isEnglishInterface();
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
       title: english ? 'Choose an editor' : '选择外部编辑器',
       properties: ['openFile'],
@@ -738,7 +807,7 @@ function registerIpc() {
   // 协议是直接交给系统的 —— 那是任意程序启动面。这里用浏览器面板同款
   // `normalizeBrowserUrl`（只放行 http/https），非法一律 false。
   ipcMain.handle('clab:open-external', async (_e, raw: unknown) => {
-    if (rejectUntrustedIpc(_e, 'clab:open-external')) return false;
+    if (!isConversationWindowSender(_e) && rejectUntrustedIpc(_e, 'clab:open-external')) return false;
     if (typeof raw !== 'string') return false;
     const url = normalizeBrowserUrl(raw);
     if (!url) return false;
@@ -781,6 +850,16 @@ function registerIpc() {
     return browserPanel.load(url);
   });
 
+  ipcMain.on('clab:browser-close-page', event => {
+    if (rejectUntrustedIpc(event, 'clab:browser-close-page')) return;
+    browserPanel.closePage();
+  });
+
+  ipcMain.on('clab:browser-workspace', (event, id: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:browser-workspace')) return;
+    if (id === undefined || (typeof id === 'string' && /^[a-z0-9_-]{1,128}$/i.test(id))) browserPanel.switchWorkspace(id);
+  });
+
   ipcMain.handle('clab:browser-back', (_e) => {
     if (rejectUntrustedIpc(_e, 'clab:browser-back')) return null;
     return browserPanel.goBack();
@@ -800,6 +879,22 @@ function registerIpc() {
   ipcMain.handle('clab:browser-state', (_e) => {
     if (rejectUntrustedIpc(_e, 'clab:browser-state')) return null;
     return browserPanel.getState();
+  });
+  ipcMain.handle('clab:browser-tab', (event, action: unknown, id: unknown, url: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:browser-tab')) return false;
+    return browserPanel.tab(action,id,url);
+  });
+  ipcMain.handle('clab:browser-record', (event, id: unknown, enabled: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:browser-record')) return false;
+    return browserPanel.record(id,enabled);
+  });
+  ipcMain.handle('clab:browser-frame', (event, id: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:browser-frame')) return null;
+    return browserPanel.capture(id);
+  });
+  ipcMain.handle('clab:browser-design-mode', (_e, enabled: unknown) => {
+    if (rejectUntrustedIpc(_e, 'clab:browser-design-mode')) return false;
+    return browserPanel.setDesignMode(enabled === true);
   });
 
   // P3：人机同屏状态。给界面底部那一行状态条用 —— 「Agent 能不能连上」
@@ -824,61 +919,87 @@ function registerIpc() {
    * 执行」能力，而本应用开着仅回环的 CDP 调试端口 —— 能连上端口的进程
    * 不该顺带拿到终端。每条入口都先过 senderFrame 校验（见 rejectUntrustedIpc）。
    */
-  ipcMain.handle('clab:terminal-start', (_e, cwd: unknown, reuseRunning: unknown) => {
+  const pushTerminalData = (chunk: string, sessionId?: string) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('clab:terminal-data', chunk, sessionId);
+  };
+  const pushTerminalState = (state: TerminalState, sessionId?: string) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('clab:terminal-state', state, sessionId);
+  };
+  const selectTerminal = (id: unknown, create = false) => {
+    if (id === undefined) return terminal;
+    if (typeof id !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(id)) return;
+    let scoped = taskTerminals.get(id);
+    if (!scoped && create) {
+      if (taskTerminals.size >= 32) {
+        const inactive = [...taskTerminals].find(([, instance]) => !instance.getState().running);
+        if (!inactive) return;
+        taskTerminals.delete(inactive[0]);
+      }
+      scoped = new TerminalSession();
+      scoped.onData(chunk => pushTerminalData(chunk, id));
+      scoped.onState(state => pushTerminalState(state, id));
+      taskTerminals.set(id, scoped);
+    }
+    return scoped;
+  };
+
+  ipcMain.handle('clab:terminal-shells', _e => {
+    if (rejectUntrustedIpc(_e, 'clab:terminal-shells')) return [];
+    return listAvailableShells();
+  });
+
+  ipcMain.handle('clab:terminal-start', (_e, cwd: unknown, reuseRunning: unknown, id?: unknown, shellId?: unknown) => {
     if (rejectUntrustedIpc(_e, 'clab:terminal-start')) {
       return { ok: false, error: '来源校验失败' };
     }
     if (typeof cwd !== 'string') return { ok: false, error: '工作目录参数不合法' };
-    return terminal.start(cwd, reuseRunning === true);
+    const selectedShell = typeof shellId === 'string' && /^[a-z0-9_-]{1,32}$/i.test(shellId) ? shellId : undefined;
+    return selectTerminal(id, true)?.start(cwd, reuseRunning === true, selectedShell) ?? { ok: false, error: '无法打开此任务的终端' };
   });
 
   /**
    * 输入。PTY 模式下这是**原始键流**（含转义序列与 `\r`），管道版模式下
    * 是一整行命令文本 —— 由 `terminal.write()` 按当前通道分派。
    */
-  ipcMain.on('clab:terminal-input', (_e, data: unknown) => {
+  ipcMain.on('clab:terminal-input', (_e, data: unknown, id?: unknown) => {
     if (rejectUntrustedIpc(_e, 'clab:terminal-input')) return;
     if (typeof data !== 'string') return;
-    terminal.write(data);
+    selectTerminal(id)?.write(data);
   });
 
   /** 改尺寸。PTY 需要它来重排屏幕（vim 的状态栏、top 的表格都靠这个）。 */
-  ipcMain.handle('clab:terminal-resize', (_e, size: unknown) => {
+  ipcMain.handle('clab:terminal-resize', (_e, size: unknown, id?: unknown) => {
     if (rejectUntrustedIpc(_e, 'clab:terminal-resize')) return null;
-    if (!size || typeof size !== 'object') return terminal.getState();
+    const scoped = selectTerminal(id);
+    if (!scoped || !size || typeof size !== 'object') return scoped?.getState() ?? null;
     const { cols, rows } = size as { cols?: unknown; rows?: unknown };
     if (typeof cols === 'number' && typeof rows === 'number') {
-      terminal.resize(cols, rows);
+      scoped.resize(cols, rows);
     }
-    return terminal.getState();
+    return scoped.getState();
   });
 
-  ipcMain.handle('clab:terminal-kill', (_e) => {
+  ipcMain.handle('clab:terminal-kill', (_e, id?: unknown, dispose?: unknown) => {
     if (rejectUntrustedIpc(_e, 'clab:terminal-kill')) return null;
-    return terminal.kill();
+    const scoped = selectTerminal(id);
+    scoped?.kill();
+    if (dispose === true && typeof id === 'string') {
+      taskTerminals.delete(id);
+    }
+    return null;
   });
 
-  ipcMain.handle('clab:terminal-state', (_e) => {
+  ipcMain.handle('clab:terminal-state', (_e, id?: unknown) => {
     if (rejectUntrustedIpc(_e, 'clab:terminal-state')) return null;
-    return terminal.getState();
+    return selectTerminal(id)?.getState() ?? null;
   });
 
   // 输出历史：用户先敲几条命令再切到文件标签，回来不该看到一片空白
-  ipcMain.handle('clab:terminal-output', (_e) => {
+  ipcMain.handle('clab:terminal-output', (_e, id?: unknown) => {
     if (rejectUntrustedIpc(_e, 'clab:terminal-output')) return null;
-    return terminal.getOutput();
+    return selectTerminal(id)?.getOutput() ?? '';
   });
 
-  const pushTerminalData = (chunk: string) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('clab:terminal-data', chunk);
-    }
-  };
-  const pushTerminalState = (s: TerminalState) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('clab:terminal-state', s);
-    }
-  };
   terminal.onData(pushTerminalData);
   terminal.onState(pushTerminalState);
 
@@ -903,7 +1024,7 @@ function registerIpc() {
     notified.add(p.sessionId);
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.flashFrame(true);
     if (!Notification.isSupported()) return;
-    const n = new Notification({ title: p.title ?? 'Clab · 等待授权', body: p.body ?? '' });
+    const n = new Notification({ title: p.title ?? 'Clab：等待授权', body: p.body ?? '' });
     n.on('click', () => {
       showMainWindow();
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -920,7 +1041,7 @@ function registerIpc() {
     mainWindow.flashFrame(true);
     if (!Notification.isSupported()) return;
     const notification = new Notification({
-      title: 'Clab · 代办事项',
+      title: 'Clab 代办事项',
       body: '有一项长期研究需要你判断。打开 Clab 查看。',
     });
     notification.on('click', () => {
@@ -1032,7 +1153,7 @@ async function createWindow() {
     // 不进 app.asar，打包态会静默失效。
     // 设计源是 build/logo-source.png（彩色徽章），位图由 scripts/make-icons.mjs
     // 栅格化生成；托盘图标是同源的 tray-icon.ico（见 createTray）。
-    icon: join(__dirname, 'icon.png'),
+    icon: windowIconPath(currentAccentPreset),
     show: false, // 等首帧渲染完再显示，避免白屏闪一下
     autoHideMenuBar: true,
     title: 'Clab',
@@ -1071,6 +1192,7 @@ async function createWindow() {
       preload: join(__dirname, 'preload.cjs'),
     },
   });
+  applyWindowTaskbarIdentity(mainWindow);
 
   // 最大化状态推给渲染进程：按钮的字形要在「最大化」与「还原」之间切换，
   // 而这件事**只有主进程知道** —— 用户也可能通过双击标题栏、Win+↑、
@@ -1115,7 +1237,7 @@ async function createWindow() {
   mainWindow.on('closed', () => {
     // P4：shell 是一个能执行任意命令的活对象，不能比窗口活得久。
     // 与 browserPanel.destroy() 同一个理由，同一处收尾。
-    terminal.kill();
+    closeWorkspaceTerminals();
     mainWindow = null;
   });
 
@@ -1136,8 +1258,19 @@ async function createWindow() {
 
   // 外链交给系统浏览器，不在应用内开新窗口
   mainWindow.webContents.setWindowOpenHandler(({ url: target }) => {
-    void shell.openExternal(target);
+    const link = normalizeBrowserUrl(target);
+    if (link) void shell.openExternal(link).catch(() => {});
     return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-redirect', (event, target) => {
+    const link = normalizeBrowserUrl(target);
+    if (!link || new URL(link).origin !== appOrigin) event.preventDefault();
+  });
+  mainWindow.webContents.on('will-navigate', (event, target) => {
+    const link = normalizeBrowserUrl(target);
+    if (link && new URL(link).origin === appOrigin) return;
+    event.preventDefault();
+    if (link) void shell.openExternal(link).catch(() => {});
   });
 
   console.log(
@@ -1239,13 +1372,18 @@ async function handleCloseRequest(win: BrowserWindow) {
     return;
   }
 
+  const english = isEnglishInterface();
+  const runningMessage = english
+    ? (running === 1 ? 'One task is still running.' : `${running} tasks are still running.`)
+    : `还有 ${running} 个任务正在运行。`;
+
   if (action === 'confirm-quit') {
     const { response } = await dialog.showMessageBox(win, {
       type: 'warning',
-      title: '还有任务在运行',
-      message: `还有 ${running} 个任务正在运行。`,
-      detail: '退出会立即中止这些任务，未完成的内容可能丢失。',
-      buttons: ['仍然退出', '取消'],
+      title: english ? 'Tasks still running' : '还有任务在运行',
+      message: runningMessage,
+      detail: english ? 'Quitting stops these tasks immediately and may lose unfinished work.' : '退出会立即中止这些任务，未完成的内容可能丢失。',
+      buttons: english ? ['Quit anyway', 'Cancel'] : ['仍然退出', '取消'],
       defaultId: 1,
       cancelId: 1,
       noLink: true,
@@ -1258,19 +1396,22 @@ async function handleCloseRequest(win: BrowserWindow) {
   // 不另开一个确认框 —— 否则用户要先答「怎么关」再答「确定吗」，很烦。
   const { response } = await dialog.showMessageBox(win, {
     type: 'question',
-    title: '关闭窗口',
-    message: running > 0 ? `还有 ${running} 个任务在运行。` : '要退出应用，还是最小化到托盘？',
-    detail:
-      running > 0
-        ? '最小化到托盘会继续执行这些任务；直接退出会中止它们。'
-        : '最小化到托盘后，单击托盘图标可以重新打开窗口。',
-    buttons: ['最小化到托盘', '直接退出', '取消'],
+    title: english ? 'Close window' : '关闭窗口',
+    message: running > 0 ? runningMessage : (english ? 'Quit Clab or minimize it to the tray?' : '要退出应用，还是最小化到托盘？'),
+    detail: english
+      ? (running > 0 ? 'Minimizing to the tray keeps tasks running. Quitting stops them.' : 'Click the tray icon to reopen the window.')
+      : (running > 0 ? '最小化到托盘会继续执行这些任务；直接退出会中止它们。' : '最小化到托盘后，单击托盘图标可以重新打开窗口。'),
+    buttons: english ? ['Minimize to tray', 'Quit', 'Cancel'] : ['最小化到托盘', '直接退出', '取消'],
     defaultId: 0,
     cancelId: 2,
     noLink: true,
   });
   if (response === 0) win.hide();
   else if (response === 1) closeWindowNow();
+}
+
+function isEnglishInterface() {
+  return resolveLocale(loadPrefs().interfaceLanguage, systemLocaleTag() || app.getLocale()) === 'en';
 }
 
 /**
@@ -1318,12 +1459,14 @@ function createTray() {
   tray.setToolTip('Clab');
   console.log(`[Main] 托盘图标已创建：${iconPath}`);
   tray.on('click', showMainWindow);
-  const menu = Menu.buildFromTemplate([
-    { label: '显示主窗口', click: showMainWindow },
-    { type: 'separator' },
-    { label: '退出', click: () => app.quit() },
-  ]);
-  tray.on('right-click', () => tray?.popUpContextMenu(menu));
+  tray.on('right-click', () => {
+    const english = isEnglishInterface();
+    tray?.popUpContextMenu(Menu.buildFromTemplate([
+      { label: english ? 'Show main window' : '显示主窗口', click: showMainWindow },
+      { type: 'separator' },
+      { label: english ? 'Quit' : '退出', click: () => app.quit() },
+    ]));
+  });
 }
 
 // 单实例：第二次启动时聚焦已有窗口，而不是再开一个抢同一个数据目录
@@ -1372,7 +1515,7 @@ if (!ownsInstance) {
     }
     registerIpc();
     watchSystemTheme();
-    if (USE_HARNESS) authenticateChatVideoRequests();
+    if (USE_HARNESS) authenticateChatMediaRequests();
     await createWindow();
     // 更新检查放在窗口之后：5s 延迟 + 每 6h 一次，绝不阻塞首屏
     updater.start();
@@ -1438,7 +1581,7 @@ app.on('before-quit', () => {
   // P4：同理，终端里的 shell 也不能变成孤儿进程。用户可能正跑着
   // `npm run build`，直接走人会留下一个占着目录的 cmd.exe。
   try {
-    terminal.kill();
+    closeWorkspaceTerminals();
   } catch (err) {
     console.error('[Main] 清理终端失败:', (err as Error).message);
   }

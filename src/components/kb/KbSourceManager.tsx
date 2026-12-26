@@ -1,7 +1,9 @@
-import { EnumSelect } from '../EnumSelect';
 import { useRef, useState } from 'react';
+import { AlertTriangle, Check } from 'lucide-react';
+import { EnumSelect } from '../EnumSelect';
 import { hasNativeDialogs, localFilePath, pickDirectory } from '../../workspace';
-import { BINDING_KIND_LABEL, formatTime } from './format';
+import { useTranslation, type MessageKey } from '../../i18n';
+import { formatTime } from './format';
 import { addKnowledgeSource, indexKnowledgeSource, isSourceIndexing, removeKnowledgeSource } from './kbApi';
 import type { KnowledgeBinding } from './types';
 
@@ -9,22 +11,38 @@ interface Props {
   sources: KnowledgeBinding[];
   onRefresh: () => void;
   onRemove: (id: string) => void;
-  expanded?: boolean;
 }
 
-const errorText = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。';
+const SOURCE_KINDS = ['papers', 'zotero', 'folder', 'obsidian', 'notion', 'endnote', 'mendeley', 'citavi', 'paper-archive'] as const;
+const KIND_LABEL: Record<string, MessageKey> = {
+  papers: 'settings.kb.kind.papers',
+  zotero: 'settings.kb.kind.zotero',
+  folder: 'settings.kb.kind.folder',
+  obsidian: 'settings.kb.kind.obsidian',
+  notion: 'settings.kb.kind.notion',
+  endnote: 'settings.kb.kind.endnote',
+  mendeley: 'settings.kb.kind.mendeley',
+  citavi: 'settings.kb.kind.citavi',
+  'paper-archive': 'settings.kb.kind.papers',
+};
+KIND_LABEL['paper-archive'] = 'settings.kb.kind.paperArchive';
 
-export function KbSourceManager({ sources, onRefresh, onRemove, expanded }: Props) {
-  const [open, setOpen] = useState(false);
+type Feedback = { kind: 'ok' | 'err'; text: string };
+
+export function KbSourceManager({ sources, onRefresh, onRemove }: Props) {
+  const { t } = useTranslation();
   const [kind, setKind] = useState('papers');
   const [path, setPath] = useState('');
   const [label, setLabel] = useState('');
   const [adding, setAdding] = useState(false);
   const [confirmId, setConfirmId] = useState('');
   const [removing, setRemoving] = useState('');
-  const [feedback, setFeedback] = useState('');
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const directoryOnly = kind === 'obsidian' || kind === 'folder';
+  const kindLabel = (value: string) => KIND_LABEL[value] ? t(KIND_LABEL[value]) : value;
+  const errorText = (error: unknown) =>
+    error instanceof Error && error.message ? error.message : t('settings.kb.actionFailed');
 
   async function add() {
     if (!path.trim() || adding) return;
@@ -33,10 +51,10 @@ export function KbSourceManager({ sources, onRefresh, onRemove, expanded }: Prop
       const result = await addKnowledgeSource({ kind, path: path.trim(), label: label.trim() || undefined });
       setPath('');
       setLabel('');
-      setFeedback(`已添加「${result.source.label}」。点「建立索引」后即可检索。`);
+      setFeedback({ kind: 'ok', text: t('settings.kb.added', { label: result.source.label }) });
       onRefresh();
     } catch (e) {
-      setFeedback(errorText(e));
+      setFeedback({ kind: 'err', text: errorText(e) });
     } finally {
       setAdding(false);
     }
@@ -44,12 +62,12 @@ export function KbSourceManager({ sources, onRefresh, onRemove, expanded }: Prop
 
   async function update(source: KnowledgeBinding) {
     const job = indexKnowledgeSource(source.id);
-    setFeedback(`正在为「${source.label}」建立索引。关闭面板后会继续。`);
+    setFeedback({ kind: 'ok', text: t('settings.kb.indexing', { label: source.label }) });
     try {
       const { source: updated } = await job;
-      setFeedback(`「${updated.label}」索引已更新，共 ${updated.documents} 条证据。`);
+      setFeedback({ kind: 'ok', text: t('settings.kb.indexed', { label: updated.label, count: updated.documents }) });
     } catch (e) {
-      setFeedback(errorText(e));
+      setFeedback({ kind: 'err', text: errorText(e) });
     }
   }
 
@@ -59,10 +77,10 @@ export function KbSourceManager({ sources, onRefresh, onRemove, expanded }: Prop
       await removeKnowledgeSource(source.id);
       setConfirmId('');
       onRemove(source.id);
-      setFeedback(`已解除「${source.label}」的绑定。`);
+      setFeedback({ kind: 'ok', text: t('settings.kb.unbound', { label: source.label }) });
       onRefresh();
     } catch (e) {
-      setFeedback(errorText(e));
+      setFeedback({ kind: 'err', text: errorText(e) });
     } finally {
       setRemoving('');
     }
@@ -70,79 +88,92 @@ export function KbSourceManager({ sources, onRefresh, onRemove, expanded }: Prop
 
   return (
     <div className="kb-bindings">
-      {!expanded && <button type="button" className="kb-link" data-kb-manage-sources aria-expanded={open}
-        onClick={() => setOpen(value => !value)}>{open ? '收起资料源管理' : '管理资料源'}</button>}
-      {(expanded || open) && (
-        <div className="kb-binding-body">
-          {sources.some(source => source.indexing) && <button type="button" className="kb-link" onClick={onRefresh}>刷新索引状态</button>}
-          {sources.map(source => (
-            <article key={source.id} className="kb-binding" data-kb-binding={source.id}>
-              <div className="kb-section-head">
-                <b>{source.label}</b>
-                <small>{BINDING_KIND_LABEL[source.kind] || source.kind}</small>
-              </div>
-              <p className="kb-results-meta kb-binding-path">{source.path}</p>
-              <p className="kb-results-meta">{source.indexedAt
-                ? `${source.documents} 条证据 · 上次更新 ${formatTime(source.indexedAt)}`
-                : '待建立索引'}</p>
-              {!!source.warningCount && <details className="kb-results-meta">
-                <summary>{source.warningCount} 条索引提示</summary>
-                {source.warnings?.map((item, i) => <p key={i}>{item}</p>)}
-              </details>}
-              <div className="kb-inline-actions">
-                <button type="button" className="kb-btn" data-kb-source-index
-                  disabled={isSourceIndexing(source.id) || source.indexing || removing === source.id} onClick={() => void update(source)}>
-                  {isSourceIndexing(source.id) || source.indexing ? '正在建立索引…' : source.indexedAt ? '更新索引' : '建立索引'}
-                </button>
-                {confirmId === source.id ? <>
-                  <button type="button" className="kb-btn kb-btn-danger" disabled={removing === source.id}
-                    onClick={() => void remove(source)}>确认解除绑定</button>
-                  <button type="button" className="kb-link" onClick={() => setConfirmId('')}>取消</button>
-                </> : <button type="button" className="kb-link" disabled={isSourceIndexing(source.id) || source.indexing}
-                  onClick={() => setConfirmId(source.id)}>解除绑定</button>}
-              </div>
-            </article>
-          ))}
-          <form className="kb-binding-form" onSubmit={e => { e.preventDefault(); void add(); }}>
-            <h4 className="kb-section-title">添加本机资料源</h4>
-            <div className="grid min-w-0 gap-1 text-caption">资料类型
-              <EnumSelect label="资料类型" size="field" value={kind} onChange={setKind}
-                options={Object.entries(BINDING_KIND_LABEL).map(([value, label]) => ({ value, label }))} />
-            </div>
-            <label>资料源名称（可选）
-              <input className="kb-input" value={label} onChange={e => setLabel(e.target.value)} placeholder="例如：光伏项目论文" />
-            </label>
-            <label>本机路径
-              <input className="kb-input" value={path} onChange={e => setPath(e.target.value)}
-                placeholder={directoryOnly ? '目录的完整路径' : '文件或目录的完整路径'} required />
-            </label>
-            <div className="kb-inline-actions">
-              {hasNativeDialogs() && <>
-                <button type="button" className="kb-btn" onClick={async () => {
-                  const picked = await pickDirectory();
-                  if (picked) setPath(picked);
-                }}>选目录</button>
-                {!directoryOnly && <>
-                  <input type="file" hidden ref={fileInput} onChange={e => {
-                    const file = e.target.files?.[0];
-                    if (file) {
-                      const picked = localFilePath(file);
-                      if (picked) setPath(picked);
-                      else setFeedback('请输入所选文件的完整路径。');
-                    }
-                    e.target.value = '';
-                  }} />
-                  <button type="button" className="kb-btn" onClick={() => fileInput.current?.click()}>选文件</button>
-                </>}
-              </>}
-              <button type="submit" className="kb-btn kb-btn-primary" disabled={!path.trim() || adding}>
-                {adding ? '正在添加…' : '添加资料源'}
-              </button>
-            </div>
-          </form>
-          {feedback && <p role="status" className="kb-results-meta">{feedback}</p>}
+      {sources.length === 0 && <p className="kb-settings-empty" data-kb-sources-empty>{t('settings.kb.sourcesEmpty')}</p>}
+      {sources.some(source => source.indexing) && <div className="kb-settings-source-tools">
+        <button type="button" className="kb-link" onClick={onRefresh}>{t('settings.kb.refreshSourceStatus')}</button>
+      </div>}
+      {sources.map(source => (
+        <article key={source.id} className="kb-binding" data-kb-binding={source.id}>
+          <div className="kb-section-head kb-binding-head">
+            <b>{source.label}</b>
+            <small className="kb-results-meta">{kindLabel(source.kind)}</small>
+          </div>
+          <p className="kb-results-meta kb-binding-path">{source.path}</p>
+          <p className="kb-results-meta">{source.indexedAt
+            ? t('settings.kb.indexMeta', { count: source.documents, time: formatTime(source.indexedAt) })
+            : t('settings.kb.notIndexed')}</p>
+          {!!source.warningCount && <details className="kb-results-meta kb-binding-warnings">
+            <summary>{t('settings.kb.warnings', { count: source.warningCount })}</summary>
+            {source.warnings?.map((item, index) => <p key={index}>{item}</p>)}
+          </details>}
+          <div className="kb-inline-actions">
+            <button type="button" className="tc-btn-secondary" data-kb-source-index
+              disabled={isSourceIndexing(source.id) || source.indexing || removing === source.id}
+              onClick={() => void update(source)}>
+              {isSourceIndexing(source.id) || source.indexing
+                ? t('settings.kb.indexingAction')
+                : source.indexedAt ? t('settings.kb.reindexAction') : t('settings.kb.indexAction')}
+            </button>
+            {confirmId === source.id ? <>
+              <button type="button" className="tc-btn-secondary kb-danger-action" disabled={removing === source.id}
+                onClick={() => void remove(source)}>{t('settings.kb.confirmUnbind')}</button>
+              <button type="button" className="kb-link" onClick={() => setConfirmId('')}>{t('settings.kb.cancel')}</button>
+            </> : <button type="button" className="kb-link" disabled={isSourceIndexing(source.id) || source.indexing}
+              onClick={() => setConfirmId(source.id)}>{t('settings.kb.unbind')}</button>}
+          </div>
+        </article>
+      ))}
+      <form className="kb-binding-form" data-kb-source-form onSubmit={event => { event.preventDefault(); void add(); }}>
+        <h4 className="kb-settings-subtitle">{t('settings.kb.addSourceTitle')}</h4>
+        <div className="kb-binding-field">
+          <span>{t('settings.kb.sourceKindLabel')}</span>
+          <EnumSelect label={t('settings.kb.sourceKindLabel')} size="field" value={kind} onChange={setKind}
+            options={SOURCE_KINDS.map(value => ({ value, label: kindLabel(value) }))} />
         </div>
-      )}
+        <label>
+          {t('settings.kb.sourceNameLabel')}
+          <input className="kb-input" value={label} onChange={event => setLabel(event.target.value)}
+            placeholder={t('settings.kb.sourceNamePlaceholder')} />
+        </label>
+        <label>
+          {t('settings.kb.sourcePathLabel')}
+          <input className="kb-input" value={path} onChange={event => setPath(event.target.value)}
+            placeholder={directoryOnly ? t('settings.kb.sourcePathPlaceholderDir') : t('settings.kb.sourcePathPlaceholderFile')} required />
+        </label>
+        <div className="kb-inline-actions kb-binding-actions">
+          {hasNativeDialogs() && <>
+            <button type="button" className="tc-btn-secondary" onClick={async () => {
+              const picked = await pickDirectory();
+              if (picked) setPath(picked);
+            }}>{t('settings.kb.pickDirectory')}</button>
+            {!directoryOnly && <>
+              <input type="file" hidden ref={fileInput} onChange={event => {
+                const file = event.target.files?.[0];
+                if (file) {
+                  const picked = localFilePath(file);
+                  if (picked) setPath(picked);
+                  else setFeedback({ kind: 'err', text: t('settings.kb.pathRequired') });
+                }
+                event.target.value = '';
+              }} />
+              <button type="button" className="tc-btn-secondary" onClick={() => fileInput.current?.click()}>
+                {t('settings.kb.pickFile')}
+              </button>
+            </>}
+          </>}
+          <button type="submit" className="tc-btn-brand" disabled={!path.trim() || adding}>
+            {adding ? t('settings.kb.addingSource') : t('settings.kb.addSource')}
+          </button>
+        </div>
+      </form>
+      {feedback && <p className={`kb-feedback${feedback.kind === 'err' ? ' is-error' : ''}`}
+        data-kb-source-feedback data-kind={feedback.kind}
+        role={feedback.kind === 'err' ? 'alert' : 'status'}>
+        {feedback.kind === 'ok'
+          ? <Check size={13} strokeWidth={1.5} aria-hidden="true" />
+          : <AlertTriangle size={13} strokeWidth={1.5} aria-hidden="true" />}
+        {feedback.text}
+      </p>}
     </div>
   );
 }

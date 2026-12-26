@@ -7,11 +7,36 @@
  */
 
 import type { Express } from 'express';
-import { computeMetrics, computeWorkActivity } from '../metrics.js';
+import { computeAgentCardStats, computeMetrics, computeWorkActivity } from '../metrics.js';
 import { readAgentQuotaGroups } from '../agents/quota-registry.js';
 import { registry } from '../agents/registry.js';
+import { readUsageDashboard } from '../usage-dashboard.js';
+import { USAGE_DIMENSIONS, USAGE_WINDOWS } from '../../shared/usage-dashboard.js';
 
 export function registerMetricsRoutes(app: Express): void {
+  app.get('/api/agents/:agentId/card-stats', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      res.json(computeAgentCardStats(req.params.agentId));
+    } catch {
+      res.status(500).json({ error: 'stats_unavailable' });
+    }
+  });
+
+  app.get('/api/metrics/usage', (req, res) => {
+    const days = USAGE_WINDOWS.find(value => String(value) === req.query.days) ?? 7;
+    const { model, channel, group } = req.query;
+    const dimension = USAGE_DIMENSIONS.find(value => value === req.query.dimension) ?? 'model';
+    res.set('Cache-Control', 'no-store');
+    try {
+      res.json(readUsageDashboard(days, typeof model === 'string' ? model : undefined,
+        typeof channel === 'string' ? channel : undefined, Date.now(), dimension,
+        typeof group === 'string' ? group : undefined));
+    } catch {
+      res.sendStatus(500);
+    }
+  });
+
   app.get('/api/metrics/quotas', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     if (req.query.stream === '1') {

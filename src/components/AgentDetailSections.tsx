@@ -1,8 +1,11 @@
 import type { ReactNode } from 'react';
 import { useEffect, useState } from 'react';
+import { ChevronDown } from 'lucide-react';
 import { InstallCard } from './InstallCard';
 import { VendorComponentRow } from './VendorComponentCard';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
+import { GroupAgentCheck } from './GroupAgentCheck';
+import { AntigravityProxySettings } from './AntigravityProxySettings';
 import { InfoHint } from './InfoHint';
 import { describeProvenance, asProvenance } from '../../shared/provenance';
 import { subscribeCredentialChanges } from '../lib/credentialEvents';
@@ -59,13 +62,25 @@ export function AgentDetailSections({
   onOpenCredential,
   onPersonalAccountLogin,
   onStartChat,
+  grouped = false,
+  hideDescription = false,
+  onlySections,
+  flat = false,
 }: {
   agent: RegisteredAgent;
+  /** 名片模式：模块收进可折叠分组卡（默认态按各组门禁/排障需求设定） */
+  grouped?: boolean;
+  /** 名片 hero 已展示简介时置 true，避免同页重复两遍 */
+  hideDescription?: boolean;
+  /** 只渲染指定 groupKey 的子集（名片内联折叠行按桶拆开放入） */
+  onlySections?: string[];
+  /** 平铺模式：外层折叠行已由名片提供，内部只渲染小标题与行，不再包一层卡 */
+  flat?: boolean;
   /**
    * 装完之后重新探测。**可选** —— 弹窗里不给这个回调（那里是「看一眼就走」）。
    * A177：参数是 agentId，调用方只会探测**这一个**条目。
    */
-  onReprobe?: (agentId: string) => void;
+  onReprobe?: (agentId: string) => unknown | Promise<unknown>;
   /** 跳设置页对应凭据行（`method:'key'` 的条目用） */
   onOpenCredential?: (agentId: string) => void;
   onPersonalAccountLogin?: () => void;
@@ -99,13 +114,23 @@ export function AgentDetailSections({
    *
    * 拿不到（null）时整块不渲染：读不到 ≠ 没有账号，摆一行「未知」只会误导。
    */
-  const account = useAgentAccount(agent.id);
+  const show = (key: string) => !onlySections || onlySections.includes(key);
+  const account = useAgentAccount(show('account') ? agent.id : undefined);
 
   // A222：登录流完成后只刷新这一个条目。`onReprobe` 在弹窗里可能没有；
   // 那种场合靠服务端 onSettled 的强制重探 + 名册轮询把状态带回来。
-  const login = useAgentLogin(agent.id, agent.status.authUrl, ok => {
-    if (ok) onReprobe?.(agent.id);
-  });
+  // 目前只有腾讯 SDK（缺省 sdkProvider）走应用内浏览器授权流。
+  const supportsSdkLogin = agent.kind === 'sdk' && !agent.apiKeyOnly && !agent.login &&
+    (agent.sdkProvider === undefined || agent.sdkProvider === 'tencent');
+  const login = useAgentLogin(
+    agent.id,
+    agent.status.authUrl,
+    ok => { if (ok) void onReprobe?.(agent.id); },
+    supportsSdkLogin
+  );
+  const showLoginButton = !agent.login && view.key !== 'ready' &&
+    (supportsSdkLogin || (entry === 'login' && Boolean(agent.status.authUrl)));
+  const showLoginGuide = entry === 'login' && !agent.login && !agent.status.authUrl && !supportsSdkLogin;
 
   // A115：整页共用的排版刻度（理由见文件头）。值写成常量而不是散在 JSX 里，
   // 是为了让「加一块新内容」时直接抄这两个名字，不会再长出第四种规格。
@@ -120,6 +145,9 @@ export function AgentDetailSections({
   const CARD_INNER = 'rounded-lg';
   /** chip：能力 / 过程能力两种 chip 必须同规格，否则同屏并排会一大一小 */
   const CHIP = 'rounded-md px-2 py-1 text-secondary';
+  /** grouped 模式下外卡已由 DetailGroup 提供，内层只留行间分隔线，不叠第二层卡片底色 */
+  const ROWS_BOX = grouped || flat ? 'tc-detail-rows' : `tc-detail-rows overflow-hidden ${CARD}`;
+  const ROWS_STYLE = grouped || flat ? undefined : { backgroundColor: 'var(--td-bg-color-container)' };
 
   // ── 身份（A68）──
   const surfaceLabel = agent.surface ? SURFACE_META[agent.surface]?.label : undefined;
@@ -158,7 +186,7 @@ export function AgentDetailSections({
     : entry === 'install' || agent.status.availability === 'not-installed' ||
       agent.status.availability === 'needs-setup';
   const vendorComponent = (
-    !agent.status.sdkMissing && !(agent.id === 'claude' && agent.status.binaryPath) && <VendorComponentRow
+    !flat && !agent.status.sdkMissing && !(agent.id === 'claude' && agent.status.binaryPath) && <VendorComponentRow
       agentId={agent.id}
       onInstalled={onReprobe ? () => onReprobe(agent.id) : undefined}
     />
@@ -225,18 +253,37 @@ export function AgentDetailSections({
 
   return (
     <>
-      <section className="mt-6 first:mt-0" data-agent-connection tabIndex={-1}>
-        <h3 className="tc-section-title mb-2">基本信息</h3>
-        <div className={`tc-detail-rows overflow-hidden ${CARD}`} style={{ backgroundColor: 'var(--td-bg-color-container)' }}>
+      {show('connection') && (
+      <DetailGroup
+        grouped={grouped}
+        flat={flat}
+        groupKey="connection"
+        title={agent.id === 'antigravity' ? t('agentProxy.connection') : '基本信息'}
+        className="mt-6 first:mt-0"
+        sectionProps={{ 'data-agent-connection': true, tabIndex: -1 }}
+      >
+        <div className={ROWS_BOX} style={ROWS_STYLE}>
           {environmentStatus && (
             <DetailRow label={t('agentDetail.environment')} value={<span data-agent-environment>{t(environmentStatus)}</span>} />
           )}
-          {entry === 'details' && statusCopy.detail && (
+          {(entry === 'details' || view.key !== 'ready') && statusCopy.detail && (
             <DetailRow label={t('agentDetail.connectionDetails')} value={<span data-agent-status-detail>{statusCopy.detail}</span>} />
           )}
+          {view.key !== 'ready' && (
+            <div className={`${ROW_X} ${ROW_Y}`} data-agent-connection-check>
+              <GroupAgentCheck
+                agentId={agent.id}
+                agent={agent}
+                onReprobe={onReprobe}
+                canReprobe={!showInstallCard || !onReprobe}
+                preferAgent
+              />
+            </div>
+          )}
+          {agent.id === 'antigravity' && <AntigravityProxySettings />}
           {agent.status.desktopInstallations?.length ? (
             <DetailRow label={t('agentDetail.detectedDesktopApps')} value={
-              <ul className="space-y-2">
+              <ul className="m-0 list-none space-y-2 p-0" role="list" data-agent-desktop-apps>
                 {agent.status.desktopInstallations.map(({ name, path }) => (
                   <li key={path}>
                     <span className="block">{name}</span>
@@ -253,7 +300,7 @@ export function AgentDetailSections({
               地址由探测以结构化字段给出，不从文案里抠 URL；
               target=_blank 会被主进程的 setWindowOpenHandler 转交
               系统浏览器打开（不在应用内开新窗口）。 */}
-          {entry === 'login' && !agent.login && agent.status.authUrl && (
+          {showLoginButton && (
             <div className={`${ROW_X} ${ROW_Y}`}>
               <button
                 type="button"
@@ -262,7 +309,7 @@ export function AgentDetailSections({
                 disabled={!login.canOpen}
                 onClick={login.openLogin}
               >
-                去登录 {agent.name}
+                {t('agentDetail.login', { name: agent.name })}
               </button>
               {login.label && (
                 <div
@@ -275,7 +322,7 @@ export function AgentDetailSections({
               )}
             </div>
           )}
-          {entry === 'login' && !agent.login && !agent.status.authUrl && (
+          {showLoginGuide && (
             <p className={`${ROW_X} ${ROW_Y} text-body`} data-agent-login-guide tabIndex={-1}>
               {(agent.kind === 'cli' && agent.recoveryHint) || t('agentDetail.loginGuide', { name: agent.name })}
             </p>
@@ -346,22 +393,28 @@ export function AgentDetailSections({
             </div>
           )}
         </div>
-      </section>
+      </DetailGroup>
+      )}
 
       {/* 身份（A68）：把「这是哪个产品、哪个区、算谁的额度」一次说清。
           没有这些字段时整块不出现 —— 老后端 / 老夹具下不显示「未知」，
           宁可不显示，也不摆一行查不到的值。 */}
-      {hasIdentity && (
-        <section className="mt-6" data-agent-identity>
-          <h3 className="tc-section-title mb-2">身份</h3>
-          <div className={`tc-detail-rows overflow-hidden ${CARD}`} style={{ backgroundColor: 'var(--td-bg-color-container)' }}>
+      {show('identity') && hasIdentity && (
+        <DetailGroup
+          grouped={grouped}
+          flat={flat}
+          groupKey="identity"
+          title="身份"
+          sectionProps={{ 'data-agent-identity': true }}
+        >
+          <div className={ROWS_BOX} style={ROWS_STYLE}>
             {agent.familyName && <DetailRow label="产品族" value={agent.familyName} />}
             {surfaceLabel && <DetailRow label="产品形态" value={surfaceLabel} />}
             {regionText && <DetailRow label="区域" value={regionText} />}
             {agent.authScopeName && <DetailRow label="账号体系" value={agent.authScopeName} />}
             {/* 端点用 mono：主机名是给人核对用的，等宽字体才不会把 l/1/O/0 看混 */}
             {agent.endpointHosts && agent.endpointHosts.length > 0 && (
-              <DetailRow label="请求端点" value={agent.endpointHosts.join(' · ')} mono />
+              <DetailRow label="请求端点" value={agent.endpointHosts.map(host => <span key={host} className="block">{host}</span>)} mono />
             )}
             {relationship && <DetailRow label="同族关系" value={relationship} />}
             {/* A69：上次实际请求走的账号体系（目前只有 zcode）。
@@ -373,13 +426,15 @@ export function AgentDetailSections({
                 label="上次请求"
                 value={
                   <>
-                    {agent.lastRequest.accountLabel} · {agent.lastRequest.model}
+                    <span className="flex flex-wrap gap-x-2">
+                      <span>{agent.lastRequest.accountLabel}</span><span>{agent.lastRequest.model}</span>
+                    </span>
                     {/* A115：`text-[12px]` → `text-secondary`（同一字号的唯一写法） */}
                     <span
-                      className="mt-0.5 block text-secondary leading-relaxed"
+                      className="mt-0.5 flex flex-wrap gap-x-2 text-secondary leading-relaxed"
                       style={{ color: 'var(--td-text-color-placeholder)' }}
                     >
-                      {formatAgo(agent.lastRequest.at)} · 来源 {agent.lastRequest.source}
+                      <span>{formatAgo(agent.lastRequest.at)}</span><span>来源 {agent.lastRequest.source}</span>
                     </span>
                   </>
                 }
@@ -406,8 +461,8 @@ export function AgentDetailSections({
                       className={`${CARD_INNER} px-3 py-2`}
                       style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}
                     >
-                      <div className="text-body" style={{ color: 'var(--td-text-color-primary)' }}>
-                        {s.name} · {s.regionName}
+                      <div className="flex flex-wrap gap-x-2 text-body" style={{ color: 'var(--td-text-color-primary)' }}>
+                        <span>{s.name}</span><span>{s.regionName}</span>
                       </div>
                       <div
                         className="mt-0.5 break-all font-mono text-secondary"
@@ -449,7 +504,7 @@ export function AgentDetailSections({
               </div>
             )}
           </div>
-        </section>
+        </DetailGroup>
       )}
 
       {/* 账号与权益（A152）──
@@ -462,13 +517,15 @@ export function AgentDetailSections({
 
           为什么放在「身份」后面：「这是哪个产品」读完，紧接着要回答的
           就是「算谁的账号、领了什么」。 */}
-      {account && (
-        <section className="mt-6" data-agent-account>
-          <h3 className="tc-section-title mb-2">账号与权益</h3>
-          <div
-            className={`tc-detail-rows overflow-hidden ${CARD}`}
-            style={{ backgroundColor: 'var(--td-bg-color-container)' }}
-          >
+      {show('account') && account && (
+        <DetailGroup
+          grouped={grouped}
+          flat={flat}
+          groupKey="account"
+          title="账号与权益"
+          sectionProps={{ 'data-agent-account': true }}
+        >
+          <div className={ROWS_BOX} style={ROWS_STYLE}>
             {/* P0：账号数据自报来源与时间。老服务端没给就明说「未知」，
                 绝不因为拿不到数据就省掉 —— 省掉反而最像「实时」。 */}
             <div
@@ -490,15 +547,17 @@ export function AgentDetailSections({
                 value={
                   account.identity.email || account.identity.name ? (
                     <>
-                      {account.identity.name}
-                      {account.identity.name && account.identity.email ? ' · ' : ''}
-                      {/* 邮箱必须掩码：详情页是会被截图分享的地方 */}
-                      {account.identity.email ? maskEmail(account.identity.email) : ''}
+                      <span className="flex flex-wrap gap-x-2">
+                        {account.identity.name && <span>{account.identity.name}</span>}
+                        {/* 邮箱必须掩码：详情页是会被截图分享的地方 */}
+                        {account.identity.email && <span>{maskEmail(account.identity.email)}</span>}
+                      </span>
                       <span
-                        className="mt-0.5 block text-secondary leading-relaxed"
+                        className="mt-0.5 flex flex-wrap gap-x-2 text-secondary leading-relaxed"
                         style={{ color: 'var(--td-text-color-placeholder)' }}
                       >
-                        {[account.identity.planLabel, account.identity.source].filter(Boolean).join(' · ')}
+                        {account.identity.planLabel && <span>{account.identity.planLabel}</span>}
+                        {account.identity.source && <span>{account.identity.source}</span>}
                       </span>
                     </>
                   ) : (
@@ -532,7 +591,7 @@ export function AgentDetailSections({
                             color: s.effective ? 'var(--td-brand-color)' : 'var(--td-warning-color)',
                           }}
                         >
-                          {s.effective ? '生效中' : `未生效 · ${s.detail || '状态未知'}`}
+                          {s.effective ? '生效中' : `未生效（${s.detail || '状态未知'}）`}
                         </span>
                       </span>
                     ))}
@@ -609,7 +668,7 @@ export function AgentDetailSections({
                           className="mt-1 text-secondary leading-relaxed"
                           style={{ color: 'var(--td-text-color-placeholder)' }}
                         >
-                          含 {plan.models.join(' · ')}
+                          含 {plan.models.join('、')}
                         </div>
                       )}
                     </div>
@@ -621,7 +680,7 @@ export function AgentDetailSections({
 
           {account.note && (
             <p
-              className="mt-2 text-secondary leading-relaxed"
+              className={`mt-2 text-secondary leading-relaxed ${grouped || flat ? 'px-4' : ''}`}
               data-account-note
               style={{ color: 'var(--td-text-color-placeholder)' }}
             >
@@ -629,7 +688,7 @@ export function AgentDetailSections({
             </p>
           )}
           <p
-            className="mt-1 text-secondary leading-relaxed"
+            className={`mt-1 text-secondary leading-relaxed ${grouped || flat ? 'px-4' : ''}`}
             data-account-model-note
             style={{ color: 'var(--td-text-color-placeholder)' }}
           >
@@ -637,21 +696,20 @@ export function AgentDetailSections({
           </p>
           {account.switchHint && (
             <p
-              className="mt-1 text-secondary leading-relaxed"
+              className={`mt-1 text-secondary leading-relaxed ${grouped || flat ? 'px-4' : ''}`}
               data-account-switch-hint
               style={{ color: 'var(--td-brand-color)' }}
             >
               {account.switchHint}
             </p>
           )}
-        </section>
+        </DetailGroup>
       )}
 
       {/* 擅长领域 */}
-      {capabilities.length > 0 && (
-        <section className="mt-6">
-          <h3 className="tc-section-title mb-2">擅长领域</h3>
-          <div className="flex flex-wrap gap-2">
+      {show('capabilities') && capabilities.length > 0 && (
+        <DetailGroup grouped={grouped} flat={flat} groupKey="capabilities" title="擅长领域">
+          <div className={`flex flex-wrap gap-2 ${grouped || flat ? 'px-4' : ''}`}>
             {capabilities.map(({ key, meta: cm }) => (
               <span
                 key={key}
@@ -668,7 +726,7 @@ export function AgentDetailSections({
               </span>
             ))}
           </div>
-        </section>
+        </DetailGroup>
       )}
 
       {/* 过程能力（A111）──
@@ -683,30 +741,34 @@ export function AgentDetailSections({
           P2：清单之外再挂一行**观测事实**（最近一次 run 实际给出了什么）。
           声明是静态的、可能过期；这一行才是投影器数出来的。两者不一致时
           必须让用户看见 —— 「清单说有、实际一次没给」正是要消灭的那种谎。 */}
-      {(agent.eventCapabilities || agent.observedCapabilities) && (() => {
+      {show('event-capabilities') && (agent.eventCapabilities || agent.observedCapabilities) && (() => {
         const declared = agent.eventCapabilities ?? [];
         const observedProfile = agent.observedCapabilities;
         const observed = observedProfile?.observed ?? [];
         const observedSet = new Set(observed);
         const undeclared = observed.filter(k => !declared.includes(k));
+        const capabilityHint = (
+          <InfoHint
+            label="过程能力说明"
+            text="这份清单来自 Agent 自己声明的能力；虚线置灰表示它没有暴露这类执行过程。"
+            note={
+              declared.length === 0 && !observedProfile
+                ? '这个 Agent 只返回最终回答，不暴露执行过程。'
+                : undefined
+            }
+          />
+        );
         return (
-          <section className="mt-6" data-agent-event-capabilities>
-            {/* A222 / UI 收口：标题不再配一段常驻小字。虚线置灰的 chip 自己已经
-                写着「（不支持）」，再补一句「只返回最终回答」是同一件事说两遍；
-                确实需要解释（全灰看起来像坏了）时收进标题旁唯一的 info 图标。 */}
-            <div className="mb-2 flex items-center gap-1.5">
-              <h3 className="tc-section-title">过程能力</h3>
-              <InfoHint
-                label="过程能力说明"
-                text="这份清单来自 Agent 自己声明的能力；虚线置灰表示它没有暴露这类执行过程。"
-                note={
-                  declared.length === 0 && !observedProfile
-                    ? '这个 Agent 只返回最终回答，不暴露执行过程。'
-                    : undefined
-                }
-              />
-            </div>
-            <div className="flex flex-wrap gap-2">
+          <DetailGroup
+            grouped={grouped}
+            flat={flat}
+            groupKey="event-capabilities"
+            title="过程能力"
+            sectionProps={{ 'data-agent-event-capabilities': true }}
+            titleExtra={capabilityHint}
+          >
+            {/* 折叠态下 info 按钮不放进 summary（避免按钮嵌套交互），移到正文上方 */}
+            <div className={`flex flex-wrap gap-2 ${grouped || flat ? 'px-4' : ''}`}>
               {EVENT_CAPABILITY_ORDER.map(key => {
                 const meta = EVENT_CAPABILITY_META[key];
                 const supported = declared.includes(key);
@@ -747,12 +809,12 @@ export function AgentDetailSections({
             </div>
             {observedProfile && (
               <p
-                className="mt-2 text-secondary"
+                className={`mt-2 text-secondary ${grouped || flat ? 'px-4' : ''}`}
                 data-observed-capabilities
                 style={{ color: 'var(--td-text-color-placeholder)' }}
               >
                 {observed.length > 0
-                  ? `最近一次运行（${observedProfile.key.model ?? '默认模型'} · ${observedProfile.key.gateway}）实际给出：${observed
+                  ? `最近一次运行（${observedProfile.key.model ?? '默认模型'}，${observedProfile.key.gateway}）实际给出：${observed
                       .map(k => EVENT_CAPABILITY_META[k].label)
                       .join('、')}`
                   : '最近一次运行只返回了最终回答 —— 上面这些过程能力一项都没出现。'}
@@ -760,23 +822,26 @@ export function AgentDetailSections({
                   `；其中「${undeclared.map(k => EVENT_CAPABILITY_META[k].label).join('、')}」清单里没有声明`}
               </p>
             )}
-          </section>
+          </DetailGroup>
         );
       })()}
 
       {/* 结构化技能（参考 A2A AgentSkill）：展示可承接的具体任务及其数据形式。 */}
-      {(agent.skills?.length ?? 0) > 0 && (
-        <section className="mt-6" data-agent-skills>
-          <h3 className="tc-section-title mb-2">可承接的任务</h3>
-          {/* A222 / UI 收口：「关键词：」是给一串标签贴的重复标签，改成 chip 让排版
-              自己说明这是一组标签；输入 / 输出的数据形式确实不显然，但也不是每次
-              都要读，收进标题旁唯一的 info 图标里。 */}
-          <div className={`tc-detail-rows overflow-hidden ${CARD}`} style={{ backgroundColor: 'var(--td-bg-color-container)' }}>
+      {show('skills') && (agent.skills?.length ?? 0) > 0 && (
+        <DetailGroup
+          grouped={grouped}
+          flat={flat}
+          groupKey="skills"
+          title="可承接的任务"
+          defaultOpen={false}
+          sectionProps={{ 'data-agent-skills': true }}
+        >
+          <div className={ROWS_BOX} style={ROWS_STYLE}>
             {agent.skills!.map(skill => {
               const modes = [
                 skill.inputModes?.length ? `输入 ${skill.inputModes.join(', ')}` : '',
                 skill.outputModes?.length ? `输出 ${skill.outputModes.join(', ')}` : '',
-              ].filter(Boolean).join(' · ');
+              ].filter(Boolean).join('，');
               return (
                 <div key={skill.id} className={`${ROW_X} ${ROW_Y}`} data-agent-skill={skill.id}>
                   <div className="flex items-center gap-1.5">
@@ -801,13 +866,12 @@ export function AgentDetailSections({
               );
             })}
           </div>
-        </section>
+        </DetailGroup>
       )}
 
       {/* 介绍 */}
-      {agent.description && (
-        <section className="mt-6">
-          <h3 className="tc-section-title mb-2">介绍</h3>
+      {show('intro') && agent.description && !hideDescription && (
+        <DetailGroup grouped={grouped} flat={flat} groupKey="intro" title="介绍">
           <p
             className={`${CARD} ${ROW_X} ${ROW_Y} text-body leading-relaxed`}
             style={{
@@ -817,14 +881,19 @@ export function AgentDetailSections({
           >
             {agent.description}
           </p>
-        </section>
+        </DetailGroup>
       )}
 
       {/* 技术信息：路径与错误只在存在时才出现，没有就不占位 */}
-      {(agent.status.binaryPath || agent.status.lastError) && (
-        <section className="mt-6">
-          <h3 className="tc-section-title mb-2">技术信息</h3>
-          <div className={`tc-detail-rows overflow-hidden ${CARD}`} style={{ backgroundColor: 'var(--td-bg-color-container)' }}>
+      {show('tech') && (agent.status.binaryPath || agent.status.lastError) && (
+        <DetailGroup
+          grouped={grouped}
+          flat={flat}
+          groupKey="tech"
+          title="技术信息"
+          defaultOpen={false}
+        >
+          <div className={ROWS_BOX} style={ROWS_STYLE}>
             {agent.status.binaryPath && (
               <DetailRow label="可执行文件" value={agent.status.binaryPath} mono />
             )}
@@ -832,9 +901,98 @@ export function AgentDetailSections({
               <DetailRow label="上次错误" value={agent.status.lastError} error />
             )}
           </div>
-        </section>
+        </DetailGroup>
       )}
     </>
+  );
+}
+
+/**
+ * 分组外壳：弹窗（grouped=false）保持原「小标题 + 内容」直排；
+ * 名片（grouped=true）收进原生 <details>/<summary> 折叠卡。
+ *
+ * - `open` 传常量：React 前后 props 相同不会回写 DOM，用户手动开合的状态不被重渲染冲掉。
+ * - `sectionProps` 始终挂在内部 <section> 上（而非外层 <details>），
+ *   使 [data-agent-account] button 计数、[data-agent-*] 选择器语义与原先一致。
+ */
+function DetailGroup({
+  grouped,
+  flat = false,
+  groupKey,
+  title,
+  defaultOpen = true,
+  className = 'mt-6',
+  sectionProps,
+  titleExtra,
+  children,
+}: {
+  grouped: boolean;
+  flat?: boolean;
+  groupKey: string;
+  title: string;
+  defaultOpen?: boolean;
+  className?: string;
+  sectionProps?: Record<string, unknown>;
+  titleExtra?: ReactNode;
+  children: ReactNode;
+}) {
+  if (flat) {
+    return (
+      <section className="mt-4 first:mt-0" {...sectionProps}>
+        <div className="mb-1 flex items-center gap-1.5 px-4">
+          <h4
+            className="m-0 text-secondary font-medium"
+            style={{ color: 'var(--td-text-color-secondary)' }}
+          >
+            {title}
+          </h4>
+          {titleExtra}
+        </div>
+        {children}
+      </section>
+    );
+  }
+  if (!grouped) {
+    return (
+      <section className={className} {...sectionProps}>
+        {titleExtra ? (
+          <div className="mb-2 flex items-center gap-1.5">
+            <h3 className="tc-section-title">{title}</h3>
+            {titleExtra}
+          </div>
+        ) : (
+          <h3 className="tc-section-title mb-2">{title}</h3>
+        )}
+        {children}
+      </section>
+    );
+  }
+  return (
+    <details
+      open={defaultOpen}
+      className="tc-profile-group overflow-hidden rounded-xl"
+      style={{
+        backgroundColor: 'var(--td-bg-color-container)',
+        border: '1px solid var(--tc-edge)',
+      }}
+      data-profile-group={groupKey}
+    >
+      <summary
+        className="tc-profile-summary flex min-h-11 cursor-pointer items-center justify-between gap-2 px-4 py-2.5 select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--td-brand-color)]"
+      >
+        <span className="tc-section-title">{title}</span>
+        <ChevronDown
+          size={16}
+          className="tc-profile-chevron shrink-0"
+          style={{ color: 'var(--td-text-color-placeholder)' }}
+          aria-hidden="true"
+        />
+      </summary>
+      <section className="pb-3" {...sectionProps}>
+        {titleExtra && <div className="mb-1 flex justify-end px-4">{titleExtra}</div>}
+        {children}
+      </section>
+    </details>
   );
 }
 
@@ -862,7 +1020,7 @@ export function DetailRow({
       >
         {label}
       </span>
-      <span
+      <div
         className={`min-w-0 flex-1 text-body leading-relaxed ${mono ? 'break-all font-mono' : 'break-words'}`}
         style={{
           color: error ? 'var(--td-error-color)' : 'var(--td-text-color-primary)',
@@ -870,7 +1028,7 @@ export function DetailRow({
         }}
       >
         {value}
-      </span>
+      </div>
     </div>
   );
 }
@@ -927,16 +1085,21 @@ function formatAgo(iso: string): string {
  * 明明已经重探过，界面就是不动。事件按 agentId 过滤，避免别的 Agent 保存
  * 凭据时把这一页也闪一下。
  */
-function useAgentAccount(agentId: string): AgentAccount | null {
+function useAgentAccount(agentId: string | undefined): AgentAccount | null {
   const [account, setAccount] = useState<AgentAccount | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => subscribeCredentialChanges(event => {
+    if (!agentId) return;
     if (event.agentId && event.agentId !== agentId) return;
     setRefreshKey(v => v + 1);
   }), [agentId]);
 
   useEffect(() => {
+    if (!agentId) {
+      setAccount(null);
+      return;
+    }
     let alive = true;
     setAccount(null);
     api.get(`/api/agents/${encodeURIComponent(agentId)}/account`)

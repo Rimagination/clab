@@ -1,12 +1,11 @@
 import { CompactButton } from './CompactButton';
 import { ModelAvatar } from './ModelAvatar';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Button, Checkbox, Input, MessagePlugin, Tag } from 'tdesign-react';
 import { EnumSelect } from './EnumSelect';
-import { Check, Plus, RefreshCw, X, Zap } from 'lucide-react';
+import { Check, RefreshCw, X, Zap } from 'lucide-react';
 import {
   chatUrlOf,
-  dialectLabel,
   modelsUrlOf,
   type ProviderDialect,
 } from '../../shared/providerUrl';
@@ -36,7 +35,7 @@ import { api } from '../api';
  * 请求的 URL 回显出来，用户当场就能发现自己少写了 `/v1`。
  */
 
-interface ProviderSpec {
+export interface ProviderSpec {
   id: string;
   name: string;
   baseUrl: string;
@@ -93,7 +92,11 @@ interface Preset {
  * 预设只填地址与格式，**不填模型**：模型必须从清单里拉或用户自己写。
  * 写死模型名正是 A114 那个 404 的来源（预设里的模型可能已下线）。
  */
-const PRESETS: Preset[] = [
+export const PRESETS: Preset[] = [
+  { key: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', dialect: 'openai' },
+  { key: 'anthropic', label: 'Anthropic', baseUrl: 'https://api.anthropic.com/v1', dialect: 'anthropic' },
+  { key: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', dialect: 'openai' },
+  { key: 'qwen', labelKey: 'service.aliyun', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', dialect: 'openai' },
   { key: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', dialect: 'openai' },
   { key: 'zhipu', labelKey: 'settings.provider.preset.zhipu', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', dialect: 'openai' },
   { key: 'siliconflow', label: 'SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', dialect: 'openai' },
@@ -109,96 +112,26 @@ const DIALECT_OPTIONS: Array<{ value: ProviderDialect; label: string }> = [
 ];
 
 interface ProviderSettingsProps {
-  /** 增删改成功后通知父级重拉 Agent 名册（通讯录与模型下拉都依赖它） */
-  onChanged?: () => void;
-  /** 从通讯录「+」进来时直接打开新增表单并滚到可见处 */
-  autoOpen?: boolean;
+  item?: ProviderSpec;
+  onChanged: () => void;
+  onCancel: () => void;
 }
 
-export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps) {
+export function ProviderSettings({ item, onChanged, onCancel }: ProviderSettingsProps) {
   const { t } = useTranslation();
-  const rootRef = useRef<HTMLDivElement>(null);
   const presetLabel = (p: Preset) => (p.labelKey ? t(p.labelKey) : (p.label ?? p.key));
-  const [list, setList] = useState<ProviderSpec[]>([]);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [draft, setDraft] = useState<Draft>(() => ({ ...EMPTY_DRAFT(), ...item }));
   const [busy, setBusy] = useState<string | null>(null);
   const [fetched, setFetched] = useState<string[]>([]);
   const [fetchNote, setFetchNote] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
-  const [confirmingDelete, setConfirmingDelete] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await api.get('/api/agents/custom');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      setList(Array.isArray(data.agents) ? data.agents : []);
-    } catch (err) {
-      setError((err as Error).message || t('settings.provider.loadFailedShort'));
-    } finally {
-      setLoading(false);
-    }
-  }, [t]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  // 从通讯录「+ → 添加模型厂商」过来时，用户的心智已经停在「我要填表」，
-  // 落在「登录配置」顶部还要自己往下找。直接把表单打开并滚过去。
-  useEffect(() => {
-    if (!autoOpen) return;
-    setDraft(EMPTY_DRAFT());
-    setFetched([]);
-    setFetchNote(null);
-    setTestResult(null);
-    setError(null);
-    const timer = window.setTimeout(() => {
-      rootRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [autoOpen]);
-
-  const openCreate = () => {
-    setDraft(EMPTY_DRAFT());
-    setFetched([]);
-    setFetchNote(null);
-    setTestResult(null);
-    setError(null);
-  };
-
-  const openEdit = (item: ProviderSpec) => {
-    setDraft({
-      id: item.id,
-      name: item.name,
-      baseUrl: item.baseUrl,
-      dialect: item.dialect,
-      apiKey: '',
-      models: [...item.models],
-      manualModel: '',
-    });
-    setFetched([]);
-    setFetchNote(null);
-    setTestResult(null);
-    setError(null);
-  };
-
-  const closeEditor = () => {
-    setDraft(null);
-    setFetched([]);
-    setFetchNote(null);
-    setTestResult(null);
-    setError(null);
-  };
 
   const patch = (next: Partial<Draft>) => {
-    setDraft(prev => (prev ? { ...prev, ...next } : prev));
+    if (next.baseUrl !== undefined && next.baseUrl !== draft.baseUrl) next.apiKey = '';
+    setDraft(prev => ({ ...prev, ...next }));
     // 改了地址/格式，之前拉到的清单和测试结论就不再对应当前配置
-    if (next.baseUrl !== undefined || next.dialect !== undefined) {
+    if (next.baseUrl !== undefined || next.dialect !== undefined || next.apiKey !== undefined) {
       setFetched([]);
       setFetchNote(null);
       setTestResult(null);
@@ -313,29 +246,9 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       MessagePlugin.success(draft.id ? t('settings.provider.updated') : t('settings.provider.added'));
-      closeEditor();
-      await load();
-      onChanged?.();
+      onChanged();
     } catch (err) {
       setError((err as Error).message || t('settings.provider.saveFailed'));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const remove = async (id: string) => {
-    setBusy(id);
-    setError(null);
-    try {
-      const res = await api.delete(`/api/agents/custom/${encodeURIComponent(id)}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
-      MessagePlugin.success(t('settings.provider.deleted'));
-      setConfirmingDelete(null);
-      await load();
-      onChanged?.();
-    } catch (err) {
-      setError((err as Error).message || t('settings.provider.deleteFailed'));
     } finally {
       setBusy(null);
     }
@@ -346,104 +259,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
     : '';
 
   return (
-    <div className="space-y-3" data-provider-settings ref={rootRef}>
-      {/* 已有厂商 */}
-      {loading ? (
-        <div className="text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          {t('settings.provider.loading')}
-        </div>
-      ) : list.length === 0 && !draft ? null : (
-        <div className="space-y-2">
-          {list.map(item => (
-            <div
-              key={item.id}
-              className="flex items-center gap-2 rounded-lg px-3 py-2.5"
-              style={{
-                backgroundColor: 'var(--tc-surface-raised)',
-                border: '1px solid var(--tc-edge)',
-              }}
-              data-provider-row={item.id}
-            >
-              <ModelAvatar id={item.id} name={item.name} size={26} />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span
-                    className="truncate text-sm"
-                    style={{ color: 'var(--td-text-color-primary)' }}
-                  >
-                    {item.name}
-                  </span>
-                  <Tag size="small" variant="light">
-                    {dialectLabel(item.dialect)}
-                  </Tag>
-                  <span className="text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                    {t('settings.provider.modelCount', { n: item.models.length })}
-                  </span>
-                </div>
-                <div
-                  className="truncate text-xs"
-                  style={{ color: 'var(--td-text-color-placeholder)' }}
-                >
-                  {item.baseUrl}
-                </div>
-              </div>
-              <CompactButton
-                variant="text"
-                disabled={busy !== null}
-                onClick={() => openEdit(item)}
-                data-provider-edit={item.id}
-              >
-                {t('settings.provider.edit')}
-              </CompactButton>
-              {confirmingDelete === item.id ? (
-                <>
-                  <CompactButton
-                    theme="danger"
-                    variant="text"
-                    loading={busy === item.id}
-                    onClick={() => void remove(item.id)}
-                    data-provider-delete-confirm={item.id}
-                  >
-                    {t('settings.provider.confirmDelete')}
-                  </CompactButton>
-                  <CompactButton
-                    variant="text"
-                    onClick={() => setConfirmingDelete(null)}
-                  >
-                    {t('settings.common.cancel')}
-                  </CompactButton>
-                </>
-              ) : (
-                <CompactButton
-                  theme="danger"
-                  variant="text"
-                  disabled={busy !== null}
-                  onClick={() => setConfirmingDelete(item.id)}
-                  data-provider-delete={item.id}
-                >
-                  {t('settings.provider.delete')}
-                </CompactButton>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-
-      {!draft && (
-        /* A137：列表底部的主入口，不是列表行内动作 —— 走 32 档（A124 单档）。
-           行内那颗「编辑/删除」仍是 24，两者不同档是**故意的层级区分**：
-           进得来（主入口）要显眼，进来后的逐条操作要收着。 */
-        <Button
-          variant="outline"
-          icon={<Plus size={14} />}
-          onClick={openCreate}
-          data-provider-add
-        >
-          {t('settings.provider.add')}
-        </Button>
-      )}
-
-      {/* 编辑器 */}
+    <div className="space-y-3" data-provider-settings>
       {draft && (
         <div
           className="space-y-3 rounded-lg p-3"
@@ -457,8 +273,8 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
             <span className="text-sm font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
               {draft.id ? t('settings.provider.editTitle') : t('settings.provider.addTitle')}
             </span>
-            <CompactButton variant="text" onClick={closeEditor}>
-              {t('settings.provider.collapse')}
+            <CompactButton variant="text" onClick={onCancel} disabled={!!busy}>
+              {t('settings.common.cancel')}
             </CompactButton>
           </div>
 
@@ -475,8 +291,8 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                     const wasPresetName =
                       !draft.name.trim() || PRESETS.some(x => presetLabel(x) === draft.name);
                     const nextLabel = presetLabel(p);
-                    setDraft({
-                      ...draft,
+                    patch({
+                      apiKey: p.baseUrl === draft.baseUrl ? draft.apiKey : '',
                       name: wasPresetName ? nextLabel : draft.name,
                       baseUrl: p.baseUrl,
                       dialect: p.dialect,
@@ -494,7 +310,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
           {/* A137：名称 / 上游格式 / 地址 / Key 四颗都是**表单字段**，按 DESIGN-SYSTEM
               §4「输入框尺寸」走 32 档 —— 与编辑器底部的保存/测试连接同高。
               同一行里 24 的输入框配 32 的按钮是最刺眼的错配。 */}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="ms-fields">
             <div>
               <label
                 className="mb-1 block text-xs"
@@ -556,14 +372,14 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
               className="mb-1 block text-xs"
               style={{ color: 'var(--td-text-color-placeholder)' }}
             >
-              API Key{draft.id ? t('settings.provider.keyConfiguredHint') : ''}
+              API Key{item?.baseUrl === draft.baseUrl.trim() ? t('settings.provider.keyConfiguredHint') : ''}
             </label>
             <Input
               type="password"
               value={draft.apiKey}
               onChange={v => patch({ apiKey: v as string })}
               placeholder={
-                draft.id ? t('settings.provider.keyKeepPlaceholder') : t('settings.provider.keyPlaceholder')
+                item?.baseUrl === draft.baseUrl.trim() ? t('settings.provider.keyKeepPlaceholder') : t('settings.provider.keyPlaceholder')
               }
               data-provider-field="apiKey"
             />
@@ -583,7 +399,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                   onClick={() => void fetchModels()}
                   data-provider-fetch-models
                 >
-                  <RefreshCw size={12} className="mr-1" />
+                  <RefreshCw size={14} className="mr-1" />
                   {t('settings.provider.fetchModels')}
                 </CompactButton>
                 {availableModels.length > 0 && (
@@ -619,7 +435,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                   >
                     <span className="inline-flex items-center gap-1.5 text-xs" style={{ color: 'var(--td-text-color-primary)' }}>
                       <ModelAvatar id={m} provider={draft.name} size={16} />
-                      {m}
+                      <span className="ms-clip" title={m}>{m}</span>
                     </span>
                   </Checkbox>
                 ))}
@@ -644,7 +460,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                       onClose={() => removeModel(m)}
                       data-provider-manual-model={m}
                     >
-                      {m}
+                      <span className="ms-clip" title={m}>{m}</span>
                     </Tag>
                   ))}
               </div>
@@ -673,9 +489,9 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                   data-provider-step={s.step}
                 >
                   {s.ok ? (
-                    <Check size={12} style={{ color: 'var(--td-success-color)', marginTop: 2 }} />
+                    <Check size={14} style={{ color: 'var(--td-success-color)', marginTop: 2 }} />
                   ) : (
-                    <X size={12} style={{ color: 'var(--td-error-color)', marginTop: 2 }} />
+                    <X size={14} style={{ color: 'var(--td-error-color)', marginTop: 2 }} />
                   )}
                   <span style={{ color: 'var(--td-text-color-primary)' }}>{s.detail}</span>
                   <span style={{ color: 'var(--td-text-color-placeholder)' }}>{s.latencyMs}ms</span>
@@ -690,7 +506,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
             </div>
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {/* A137：这两颗原来是 size="small"（实测 24px / 内边距 7 / 字号 12），
                 而全站动作按钮是 32/15/14 单档（A124 定，`--tc-btn-height`）。
                 自建厂商表单是 A129 才搬进设置页的，整块漏了这道规范。
@@ -715,7 +531,7 @@ export function ProviderSettings({ onChanged, autoOpen }: ProviderSettingsProps)
                  不受 TDesign 的按钮内部布局管，实测中心比按钮中心高 5px。
                  改走 `icon` prop —— 它会被放进 `.t-button__icon`，垂直居中由组件保证
                  （「刷新」「添加规则」那几颗一直这么写，所以它们从来没过这条断言）。 */
-              icon={<Zap size={12} />}
+              icon={<Zap size={14} />}
             >
               {t('settings.provider.testConnection')}
             </Button>

@@ -251,7 +251,7 @@ await park();
 
 // 3d 模型弹窗的行
 await page.locator(CHIP.model).click();
-await page.locator('[data-open-model-list]').click();
+await page.locator('[data-model-row]').first().waitFor();
 await page.waitForTimeout(450);
 const modelRows = await page.evaluate(() =>
   [...document.querySelectorAll('[data-model-row]')].map((e, i) => ({ i, sel: e.getAttribute('data-model-row') === '1' }))
@@ -322,7 +322,10 @@ const slider = popup.locator('[data-reasoning-slider]');
 const modelList = popup.locator('[data-model-popup-list]');
 const effortLabel = popup.locator('[data-effort-label]');
 await trigger.click();
-ok(await slider.isVisible() && await modelList.count() === 0, '打开先显示紧凑的强度面板');
+ok(await modelList.isVisible() && await slider.count() === 0 && await effortLabel.count() === 0,
+  '所有模型统一先出模型列表，不先出强度滑块');
+await popup.locator('[data-open-reasoning]').click();
+ok(await slider.isVisible() && await modelList.count() === 0, '点推理强度入口进入滑块面板');
 ok(await slider.getAttribute('aria-valuetext') === '默认', '默认档位正确回显');
 const effortPatch = value => page.waitForRequest(req => req.method() === 'PATCH' &&
   req.url().endsWith('/api/sessions/s1') && req.postDataJSON()?.reasoningEffort === value);
@@ -362,25 +365,29 @@ await page.emulateMedia({ reducedMotion: 'reduce' });
 ok(await sheen.evaluate(el => getComputedStyle(el).display === 'none') &&
   await effortLabel.textContent() === '高', '减少动态效果时保留档位反馈');
 await page.emulateMedia({ reducedMotion: 'no-preference' });
-await popup.locator('[data-open-model-list]').click();
-ok(await modelList.isVisible() && await slider.count() === 0, '点模型名切换到独立列表');
+await popup.locator('[data-back-to-models]').click();
+ok(await modelList.isVisible() && await slider.count() === 0, '返回按钮切回模型列表');
 ok(await popup.locator('[data-model-row]').count() === MODELS.length, '显示完整目录');
 const lastModel = modelList.locator('[data-model-id="extra-25"]');
 await lastModel.scrollIntoViewIfNeeded();
 ok(await modelList.evaluate(el => el.scrollTop > 0 && el.scrollHeight > el.clientHeight) &&
   await lastModel.evaluate(el => el.getBoundingClientRect().bottom <= el.closest('[data-model-popup-list]').getBoundingClientRect().bottom + 1),
   '列表内部可以滚到最后一条模型');
-await popup.locator('[data-back-to-effort]').click();
-ok(await slider.isVisible() && await effortLabel.textContent() === '高', '返回强度面板保留当前档位');
-await popup.locator('[data-open-model-list]').click();
+await popup.locator('[data-open-reasoning]').click();
+ok(await slider.isVisible() && await effortLabel.textContent() === '高', '再次进入强度面板保留当前档位');
+await popup.locator('[data-back-to-models]').click();
 const resetEffort = effortPatch(null);
 await popup.locator('[data-model-id="m2"]').click();
 await resetEffort;
-ok((await trigger.innerText()).includes('GLM-5.3') && await popup.isVisible(), '切换模型后留在面板');
-ok(await popup.locator('[data-reasoning-select]').count() === 0 && await trigger.locator('[data-model-effort]').count() === 0,
+ok((await trigger.innerText()).includes('GLM-5.3') && await popup.count() === 0, '切换模型后关闭菜单');
+ok(await trigger.locator('[data-model-effort]').count() === 0,
   '切换到无档位模型时移除不适用的档位');
+await trigger.click();
 await popup.locator('[data-model-id="m1"]').click();
-ok(await slider.isVisible() && await effortLabel.textContent() === '默认', '选回支持推理的模型时返回默认强度面板');
+ok(await popup.count() === 0 && (await trigger.innerText()).includes('Qwen3.8-Flash'), '选回模型后同样关闭菜单并更新芯片');
+await trigger.click();
+await popup.locator('[data-open-reasoning]').click();
+ok(await slider.isVisible() && await effortLabel.textContent() === '默认', '支持推理的模型在强度面板回显默认档位');
 const checkBounds = async (width, view) => {
   const rect = await popup.boundingBox();
   const button = await trigger.boundingBox();
@@ -390,17 +397,22 @@ const checkBounds = async (width, view) => {
 for (const width of [936, 597, 390, 320]) {
   await page.setViewportSize({ width, height: 660 });
   await page.waitForTimeout(140);
-  await checkBounds(width, '强度面板');
-  await popup.locator('[data-open-model-list]').click();
+  if (!(await popup.isVisible())) await trigger.click();
+  if (!(await modelList.isVisible())) await popup.locator('[data-back-to-models]').click();
   await checkBounds(width, '模型列表');
+  await popup.locator('[data-open-reasoning]').click();
+  await checkBounds(width, '强度面板');
   await page.keyboard.press('Escape');
+  ok(await modelList.isVisible(), `宽 ${width}px 时 Escape 先返回模型列表`);
+  await page.keyboard.press('Escape');
+  ok(await popup.count() === 0, `宽 ${width}px 时再次 Escape 关闭菜单`);
 }
-await page.keyboard.press('Escape');
-ok(await popup.count() === 0, 'Escape 关闭合并面板');
 
 await page.setViewportSize({ width: 936, height: 660 });
 await trigger.click();
+await popup.locator('[data-open-reasoning]').click();
 await slider.press('End');
+await page.keyboard.press('Escape');
 await page.keyboard.press('Escape');
 await page.route('**/api/chat', route => route.fulfill({
   contentType: 'text/event-stream',

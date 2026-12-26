@@ -54,7 +54,20 @@ await fs.mkdir(steppedWorkspace);
 // A temp directory inside an ignored parent worktree inherits that repository's exclusions.
 const steppedGit = await git(['init', '-b', 'main'], steppedWorkspace);
 assert.ok(steppedGit.ok, steppedGit.stderr);
-registry.stream = async function* (id, { prompt, cwd }) {
+registry.stream = async function* (id, { prompt, cwd, resumeToken }) {
+  if (prompt.endsWith('定时回合验证')) {
+    assert.match(prompt, /CLAB_SCHEDULE_BLOCKED/);
+    assert.notEqual(resumeToken, 'failed-schedule-thread');
+    assert.doesNotMatch(prompt, /这次必须失败/);
+  }
+  if (prompt.endsWith('SCHEDULE_TOOL_FAILURE')) {
+    yield { type: 'tool', id: 'check', name: 'Bash', input: { command: 'fixture' } };
+    yield { type: 'tool_result', toolId: 'check', isError: true,
+      content: 'CLAB_SCHEDULE_BLOCKED: spawn EPERM\n{"status":"error"}' };
+    yield { type: 'text', content: '未确认到账。' };
+    yield { type: 'done' };
+    return;
+  }
   const step = [...prompt.matchAll(/本步指令：\n(STEP_FIXTURE_\d)/g)].at(-1)?.[1];
   if (step) {
     executedSteps.push(step);
@@ -85,6 +98,7 @@ registry.stream = async function* (id, { prompt, cwd }) {
   }
   if (prompt.includes('这次必须失败')) {
     if (!prompt.includes('请继续上一次失败或中断的定时任务。')) {
+      yield { type: 'init', resumeToken: 'failed-schedule-thread' };
       yield { type: 'error', message: '故意失败的定时任务' };
       return;
     }
@@ -148,13 +162,35 @@ async function openScheduleDialog(page) {
 
 async function verifyScheduleUi(page, sessionId) {
   const dialog = await openScheduleDialog(page);
+  const advanced = dialog.getByRole('button', { name: '高级设置', exact: true });
+  const clock = dialog.locator('[data-schedule-time]');
+  const mode = dialog.locator('[data-schedule-mode]');
+  const done = dialog.getByRole('button', { name: '完成', exact: true });
+  await dialog.getByRole('button', { name: '模板', exact: true }).click();
+  await dialog.locator('[data-schedule-template="summary"]').click();
+  assert.equal(await dialog.locator('[data-schedule-name]').inputValue(), '项目日报');
+  assert.match(await dialog.locator('[data-schedule-prompt]').inputValue(), /过去 24 小时/);
+  assert.equal(await mode.getAttribute('data-value'), 'standalone');
+  await clock.click();
+  await dialog.getByRole('button', { name: '每天', exact: true }).click();
+  await dialog.locator('input[type="time"]').fill('14:30');
+  await clock.getByText('每天 14:30').waitFor();
+  await dialog.getByRole('button', { name: '自定义 Cron' }).click();
+  assert.equal(await dialog.locator('[data-schedule-cron]').inputValue(), '30 14 * * *');
+  await done.click();
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
   await dialog.locator('[data-schedule-create]').click();
+  await advanced.click();
   await dialog.getByRole('button', { name: '添加步骤', exact: true }).click();
   await dialog.getByRole('textbox', { name: '第 2 步', exact: true }).fill('第二步的指令');
   await dialog.getByRole('button', { name: '移除第 2 步', exact: true }).click();
   await pickEnum(dialog.getByRole('combobox', { name: '目标会话' }), sessionId);
+  await dialog.locator('[data-schedule-name]').fill('项目日报');
+  await pickEnum(mode, 'standalone');
+  await advanced.click();
+  await dialog.getByLabel('仅失败时通知').check();
+  await clock.click();
   await pickEnum(dialog.getByRole('combobox', { name: '定时方式' }), 'once');
-  await dialog.getByRole('button', { name: '高级设置', exact: true }).click();
   const timeZone = 'Asia/Shanghai';
   await dialog.getByLabel('时区').fill(timeZone);
   const runAt = Math.ceil((Date.now() + 25_000) / 60_000) * 60_000;
@@ -165,6 +201,7 @@ async function verifyScheduleUi(page, sessionId) {
   const time = `${parts.hour}:${parts.minute}`;
   await dialog.getByLabel('运行日期和时间').fill(date + 'T' + time);
   await dialog.locator('[data-schedule-preview]').filter({ hasText: date + ' ' + time }).waitFor();
+  await done.click();
   const originalPrompt = '定时到点验证（初始指令）';
   const editedPrompt = '定时到点验证（已保存的指令）';
   await dialog.locator('[data-schedule-prompt]').fill(originalPrompt);
@@ -177,14 +214,21 @@ async function verifyScheduleUi(page, sessionId) {
   assert.equal(created.status(), 200);
   const { task } = await created.json();
   assert.equal(task.sessionId, sessionId);
+  assert.equal(task.name, '项目日报');
+  assert.equal(task.mode, 'standalone');
+  assert.equal(task.notifyOnFailureOnly, true);
   assert.deepEqual(task.timing, { kind: 'once', runAt, timeZone });
   assert.equal(task.nextRunAt, runAt);
   assert.equal(task.enabled, true);
   const row = dialog.locator(`[data-schedule-row="${task.id}"]`);
-  await row.getByText(originalPrompt, { exact: true }).waitFor();
+  await row.getByTitle(originalPrompt, { exact: true }).waitFor();
   await row.getByRole('button', { name: '编辑', exact: true }).click();
+  assert.equal(await mode.getAttribute('data-value'), 'standalone');
+  assert.equal(await dialog.locator('[data-schedule-name]').inputValue(), task.name);
+  await clock.click();
   assert.equal(await dialog.getByRole('combobox', { name: '定时方式' }).getAttribute('data-value'), 'once');
   assert.equal(await dialog.getByLabel('运行日期和时间').inputValue(), date + 'T' + time);
+  await done.click();
   await dialog.locator('[data-schedule-prompt]').fill(editedPrompt);
   const [saved] = await Promise.all([
     page.waitForResponse(response => response.url().endsWith('/api/schedules/' + task.id) && response.request().method() === 'PATCH'),
@@ -192,11 +236,11 @@ async function verifyScheduleUi(page, sessionId) {
   ]);
   assert.equal(saved.status(), 200);
   assert.equal((await saved.json()).task.nextRunAt, runAt);
-  await row.getByText(editedPrompt, { exact: true }).waitFor();
+  await row.getByTitle(editedPrompt, { exact: true }).waitFor();
   assert.equal((await scheduleState(task.id)).prompt, editedPrompt);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await openScheduleDialog(page);
-  await row.getByText(editedPrompt, { exact: true }).waitFor();
+  await row.getByTitle(editedPrompt, { exact: true }).waitFor();
   const preRun = await scheduleState(task.id);
   assert.equal(preRun.runs?.length ?? 0, 0, 'The UI must save the schedule before its first run');
   assert.equal(preRun.nextRunAt, runAt);
@@ -210,16 +254,23 @@ async function verifyScheduleUi(page, sessionId) {
   assert.equal(completed.enabled, false, 'A single run must disable itself after firing');
   assert.equal(completed.nextRunAt, undefined);
   assert.equal(completed.runs.length, 1);
-  const { messages } = await request('/api/sessions/' + sessionId);
+  assert.ok(triggered.sessionId && triggered.sessionId !== sessionId);
+  const { messages } = await request('/api/sessions/' + triggered.sessionId);
+  assert.equal(messages.length, 2);
+  assert.ok(!(await request('/api/sessions/' + sessionId)).messages.some(m => m.content === editedPrompt));
+  assert.ok(!notifications.some(event => event.text.includes('/remote/chat/' + triggered.sessionId)));
   assert.equal(messages.filter(message => message.role === 'user' && message.content === editedPrompt).length, 1);
   assert.ok(!messages.some(message => message.role === 'user' && message.content === originalPrompt));
   assert.ok(messages.some(message => message.id === triggered.messageId && message.role === 'assistant' && message.content === '已处理测试消息'));
   await dialog.getByRole('button', { name: '刷新定时任务' }).click();
   await row.getByText('运行记录', { exact: true }).click();
   const runRow = row.locator(`[data-schedule-run="${triggered.id}"]`);
-  assert.match(await runRow.innerText(), /定时 · 完成/);
-  await runRow.getByRole('button', { name: '查看结果' }).click();
-  await page.waitForURL(url => url.hash === '#msg-' + triggered.messageId);
+  assert.match(await runRow.innerText(), /定时，完成/);
+  await dialog.getByRole('button', { name: '最近运行' }).click();
+  const recent = dialog.locator(`[data-schedule-recent] [data-schedule-run="${triggered.id}"]`);
+  await recent.getByText('项目日报', { exact: true }).waitFor();
+  await recent.getByRole('button', { name: '查看结果' }).click();
+  await page.waitForURL(url => url.pathname === '/chat/' + triggered.sessionId && url.hash === '#msg-' + triggered.messageId);
   const result = page.locator(`[data-message-id="${triggered.messageId}"]`);
   await result.getByText('已处理测试消息', { exact: true }).waitFor();
   console.log(`PASS schedule UI: created, edited, restored after reload, fired once ${triggered.startedAt - runAt} ms after the target time, and opened the saved result`);
@@ -270,6 +321,7 @@ try {
   const result = await history(timed.id, 'ok');
   assert.ok(result.messageId);
   assert.equal(result.trigger, 'manual');
+  assert.equal(result.sessionId, direct.id);
   assert.equal((await scheduleState(timed.id)).nextRunAt, timed.nextRunAt);
   await waitFor(() => notifications.find(event => event.text.includes('/remote/chat/' + direct.id)), 'workflow IM notification');
   await request('/api/schedules/' + failing.id + '/run', { method: 'POST', status: 202 });
@@ -315,6 +367,12 @@ try {
   assert.doesNotMatch(resumptions[0].content, /修改了下次的定时指令/);
 
   await waitFor(async () => !(await scheduleState(failing.id)).runtime.running, 'schedule resume release');
+  const { task: toolFailure } = await request('/api/schedules', { body: {
+    sessionId: direct.id, cron: '0 9 * * *', prompt: 'SCHEDULE_TOOL_FAILURE', enabled: false,
+  } });
+  await request('/api/schedules/' + toolFailure.id + '/run', { method: 'POST', status: 202 });
+  assert.equal((await history(toolFailure.id, 'error')).error, 'spawn EPERM');
+  await waitFor(async () => !(await scheduleState(toolFailure.id)).runtime.running, 'tool failure release');
   const interruptedStore = JSON.parse(await fs.readFile(schedulesStore, 'utf8'));
   const interrupted = interruptedStore.find(row => row.id === failing.id);
   const interruptionId = '8f31a594-2c65-40b0-8ae4-eac99719c092';
@@ -325,12 +383,15 @@ try {
   assert.equal((await scheduleState(failing.id)).runs.find(run => run.id === interruptionId).status, 'error');
 
   const { session: stepSession } = await request('/api/sessions', { body: {
-    title: '步骤恢复验证', agentId: 'codex', cwd: steppedWorkspace,
+    title: '步骤恢复验证', agentId: 'codex', cwd: steppedWorkspace, permissionMode: 'plan', reasoningEffort: 'high',
   } });
   const { task: stepTask } = await request('/api/schedules', { body: {
+    name: '独立步骤', mode: 'standalone', notifyOnFailureOnly: true,
     sessionId: stepSession.id, prompt: 'STEP_FIXTURE_1', steps: ['STEP_FIXTURE_2', 'STEP_FIXTURE_3'], cron: '0 9 * * *',
   } });
   const stepPath = '/api/schedules/' + stepTask.id;
+  await request(stepPath, { method: 'PATCH', body: { mode: 'invalid' }, status: 400 });
+  await request(stepPath, { method: 'PATCH', body: { notifyOnFailureOnly: 'false' }, status: 400 });
   await request(stepPath, { method: 'PATCH', body: { steps: ['  '] }, status: 400 });
   const longStep = '内容'.repeat(2000);
   const { task: longest } = await request('/api/schedules', { body: {
@@ -340,6 +401,13 @@ try {
   await request('/api/schedules/' + longest.id, { method: 'DELETE' });
   await request(stepPath + '/run', { method: 'POST', status: 202 });
   const partialRun = await history(stepTask.id, 'error');
+  assert.ok(partialRun.sessionId && partialRun.sessionId !== stepSession.id);
+  const { session: runChat } = await request('/api/sessions/' + partialRun.sessionId);
+  assert.match(runChat.title, /^独立步骤/);
+  assert.equal(runChat.permission_mode, 'plan');
+  assert.equal(runChat.reasoning_effort, 'high');
+  assert.equal(runChat.cwd, steppedWorkspace);
+  await waitFor(() => notifications.some(event => event.text.includes('/remote/chat/' + partialRun.sessionId)), 'failure notification');
   assert.deepEqual(partialRun.steps.map(step => step.status), ['ok', 'error', 'pending']);
   const { items: attention } = await request('/api/schedules/attention');
   const blockedSchedule = attention.find(item => item.taskId === stepTask.id);
@@ -352,9 +420,11 @@ try {
   }
   assert.equal('input' in partialRun, false);
   assert.deepEqual(executedSteps, ['STEP_FIXTURE_1', 'STEP_FIXTURE_2']);
-  await request(stepPath, { method: 'PATCH', body: { steps: ['Changed future step'] } });
+  await request(stepPath, { method: 'PATCH', body: { steps: ['Changed future step'], mode: 'thread' } });
   await request(stepPath + '/runs/' + partialRun.id + '/resume', { method: 'POST', status: 202 });
   const recoveredSteps = await history(stepTask.id, 'ok');
+  assert.equal(recoveredSteps.sessionId, partialRun.sessionId);
+  assert.equal((await request('/api/sessions/' + stepSession.id)).messages.length, 0);
   assert.deepEqual(recoveredSteps.steps.map(step => step.status), ['ok', 'ok', 'ok']);
   assert.equal(recoveredSteps.steps[0].messageId, partialRun.steps[0].messageId);
   assert.deepEqual(executedSteps, ['STEP_FIXTURE_1', 'STEP_FIXTURE_2', 'STEP_FIXTURE_2', 'STEP_FIXTURE_3']);
@@ -368,9 +438,9 @@ try {
   const recorded = crashTask.runs.find(run => run.id === recoveredSteps.id);
   crashTask.runs.unshift({ ...recorded, id: simulatedCrashId, resumedFrom: undefined, status: 'running', startedAt: Date.now(),
     steps: [recorded.steps[0], { status: 'running', attemptId: pendingWriteId }, { status: 'pending' }] });
-  reserveScheduleStep(stepSession.id, pendingWriteId);
-  completeScheduleStep(stepSession.id, pendingWriteId, recorded.steps[1].messageId);
-  setScheduleReservation(stepSession.id);
+  reserveScheduleStep(recorded.sessionId, pendingWriteId);
+  completeScheduleStep(recorded.sessionId, pendingWriteId, recorded.steps[1].messageId);
+  setScheduleReservation(recorded.sessionId);
   stopScheduler();
   await fs.writeFile(schedulesStore, JSON.stringify(beforeCrash));
   startScheduler({ port });
@@ -381,6 +451,25 @@ try {
     .find(run => run.resumedFrom === simulatedCrashId && run.status === 'ok'), 'recovery via durable step receipt');
   assert.equal(afterCrash.steps[1].messageId, recorded.steps[1].messageId);
   assert.deepEqual(executedSteps, ['STEP_FIXTURE_1', 'STEP_FIXTURE_2', 'STEP_FIXTURE_2', 'STEP_FIXTURE_3', 'STEP_FIXTURE_3']);
+
+  const { task: fresh } = await request('/api/schedules', { body: {
+    sessionId: direct.id, mode: 'standalone', name: '每日摘要', prompt: 'STANDALONE_FIXTURE',
+    cron: '0 9 * * *', enabled: false, notifyOnFailureOnly: true,
+  } });
+  const visitedChats = new Set([direct.id]);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { run } = await request('/api/schedules/' + fresh.id + '/run', { method: 'POST', status: 202 });
+    assert.ok(run.sessionId && !visitedChats.has(run.sessionId));
+    visitedChats.add(run.sessionId);
+    await waitFor(async () => !(await scheduleState(fresh.id)).runtime.running, 'independent run release');
+    const completed = (await scheduleState(fresh.id)).runs.find(record => record.id === run.id);
+    assert.equal(completed.status, 'ok', completed.error);
+    const output = await request('/api/sessions/' + run.sessionId);
+    assert.deepEqual(output.messages.map(message => message.content), ['STANDALONE_FIXTURE', '已处理测试消息']);
+    assert.equal(output.messages[1].id, completed.messageId);
+  }
+  await request('/api/schedules/' + fresh.id, { method: 'DELETE' });
+  assert.ok(!notifications.some(event => event.text.includes('每日摘要')));
 
   if (process.env.CLAB_TEST_WEB_DIR) {
     browser = await chromium.launch({ executablePath: resolveChromePath() });
@@ -635,9 +724,9 @@ try {
     await page.getByRole('button', { name: '审查 GitHub PR', exact: true }).click();
     const prReview = page.locator('[data-pr-review]');
     await pickEnum(prReview.getByRole('combobox', { name: '打开的 PR' }), '23');
-    await prReview.getByText('检查结果 · 1', { exact: true }).click();
-    await prReview.getByText('CI · SUCCESS').waitFor();
-    await prReview.getByText('改动文件 · 1', { exact: true }).click();
+    await prReview.getByText('检查结果 1', { exact: true }).click();
+    await prReview.getByText('CI SUCCESS').waitFor();
+    await prReview.getByText('改动文件 1', { exact: true }).click();
     await prReview.getByRole('button', { name: /^README.md/ }).click();
     await prReview.locator('pre').filter({ hasText: '+new' }).waitFor();
     await prReview.getByText('提交审查', { exact: true }).click();
@@ -680,9 +769,9 @@ try {
     await review.getByRole('button', { name: /可审查/ }).filter({ hasText: second.branch }).click();
     await review.getByRole('button', { name: '在工作树中继续' }).waitFor();
     await review.getByRole('button', { name: 'README.md', exact: true }).click();
-    const stagingButton = review.getByRole('button', { name: '暂存变更块 1', exact: true });
+    const stagingButton = review.getByRole('button', { name: '暂存块 1', exact: true });
     await stagingButton.click();
-    await review.getByRole('button', { name: '取消暂存变更块 1', exact: true }).click();
+    await review.getByRole('button', { name: '取消暂存块 1', exact: true }).click();
     await stagingButton.waitFor();
     assert.equal(await review.getByRole('button', { name: '提交暂存区', exact: true }).count(), 0);
     assert.equal(await worktreeEntry.count(), 1);
@@ -720,6 +809,7 @@ try {
     await page.goto(origin + '/settings?section=collab');
     await page.getByText('连接设置', { exact: true }).click();
     await page.getByRole('button', { name: '使用 SSH 转发', exact: true }).waitFor();
+    await page.locator('[data-settings-section="channels"]').click();
     const wechat = page.locator('[data-wechat-binding]');
     await wechat.getByRole('button', { name: '连接微信', exact: true }).click();
     await wechat.getByRole('img', { name: '微信授权二维码' }).waitFor();
@@ -736,7 +826,7 @@ try {
     assert.equal((await request('/api/notify/config')).workflowNotifications, false);
 
     await page.goto(origin + '/settings?section=collab');
-    await page.getByText('SSH 主机', { exact: true }).click();
+    await page.locator('[data-ssh-hosts-summary]').click();
     await page.getByRole('button', { name: '添加 SSH 主机', exact: true }).click();
     await page.getByLabel('名称', { exact: true }).fill('甲号主机');
     await page.getByLabel('SSH 地址或别名').fill('dev@host-alpha');
@@ -761,3 +851,5 @@ try {
   webhook.close();
   await closing;
 }
+// Stop background service workers after all assertions and shutdown finish.
+process.exit(0);

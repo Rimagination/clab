@@ -302,7 +302,7 @@ function scanCodex(home: string, add: AddFn): void {
       section = header[1].trim().toLowerCase();
       // [model_providers.<name>.models.<MODEL>]：末段就是模型名
       const m = /^model_providers\.[^.]+\.models\.(.+)$/.exec(section);
-      if (m) add(unquote(m[1]), `${source} · ${section}${hint}`, agentIds);
+      if (m) add(unquote(m[1]), `${source} ${section}${hint}`, agentIds);
       continue;
     }
     const kv = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line);
@@ -312,14 +312,14 @@ function scanCodex(home: string, add: AddFn): void {
     const inProviders = /^model_providers\b/.test(section);
     if (key === 'model') {
       // 顶层 model = "..." 与 provider 段里的 model = "..." 都算模型名
-      add(unquote(value), `${inProviders ? `${source} · ${section}` : source}${hint}`, agentIds);
+      add(unquote(value), `${inProviders ? `${source} ${section}` : source}${hint}`, agentIds);
     } else if (key === 'model_provider') {
       // 已在预扫里按「存在」登记，这里只是跳过，绝不取它的值造模型
       continue;
     } else if (inProviders && key === 'models') {
       for (const tok of tomlModelTokens(value)) {
         if (TOML_NON_MODEL_KEYS.has(tok.toLowerCase())) continue;
-        add(tok, `${source} · ${section}.models${hint}`, agentIds);
+        add(tok, `${source} ${section}.models${hint}`, agentIds);
       }
     }
   }
@@ -343,11 +343,11 @@ function scanOpenCode(home: string, add: AddFn): void {
     for (const pname of Object.keys(provider)) {
       const p = provider[pname];
       if (!isObj(p)) continue;
-      if (hasOwn(p, 'model')) add(p.model, `${source} · provider.${pname}.model`, agentIds);
+      if (hasOwn(p, 'model')) add(p.model, `${source} provider.${pname}.model`, agentIds);
       const models = isObj(p.models) ? p.models : null;
       if (!models) continue;
       for (const mid of Object.keys(models)) {
-        add(mid, `${source} · provider.${pname}.models`, agentIds);
+        add(mid, `${source} provider.${pname}.models`, agentIds);
       }
     }
   }

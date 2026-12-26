@@ -102,7 +102,7 @@
   font-size: 12px;
 }
 .turn-review-hunk-actions, .turn-review-hunk-result { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.turn-review-hunk-actions .tc-btn-secondary { min-height: 27px; padding: 2px 7px; font-size: inherit; }
+.turn-review-hunk-actions .tc-btn-secondary { min-height: 28px; padding: 2px 8px; font-size: inherit; }
 .turn-review-hunk-actions [aria-pressed='true'] { color: var(--td-success-color); }
 .turn-review-hunk-actions .turn-review-revert-confirm { color: var(--td-error-color); }
 .turn-review-hunk-error { flex-basis: 100%; margin: 0; color: var(--td-error-color); }
@@ -242,7 +242,7 @@
   color: var(--td-text-color-primary);
 }
 .turn-review-followup-replies > p { margin: 0 0 6px; font-weight: 600; }
-.turn-review-followup-header .tc-icon-btn { width: 26px; height: 24px; flex: none; }
+.turn-review-followup-header .tc-icon-btn { width: 32px; height: 32px; flex: none; }
 .turn-review-followup-input textarea { flex: 1; min-width: 0; min-height: 34px; resize: none; padding: 6px 8px; border: 1px solid var(--tc-edge); border-radius: 5px; background: var(--tc-surface-content); }
 .turn-review-followup-input textarea:focus-visible { outline: 1px solid var(--td-brand-color); outline-offset: -1px; }
 .turn-review-followup-input .tc-btn-brand { flex: none; min-height: 32px; }

@@ -134,13 +134,13 @@ function makeManifest(overrides: Partial<UpdateManifest> = {}, opts: { sign?: bo
     assets: {
       asar: {
         name: 'app-1.0.1.asar',
-        url: 'https://github.com/catex-lab/clab/releases/download/v1.0.1/app-1.0.1.asar',
+        url: 'https://github.com/Rimagination/clab/releases/download/v1.0.1/app-1.0.1.asar',
         sha512: dummyDigest,
         size: dummyBytes.length,
       },
       full: {
         name: 'OPC-Agent-1.0.1-x64-full.zip',
-        url: 'https://github.com/catex-lab/clab/releases/download/v1.0.1/OPC-Agent-1.0.1-x64-full.zip',
+        url: 'https://github.com/Rimagination/clab/releases/download/v1.0.1/OPC-Agent-1.0.1-x64-full.zip',
         sha512: dummyDigest,
         size: dummyBytes.length,
       },
@@ -291,15 +291,16 @@ ok(
 
 section('旧版公钥提示（判定必须保守）');
 
-ok(isLegacyPubkeyFailure('signature', '1.0.0'), '1.0.0 + 验签失败 → 旧版提示');
-ok(isLegacyPubkeyFailure('signature', '1.0.0-beta.1'), '预发布 ≤1.0.0 + 验签失败 → 旧版提示');
-ok(!isLegacyPubkeyFailure('signature', '1.0.1'), '1.0.1 + 验签失败 → 普通失败（不能误报）');
+ok(isLegacyPubkeyFailure('signature', '0.1.0'), '0.1.0 + 验签失败 → 旧版提示');
+ok(isLegacyPubkeyFailure('signature', '0.1.0-beta.1'), '预发布 ≤0.1.0 + 验签失败 → 旧版提示');
+ok(!isLegacyPubkeyFailure('signature', '0.2.0'), '0.2.0 + 验签失败 → 普通失败（不能误报）');
 ok(!isLegacyPubkeyFailure('signature', '2.0.0'), '2.0.0 + 验签失败 → 普通失败');
-ok(!isLegacyPubkeyFailure('digest', '1.0.0'), '哈希失败 → 不显示旧版提示');
-ok(!isLegacyPubkeyFailure('network', '1.0.0'), '网络失败 → 不显示旧版提示');
-ok(!isLegacyPubkeyFailure('version', '1.0.0'), '版本号不合法 → 不显示旧版提示');
-ok(!isLegacyPubkeyFailure(undefined, '1.0.0'), '没有错误码 → 不显示旧版提示');
+ok(!isLegacyPubkeyFailure('digest', '0.1.0'), '哈希失败 → 不显示旧版提示');
+ok(!isLegacyPubkeyFailure('network', '0.1.0'), '网络失败 → 不显示旧版提示');
+ok(!isLegacyPubkeyFailure('version', '0.1.0'), '版本号不合法 → 不显示旧版提示');
+ok(!isLegacyPubkeyFailure(undefined, '0.1.0'), '没有错误码 → 不显示旧版提示');
 ok(!isLegacyPubkeyFailure('signature', 'not-a-version'), '本机版本号不合法 → 不显示旧版提示');
+ok(!isLegacyPubkeyFailure('signature', '1.0.0'), '内测版本号不作为公开版换钥分界');
 
 // 端到端：真清单用「另一把钥匙」签（模拟旧客户端验新清单），判定链必须给出 signature
 const stranger = generateKeyPairSync('ed25519');
@@ -307,7 +308,7 @@ const strangerPub = Buffer.from(stranger.publicKey.export({ format: 'der', type:
 const signedByStranger = signWith(validManifest, stranger.privateKey);
 const strangerDecision = evaluateManifest(signedByStranger, { ...OPT, publicKeyBase64 });
 ok(strangerDecision.status === 'invalid' && strangerDecision.code === 'signature', '其它公钥签的清单 → code=signature', JSON.stringify(strangerDecision));
-ok(isLegacyPubkeyFailure(strangerDecision.code, '1.0.0'), '  且 1.0.0 → 旧版提示');
+ok(isLegacyPubkeyFailure(strangerDecision.code, '0.1.0'), '  且 0.1.0 → 旧版提示');
 ok(!isLegacyPubkeyFailure(strangerDecision.code, '1.0.1'), '  但 1.0.1 → 普通签名错误');
 
 /* ══════════════ 静态接线 ══════════════ */
@@ -316,9 +317,9 @@ section('静态接线');
 
 const sharedSource = read('shared/update.ts');
 const configSource = read('electron/updater/config.ts');
-ok(sharedSource.includes("'catex-lab/clab'"), '仓库 slug 写死在 shared/update.ts');
+ok(sharedSource.includes("'Rimagination/clab'"), '仓库 slug 写死在 shared/update.ts');
 ok(sharedSource.includes('/releases/latest/download/latest.json'), '清单地址是 releases/latest/download 固定地址');
-ok(UPDATE_REPO_SLUG === 'catex-lab/clab', `slug 常量为 catex-lab/clab（实际 ${UPDATE_REPO_SLUG}）`);
+ok(UPDATE_REPO_SLUG === 'Rimagination/clab', `slug 常量为 Rimagination/clab（实际 ${UPDATE_REPO_SLUG}）`);
 ok(
   UPDATE_MANIFEST_URL === `https://github.com/${UPDATE_REPO_SLUG}/releases/latest/download/latest.json`,
   '清单地址由 slug 拼出且大小写一致',

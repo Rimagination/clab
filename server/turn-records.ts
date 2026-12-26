@@ -2,8 +2,9 @@ import type { Express } from 'express';
 import db, { getSession, type DbMessage } from './db.js';
 import { captureTurnWorkspace, readTurnChange, revertTurnChange, setTurnReviewMark, turnChangeEditorTarget, turnFiles, turnWorkspaceForMessage } from './turn-files.js';
 import { readFormulaEvidence } from '../shared/formula-review.js';
-import { sumTurnUsage, usageValue, type GroupTurnUsage, type TurnUsageEntry } from '../shared/turn-usage.js';
+import { sumTurnUsage, usageValue, type GroupTurnUsage, type TurnUsageEntry, type TurnUsageReport } from '../shared/turn-usage.js';
 import type { TurnProviderReceipt } from '../shared/turn-provider-receipt.js';
+import type { MemberHistory } from './team-plan.js';
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS turn_usage (
@@ -14,29 +15,82 @@ db.exec(`
     message_id TEXT,
     agent_id TEXT NOT NULL,
     model TEXT,
+    phase TEXT,
     status TEXT NOT NULL,
     started INTEGER NOT NULL,
     ended INTEGER,
     duration_ms REAL,
     tokens INTEGER,
-    provider_receipt TEXT
+    provider_receipt TEXT,
+    first_text_ms REAL,
+    text_span_ms REAL,
+    output_tokens INTEGER,
+    input_tokens INTEGER,
+    generated_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    cost_usd REAL,
+    traffic_bytes INTEGER,
+    tokens_omitted INTEGER NOT NULL DEFAULT 0,
+    qoder_credits REAL,
+    qoder_session_credits REAL
   );
   CREATE INDEX IF NOT EXISTS turn_usage_session ON turn_usage(session_id, round_id, started);
+  CREATE INDEX IF NOT EXISTS turn_usage_started ON turn_usage(started);
+  CREATE INDEX IF NOT EXISTS turn_usage_agent_ended ON turn_usage(agent_id, ended);
   CREATE TABLE IF NOT EXISTS group_turn_timing (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     started INTEGER NOT NULL,
     ended INTEGER,
-    status TEXT NOT NULL
+    status TEXT NOT NULL,
+    routing_notes TEXT
   );
   CREATE INDEX IF NOT EXISTS group_turn_timing_session ON group_turn_timing(session_id);
 `);
 
-if (!db.prepare('PRAGMA table_info(turn_usage)').all().some(column => column.name === 'provider_receipt')) {
-  db.exec('ALTER TABLE turn_usage ADD COLUMN provider_receipt TEXT');
+/** 交接仅带当前会话仍可见的改动路径和验证结论，不带补丁、原始命令参数或输出。 */
+export function handoffEvidence(sessionId: string) {
+  const paths = db.prepare(`SELECT c.path FROM turn_file_changes c
+    JOIN turn_usage u USING(session_id, round_id)
+    JOIN messages m ON m.session_id=u.session_id AND m.id=u.message_id
+    WHERE c.session_id=? AND c.reverted_at IS NULL
+    GROUP BY c.path ORDER BY MAX(u.started) DESC, c.path LIMIT 20`).all(sessionId);
+  const checks = db.prepare(`SELECT COALESCE(NULLIF(label, ''), kind) AS name, status FROM verifications v
+    WHERE session_id=? AND (EXISTS (SELECT 1 FROM messages m WHERE m.session_id=v.session_id AND m.id=v.message_id)
+      OR (message_id IS NULL AND created_at >= (SELECT MIN(created_at) FROM messages WHERE session_id=v.session_id)))
+    ORDER BY created_at DESC LIMIT 6`).all(sessionId);
+  return {
+    paths: paths.map(row => String(row.path)),
+    checks: checks.map(row => `${row.name} (${row.status})`),
+  };
 }
 
-function parseProviderReceipt(raw: string | null): TurnProviderReceipt | undefined {
+ensureUsageColumns('turn_usage', {
+  provider_receipt: 'TEXT', first_text_ms: 'REAL', text_span_ms: 'REAL', output_tokens: 'INTEGER', cost_usd: 'REAL', traffic_bytes: 'INTEGER',
+  input_tokens: 'INTEGER', generated_tokens: 'INTEGER', cached_input_tokens: 'INTEGER',
+  tokens_omitted: 'INTEGER NOT NULL DEFAULT 0', qoder_credits: 'REAL', qoder_session_credits: 'REAL', phase: 'TEXT',
+});
+ensureUsageColumns('group_turn_timing', { routing_notes: 'TEXT' });
+
+function ensureUsageColumns(table: 'turn_usage' | 'group_turn_timing', schema: Record<string, string>) {
+  const usageColumns = () => new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
+  const existing = usageColumns();
+  const columns = Object.entries(schema);
+  if (columns.every(([column]) => existing.has(column))) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const current = usageColumns();
+    for (const [column, type] of columns) {
+      if (!current.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function parseProviderReceipt(raw: string | null): TurnProviderReceipt | undefined {
   if (raw === null) return;
   try {
     const parsed = JSON.parse(raw);
@@ -51,12 +105,12 @@ export function messageProviderReceipts(sessionId: string) {
   return new Map(rows.map(r => [r.message_id, parseProviderReceipt(r.provider_receipt)]));
 }
 
-type Usage = { durationMs?: number; tokens?: number };
 type Row = TurnUsageEntry & {
   id: string; roundId: string; promptId?: string; messageId?: string; agentId: string; model?: string;
+  phase?: string;
   providerReceipt?: TurnProviderReceipt;
 };
-type RoundTiming = { id: string; started: number; ended: number | null; status: string };
+type RoundTiming = { id: string; started: number; ended: number | null; status: string; routing_notes: string | null };
 type UsageMessage = Pick<DbMessage, 'id' | 'role' | 'created_at' | 'author_agent_id' | 'model' | 'duration_ms' | 'tokens'> & {
   content?: string;
 };
@@ -68,28 +122,86 @@ export function startGroupTurnTiming(sessionId: string, roundId: string, started
   } catch { /* Usage history must not interrupt a run. */ }
 }
 
-export function finishGroupTurnTiming(roundId: string) {
+/** Never send individual prices, activity or message bodies to the planner.
+ * Only this group's completed work calls count. Skip cancellations and tool-only phases. */
+export function teamHistory(sessionId: string, roundId: string) {
+  const history = new Map<string, MemberHistory>();
+  const rows = db.prepare(`SELECT agent_id, status, cost_usd FROM turn_usage
+    WHERE session_id=? AND round_id<>? AND phase='work' AND status IN ('ok','error')
+    ORDER BY ended DESC, rowid DESC LIMIT 240`).all(sessionId, roundId);
+  const prices = new Map<string, number[]>();
+  for (const row of rows) {
+    const id = String(row.agent_id);
+    const record = history.get(id) ?? { successes: 0, failures: 0 };
+    if (record.successes + record.failures >= 20) continue;
+    if (row.status === 'ok') record.successes++;
+    else record.failures++;
+    history.set(id, record);
+    if (row.status === 'ok' && typeof row.cost_usd === 'number' && Number.isFinite(row.cost_usd) && row.cost_usd >= 0) {
+      const list = prices.get(id) ?? [];
+      list.push(row.cost_usd);
+      prices.set(id, list);
+    }
+  }
+  for (const [id, values] of prices) {
+    values.sort((a,b) => a-b);
+    history.get(id)!.medianUSD = (values[Math.floor((values.length - 1) / 2)] + values[Math.floor(values.length / 2)]) / 2;
+  }
+  const grades = new Map<string, number[]>();
+  for (const row of db.prepare(`SELECT payload FROM agent_messages WHERE session_id=? AND intent IN ('confirm','reject')
+    ORDER BY created_at DESC, rowid DESC LIMIT 120`).all(sessionId)) {
+    try {
+      const result = JSON.parse(String(row.payload))?.team;
+      if (result?.kind !== 'review' || !history.has(result.to) || !Number.isFinite(result.score) ||
+          result.score < 0 || result.score > 100) continue;
+      const scores = grades.get(result.to) ?? [];
+      if (scores.length < 10) scores.push(result.score);
+      grades.set(result.to, scores);
+    } catch { /* Older or incomplete audit entry. */ }
+  }
+  for (const [id, scores] of grades) history.get(id)!.quality = scores.reduce((a,b) => a+b, 0) / scores.length;
+  return history;
+}
+
+export function finishGroupTurnTiming(roundId: string, routingNotes: string[] = []) {
   try {
-    db.prepare("UPDATE group_turn_timing SET ended=?, status='complete' WHERE id=? AND status='running'")
-      .run(Date.now(), roundId);
+    db.prepare("UPDATE group_turn_timing SET ended=?, status='complete', routing_notes=? WHERE id=? AND status='running'")
+      .run(Date.now(), routingNotes.length ? JSON.stringify(routingNotes.slice(0, 50)) : null, roundId);
   } catch { /* Usage history must not interrupt a run. */ }
 }
 
 export function startTurnUsage(input: {
-  id: string; sessionId: string; roundId: string; promptId?: string; messageId?: string; agentId: string; model?: string;
+  id: string; sessionId: string; roundId: string; promptId?: string; messageId?: string; agentId: string; model?: string; phase?: string;
 }) {
-  const { id, sessionId, roundId, promptId, messageId, agentId, model } = input;
+  const { id, sessionId, roundId, promptId, messageId, agentId, model, phase } = input;
   try {
-    db.prepare(`INSERT INTO turn_usage (id, session_id, round_id, prompt_id, message_id, agent_id, model, status, started)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?) ON CONFLICT(id) DO NOTHING`)
-      .run(id, sessionId, roundId, promptId ?? null, messageId ?? null, agentId, model ?? null, Date.now());
+    db.prepare(`INSERT INTO turn_usage (id, session_id, round_id, prompt_id, message_id, agent_id, model, phase, status, started)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?) ON CONFLICT(id) DO NOTHING`)
+      .run(id, sessionId, roundId, promptId ?? null, messageId ?? null, agentId, model ?? null, phase ?? null, Date.now());
   } catch { /* Usage history must not interrupt a run. */ }
 }
 
-export function finishTurnUsage(id: string, status: string, usage?: Usage, receipt?: TurnProviderReceipt) {
+export function latestAgentCall(agentId: string) {
+  const row = db.prepare(`SELECT ended, status, provider_receipt FROM turn_usage
+    WHERE agent_id=? AND ended IS NOT NULL AND status NOT IN ('skipped', 'running') AND phase IS NOT 'prompt-suggestion'
+    ORDER BY ended DESC LIMIT 1`).get(agentId) as { ended: number; status: string; provider_receipt: string | null } | undefined;
+  return row ? { ended: row.ended, status: row.status, failure: parseProviderReceipt(row.provider_receipt)?.failure?.kind } : null;
+}
+
+export function finishTurnUsage(id: string, status: string, usage?: TurnUsageReport, receipt?: TurnProviderReceipt,
+  timing?: { firstTextMs?: number; textSpanMs?: number }) {
   try {
-    db.prepare('UPDATE turn_usage SET status=?, ended=?, duration_ms=?, tokens=?, provider_receipt=? WHERE id=? AND ended IS NULL')
-      .run(status, Date.now(), usageValue(usage?.durationMs), usageValue(usage?.tokens), receipt ? JSON.stringify(receipt) : null, id);
+    const tokens = usageValue(usage?.tokens);
+    db.prepare(`UPDATE turn_usage SET status=?, ended=?, duration_ms=?, tokens=?, provider_receipt=?,
+      first_text_ms=?, text_span_ms=?, output_tokens=?, cost_usd=?, input_tokens=?, generated_tokens=?, cached_input_tokens=?,
+      tokens_omitted=?, qoder_credits=?, qoder_session_credits=?, traffic_bytes=?
+      WHERE id=? AND ended IS NULL`)
+      .run(status, Date.now(), usageValue(usage?.durationMs), tokens, receipt ? JSON.stringify(receipt) : null,
+        usageValue(timing?.firstTextMs), usageValue(usage?.textSpanMs) ?? usageValue(timing?.textSpanMs),
+        usageValue(usage?.outputTokens), usageValue(usage?.cost), usageValue(usage?.tokenBreakdown?.input),
+        usageValue(usage?.tokenBreakdown?.generated), usageValue(usage?.tokenBreakdown?.cachedInput),
+        status === 'ok' && tokens === null && usage?.tokensOmitted ? 1 : 0, usageValue(usage?.qoderCredits),
+        usageValue(usage?.qoderSessionCredits), usageValue(usage?.trafficBytes), id);
   } catch { /* Usage history must not interrupt a run. */ }
 }
 
@@ -100,9 +212,13 @@ export function reconcileTurnUsage() {
 
 function roundsFor(sessionId: string, messages: UsageMessage[], group = false) {
   const storedRows = db.prepare(`SELECT id, round_id AS roundId, prompt_id AS promptId, message_id AS messageId,
-    agent_id AS agentId, model, status, started, ended, duration_ms AS durationMs, tokens, provider_receipt
-    FROM turn_usage WHERE session_id=? ORDER BY started, rowid`).all(sessionId) as unknown as (Row & { provider_receipt: string | null })[];
-  const records: Row[] = storedRows.map(({ provider_receipt, ...row }) => ({ ...row, providerReceipt: parseProviderReceipt(provider_receipt) }));
+    agent_id AS agentId, model, phase, status, started, ended, duration_ms AS durationMs, tokens, provider_receipt,
+    tokens_omitted, qoder_credits AS qoderCredits, qoder_session_credits AS qoderSessionCredits
+    FROM turn_usage WHERE session_id=? AND phase IS NOT 'prompt-suggestion' ORDER BY started, rowid`).all(sessionId) as unknown as
+    (Row & { provider_receipt: string | null; tokens_omitted: number })[];
+  const records: Row[] = storedRows.map(({ provider_receipt, tokens_omitted, ...row }) => ({
+    ...row, providerReceipt: parseProviderReceipt(provider_receipt), tokensOmitted: tokens_omitted === 1,
+  }));
   const stored = new Set(records.map(record => record.messageId));
   let promptId: string | undefined;
   for (const message of messages) {
@@ -118,7 +234,7 @@ function roundsFor(sessionId: string, messages: UsageMessage[], group = false) {
     [message.id, message.content?.trim().replace(/\s+/g, ' ').slice(0, 110)]));
   const timestamps = new Map(messages.filter(message => message.role === 'user')
     .map(message => [message.id, Date.parse(message.created_at)]));
-  const timings = new Map(group ? (db.prepare('SELECT id, started, ended, status FROM group_turn_timing WHERE session_id=?')
+  const timings = new Map(group ? (db.prepare('SELECT id, started, ended, status, routing_notes FROM group_turn_timing WHERE session_id=?')
     .all(sessionId) as unknown as RoundTiming[]).map(row => [row.id, row]) : []);
   const grouped = new Map<string, Row[]>();
   for (const record of records) {
@@ -141,6 +257,7 @@ function roundsFor(sessionId: string, messages: UsageMessage[], group = false) {
       id, at, elapsedMs: elapsedMs ?? undefined, title: titles.get(promptId ?? ''), entries, promptId, running,
       approximate: group && !timing && elapsedMs !== null,
       history: entries.some(row => row.status === 'history'),
+      routingNotes: timing?.routing_notes ? JSON.parse(timing.routing_notes) as string[] : undefined,
     };
   }).sort((a, b) => b.at - a.at);
 }
@@ -159,6 +276,8 @@ function groupTurnUsage(sessionId: string): GroupTurnUsage[] {
     return {
       id: round.id, promptId: round.promptId, messageIds, elapsedMs: round.elapsedMs ?? null,
       running: round.running, history: round.history, approximate: round.approximate,
+      calls: round.entries.map(entry => ({ ...entry, phase: entry.phase ?? (entry.messageId ? undefined : 'internal') })),
+      routingNotes: round.routingNotes,
       totals: sumTurnUsage(round.entries), agents: [...byAgent].map(([agentId, calls]) => ({ agentId, ...sumTurnUsage(calls) })),
     };
   });

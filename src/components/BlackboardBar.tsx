@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Archive, ChevronRight, ClipboardList, RefreshCw } from 'lucide-react';
 import { isResearchGreeting } from '../../shared/research-queue';
 import { api } from '../api';
+import { useTranslation } from '../i18n';
 
 interface GroupState {
   version: number;
@@ -14,16 +15,19 @@ interface GroupState {
   updated_by: string;
   created_at: string;
   archived_at: string | null;
+  resolved_at?: string | null;
 }
 
 export function BlackboardBar({ sessionId, research, running, latestMessageId }: {
   sessionId: string; research?: boolean; running: boolean; latestMessageId?: string;
 }) {
+  const { t } = useTranslation();
   const [state, setState] = useState<GroupState | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [loading, setLoading] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [archiveMsg, setArchiveMsg] = useState<string | null>(null);
+  const [resolving, setResolving] = useState(false);
   const request = useRef<AbortController>();
 
   const load = useCallback(async () => {
@@ -74,6 +78,24 @@ export function BlackboardBar({ sessionId, research, running, latestMessageId }:
     }
   }
 
+  async function resolveTask() {
+    if (!state?.plan || running) return;
+    setResolving(true);
+    setArchiveMsg(null);
+    try {
+      const response = await api.post('/api/blackboard/resolve', {
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId, version: state.version }),
+      });
+      if (!response.ok) throw new Error(t('chat.blackboard.resolveFailed'));
+      await load();
+    } catch {
+      setArchiveMsg(t('chat.blackboard.resolveFailed'));
+      await load();
+    } finally {
+      setResolving(false);
+    }
+  }
+
   if (!state) return null;
   const done = state.progress.filter(item => item.status === 'done').length;
 
@@ -81,8 +103,9 @@ export function BlackboardBar({ sessionId, research, running, latestMessageId }:
     <details data-blackboard-bar className="mx-auto mt-2 w-full max-w-[800px] border-t border-[var(--tc-divider)] pt-1">
       <summary className="group-setting-row">
         <ClipboardList size={16} aria-hidden="true" />
-        <span>任务进度与决定</span>
-        <small>{loadError ? '读取失败' : state.progress.length ? `${done}/${state.progress.length}` : undefined}</small>
+        <span>{t('chat.blackboard.title')}</span>
+        <small>{loadError ? t('chat.blackboard.loadFailed') : state.resolved_at ? t('chat.blackboard.resolved')
+          : state.progress.length ? t('chat.blackboard.repliedCount', { count: done }) : undefined}</small>
         <ChevronRight size={14} aria-hidden="true" className="group-setting-chevron" />
       </summary>
       <div className="group-setting-content space-y-3">
@@ -92,26 +115,32 @@ export function BlackboardBar({ sessionId, research, running, latestMessageId }:
             {state.plan && <Section title="当前目标" items={[state.plan]} empty="" />}
             <Section
               title="成员进度"
-              items={state.progress.map(p =>
-                `${p.agentId} · ${PROGRESS_LABEL[p.status]}${p.summary ? ` · ${p.summary}` : ''}`
-              )}
+              items={state.progress.map(p => (
+                <>
+                  <span className="flex flex-wrap gap-x-2"><span>{p.agentId}</span><span>{t(`chat.blackboard.member.${p.status}`)}</span></span>
+                  {p.summary && <span className="block">{p.summary}</span>}
+                </>
+              ))}
               empty="暂无"
             />
-            <Section title="已定决策" items={state.decisions} empty="暂无" />
-            <Section title="未决问题" items={state.open_questions} empty="暂无" />
-            <Section title="成员近况" items={state.notes} empty="暂无" />
-            {state.stall_count > 0 && <p>停滞 ${state.stall_count} 轮</p>}
+            {!!state.decisions.length && <Section title={t('chat.blackboard.decisions')} items={state.decisions} empty="" />}
+            {!!state.open_questions.length && <Section title={t(state.resolved_at ? 'chat.blackboard.previousQuestions' : 'chat.blackboard.questions')}
+              items={state.open_questions} empty="" />}
+            {!state.resolved_at && state.stall_count > 0 &&
+              <p>{t('chat.blackboard.stalled', { count: state.stall_count })}</p>}
           </>
         )}
         <div className="flex flex-wrap items-center gap-2">
+          {state.plan && !state.resolved_at && <button type="button" className="tc-btn-secondary"
+            disabled={running || resolving} onClick={() => void resolveTask()}>{t('chat.blackboard.markResolved')}</button>}
           {state?.archived_at ? <span>已归档到记忆</span> : state && (
             <button type="button" className="tc-btn-secondary" disabled={archiving} onClick={() => void archive()}>
-              <Archive size={13} aria-hidden="true" />{archiving ? '归档中…' : '归档到记忆'}
+              <Archive size={14} aria-hidden="true" />{archiving ? '归档中…' : '归档到记忆'}
             </button>
           )}
-          <button type="button" className="tc-icon-btn size-7" title="刷新黑板" aria-label="刷新黑板"
+          <button type="button" className="tc-icon-btn size-8" title="刷新黑板" aria-label="刷新黑板"
             disabled={loading} onClick={() => void load()}>
-            <RefreshCw size={13} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />
+            <RefreshCw size={14} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />
           </button>
         </div>
         {archiveMsg && <p role="status">{archiveMsg}</p>}
@@ -120,19 +149,17 @@ export function BlackboardBar({ sessionId, research, running, latestMessageId }:
   );
 }
 
-const PROGRESS_LABEL = { pending: '待处理', running: '运行中', done: '完成', failed: '失败' };
-
-function Section({ title, items, empty }: { title: string; items: string[]; empty: string }) {
+function Section({ title, items, empty }: { title: string; items: ReactNode[]; empty: string }) {
   return (
     <div>
       <div style={{ color: 'var(--td-text-color-placeholder)' }}>{title}</div>
       {items.length === 0 ? (
         <div style={{ color: 'var(--td-text-color-placeholder)' }}>{empty}</div>
       ) : (
-        <ul className="mt-0.5 flex flex-col gap-0.5">
+        <ul className="m-0 mt-0.5 flex list-none flex-col gap-0.5 p-0" role="list">
           {items.slice(-4).map((t, i) => (
             <li key={i} style={{ color: 'var(--td-text-color-secondary)' }}>
-              · {t}
+              {t}
             </li>
           ))}
         </ul>

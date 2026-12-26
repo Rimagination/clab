@@ -54,6 +54,13 @@
   border: 1px solid var(--tc-edge);
   border-radius: 12px;
 }
+@media (max-width: 400px) {
+  .remote-workspace-top:has(button[aria-pressed]) .remote-workspace-name { display: none; }
+  .remote-workspace-top { gap: 4px; padding-inline: 8px; }
+}
+[data-remote-inbox] .tc-permission-option { min-height: 44px; }
+[data-remote-inbox] .t-button { max-width: 100%; }
+[data-remote-inbox] .t-button__text { overflow: hidden; text-overflow: ellipsis; }
 .remote-answer-sources::backdrop { background: rgb(0 0 0 / 35%); }
 .remote-answer-sources > section { padding: 16px 20px; }
 .remote-answer-sources header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }

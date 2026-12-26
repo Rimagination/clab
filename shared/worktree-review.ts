@@ -33,6 +33,8 @@ export interface WorkspaceFileHunk {
 }
 
 export interface GitWorkspaceOverview {
+  inUse?: boolean;
+  managed?: boolean;
   branch: string;
   head: string;
   branches: string[];

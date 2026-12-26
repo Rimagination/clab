@@ -39,6 +39,7 @@ import {
 } from '../../../shared/permissions.js';
 import type { AgentEvent, PermissionDecision, SendContext } from '../types.js';
 import { isKbMcpTool, KB_MCP_ALLOWED_TOOL_IDS } from '../../kb/tool.js';
+import { isClabMcpTool } from '../../../shared/assistant-control.js';
 
 /** 两家 SDK 都认的最小审批结果 */
 export type ToolApproval =
@@ -86,6 +87,11 @@ export function createCanUseToolBridge(
       return ctx.historySearchTool && KB_MCP_ALLOWED_TOOL_IDS.some(name => name === toolName)
         ? { behavior: 'allow', updatedInput: input }
         : { behavior: 'deny', message: '本轮未授权使用该知识库工具。' };
+    }
+    if (isClabMcpTool(toolName)) {
+      return ctx.clabTools && !ctx.conversationOnly
+        ? { behavior: 'allow', updatedInput: input }
+        : { behavior: 'deny', message: '本轮未接入 Clab 受控工具。' };
     }
 
     // ---- P4-5 工具白名单：先于任何放行判断 ----
@@ -155,7 +161,7 @@ export function createCanUseToolBridge(
       console.log(`[SDK] 持久授权命中，自动放行: ${agentId} · ${toolName}`);
       queue.push({
         type: 'note',
-        text: `权限：已授权范围自动放行（${agentId} · ${toolName}）`,
+        text: `权限：已授权范围自动放行（${agentId}：${toolName}）`,
         level: 'info',
       });
       return { behavior: 'allow', updatedInput: input };

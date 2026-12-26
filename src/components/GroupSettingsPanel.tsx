@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { MessagePlugin } from 'tdesign-react';
-import { ChevronDown, ChevronRight, Check, Eraser, X, LogOut, UserPlus, UserMinus, UserRound, Plus, Pencil } from 'lucide-react';
+import { ChevronRight, Eraser, X, UserPlus, UserRound, Pencil } from 'lucide-react';
+import { EnumSelect } from './EnumSelect';
+import { CompactButton } from './CompactButton';
 import { bootPref, pushPrefs } from '../prefs';
 import { paneWidthFromKey } from '../uiPrefs';
 import { AgentAvatar } from './AgentAvatar';
@@ -21,7 +23,7 @@ import {
   useGroupAvatarImage,
   type NotifyMode,
 } from '../sessionFlags';
-import { GroupAvatar, AvatarPickerGrid, groupAvatarMembersOf } from './UserAvatar';
+import { GroupAvatar, AvatarPickerGrid } from './UserAvatar';
 import { useTranslation, type MessageKey } from '../i18n';
 import { agentStatusViewOf, availabilityLabelOf, type RegisteredAgent } from '../types';
 import './group-work-settings.css';
@@ -52,6 +54,7 @@ const NOTIFY_OPTIONS: Array<{ mode: NotifyMode; labelKey: MessageKey }> = [
 interface GroupSettingsPanelProps {
   open: boolean;
   tools?: ReactNode;
+  replyOwnerSetting?: ReactNode;
   onClose: () => void;
   title: string;
   members: RegisteredAgent[];
@@ -65,13 +68,12 @@ interface GroupSettingsPanelProps {
   sessionId: string | null;
   /** 清空聊天记录；返回删除条数，-1 表示失败 */
   onClearMessages: (sessionId: string) => Promise<number>;
-  /** 退出群聊（删除会话 + 导航） */
-  onExitGroup: () => void;
 }
 
 export function GroupSettingsPanel({
   open,
   tools,
+  replyOwnerSetting,
   onClose,
   title,
   members,
@@ -79,7 +81,6 @@ export function GroupSettingsPanel({
   onMembersChange,
   sessionId,
   onClearMessages,
-  onExitGroup,
 }: GroupSettingsPanelProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -118,11 +119,7 @@ export function GroupSettingsPanel({
   const [nicknameDraft, setNicknameDraft] = useState('');
   const settledRef = useRef(false);
 
-  const [notifyOpen, setNotifyOpen] = useState(false);
-  const notifyRef = useRef<HTMLDivElement>(null);
-
   const [confirmClear, setConfirmClear] = useState(false);
-  const [confirmExit, setConfirmExit] = useState(false);
 
   /**
    * 邀请区是否展开。
@@ -163,6 +160,7 @@ export function GroupSettingsPanel({
   const groupAvatar = useGroupAvatar(sessionId);
   // 2026-11-12：自定义图片头像（覆盖层，优先于预设与拼贴）。同一套订阅口径。
   const groupAvatarImage = useGroupAvatarImage(sessionId);
+  const portraits = members.map(({ id, name, icon, logoUrl, color }) => ({ id, name, icon, src: logoUrl, color }));
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [notify, setNotifyState] = useState<NotifyMode>(() =>
     sessionId ? notifyModeOf(sessionId) : 'normal'
@@ -191,30 +189,15 @@ export function GroupSettingsPanel({
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
-      if (document.querySelector('dialog[open], [data-confirm-dialog], [data-avatar-crop], .clab-feature-modal, [data-kb-panel]')) return;
+      if (document.querySelector('dialog[open], [data-confirm-dialog], [data-avatar-crop], .clab-feature-modal')) return;
       if ((e.target as Element | null)?.closest?.('.workflow-dialog')) return;
       e.stopPropagation();
       onClose();
-      document.querySelector<HTMLElement>('[data-chat-more]')?.focus();
+      document.querySelector<HTMLElement>('[data-right-panel-toggle]')?.focus();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
-
-  // 群消息设置下拉：点空白收起（details 元素不会自动收，这里同样要手动补）
-  //
-  // A118：用 pointerdown 而非 click —— 输入框（t-chat-sender 的 shadow）
-  // 会吞掉 mousedown / click，点输入框关不掉这个下拉。见 WorkspaceBadge。
-  useEffect(() => {
-    if (!notifyOpen) return;
-    const onDown = (e: PointerEvent) => {
-      if (notifyRef.current && !notifyRef.current.contains(e.target as Node)) {
-        setNotifyOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', onDown);
-    return () => document.removeEventListener('pointerdown', onDown);
-  }, [notifyOpen]);
 
   /**
    * 点面板以外的地方收起。
@@ -240,7 +223,7 @@ export function GroupSettingsPanel({
       if (t.closest?.('[data-confirm-dialog]')) return;
       if (t.closest?.('[data-avatar-crop]')) return;
       if (t.closest?.('.clab-feature-modal')) return;
-      if (t.closest?.('dialog[open], [data-kb-panel-overlay], .workflow-dialog')) return;
+      if (t.closest?.('dialog[open], .workflow-dialog')) return;
       onClose();
     };
     document.addEventListener('pointerdown', onDown, true);
@@ -271,12 +254,7 @@ export function GroupSettingsPanel({
     if (!sessionId) return;
     setNotifyMode(sessionId, mode);
     setNotifyState(mode);
-    setNotifyOpen(false);
   };
-
-  const notifyLabel = t(
-    NOTIFY_OPTIONS.find(o => o.mode === notify)?.labelKey ?? 'groupSettings.notifyNormal'
-  );
 
   return (
     <div
@@ -294,8 +272,9 @@ export function GroupSettingsPanel({
         className="absolute inset-0 flex flex-col overflow-hidden border-l border-[var(--tc-split)] bg-[var(--tc-surface-content)] shadow-popup lg:shadow-none"
       >
         <div
-          className="flex shrink-0 items-center gap-2 border-b border-[var(--tc-divider)] px-4 py-2.5"
+          className="flex shrink-0 items-center gap-2.5 border-b border-[var(--tc-edge)] px-4 py-3"
         >
+          <GroupAvatar avatar={groupAvatar} image={groupAvatarImage} members={portraits} />
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-body font-semibold">{t('groupSettings.panelAria')}</h2>
             <p title={title} className="truncate text-caption text-[var(--td-text-color-secondary)]">{title}</p>
@@ -306,10 +285,10 @@ export function GroupSettingsPanel({
             onClick={onClose}
             title={t('groupSettings.close')}
             aria-label={t('groupSettings.closeAria')}
-            className="tc-icon-btn h-7 w-7 shrink-0"
+            className="tc-icon-btn h-8 w-8 shrink-0"
             style={{ color: 'var(--td-text-color-secondary)' }}
           >
-            <X size={15} />
+            <X size={16} />
           </button>
         </div>
 
@@ -318,132 +297,29 @@ export function GroupSettingsPanel({
             也就没有滚动条了。溢出时挂 `.tc-scroll-fade`（A134 硬规矩）。 */}
         <div
           ref={scrollRef}
-          className="tc-scroll-fade flex min-h-0 flex-1 flex-col overflow-y-auto [&>*]:shrink-0"
+          className="tc-scroll-fade flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain [&>*]:shrink-0"
           data-fade={contentOverflowing ? '1' : undefined}
         >
-          {/* ── 群聊成员 ──
-              头像悬停出名片（A24 反馈：这里也要有）。与成员栏、通讯录
-              共用同一个 AgentHoverCard —— 三处都指向同一份注册表，
-              没有理由让用户在某一处「悬停没反应」。
-
-              A30（反馈）：成员后面要有「邀请」和「移出」。
-                · 邀请 = 成员列表末尾的虚线「+ 邀请成员」行（G-3 竖排后
-                  与成员行同形），点开在下方就地展开候选名单；
-                · 移出 = 每行头像右上角的 ×。**常驻可见但低对比**（40%），
-                  悬停该行才变实 —— 与右侧成员栏的「悬停才出现」不同：
-                  这一页是用户专门来「管理成员」的地方，藏起来会让人以为
-                  没有这个功能（反馈原话就是「增加移出按钮」）。
-                  最后一位成员的 × 禁用（空群发不出消息）。 */}
-          <Section label={t('groupSettings.members')} count={members.length} />
-          {/* G-3（ui-review）：成员改竖排列表 —— 横排格子里名字截成「Clau…」，
-              看不出是谁。每行「头像 + 全名 + 状态」，头像悬停仍有名片，
-              移出 × 仍挂在头像角上（常驻低对比、悬停变实）。 */}
-          <div className="flex flex-col px-4 pb-3" data-group-members>
-            {members.map(m => {
-              const lastOne = members.length <= 1;
-              const mMeta = agentStatusViewOf(m);
-              return (
-                <div
-                  key={m.id}
-                  className="group/member flex items-center gap-2.5 rounded-lg px-1 py-1.5"
-                  title={m.name}
-                  data-settings-member={m.id}
-                >
-                  <div className="relative shrink-0">
-                    <AgentHoverCard agent={m}>
-                      <AgentAvatar
-                        id={m.id}
-                        name={remarks[m.id] || m.name}
-                        icon={m.icon}
-                        src={m.logoUrl}
-                        color={m.color}
-                        availability={m.status.availability}
-                      />
-                    </AgentHoverCard>
-                    <button
-                      type="button"
-                      disabled={lastOne}
-                      onClick={() => removeMember(m.id)}
-                      title={
-                        lastOne
-                          ? t('groupSettings.lastMember')
-                          : t('groupSettings.removeMember', { name: remarks[m.id] || m.name })
-                      }
-                      aria-label={
-                        lastOne
-                          ? t('groupSettings.lastMember')
-                          : t('groupSettings.removeMember', { name: remarks[m.id] || m.name })
-                      }
-                      data-settings-remove-member={m.id}
-                      className="absolute -right-1.5 -top-1.5 flex h-[18px] w-[18px] items-center justify-center rounded-full opacity-40 shadow-card transition-opacity focus-visible:opacity-100 group-hover/member:opacity-100 hover:!opacity-100 disabled:cursor-not-allowed disabled:opacity-0"
-                      style={{
-                        backgroundColor: 'var(--td-bg-color-container)',
-                        // A115 续：控件轮廓走 --tc-edge-strong（7% 墨）——
-                        // A83 给「需要明确可点的控件」定的一档，比原来的
-                        // --td-component-stroke（10%）淡，但 18px 的小圆钮
-                        // 在成员头像上仍然读得出「这是一个可点的东西」。
-                        border: '1px solid var(--tc-edge-strong)',
-                        color: 'var(--td-text-color-secondary)',
-                      }}
-                    >
-                      <UserMinus size={10} />
-                    </button>
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    {/* 全名：竖排之后不再截断 */}
-                    <span
-                      className="block truncate text-body"
-                      style={{ color: 'var(--td-text-color-primary)' }}
-                    >
-                      {remarks[m.id] || m.name}
-                    </span>
-                    {/* 状态词与通讯录/资料页同一口径（labelKey 优先） */}
-                    <span
-                      className="block truncate text-caption"
-                      style={{ color: mMeta.color }}
-                    >
-                      {mMeta.labelKey ? t(mMeta.labelKey as never) : availabilityLabelOf(m)}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-
-            {/* 邀请行：与成员行同高同形，圆标换成虚线边（G-3 竖排后的落点） */}
-            <button
-              type="button"
-              onClick={() => setInviteOpen(v => !v)}
-              aria-expanded={inviteOpen}
-              aria-label={t('groupSettings.inviteAria')}
-              title={t('groupSettings.inviteAria')}
-              data-settings-invite-toggle
-              className="flex items-center gap-2.5 rounded-lg px-1 py-1.5 text-left transition-colors"
-            >
-              <span
-                className="flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full transition-colors"
-                /* A75：底色不写内联（理由同 GroupMemberPanel 的邀请按钮），
-                   三态交给 index.css 的 [data-settings-invite-toggle] 规则。 */
-                style={{
-                  border: '1px dashed var(--td-component-stroke)',
-                  color: inviteOpen ? 'var(--td-brand-color)' : 'var(--td-text-color-placeholder)',
-                }}
-              >
-                <UserPlus size={15} />
-              </span>
-              <span
-                className="text-body"
-                style={{
-                  color: inviteOpen ? 'var(--td-brand-color)' : 'var(--td-text-color-secondary)',
-                }}
-              >
+          {replyOwnerSetting && (
+            <section className="border-b border-[var(--tc-divider)] pb-3" data-group-reply-setting>
+              <Section label={t('chat.groupReply.default')} />
+              <div className="px-4">{replyOwnerSetting}</div>
+            </section>
+          )}
+          <section aria-label={t('groupSettings.members')} className="px-3 pb-3 pt-2">
+            <div className="mb-1 flex items-center justify-between gap-2 pl-1">
+              <h3 className="flex min-w-0 items-baseline gap-1.5 text-body font-medium">
+                {t('groupSettings.members')}
+                <span className="text-caption font-normal tabular-nums text-[var(--td-text-color-secondary)]">{members.length}</span>
+              </h3>
+              <CompactButton variant="text" icon={<UserPlus size={14} aria-hidden="true" />} onClick={() => setInviteOpen(v => !v)}
+                aria-expanded={inviteOpen} data-settings-invite-toggle="" className="shrink-0">
                 {t('groupSettings.inviteAria')}
-              </span>
-            </button>
-          </div>
-
+              </CompactButton>
+            </div>
           {/* 候选名单：就地展开，跟着内容滚（见 inviteOpen 的注释） */}
           {inviteOpen && (
-            <div className="px-4 pb-4" data-settings-invite-list>
+            <div className="px-1 py-2" data-settings-invite-list>
               {inviteCandidates.length === 0 ? (
                 <div
                   className="rounded-lg px-3 py-2.5 text-caption"
@@ -456,7 +332,7 @@ export function GroupSettingsPanel({
                 </div>
               ) : (
                 <div
-                  className="max-h-[190px] overflow-y-auto rounded-lg py-1"
+                  className="max-h-[190px] overflow-y-auto overscroll-contain rounded-lg py-1"
                   style={{
                     backgroundColor: 'var(--tc-surface-raised)',
                     // A115 续：被动容器的描边走 --tc-edge（4.5% 墨）——
@@ -488,34 +364,75 @@ export function GroupSettingsPanel({
                       {/* 未就绪的标出来：邀请一个连不上的成员，下次编排会因为它不可用而整轮失败 */}
                       {a.status.availability !== 'ready' && (
                         <span
-                          className="shrink-0 text-caption"
+                          className="max-w-[32%] truncate text-caption"
                           style={{ color: 'var(--td-text-color-placeholder)' }}
                         >
                           {a.status.message?.slice(0, 6) || t('groupSettings.notReady')}
                         </span>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => addMember(a.id)}
-                        aria-label={t('groupSettings.inviteOne', { name: a.name })}
-                        className="flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-caption transition-colors"
-                        style={{
-                          color: 'var(--td-brand-color)',
-                          backgroundColor: 'var(--td-brand-color-light)',
-                        }}
-                      >
-                        <Plus size={11} />
+                      <CompactButton variant="outline" onClick={() => addMember(a.id)}
+                        aria-label={t('groupSettings.inviteOne', { name: a.name })} className="shrink-0">
                         {t('groupSettings.invite')}
-                      </button>
+                      </CompactButton>
                     </div>
                   ))}
                 </div>
               )}
             </div>
           )}
+            <div data-group-members>
+            {members.map(m => {
+              const lastOne = members.length <= 1;
+              const mMeta = agentStatusViewOf(m);
+              return (
+                <div
+                  key={m.id}
+                  className="flex items-center gap-2.5 rounded-lg px-1 py-1.5 hover:bg-[var(--tc-fill-hover)]"
+                  title={m.name}
+                  data-settings-member={m.id}
+                >
+                  <div className="shrink-0">
+                    <AgentHoverCard agent={m}>
+                      <AgentAvatar
+                        id={m.id}
+                        name={remarks[m.id] || m.name}
+                        icon={m.icon}
+                        src={m.logoUrl}
+                        color={m.color}
+                        availability={m.status.availability}
+                      />
+                    </AgentHoverCard>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    {/* 全名：竖排之后不再截断 */}
+                    <span
+                      className="block truncate text-body"
+                      style={{ color: 'var(--td-text-color-primary)' }}
+                    >
+                      {remarks[m.id] || m.name}
+                    </span>
+                    {/* 状态词与通讯录/资料页同一口径（labelKey 优先） */}
+                    <span
+                      className="block truncate text-caption"
+                      style={{ color: mMeta.color }}
+                    >
+                      {mMeta.labelKey ? t(mMeta.labelKey as never) : availabilityLabelOf(m)}
+                    </span>
+                  </div>
+                  <CompactButton tag="button" variant="text" disabled={lastOne} onClick={() => removeMember(m.id)}
+                    title={lastOne ? t('groupSettings.lastMember') : t('groupSettings.removeMember', { name: remarks[m.id] || m.name })}
+                    aria-label={lastOne ? t('groupSettings.lastMember') : t('groupSettings.removeMember', { name: remarks[m.id] || m.name })}
+                    className="group-member-remove shrink-0" data-settings-remove-member={m.id}>
+                    {t('groupSettings.remove')}
+                  </CompactButton>
+                </div>
+              );
+            })}
+            </div>
+          </section>
 
-          {tools && <div className="border-y border-[var(--tc-edge)] px-2 py-2">{tools}</div>}
-          <details className="px-2 py-1" data-group-profile>
+          {tools && <div className="border-t border-[var(--tc-edge)] px-2 pt-2">{tools}</div>}
+          <details className="px-2 pb-2" data-group-profile>
             <summary className="group-setting-row">
               <UserRound size={16} aria-hidden="true" />
               <span>{t('groupSettings.profile')}</span>
@@ -571,13 +488,7 @@ export function GroupSettingsPanel({
                   <GroupAvatar
                     avatar={groupAvatar}
                     image={groupAvatarImage}
-                    members={members.map(m => ({
-                      id: m.id,
-                      name: m.name,
-                      icon: m.icon,
-                      src: m.logoUrl,
-                      color: m.color,
-                    }))}
+                    members={portraits}
                     title={title}
                   />
                   <span
@@ -622,7 +533,7 @@ export function GroupSettingsPanel({
                       type="button"
                       onClick={() => sessionId && releaseImage(sessionId)}
                       data-group-avatar-remove-image
-                      className="text-caption underline-offset-2 transition-opacity hover:opacity-80 hover:underline"
+                      className="inline-flex h-8 items-center text-secondary underline-offset-2 transition-opacity hover:opacity-80 hover:underline"
                       style={{ color: 'var(--td-text-color-placeholder)' }}
                     >
                       {t('groupAvatar.remove')}
@@ -636,7 +547,7 @@ export function GroupSettingsPanel({
                       setGroupAvatar(sessionId, '');
                     }}
                     data-group-avatar-reset
-                    className="text-caption underline-offset-2 transition-opacity hover:opacity-80 hover:underline"
+                    className="inline-flex h-8 items-center text-secondary underline-offset-2 transition-opacity hover:opacity-80 hover:underline"
                     style={{ color: 'var(--td-text-color-placeholder)' }}
                   >
                     {t('groupAvatar.reset')}
@@ -707,121 +618,24 @@ export function GroupSettingsPanel({
           </div>
           </details>
 
-          {/* ── 群消息设置（四档下拉）──
-              notifyMode 的唯一完整展示面。收进群助手/屏蔽只有下拉能给 ——
-              一个布尔开关表达不了四种状态，硬表达就会出现
-              「开关说不提醒、实际已屏蔽」。 */}
-          <div className="px-4 py-3">
-            <div className="mb-2 text-body" style={{ color: 'var(--td-text-color-primary)' }}>
-              {t('groupSettings.notifyTitle')}
-            </div>
-            <div ref={notifyRef} className="relative">
-              <button
-                type="button"
-                onClick={() => setNotifyOpen(v => !v)}
-                data-notify-trigger
-                aria-haspopup="listbox"
-                aria-expanded={notifyOpen}
-                className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-body transition-colors"
-                style={{
-                  backgroundColor: 'var(--tc-surface-raised)',
-                  color: 'var(--td-text-color-primary)',
-                }}
-              >
-                <span>{notifyLabel}</span>
-                <ChevronDown size={14} style={{ color: 'var(--td-text-color-placeholder)' }} />
-              </button>
-              {notifyOpen && (
-                <div
-                  role="listbox"
-                  className="tc-glass absolute left-0 right-0 top-full z-10 mt-1 overflow-hidden rounded-lg py-1 shadow-popup"
-                  /* A115 续：内联描边会压掉 .tc-glass 的 border-color（内联
-                     优先级高于 class），所以这里必须显式走 --tc-glass-border，
-                     不能删掉了事 —— 删了连 1px 的边框宽度都没有了。 */
-                  style={{ border: '1px solid var(--tc-glass-border)' }}
-                >
-                  {NOTIFY_OPTIONS.map(opt => {
-                    const active = opt.mode === notify;
-                    return (
-                      <button
-                        key={opt.mode}
-                        type="button"
-                        role="option"
-                        aria-selected={active}
-                        onClick={() => switchNotify(opt.mode)}
-                        className="mx-1 flex w-[calc(100%_-_8px)] items-center justify-between rounded-lg px-2 py-2 text-left text-body transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                        /* A75：选中行补底色。原来这里只有「文字 + 右侧 ✓」，
-                           悬停行有底、选中行没底 —— 鼠标一移开，当前是哪个
-                           通知模式就只剩一个 14px 的对勾在说。
-                           只在选中时写内联，未选中项保持 undefined，
-                           否则会压死上面的 hover:bg-[...]（同一坑，见
-                           NavRail 与 GroupChatHeader 的注释）。 */
-                        style={
-                          active
-                            ? {
-                                color: 'var(--td-text-color-primary)',
-                                backgroundColor: 'var(--tc-fill-selected)',
-                              }
-                            : { color: 'var(--td-text-color-primary)' }
-                        }
-                      >
-                        {t(opt.labelKey)}
-                        {active && <Check size={14} style={{ color: 'var(--td-brand-color)' }} />}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
+          <section className="border-y border-[var(--tc-edge)] px-4 pb-4 pt-3">
+            <h3 className="mb-2 text-body font-medium">{t('groupSettings.notifyTitle')}</h3>
+            <EnumSelect<NotifyMode> label={t('groupSettings.notifyTitle')} size="field" align="start"
+              value={notify} onChange={switchNotify} triggerAttrs={{ 'data-notify-trigger': '' }}
+              options={NOTIFY_OPTIONS.map(({ mode, labelKey }) => ({ value: mode, label: t(labelKey) }))} />
+          </section>
 
-          <Divider />
-
-          {/* ── 两个不可恢复的操作：**上下排列**，跟在「群消息设置」后面 ──
-              2026-10-20 反馈：不要并排，要竖排；并且要落到「群消息设置」
-              下面，得往下滚才看得到 —— 不再钉在面板底边。
-
-              这与 A35 的「sticky 贴底防漂移」是两次相反的取舍，取最新一次：
-              · A35 要的是「同一组按钮别在两种内容高度下出现在两个位置」，
-                用 sticky 解决，代价是它**永远**占着视线最后一行；
-              · 这次用户要的是「别让它一直杵在那儿」—— 危险操作应该藏在
-                用户主动往下翻的地方。竖排 + 跟随内容滚动同时满足两条：
-                位置只由内容决定（不会漂），又不会被顺手点到。
-
-              ⚠️ 两者都用**中性描边**（A24 反馈：不要红色描边）。
-              危险语义靠文字色（`--td-error-color`）和图标表达，不再靠边框 ——
-              一条红框在一屏里比文字显眼得多，等于把「这是危险操作」升级成
-              「这是主按钮」，与它们不该被顺手点的定位相反。
-              真正的红色实心只出现在**确认框**里，那一步才是不可逆的落点。 */}
-          <div className="flex flex-col gap-2 px-4 pb-5 pt-3" data-settings-footer>
+          {/* 只清空记录，保留群聊。删除整个会话由会话列表统一处理。 */}
+          <div className="px-4 py-4" data-settings-footer>
             <button
               type="button"
               onClick={() => setConfirmClear(true)}
               data-clear-messages
-              className="flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-body transition-colors"
-              style={{
-                color: 'var(--td-error-color)',
-                // A115 续：控件轮廓 --tc-edge-strong（7%）。这两个是
-                // 「删除 / 退出」这种危险操作，轮廓要比普通按钮明确一档，
-                // 但仍然不是 10% 的墨线。
-                border: '1px solid var(--tc-edge-strong)',
-              }}
+              className="tc-btn-secondary w-full"
+              style={{ color: 'var(--td-error-color)' }}
             >
-              <Eraser size={15} />
+              <Eraser size={14} aria-hidden="true" />
               {t('groupSettings.clearHistory')}
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirmExit(true)}
-              data-exit-group
-              className="flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-body transition-colors"
-              style={{
-                color: 'var(--td-error-color)',
-                border: '1px solid var(--tc-edge-strong)',
-              }}
-            >
-              <LogOut size={15} />
-              {t('groupSettings.exitGroup')}
             </button>
           </div>
         </div>
@@ -856,8 +670,6 @@ export function GroupSettingsPanel({
         }}
       />
 
-      {/* 两个确认框都不可恢复，各过一次。删除记录是「普通危险」，
-          退出群聊是全红实心 —— 档位要比删除记录更高 */}
       <ConfirmDialog
         open={confirmClear}
         title={t('groupSettings.clearHistory')}
@@ -870,20 +682,6 @@ export function GroupSettingsPanel({
         onCancel={() => setConfirmClear(false)}
       >
         {t('groupSettings.clearDesc')}
-      </ConfirmDialog>
-
-      <ConfirmDialog
-        open={confirmExit}
-        title={t('groupSettings.exitGroup')}
-        confirmText={t('groupSettings.confirmExit')}
-        danger
-        onConfirm={() => {
-          setConfirmExit(false);
-          onExitGroup();
-        }}
-        onCancel={() => setConfirmExit(false)}
-      >
-        {t('groupSettings.exitDesc')}
       </ConfirmDialog>
     </div>
   );

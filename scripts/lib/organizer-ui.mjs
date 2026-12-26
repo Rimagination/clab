@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+
+export async function verifyOrganizer(page, base, alpha, beta, call) {
+  const panel = page.locator('[data-conversation-panel]');
+  const button = (root, name) => root.getByRole('button', { name, exact: true });
+  const dialog = page.locator('[data-organizer]');
+  const open = () => panel.locator('[data-organize-chats]').click();
+  const save = async () => {
+    await button(dialog, '应用').click();
+    await dialog.waitFor({ state: 'hidden' });
+  };
+  const choose = async (root, label, option) => {
+    await root.getByRole('combobox', { name: label, exact: true }).click();
+    const item = page.getByRole('option', { name: option, exact: true });
+    await item.scrollIntoViewIfNeeded();
+    const bounds = await item.boundingBox();
+    const screen = page.viewportSize();
+    assert.ok(bounds && bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= screen.width + 1 &&
+      bounds.y + bounds.height <= screen.height + 1, option + ' must fit the viewport');
+    await item.click();
+  };
+  const target = host => dialog.locator('[data-organizer-host="' + host + '"][data-organizer-id="collection"]');
+  const section = name => panel.locator('[data-organizer-section="' + name + '"]');
+  const label = '跨机核对';
+  const shot = async name => {
+    if (process.env.CLAB_ORGANIZER_SHOTS) await page.screenshot({ path: join(process.env.CLAB_ORGANIZER_SHOTS, name + '.png') });
+  };
+  await open();
+  await dialog.getByRole('textbox', { name: '搜索会话、机器或项目' }).fill('collection');
+  for (const id of ['local', alpha, beta]) await target(id).waitFor();
+  await button(dialog, '全选结果').click();
+  await dialog.getByText('已选 3 个会话').waitFor();
+  await dialog.getByRole('textbox', { name: '分区名称' }).fill(label);
+  await shot('picker');
+  await save();
+  await section(label).waitFor();
+  assert.equal(await section(label).getByRole('button').first().textContent(), label + '3');
+  await page.reload();
+  await section(label).getByText('3', { exact: true }).waitFor();
+  await section(label).getByRole('button').first().click();
+  await panel.locator('[data-conversation-item="collection"]').waitFor({ state: 'hidden' });
+  assert.equal(await panel.locator('[data-fleet-session="collection"]').count(), 0);
+  await section(label).getByRole('button').first().click();
+  assert.equal(await panel.locator('[data-fleet-session="collection"]').count(), 2);
+  await shot('section');
+  await button(section(label), '管理分区').click();
+  await dialog.getByRole('textbox', { name: '分区名称' }).fill('发版核对');
+  await save();
+  await section('发版核对').waitFor();
+  await button(section('发版核对'), '管理分区').click();
+  await choose(dialog, '整理方式', '解散分区');
+  await save();
+  await section('发版核对').waitFor({ state: 'hidden' });
+  assert.equal((await call('session-organizer/sync', { client: 'test-window', ids: [] })).remote.length, 0);
+  console.log('PASS browser multi-device grouping, reload, collapse, rename and dissolve');
+
+  await open();
+  await target('local').click();
+  await page.setViewportSize({ width: 412, height: 640 });
+  await choose(dialog, '整理方式', '稍后提醒');
+  await choose(dialog, '提醒时间', '一小时后');
+  await shot('snooze');
+  assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await save();
+  await page.setViewportSize({ width: 1280, height: 780 });
+  const later = panel.getByRole('button', { name: /^稍后提醒/ });
+  await later.click();
+  await button(panel, '回到会话列表').click();
+
+  await later.waitFor({ state: 'hidden' });
+  await panel.locator('[data-conversation-item="collection"]').waitFor();
+  console.log('PASS narrow organizer menus, snooze and wake without losing the open chat');
+
+  const localItem = id => dialog.locator('[data-organizer-host="local"][data-organizer-id="' + id + '"]');
+  const row = id => panel.locator('[data-conversation-item="' + id + '"]');
+  await open();
+  for (const id of ['member', 'collection']) await localItem(id).click();
+  await choose(dialog, '整理方式', '批量归档');
+  await save();
+  await row('collection').waitFor({ state: 'hidden' });
+  await row('member').waitFor({ state: 'hidden' });
+  await button(panel, '已归档').click();
+  await row('member').waitFor();
+  await row('collection').waitFor();
+  await open();
+  for (const id of ['member', 'collection']) await localItem(id).click();
+  await save();
+  await row('collection').waitFor({ state: 'hidden' });
+  await button(panel, '会话').click();
+  await row('member').waitFor();
+  await row('collection').waitFor();
+  assert.equal(new URL(page.url()).pathname, '/chat/same');
+  console.log('PASS batch archive and restore from sidebar with the active chat retained');
+
+  await page.goto(base + '/settings?section=workspace');
+  const settings = page.locator('[data-auto-organize]');
+  await settings.locator('summary').click();
+  await page.setViewportSize({ width: 412, height: 650 });
+  await choose(settings, '空闲多久后标为已完成', '7 天');
+  await choose(settings, '跟踪的 PR 结束后', '仅合并后标为已完成');
+  await button(settings, '预览影响').click();
+  await settings.getByText(/预计本次/).waitFor();
+  assert.equal((await call('session-organizer/rules')).idleDays, 0);
+  await shot('rules');
+  await button(settings, '保存规则').click();
+  await settings.getByText('规则已保存').waitFor();
+  assert.equal((await call('session-organizer/rules')).idleDays, 7);
+  await button(settings, '立即整理').click();
+  await settings.getByText(/已执行/).waitFor();
+  assert.ok(await settings.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  console.log('PASS workspace settings in narrow view, preview without mutation, save and run');
+  await choose(settings, '归档多久后清理独立工作树', '30 天');
+  await button(settings, '保存规则').click();
+  await button(settings, '确认启用自动清理').waitFor();
+  assert.equal((await call('session-organizer/rules')).cleanupDays, 0);
+  await button(settings, '确认启用自动清理').click();
+  await settings.getByText('规则已保存').waitFor();
+  assert.equal((await call('session-organizer/rules')).cleanupDays, 30);
+  await button(settings, '立即整理').click();
+  await button(settings, '确认清理').waitFor();
+  await choose(settings, '归档多久后清理独立工作树', '关闭');
+  await button(settings, '保存规则').click();
+  await settings.getByText('规则已保存').waitFor();
+  assert.equal((await call('session-organizer/rules')).cleanupDays, 0);
+  console.log('PASS distinct confirmations before enabling or running cleanup and disabling it again');
+  await page.setViewportSize({ width: 1280, height: 780 });
+  await page.goto(base + '/chat/same');
+  await panel.locator('[data-conversation-item="same"]').waitFor();
+}
+

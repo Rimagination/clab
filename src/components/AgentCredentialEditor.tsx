@@ -510,7 +510,7 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
   };
   const providerName = configured && profiles.active !== 'default'
     ? profiles.active : item.gatewayHost || (configured ? '默认服务商' : item.fromEnv ? '本机连接' : '未配置服务商');
-  const providerDetail = [item.gatewayHost !== providerName && item.gatewayHost, item.defaultModel].filter(Boolean).join(' · ');
+  const providerDetail = [item.gatewayHost !== providerName && item.gatewayHost, item.defaultModel].filter(Boolean).join('，');
   const chooseClaudePanel = (panel: typeof claudePanel) => {
     if (claudePanel === 'checks') cancelClaudeCheck();
     setCcProviders(null);
@@ -567,7 +567,7 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
         {profiles.list.some(profile => profile.configured && profile.name !== profiles.active) &&
           <div className="divide-y divide-[var(--tc-edge)] border-t border-[var(--tc-edge)]" data-credential-profiles={agentId}>
             {profiles.list.filter(profile => profile.configured && profile.name !== profiles.active).map(profile => {
-              const detail = [profile.baseUrl?.replace(/^https?:\/\//, ''), profile.defaultModel].filter(Boolean).join(' · ');
+              const detail = [profile.baseUrl?.replace(/^https?:\/\//, ''), profile.defaultModel].filter(Boolean).join('，');
               return <div className="flex items-center justify-between gap-3 py-2" key={profile.name}>
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-body">{profile.name}</div>
@@ -604,7 +604,7 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
               <div className="min-w-0 flex-1">
                 <div className="truncate text-body">{provider.name}</div>
                 <div className="truncate text-caption text-[var(--td-text-color-secondary)]">
-                  {[provider.host, provider.model].filter(Boolean).join(' · ')}
+                  {[provider.host, provider.model].filter(Boolean).join('，')}
                 </div>
               </div>
               {saved ? <span className="px-2 text-caption text-[var(--td-text-color-secondary)]">已添加</span> :
@@ -636,7 +636,7 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
             </div>
             {checkedModelAccess?.source && <div className="flex items-baseline gap-2">
               <dt className="shrink-0">模型清单</dt>
-              <dd className="min-w-0 break-all">GET {checkedModelAccess.source}{checkedModelAccess.httpStatus !== undefined && ` · HTTP ${checkedModelAccess.httpStatus}`}</dd>
+              <dd className="min-w-0 break-all">GET {checkedModelAccess.source}{checkedModelAccess.httpStatus !== undefined && ` HTTP ${checkedModelAccess.httpStatus}`}</dd>
             </div>}
             {!!checkedModelAccess?.models?.length && <div className="flex items-baseline gap-2">
               <dt className="shrink-0">返回模型</dt>
@@ -726,7 +726,7 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
             <span>
               {t('settings.credential.currentAccount')}:{' '}
               <strong data-credential-active-profile>{profiles.active}</strong>
-              {' · '}{t('settings.credential.profileCount', { n: profiles.list.length })}
+              {'，'}{t('settings.credential.profileCount', { n: profiles.list.length })}
             </span>
             <InfoHint label="账号切换说明" text={t('settings.credential.accountHint')} />
           </div>
@@ -741,7 +741,7 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
                 data-active={p.name === profiles.active ? 'true' : 'false'}
                 onClick={() => void switchTo(p.name)}
               >
-                {p.name}{p.masked ? ` · ${p.masked}` : ''}
+                {p.name}{p.masked ? `（${p.masked}）` : ''}
               </Button>
             ))}
           </div>

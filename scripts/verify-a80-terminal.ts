@@ -63,8 +63,8 @@ function checkContracts() {
   // 生命周期：shell 是能执行任意命令的活对象，不能比窗口/应用活得久
   const main = read('electron/main.ts');
   ok(/terminal\.kill\(\)/.test(main), '契约：main 里收尾终端');
-  ok(/app\.on\('before-quit'[\s\S]{0,600}terminal\.kill\(\)/.test(main), '契约：退出前 kill shell（不留孤儿进程）');
-  ok(/mainWindow\.on\('closed'[\s\S]{0,300}terminal\.kill\(\)/.test(main), '契约：窗口关闭时 kill shell');
+  ok(/app\.on\('before-quit'[\s\S]{0,900}closeWorkspaceTerminals\(\)/.test(main), '契约：退出前关闭所有工作区终端');
+  ok(/mainWindow\.on\('closed'[\s\S]{0,300}closeWorkspaceTerminals\(\)/.test(main), '契约：窗口关闭时关闭所有工作区终端');
 
   // IPC 与桥
   for (const channel of [
@@ -104,12 +104,12 @@ function checkContracts() {
   ok(ui.includes('无 TTY'), '契约：界面常驻「无 TTY」说明（vim / top 不可用）');
   ok(ui.includes('还没绑工作目录'), '契约：没有 cwd 时给指引，不乱起 shell');
   // 自动只起一次：否则 exit / 电源键会被立刻拉起来，电源键就成了假控件
-  ok(/startTerminal\(cwd, true\)[\s\S]*?\}, \[available, cwd\]\);/.test(ui),
+  ok(/startTerminal\(cwd, true, sessionId\)[\s\S]*?\}, \[available, cwd, sessionId\]\);/.test(ui),
     '契约：自动挂载沿用相同目录的终端，exit 后等待用户启动');
   // 自己回显：管道下 cmd 不回显，不补一行用户看不见自己敲了什么
   ok(/自己回显/.test(ui), '契约：输入行自己回显（管道下的 shell 不回显 stdin）');
 
-  const panel = read('src/components/WorkspacePanel.tsx');
+  const panel = read('src/components/TerminalDrawer.tsx');
   ok(panel.includes('<WorkspaceTerminal'), '契约：面板挂了终端组件');
 }
 
@@ -260,7 +260,7 @@ async function runSmoke() {
     }
 
     // 切到终端标签（shell 会自动起）
-    await page.getByRole('tab', { name: '终端' }).click();
+    await page.locator('[data-titlebar] [data-terminal-toggle]').click();
     const input = page.getByLabel('终端输入');
     await input.waitFor({ timeout: 20_000 });
     // 输入框可用 = shell 已经起来了

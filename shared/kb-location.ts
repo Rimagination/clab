@@ -25,11 +25,16 @@ export function citationPdfLocation(ref: Pick<KbCitationRef, 'sourceType' | 'loc
   return undefined;
 }
 
-export function citationPageLabel(ref: Pick<KbCitationRef, 'sourceType' | 'locator'>): string | undefined {
+export function citationPageLabel(
+  ref: Pick<KbCitationRef, 'sourceType' | 'locator'>,
+  locale: 'zh' | 'en' = 'zh',
+): string | undefined {
   const pdf = citationPdfLocation(ref);
-  if (pdf) return `PDF 第 ${pdf.page} 页`;
+  if (pdf) return locale === 'en' ? `PDF page ${pdf.page}` : `PDF 第 ${pdf.page} 页`;
   const printed = ref.sourceType === 'native' && ref.locator?.match(/ · 页 ([^·\r\n]{1,24})(?= · |$)/u);
-  return printed ? `页码 ${printed[1].trim()}` : undefined;
+  if (!printed) return undefined;
+  const page = printed[1].trim();
+  return locale === 'en' ? `Page ${page}` : `页码 ${page}`;
 }
 
 export function zoteroAnnotationLocator(locator: string) {

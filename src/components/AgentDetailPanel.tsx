@@ -1,13 +1,41 @@
-import { ChevronLeft, EyeOff, MessageSquarePlus, Pencil, Trash2 } from 'lucide-react';
-import { useLayoutEffect, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronLeft,
+  EyeOff,
+  History,
+  LoaderCircle,
+  MessageSquarePlus,
+  PencilLine,
+  RotateCw,
+  Send,
+  Trash2,
+} from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { MessagePlugin } from 'tdesign-react';
+import { AgentRuntimeSetup } from './AgentRuntimeSetup';
+import { RemarkDialog } from './RemarkDialog';
+import { setAgentRemark, useAgentRemarks } from '../agentRemarks';
 import { AgentAvatar } from './AgentAvatar';
 import { StatusDot } from './StatusDot';
-import { AgentDetailSections } from './AgentDetailSections';
+import { AgentDetailSections, kindLabel } from './AgentDetailSections';
 import { AvatarCropDialog } from './AvatarCropDialog';
-import { removeAgentLogo, uploadAgentLogo } from '../avatarApi';
 import { LoginTerminalDialog } from './LoginTerminalDialog';
-import { agentEntryAction, agentStatusViewOf, type AgentSetupSection, type RegisteredAgent } from '../types';
+import { ModelAvatar } from './ModelAvatar';
+import { ModelSelectPopup } from './ModelSelectPopup';
+import { removeAgentLogo, uploadAgentLogo } from '../avatarApi';
+import { useFleet } from '../fleet';
+import { api } from '../api';
+import { getAgentDefaultModels, setAgentDefaultModel } from '../prefs';
+import {
+  CAPABILITY_META,
+  agentEntryAction,
+  agentStatusViewOf,
+  type AgentSetupSection,
+  type CliConfiguredModel,
+  type Model,
+  type RegisteredAgent,
+} from '../types';
 import { useTranslation } from '../i18n';
 
 interface AgentDetailPanelProps {
@@ -20,7 +48,7 @@ interface AgentDetailPanelProps {
   onSelectAgent?: (agentId: string, section?: AgentSetupSection) => void;
   personalAccountAgent?: RegisteredAgent;
   /** 装完之后的重新探测（A71/A177）。只探测**当前这一个** Agent */
-  onReprobe?: (agentId: string) => void;
+  onReprobe?: (agentId: string) => unknown | Promise<unknown>;
   /** 跳设置页对应凭据行（A71，`method:'key'` 用） */
   onOpenCredential?: (agentId: string) => void;
   /** 删除自建 Agent（A114）。只有 `agent.custom` 为真时才出现 */
@@ -31,27 +59,46 @@ interface AgentDetailPanelProps {
   onAvatarChanged?: () => void;
   /** 登录完成后刷新名册。 */
   onRequestRefresh?: () => void;
+  /** 与该 Agent 真实相关的最近未归档会话（非空才渲染「最近协作」） */
+  recentSessions?: Array<{ id: string; title: string }>;
+  /** 点「最近协作」条目回到对应历史会话（与主按钮「发起新对话」区分） */
+  onOpenSession?: (sessionId: string) => void;
+}
+
+type FoldKey = 'conn' | 'ident' | 'cap' | 'tech';
+type OpenFolds = Record<FoldKey, boolean>;
+
+interface CardStats {
+  turns: number;
+  avgMs: number | null;
+  sampleN: number;
+  week: number;
+}
+
+interface CardModels {
+  models: Model[];
+  configured: CliConfiguredModel[];
+  defaultModel: string;
+  selectable: boolean;
+  manual: boolean;
+  note?: string;
+  source: string;
+}
+
+function defaultOpenFolds(agent: RegisteredAgent, setupFocus?: { section: AgentSetupSection }): OpenFolds {
+  const meta = agentStatusViewOf(agent);
+  const entry = agentEntryAction(agent, meta.key);
+  const conn = entry !== 'chat' || agent.status.availability !== 'ready' || Boolean(setupFocus);
+  return { conn, ident: false, cap: false, tech: false };
 }
 
 /**
  * Agent 详细资料页 —— 通讯录点开某个 Agent 后的二级页面。
  *
- * 信息层级按「列表 → 资料页」两级组织：
- *   大头像 + 名字 + 在线状态 → 基本信息行 → 擅长领域 → 介绍 → 技术信息 → 底部操作。
- *
- * 之所以把这些从列表行里搬出来：通讯录是「扫一眼谁在线」的地方，
- * 每行塞六种信息会让扫描变成阅读；而「这个 Agent 到底能干什么、
- * 为什么连不上」是低频但需要深看的问题，值得单独一页。
- *
- * ## 为什么没有页标题（A23 反馈）
- *
- * 早先这里是一条 88px 的 `PanelHeader`：标题「详细资料」+ 副标题「名字·厂商」
- * + 返回键。问题是这三样都是**冗余**的 ——
- *   · 「详细资料」说了等于没说，用户点进来就知道这是资料页；
- *   · 名字与厂商紧接着又在大头像下面出现一次，滚动前是重复的；
- *   · 而这条 88px 把真正的内容（头像、状态、操作）整体压下去一截。
- * 现在只留一颗返回键（52px 的窄条），资料区直接顶上来。
- * 返回键必须保留：这是二级页面，没有它只能靠导航条绕回去。
+ * v3 一体化名片：一张主卡从上到下依次是
+ *   头像与名称/状态/简介 → 三个真实运行指标 → 默认模型 / 接入方式 / 擅长任务 / 最近协作平铺行
+ *   → 四个内嵌折叠行（连接与凭据 / 身份与账号 / 能力与技能 / 技术与管理）→ 底部动作行。
+ * 不叠外置折叠卡；未登录 / 未就绪时默认展开「连接与凭据」方便排障。
  */
 export function AgentDetailPanel({
   agent,
@@ -67,48 +114,380 @@ export function AgentDetailPanel({
   onHideBuiltin,
   onRequestRefresh,
   onAvatarChanged,
+  recentSessions,
+  onOpenSession,
 }: AgentDetailPanelProps) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
+  const fleet = useFleet();
   const avail = agent.status.availability;
   const meta = agentStatusViewOf(agent);
   const entry = agentEntryAction(agent, meta.key);
   const qoderLoginLabel = avail === 'unknown' ? 'contacts.connectQoder' : 'contacts.authorizeCli';
+  const [editingName, setEditingName] = useState(false);
+  const remark = useAgentRemarks()[agent.id];
   const canChat = entry === 'chat';
+  const statusLabel = meta.labelKey ? t(meta.labelKey as never) : meta.label;
+
   const detailColRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (!setupFocus) return;
-    const selector = {
-      install: '[data-agent-install]',
-      login: '[data-agent-open-login], [data-agent-login-btn], [data-agent-login-guide]',
-      key: '[data-agent-credential-inline]',
-    }[setupFocus.section];
-    const column = detailColRef.current;
-    const target = column?.querySelector<HTMLElement>(selector) ??
-      column?.querySelector<HTMLElement>('[data-agent-connection]');
-    target?.focus({ preventScroll: true });
-    target?.scrollIntoView({ block: 'start', inline: 'nearest' });
-  }, [setupFocus]);
-  // A114：自建 Agent 才有删除。内置条目是编译进应用的，只能从列表移除
-  //（隐藏状态可恢复，可在「+ → 获取 Agent」里加回来）。
+  const [openFolds, setOpenFolds] = useState<OpenFolds>(() => defaultOpenFolds(agent, setupFocus));
+
   const canDelete = !!agent.custom && !!onDeleteCustom;
   const canHide = !agent.custom && !!onHideBuiltin;
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmHide, setConfirmHide] = useState(false);
-  // A160：Logo 上传（裁剪 → 上传 → 刷新注册表）
+
   const [cropFile, setCropFile] = useState<File | null>(null);
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const logoInputRef = useRef<HTMLInputElement>(null);
   const [loginAgent, setLoginAgent] = useState<RegisteredAgent | null>(null);
 
+  const [stats, setStats] = useState<CardStats | null>(null);
+  const [probing, setProbing] = useState(false);
+
+  const [modelInfo, setModelInfo] = useState<CardModels | null>(null);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelEpoch, setModelEpoch] = useState(0);
+  const [modelAnchor, setModelAnchor] = useState<DOMRect | null>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement>(null);
+  const [savedDefault, setSavedDefault] = useState<string>(() => getAgentDefaultModels()[agent.id] ?? '');
+
+  const refreshStats = useCallback(() => {
+    let cancelled = false;
+    api.get(`/api/agents/${encodeURIComponent(agent.id)}/card-stats`, { cache: 'no-store' })
+      .then(res => (res.ok ? res.json() : null))
+      .then((data: CardStats | null) => {
+        if (!cancelled && data && typeof data.turns === 'number') setStats(data);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [agent.id]);
+
+  useEffect(() => {
+    setStats(null);
+    return refreshStats();
+  }, [agent.id, refreshStats]);
+
+  useEffect(() => {
+    let alive = true;
+    setModelsLoading(true);
+    api.get(`/api/agents/${encodeURIComponent(agent.id)}/models${modelEpoch > 0 ? '?refresh=1' : ''}`)
+      .then(res => (res.ok ? res.json() : null))
+      .then((data: Record<string, unknown> | null) => {
+        if (!alive || !data) return;
+        const kind = data.source === 'agent-config' || data.source === 'manual' || data.source === 'catalog'
+          ? data.source
+          : 'unknown';
+        setModelInfo({
+          models: Array.isArray(data.models) ? (data.models as Model[]) : [],
+          configured: Array.isArray(data.configured) ? (data.configured as CliConfiguredModel[]) : [],
+          defaultModel: typeof data.defaultModel === 'string' ? data.defaultModel : '',
+          selectable: data.selectable !== false,
+          manual: kind === 'manual' && data.manual !== false,
+          note: typeof data.note === 'string' ? data.note : undefined,
+          source: kind,
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setModelsLoading(false);
+      });
+    return () => { alive = false; };
+  }, [agent.id, modelEpoch]);
+
+  useEffect(() => {
+    setOpenFolds(defaultOpenFolds(agent, setupFocus));
+    setConfirmDelete(false);
+    setConfirmHide(false);
+    setModelAnchor(null);
+    setSavedDefault(getAgentDefaultModels()[agent.id] ?? '');
+    // 只在切换名片对象时重置折叠与未保存的本地状态
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agent.id]);
+
+  const focusConnection = useCallback((section?: AgentSetupSection) => {
+    setOpenFolds(prev => (prev.conn ? prev : { ...prev, conn: true }));
+    requestAnimationFrame(() => {
+      const column = detailColRef.current;
+      if (!column) return;
+      const foldBody = column.querySelector<HTMLElement>('[data-profile-fold="conn"]');
+      const scope = foldBody ?? column;
+      const selector = section === 'install'
+        ? '[data-agent-install] button, [data-agent-install]'
+        : section === 'key'
+          ? '[data-agent-credential-inline] input:not([type="hidden"]), [data-agent-credential-inline] button, [data-agent-credential-inline]'
+          : '[data-agent-login-btn], [data-agent-login-guide], [data-agent-credential-inline] input, [data-agent-credential-inline], [data-agent-install] button, [data-agent-connection]';
+      const target = scope.querySelector<HTMLElement>(selector) ??
+        column.querySelector<HTMLElement>('[data-agent-connection]');
+      const details = target?.closest('details');
+      if (details && !details.open) details.open = true;
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!setupFocus) return;
+    setOpenFolds(prev => (prev.conn ? prev : { ...prev, conn: true }));
+    const selector = {
+      install: '[data-agent-install]',
+      login: '[data-agent-login-btn], [data-agent-login-guide], [data-agent-open-login]',
+      key: '[data-agent-credential-inline]',
+    }[setupFocus.section];
+    const column = detailColRef.current;
+    const target = column?.querySelector<HTMLElement>(selector) ??
+      column?.querySelector<HTMLElement>('[data-agent-connection]');
+    const group = target?.closest('details');
+    if (group && !group.open) group.open = true;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [setupFocus, openFolds.conn]);
+
+  const handleReprobe = async () => {
+    if (!onReprobe || probing) return;
+    setProbing(true);
+    try {
+      await Promise.resolve(onReprobe(agent.id));
+      refreshStats();
+      setModelEpoch(v => v + 1);
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const capabilities = agent.capabilities
+    .map(key => CAPABILITY_META[key])
+    .filter((m): m is NonNullable<typeof m> => !!m);
+
+  const effectiveModelId = savedDefault || modelInfo?.defaultModel || '';
+  const manualModel = modelInfo?.manual ?? false;
+  const readonlyModel = modelInfo ? !manualModel && !(modelInfo.selectable && (modelInfo.models.length > 0 || modelInfo.configured.length > 0)) : false;
+  const matchedModel = modelInfo?.models.find(m => m.modelId === effectiveModelId);
+  const matchedConfigured = modelInfo?.configured.find(m => m.id === effectiveModelId);
+  const modelDisplayName = effectiveModelId
+    ? (manualModel && effectiveModelId === savedDefault ? effectiveModelId : matchedModel?.name || matchedConfigured?.label || effectiveModelId)
+    : t(modelInfo && (modelInfo.selectable || modelInfo.configured.length > 0 || manualModel) ? 'chat.input.chooseModel' : 'chat.input.configureModels');
+
+  const formatDuration = (ms: number | null | undefined): string => {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
+    const sec = Math.max(1, Math.round(ms / 1000));
+    if (sec < 60) return t('contacts.durationSec', { s: sec });
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return t('contacts.durationMinSec', { m, s });
+  };
+
+  const capSummary = agent.eventCapabilities?.length
+    ? t('contacts.eventCapCount', { count: agent.eventCapabilities.length })
+    : agent.skills?.length
+      ? t('contacts.skillCount', { count: agent.skills.length })
+      : '';
+
+  const foldDefs: Array<{
+    key: FoldKey;
+    title: string;
+    summary: ReactNode;
+    sections: string[];
+  }> = [
+    {
+      key: 'conn',
+      title: t('contacts.foldConn'),
+      summary: (
+        <span className="flex items-center gap-1.5">
+          <StatusDot color={meta.dot} shape={meta.dotShape} size={6} statusLabel={statusLabel} />
+          <span className="truncate">{statusLabel}</span>
+        </span>
+      ),
+      sections: ['connection'],
+    },
+    {
+      key: 'ident',
+      title: t('contacts.foldIdent'),
+      summary: agent.authScopeName || agent.familyName || '',
+      sections: ['identity', 'account'],
+    },
+    {
+      key: 'cap',
+      title: t('contacts.foldCap'),
+      summary: capSummary,
+      sections: ['capabilities', 'event-capabilities', 'skills'],
+    },
+    {
+      key: 'tech',
+      title: t('contacts.foldTech'),
+      summary: t('contacts.foldTechSummary'),
+      sections: ['tech'],
+    },
+  ];
+
+  const renderFoldBody = (key: FoldKey, sections: string[]) => (
+    <div
+      className="py-3"
+      style={{
+        borderTop: '1px solid var(--tc-edge)',
+        backgroundColor: 'var(--td-bg-color-secondarycontainer)',
+      }}
+    >
+      <AgentDetailSections
+        flat
+        hideDescription
+        onlySections={sections}
+        agent={agent}
+        onSelectAgent={key === 'ident' ? onSelectAgent : undefined}
+        onReprobe={key === 'conn' ? onReprobe : undefined}
+        onOpenCredential={key === 'conn' ? onOpenCredential : undefined}
+        onStartChat={key === 'conn' ? onStartConnectedAgent : undefined}
+        onPersonalAccountLogin={key === 'conn' && personalAccountAgent && onSelectAgent ? () => {
+          if (personalAccountAgent.login && personalAccountAgent.status.installed) {
+            setLoginAgent(personalAccountAgent);
+          } else {
+            onSelectAgent(personalAccountAgent.id, 'install');
+          }
+        } : undefined}
+      />
+
+      {key === 'tech' && (
+        <div className="mt-3 border-t px-4 pt-3" style={{ borderColor: 'var(--tc-edge)' }} data-profile-logo-manage>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-body" style={{ color: 'var(--td-text-color-primary)' }}>{t('contacts.changeLogo')}</div>
+              <div className="mt-0.5 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
+                {t('contacts.logoManageHint')}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                className="tc-btn-secondary"
+                onClick={() => logoInputRef.current?.click()}
+              >
+                {t('contacts.changeLogo')}
+              </button>
+              {agent.logoUrl && (
+                <button
+                  type="button"
+                  className="inline-flex h-8 items-center text-secondary underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-[var(--td-brand-color)]"
+                  style={{ color: 'var(--td-text-color-secondary)' }}
+                  data-agent-logo-reset
+                  onClick={() => {
+                    void removeAgentLogo(agent.id)
+                      .then(() => onAvatarChanged?.())
+                      .catch(err =>
+                        MessagePlugin.error(
+                          `恢复默认 Logo 失败：${err instanceof Error ? err.message : String(err)}`
+                        )
+                      );
+                  }}
+                >
+                  {t('contacts.resetLogo')}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {key === 'tech' && (canDelete || canHide) && (
+        <div className="mt-3 flex justify-center border-t px-4 pt-3" style={{ borderColor: 'var(--tc-edge)' }}>
+          {canDelete && (confirmDelete ? (
+            <div
+              className="flex flex-wrap items-center justify-center gap-2 rounded-lg px-3 py-1.5 text-secondary"
+              style={{
+                color: 'var(--td-error-color)',
+                backgroundColor: 'var(--td-error-color-light)',
+              }}
+              data-custom-delete-confirm
+            >
+              <span>
+                {t(
+                  agent.customAcp?.source === 'registry'
+                    ? 'agentDetail.deleteHintAcp'
+                    : 'agentDetail.deleteHint'
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteCustom?.(agent.id);
+                  setConfirmDelete(false);
+                }}
+                className="font-medium underline"
+                data-custom-delete-ok
+              >
+                {t('agentDetail.deleteConfirm')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                style={{ color: 'var(--td-text-color-secondary)' }}
+              >
+                {t('addcli.cancel')}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(true)}
+              className="flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
+              style={{ color: 'var(--td-text-color-secondary)' }}
+              data-custom-delete
+            >
+              <Trash2 size={14} />
+              {t('agentDetail.deleteCustom')}
+            </button>
+          ))}
+          {canHide && (confirmHide ? (
+            <div
+              className="flex flex-wrap items-center justify-center gap-2 rounded-lg px-3 py-1.5 text-secondary"
+              style={{
+                color: 'var(--td-error-color)',
+                backgroundColor: 'var(--td-error-color-light)',
+              }}
+              data-hide-agent-confirm
+            >
+              <span>{t('contacts.hideAgentFromDetailConfirm')}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  onHideBuiltin?.(agent.id);
+                  setConfirmHide(false);
+                }}
+                className="font-medium underline"
+                data-hide-agent-ok
+              >
+                {t('contacts.confirmHide')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmHide(false)}
+                style={{ color: 'var(--td-text-color-secondary)' }}
+              >
+                {t('addcli.cancel')}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmHide(true)}
+              className="flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
+              style={{ color: 'var(--td-text-color-secondary)' }}
+              data-hide-agent
+            >
+              <EyeOff size={14} />
+              {t('contacts.hideAgentFromDetail')}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-      /* 打靶锚点：资料页是**内嵌栏**不是弹窗（弹窗版是 AgentDetailModal），
-         没有这个属性的话脚本只能靠「返回通讯录」按钮反推容器，很脆。 */
       data-agent-detail-page
       style={{
         backgroundColor: 'var(--tc-surface-content)',
-        // A103：资料页也是「一栏」，与聊天列同规格的圆角。
         borderRadius: 'var(--tc-column-radius)',
       }}
     >
@@ -125,8 +504,6 @@ export function AgentDetailPanel({
             .finally(() => setUploadingLogo(false));
         }}
       />
-      {/* 只有返回键的窄条。高度与别处的 compact 头部同值（--tc-header-height），
-          这样切栏时这条底边线跟通讯录栏头落在同一行。 */}
       <div
         className="flex shrink-0 items-center px-3"
         style={{
@@ -148,235 +525,352 @@ export function AgentDetailPanel({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {/* pt-3：窄条已经把标题栏省掉了，这里再留 32px 会把「上提」抵消掉 */}
         <div ref={detailColRef} className="mx-auto w-full max-w-[760px] px-4 pb-8 pt-3 sm:px-6" data-agent-detail-col>
-          {/* 头部：头像 / 名称 / 状态 */}
-          <div className="flex flex-col items-center text-center">
-            {/* D1-4（审查报告）：「更换 Logo」原来是一条夹在状态与基本信息
-                之间的文字链，位置随意。改成头像右下角的编辑角标按钮 ——
-                「改这张图」的动作长在图上。上传流程不变（角标 → 裁剪 → 上传）。 */}
-            <div className="relative">
-              <AgentAvatar
-                id={agent.id}
-                name={agent.name}
-                icon={agent.icon}
-                src={agent.logoUrl}
-                color={agent.color}
-                availability={avail}
-                /* A124（需求）：详情页头像不再挂右下角状态点。
-                   这颗点与下面那行「● 在线」说的是同一件事，同屏两个状态码
-                   只会让人怀疑两者会不会不一致 —— 保留带文字的那一个。
-                   列表 / 名片 / 头部那些小头像仍然带点（那里没有文字状态行）。 */
-                showStatus={false}
-              />
-              <button
-                type="button"
-                title={uploadingLogo ? '上传中…' : '更换 Logo'}
-                aria-label={uploadingLogo ? '上传中…' : '更换 Logo'}
-                disabled={uploadingLogo}
-                data-agent-logo-upload
-                onClick={() => logoInputRef.current?.click()}
-                className="absolute -bottom-1 -right-1 flex h-7 w-7 items-center justify-center rounded-full border transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:opacity-60"
-                style={{
-                  backgroundColor: 'var(--tc-surface-content)',
-                  borderColor: 'var(--tc-edge-strong)',
-                  color: 'var(--td-text-color-secondary)',
-                }}
-              >
-                <Pencil size={13} />
-              </button>
-              <input
-                ref={logoInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                className="hidden"
-                data-agent-logo-file
-                onChange={e => {
-                  const f = e.target.files?.[0] ?? null;
-                  e.target.value = '';
-                  if (f) setCropFile(f);
-                }}
-              />
+          <div
+            className="overflow-hidden rounded-xl"
+            style={{
+              backgroundColor: 'var(--td-bg-color-container)',
+              border: '1px solid var(--tc-edge)',
+            }}
+            data-profile-hero
+          >
+            {/* Hero：大头像（点击换 Logo）+ 名称/厂商 + 状态行 + 简介 */}
+            <div className="flex items-start gap-4 p-4">
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  title={uploadingLogo ? '上传中…' : t('contacts.logoManageHint')}
+                  aria-label={uploadingLogo ? '上传中…' : `更换 ${agent.name} 的 Logo`}
+                  disabled={uploadingLogo}
+                  data-agent-logo-upload
+                  onClick={() => logoInputRef.current?.click()}
+                  className="block cursor-pointer rounded-[var(--tc-avatar-radius)] transition-shadow hover:ring-2 hover:ring-[var(--td-brand-color)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--td-brand-color)] disabled:cursor-wait disabled:opacity-60"
+                >
+                  <AgentAvatar
+                    id={agent.id}
+                    name={agent.name}
+                    icon={agent.icon}
+                    src={agent.logoUrl}
+                    color={agent.color}
+                    availability={avail}
+                    tileSize={64}
+                    showStatus={false}
+                    showTooltip={false}
+                  />
+                </button>
+                <input
+                  ref={logoInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  className="hidden"
+                  data-agent-logo-file
+                  onChange={e => {
+                    const f = e.target.files?.[0] ?? null;
+                    e.target.value = '';
+                    if (f) setCropFile(f);
+                  }}
+                />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                  <h2 className="m-0 min-w-0 text-title-lg font-semibold [overflow-wrap:anywhere]" style={{ color: 'var(--td-text-color-primary)' }}>
+                    {remark || agent.name}
+                  </h2>
+                  <button type="button" className="tc-icon-btn size-6 self-center" title="修改备注" aria-label="修改备注"
+                    onClick={() => setEditingName(true)}><PencilLine size={14} /></button>
+                  {remark && <span className="text-secondary">{agent.name}</span>}
+                  {agent.vendor && (
+                    <span className="text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
+                      {agent.vendor}
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1.5 flex items-center gap-1.5 text-body" style={{ color: meta.color }}>
+                  <StatusDot color={meta.dot} shape={meta.dotShape} size={8} statusLabel={meta.label} />
+                  {statusLabel}
+                </div>
+                {agent.description && (
+                  <p
+                    className="mb-0 mt-2 text-body leading-relaxed break-words"
+                    style={{ color: 'var(--td-text-color-secondary)' }}
+                    data-profile-description
+                  >
+                    {agent.description}
+                  </p>
+                )}
+              </div>
             </div>
-            <h2
-              className="mt-4 text-title-lg font-semibold"
-              style={{ color: 'var(--td-text-color-primary)' }}
+
+            <AgentRuntimeSetup agent={agent} />
+            {entry !== 'install' && <>
+            <div className="grid grid-cols-3 gap-2 px-4 pb-4 sm:gap-2.5" data-profile-stats>
+              <div className="rounded-lg px-2.5 py-2.5 sm:px-3" style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}>
+                <div className="text-secondary leading-snug" style={{ color: 'var(--td-text-color-secondary)' }}>{t('contacts.statTurns')}</div>
+                <div className="mt-1 text-page font-semibold tabular-nums" style={{ color: 'var(--td-text-color-primary)' }} data-stat-turns>
+                  {stats ? stats.turns : '—'}
+                </div>
+              </div>
+              <div className="rounded-lg px-2.5 py-2.5 sm:px-3" style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}>
+                <div className="text-secondary leading-snug" style={{ color: 'var(--td-text-color-secondary)' }}>{t('contacts.statAvg20')}</div>
+                <div className="mt-1 text-page font-semibold tabular-nums" style={{ color: 'var(--td-text-color-primary)' }} data-stat-avg>
+                  {stats ? formatDuration(stats.sampleN > 0 ? stats.avgMs : null) : '—'}
+                </div>
+              </div>
+              <div className="rounded-lg px-2.5 py-2.5 sm:px-3" style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}>
+                <div className="text-secondary leading-snug" style={{ color: 'var(--td-text-color-secondary)' }}>{t('contacts.statWeek')}</div>
+                <div className="mt-1 text-page font-semibold tabular-nums" style={{ color: 'var(--td-text-color-primary)' }} data-stat-week>
+                  {stats ? stats.week : '—'}
+                </div>
+              </div>
+            </div>
+
+            {/* 平铺信息行：左标签右值 */}
+            <div className="tc-profile-flat-rows" style={{ borderTop: '1px solid var(--tc-edge)' }}>
+              <div
+                className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3"
+                data-profile-default-model
+              >
+                <span className="shrink-0 text-body" style={{ color: 'var(--td-text-color-secondary)' }}>
+                  {t('contacts.defaultModel')}
+                </span>
+                <button
+                  ref={modelTriggerRef}
+                  type="button"
+                  className="inline-flex h-8 max-w-full items-center gap-1.5 rounded-md px-2.5 text-body transition-colors hover:bg-[var(--tc-hover-chrome)] focus-visible:outline-2 focus-visible:outline-[var(--td-brand-color)]"
+                  style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)', color: 'var(--td-text-color-primary)' }}
+                  title={t('contacts.defaultModelHint')}
+                  aria-expanded={!!modelAnchor}
+                  data-profile-model-trigger
+                  onClick={e => {
+                    if (modelInfo) setModelAnchor(modelAnchor ? null : e.currentTarget.getBoundingClientRect());
+                    else setModelEpoch(v => v + 1);
+                  }}
+                >
+                  {effectiveModelId && (
+                    <ModelAvatar
+                      id={effectiveModelId}
+                      name={modelDisplayName}
+                      provider={matchedModel?.providerName}
+                      size={16}
+                    />
+                  )}
+                  <span className="truncate">{modelDisplayName}</span>
+                  {modelsLoading && <LoaderCircle size={13} className="shrink-0 motion-safe:animate-spin" aria-hidden="true" />}
+                  <ChevronDown size={14} className="shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3" data-profile-transport>
+                <span className="shrink-0 text-body" style={{ color: 'var(--td-text-color-secondary)' }}>
+                  {t('contacts.accessMethod')}
+                </span>
+                <span className="min-w-0 break-words text-right text-body" style={{ color: 'var(--td-text-color-primary)' }}>
+                  {kindLabel(agent.status.transport ?? agent.kind, t('agentDetail.apiConnection'))}
+                </span>
+              </div>
+
+              {capabilities.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3" data-profile-capabilities>
+                  <span className="shrink-0 text-body" style={{ color: 'var(--td-text-color-secondary)' }}>
+                    {t('contacts.goodAt')}
+                  </span>
+                  <div className="flex min-w-0 flex-1 flex-wrap justify-end gap-1.5">
+                    {capabilities.map(cm => (
+                      <span
+                        key={cm.label}
+                        className="rounded-md px-2 py-1 text-secondary"
+                        style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)', color: 'var(--td-text-color-secondary)' }}
+                      >
+                        {cm.label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {recentSessions && recentSessions.length > 0 && onOpenSession && (
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3" data-profile-recent>
+                  <span className="shrink-0 text-body" style={{ color: 'var(--td-text-color-secondary)' }}>
+                    {t('contacts.recentChats')}
+                  </span>
+                  <div className="flex min-w-0 flex-1 flex-wrap justify-end gap-1.5">
+                    {recentSessions.map(s => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        title={s.title}
+                        aria-label={t('contacts.openSession', { title: s.title })}
+                        onClick={() => onOpenSession(s.id)}
+                        className="inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] focus-visible:outline-2 focus-visible:outline-[var(--td-brand-color)]"
+                        style={{
+                          backgroundColor: 'var(--td-bg-color-secondarycontainer)',
+                          color: 'var(--td-text-color-secondary)',
+                        }}
+                        data-profile-recent-session={s.id}
+                      >
+                        <History size={14} className="shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} />
+                        <span className="truncate">{s.title}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            </>}
+
+            {/* 四个内嵌折叠行：与上方平铺行共用同一张卡与发丝分隔线 */}
+            <div className="tc-profile-folds" style={{ borderTop: '1px solid var(--tc-edge)' }}>
+              {foldDefs.filter(f => entry !== 'install' || f.key !== 'conn').map(f => (
+                <details
+                  key={f.key}
+                  open={openFolds[f.key]}
+                  onToggle={e => {
+                    const isOpen = e.currentTarget.open;
+                    setOpenFolds(prev => (prev[f.key] === isOpen ? prev : { ...prev, [f.key]: isOpen }));
+                  }}
+                  className="tc-profile-group tc-profile-inline"
+                  data-profile-fold={f.key}
+                  data-profile-group={f.key}
+                >
+                  <summary
+                    className="tc-profile-summary flex min-h-11 cursor-pointer items-center justify-between gap-3 px-4 py-2.5 select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--td-brand-color)]"
+                  >
+                    <span className="shrink-0 text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>{f.title}</span>
+                    <span className="flex min-w-0 items-center gap-2 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
+                      {typeof f.summary === 'string' ? (
+                        f.summary ? <span className="truncate">{f.summary}</span> : null
+                      ) : f.summary}
+                      <ChevronDown size={16} className="tc-profile-chevron shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} aria-hidden="true" />
+                    </span>
+                  </summary>
+                  {renderFoldBody(f.key, f.sections)}
+                </details>
+              ))}
+            </div>
+
+            {/* 底部动作行 */}
+            <div
+              className="flex flex-wrap items-center gap-2.5 px-4 py-3"
+              style={{ borderTop: '1px solid var(--tc-edge)' }}
+              data-profile-actions
             >
-              {agent.name}
-            </h2>
-            {agent.vendor && (
-              <p className="mt-1 text-secondary" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                {agent.vendor}
-              </p>
-            )}
-            <div className="mt-2 flex items-center gap-1.5 text-body" style={{ color: meta.color }}>
-              <StatusDot color={meta.dot} shape={meta.dotShape} size={8} statusLabel={meta.label} />
-              {meta.labelKey ? t(meta.labelKey as never) : meta.label}
+              {canChat && (
+                <button
+                  type="button"
+                  onClick={() => onStartChat(agent.id)}
+                  className="tc-btn-brand"
+                  data-start-chat
+                >
+                  <MessageSquarePlus size={16} />
+                  {t('contacts.newChatFull')}
+                </button>
+              )}
+              {entry === 'login' && agent.login && (
+                <button
+                  type="button"
+                  className="tc-btn-brand"
+                  data-agent-open-login
+                  onClick={() => setLoginAgent(agent)}
+                >
+                  {t(agent.id === 'qoder' ? qoderLoginLabel : 'contacts.login')}
+                </button>
+              )}
+              {entry !== 'install' && !canChat && !(entry === 'login' && agent.login) && (
+                <button
+                  type="button"
+                  className="tc-btn-brand"
+                  data-profile-setup-cta
+                  onClick={() => focusConnection(entry === 'key' ? 'key' : 'login')}
+                >
+                  {t(entry === 'key' ? 'contacts.connectOrKey' : 'contacts.connectSetup')}
+                </button>
+              )}
+
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                {entry !== 'install' && <button
+                  type="button"
+                  className="tc-btn-secondary"
+                  disabled={!canChat}
+                  title={canChat ? t('contacts.dispatchTaskHint') : t('contacts.dispatchNeedSetup')}
+                  data-profile-dispatch
+                  onClick={() => {
+                    if (canChat) fleet.showDialog({ kind: 'dispatch', agentId: agent.id });
+                  }}
+                >
+                  <Send size={16} />
+                  {t('contacts.dispatchTask')}
+                </button>}
+                {onReprobe && (
+                  <button
+                    type="button"
+                    className="tc-btn-secondary"
+                    disabled={probing}
+                    title={t('contacts.recheckConnection')}
+                    data-profile-reprobe
+                    onClick={() => void handleReprobe()}
+                  >
+                    {probing ? <LoaderCircle size={16} className="motion-safe:animate-spin" /> : <RotateCw size={16} />}
+                    {t(probing ? 'contacts.rechecking' : 'contacts.recheckConnection')}
+                  </button>
+                )}
+              </div>
             </div>
-            {/* A160：「恢复默认」只删映射，不改定义表，内置条目也能随时回到
-                官方 logo。D1-4 后它不再与「更换 Logo」并排 —— 上传入口已
-                收进头像角标，这里只留这条低调的文字链（有自定义图才出现）。 */}
-            {agent.logoUrl && (
-              <button
-                type="button"
-                className="mt-1.5 text-caption underline underline-offset-2"
-                style={{ color: 'var(--td-text-color-placeholder)' }}
-                data-agent-logo-reset
-                onClick={() => {
-                  void removeAgentLogo(agent.id)
-                    .then(() => onAvatarChanged?.())
-                    .catch(err =>
-                      MessagePlugin.error(
-                        `恢复默认 Logo 失败：${err instanceof Error ? err.message : String(err)}`
-                      )
-                    );
-                }}
-              >
-                恢复默认
-              </button>
-            )}
-            {canChat && (
-              <button
-                type="button"
-                onClick={() => onStartChat(agent.id)}
-                className="tc-btn-brand mt-4"
-                data-start-chat
-              >
-                <MessageSquarePlus size={16} />
-                {t('contacts.startChat')}
-              </button>
-            )}
-            {entry === 'login' && agent.login && (
-              <button
-                type="button"
-                className="tc-btn-brand mt-4"
-                data-agent-open-login
-                onClick={() => setLoginAgent(agent)}
-              >
-                {t(agent.id === 'qoder' ? qoderLoginLabel : 'contacts.login')}
-              </button>
-            )}
           </div>
-
-          {/* 信息区块与「聊天页 ⋯ → Agent 详情」弹窗共用同一份内容，
-              见 AgentDetailSections。这里只负责整页的容器与页脚操作。 */}
-          <AgentDetailSections
-            agent={agent}
-            onSelectAgent={onSelectAgent}
-            onReprobe={onReprobe}
-            onOpenCredential={onOpenCredential}
-            onStartChat={onStartConnectedAgent}
-            onPersonalAccountLogin={personalAccountAgent && onSelectAgent ? () => {
-              if (personalAccountAgent.login && personalAccountAgent.status.installed) {
-                setLoginAgent(personalAccountAgent);
-              } else {
-                onSelectAgent(personalAccountAgent.id, 'install');
-              }
-            } : undefined}
-          />
-
-          {/* A114：删除自建 Agent。两步确认（点一次出确认条，再点一次才真删）——
-              删除不可恢复，而它紧挨着「发消息」，误触一次就没了太容易。
-              删掉的只是定义与 Key，**不会**动这个 Agent 参与过的会话记录。
-              D1-3 后页脚整条撤掉，这块收进正文信息列的末尾（低频且危险，
-              放在所有资料读完后正好）。 */}
-          {canDelete && (
-            <div className="mt-6 flex justify-center">
-              {confirmDelete ? (
-                <div
-                  className="flex items-center gap-2 rounded-lg px-3 py-1.5 text-secondary"
-                  style={{
-                    color: 'var(--td-error-color)',
-                    backgroundColor: 'var(--td-error-color-light)',
-                  }}
-                  data-custom-delete-confirm
-                >
-                  <span>删除后不可恢复，会话记录会保留</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onDeleteCustom?.(agent.id);
-                      setConfirmDelete(false);
-                    }}
-                    className="font-medium underline"
-                    data-custom-delete-ok
-                  >
-                    确认删除
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(false)}
-                    style={{ color: 'var(--td-text-color-secondary)' }}
-                  >
-                    取消
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(true)}
-                  className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                  style={{ color: 'var(--td-text-color-placeholder)' }}
-                  data-custom-delete
-                >
-                  <Trash2 size={14} />
-                  删除这个自建 Agent
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* 内置 Agent：只从列表移除（可恢复）。文案必须说清「还能加回来」，
-              否则用户会以为内置条目被卸载了。 */}
-          {canHide && (
-            <div className="mt-6 flex justify-center">
-              {confirmHide ? (
-                <div
-                  className="flex items-center gap-2 rounded-lg px-3 py-1.5 text-secondary"
-                  style={{
-                    color: 'var(--td-error-color)',
-                    backgroundColor: 'var(--td-error-color-light)',
-                  }}
-                  data-hide-agent-confirm
-                >
-                  <span>{t('contacts.hideAgentFromDetailConfirm')}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onHideBuiltin?.(agent.id);
-                      setConfirmHide(false);
-                    }}
-                    className="font-medium underline"
-                    data-hide-agent-ok
-                  >
-                    {t('contacts.confirmHide')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmHide(false)}
-                    style={{ color: 'var(--td-text-color-secondary)' }}
-                  >
-                    {t('addcli.cancel')}
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmHide(true)}
-                  className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                  style={{ color: 'var(--td-text-color-placeholder)' }}
-                  data-hide-agent
-                >
-                  <EyeOff size={14} />
-                  {t('contacts.hideAgentFromDetail')}
-                </button>
-              )}
-            </div>
-          )}
         </div>
       </div>
 
-      {/* 登录完成后自动刷新名册状态。 */}
+      {modelAnchor && modelInfo && (
+        <ModelSelectPopup
+          models={modelInfo.models}
+          configuredModels={modelInfo.configured}
+          value={effectiveModelId}
+          readonly={readonlyModel}
+          manual={manualModel}
+          note={modelInfo.note}
+          currentId={readonlyModel ? (effectiveModelId || modelInfo.defaultModel || undefined) : undefined}
+          onChange={modelId => {
+            setAgentDefaultModel(agent.id, modelId);
+            setSavedDefault(modelId);
+            setModelAnchor(null);
+            void MessagePlugin.success(t('contacts.defaultModelSaved'));
+          }}
+          onSelectUnverified={async modelId => {
+            try {
+              const res = await api.post(`/api/agents/${encodeURIComponent(agent.id)}/models/probe`, {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ models: [modelId] }),
+              });
+              const data = await res.json().catch(() => null);
+              if (!res.ok) return { ok: false, message: data?.error || `HTTP ${res.status}` };
+              const rec = data?.results?.[modelId];
+              if (!rec) return { ok: false, message: '标定没有返回结果' };
+              if (rec.verdict === 'ok' || rec.verdict === 'routed') {
+                setModelEpoch(v => v + 1);
+                return { ok: true, verdict: rec.verdict };
+              }
+              if (rec.verdict === 'invalid') {
+                return { ok: false, verdict: 'invalid', message: `该模型在本机不可用：${rec.evidence || 'CLI 说这个名字不存在'}` };
+              }
+              return { ok: false, verdict: 'unknown', message: `CLI 没有给出可判读的回应：${rec.evidence || '无输出'}` };
+            } catch (e) {
+              return { ok: false, message: e instanceof Error ? e.message : '标定请求失败' };
+            }
+          }}
+          onClose={() => setModelAnchor(null)}
+          onAddModel={() => {
+            setModelAnchor(null);
+            navigate('/settings?section=providers');
+          }}
+          onRefresh={() => setModelEpoch(v => v + 1)}
+          refreshing={modelsLoading}
+          anchor={modelAnchor}
+          triggerRef={modelTriggerRef}
+        />
+      )}
+
+      <RemarkDialog open={editingName} name={agent.name} value={remark || ''} onCancel={() => setEditingName(false)}
+        onSave={next => { setAgentRemark(agent.id, next); setEditingName(false); }} />
       {loginAgent && (
         <LoginTerminalDialog agent={loginAgent} onClose={() => setLoginAgent(null)} onStatusChanged={onRequestRefresh} />
       )}

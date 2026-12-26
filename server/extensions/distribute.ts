@@ -32,7 +32,7 @@ import { dataDirPath } from '../paths.js';
 import { listItems, listSources } from './store.js';
 import { scanAllMcp } from './import.js';
 import { targetOf } from './targets.js';
-import { isNativeKnowledgeExtension, mirrorSkill, safeDirName, MIRROR_ROOT } from './inject.js';
+import { isNativeKnowledgeExtension, mirrorSkill, safeDirName } from './inject.js';
 
 export interface McpComputeResult {
   /** 真正写进文件的条目名（空数组 = 没有可分发内容） */
@@ -167,81 +167,168 @@ export function buildMcpConfig(agentId: string): DistributeResult {
  * 代价太大。我们只做加法。
  */
 export function mcpArgsFor(agentId: string): string[] {
-  const r = buildMcpConfig(agentId);
+  const safe = safeAgentId(agentId);
+  if (!safe || targetOf(safe)?.mcpMount !== 'mcp-config') return [];
+  const r = buildMcpConfig(safe);
   if (!r.filePath) return [];
   return ['--mcp-config', r.filePath];
 }
 
 // ============================================================
-// P5-D：技能分发（flag 态 Agent，零写入）
+// P5-D：技能分发（共享技能库，只保存一份）
 // ============================================================
 
 /**
- * 支持 `--plugin-dir` 来加载技能的 Agent 集合。
+ * Clab 自己管理的共享技能库只有一个：`inject.ts` 的 `MIRROR_ROOT`
+ * （`data/extensions/skills`）。所有 Agent 的启动参数都指向这里，不再按
+ * Agent 复制整套文件。
  *
- * qoder / qoder-cn 实测（`qodercli --help` 1.1.78）有 `--plugin-dir <dir>`，
- * plugin 根目录下放 `skills/<skill-name>/SKILL.md` 就能被发现。
- * Gemini CLI 的 help 里**没有**技能目录启动参数（gemini skills 子命令
- * 只有 link/enable/disable，link 会写用户目录，违反硬约束），所以 gemini
- * 暂不支持——skillArgsFor 对它返回空数组，如实承认边界。
+ * 为什么 qoder 还需要一个 view 目录：qodercli 只认 `--plugin-dir` 下的
+ * `skills/<name>/SKILL.md`，这个外壳目录结构躲不开。但 view 里的文件是
+ * 硬链接到共享库的普通文件（不是 junction/symlink，qoder 的 bun 可执行文件
+ * 在受限文件系统里读不到链接），不占额外磁盘块；硬链接不可用时才退回拷贝。
  *
- * 将来 gemini 或其他 flag 态 Agent 有了技能目录参数，在这里追加即可。
+ * 为什么不再用 junction（2026-11-02 真机验证）：qodercli 是独立 bun 可执行
+ * 文件，本机受限文件系统会把 junction 目标改写成内部路径，Node 自己 `lstat`
+ * 都是 ENOENT —— 技能静默消失。硬链接是普通目录项，消费端无需理解链接。
+ *
+ * 差集仍然保留：目标 Agent 自己目录里已有的技能不再挂给它的 view。
  */
-const PLUGIN_DIR_AGENTS = new Set(['qoder', 'qoder-cn']);
 
-/** 聚合 plugin 壳根（data/extensions/clab-skill-plugin/）。 */
-const SKILL_PLUGIN_ROOT = path.join(dataDirPath, 'extensions', 'clab-skill-plugin');
-/** plugin 壳内部 skills 子目录（qoder 会扫这里）。 */
-const PLUGIN_SKILLS_DIR = path.join(SKILL_PLUGIN_ROOT, 'skills');
-/** plugin manifest 路径。 */
-const PLUGIN_MANIFEST_DIR = path.join(SKILL_PLUGIN_ROOT, '.qoder-plugin');
-const PLUGIN_MANIFEST_PATH = path.join(PLUGIN_MANIFEST_DIR, 'plugin.json');
+/** 各 Agent 的 plugin view 根目录（`data/extensions/clab-skill-plugin/<agentId>/`）。 */
+const SKILL_VIEW_BASE = path.join(dataDirPath, 'extensions', 'clab-skill-plugin');
+const SKILL_VIEW_MANIFEST_DIR = '.qoder-plugin';
+const SKILL_VIEW_MANIFEST_NAME = 'plugin.json';
+
+/** 旧版把技能整份拷进 `clab-skill-plugin/skills` 与根 manifest；首次同步时清掉。 */
+function removeLegacyPluginCopies(): void {
+  for (const legacy of [
+    path.join(SKILL_VIEW_BASE, 'skills'),
+    path.join(SKILL_VIEW_BASE, SKILL_VIEW_MANIFEST_DIR),
+  ]) {
+    try {
+      if (fs.existsSync(legacy)) fs.rmSync(legacy, { recursive: true, force: true });
+    } catch {
+      /* 派生缓存清不掉不影响使用，下次再试 */
+    }
+  }
+}
+
+interface SharedSkill {
+  /** 已经过 safeDirName 的目录名 */
+  name: string;
+  /** 共享技能库里的目录（唯一内容存储） */
+  mirrorDir: string;
+  /** 内容签名，用来判断 view 是否需要重建 */
+  signature: string;
+}
 
 /**
- * 确保 plugin 壳存在且包含正确的技能目录。
- *
- * 壳结构（qoder 能认得）：
+ * 这个 Agent 需要从共享库拿到的技能（差集：排除它自己目录里已有的）。
+ * 有需要就同步共享库中的镜像；不写任何 Agent 用户目录。
+ */
+function neededSharedSkills(agentId: string): SharedSkill[] {
+  const needed: SharedSkill[] = [];
+  for (const item of listItems('skill')) {
+    if (!item.enabled || item.blocked || isNativeKnowledgeExtension(item.name)) continue;
+
+    const sources = listSources(item.id);
+    const own = sources.find(s => {
+      if (s.agentId !== agentId) return false;
+      try {
+        return fs.existsSync(path.join(s.path, 'SKILL.md'));
+      } catch {
+        return false;
+      }
+    });
+    if (own) continue;
+
+    const srcDir = sources.map(s => s.path).find(p => {
+      try {
+        return fs.existsSync(path.join(p, 'SKILL.md'));
+      } catch {
+        return false;
+      }
+    }) ?? null;
+
+    const body = item.body ?? (srcDir ? readSkillBody(srcDir) : null);
+    if (!body) continue;
+    const safeName = safeDirName(item.name);
+    if (!safeName) continue;
+
+    const signature = [item.contentHash, item.bodyHash, item.revision].join('|');
+    const mirrorDir = mirrorSkill({
+      name: item.name,
+      body,
+      srcDir,
+      signature,
+    });
+    if (!mirrorDir) continue;
+
+    needed.push({ name: safeName, mirrorDir, signature });
+  }
+  return needed;
+}
+
+/** 把共享库里的目录树链接到 view：每个文件建硬链接，链接不可用时才拷贝。 */
+function linkTree(srcDir: string, destDir: string): void {
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const src = path.join(srcDir, entry.name);
+    const dest = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      linkTree(src, dest);
+      continue;
+    }
+    try {
+      fs.linkSync(src, dest);
+    } catch {
+      fs.copyFileSync(src, dest);
+    }
+  }
+}
+
+/** 让 view 里的这个技能目录与共享库保持一致；签名没变就不动文件。 */
+function syncSkillView(destPath: string, mirrorDir: string, signature: string): void {
+  const marker = path.join(destPath, '.clab-view.json');
+  try {
+    const prev = JSON.parse(fs.readFileSync(marker, 'utf8')) as { signature?: string };
+    if (prev.signature === signature && fs.existsSync(path.join(destPath, 'SKILL.md'))) return;
+  } catch {
+    /* 首次或旧格式：重建 */
+  }
+  try {
+    fs.rmSync(destPath, { recursive: true, force: true });
+  } catch {
+    /* 删不掉就让后面的链接/拷贝报错 */
+  }
+  linkTree(mirrorDir, destPath);
+  fs.writeFileSync(marker, JSON.stringify({ signature, at: Date.now() }), 'utf8');
+}
+
+/**
+ * 为 plugin-dir 型 Agent（qoder / qoder-cn）准备 view 壳。
  *
  * ```
  * clab-skill-plugin/
- * ├── .qoder-plugin/plugin.json   ← 最小 manifest
- * └── skills/                     ← qoder 自动扫这个
- *     ├── agently-mail/           ← 镜像目录的拷贝
- *     └── design-system/
+ * └── qoder/                          ← --plugin-dir 指向这里
+ *     ├── .qoder-plugin/plugin.json
+ *     └── skills/<name>/...          ← 硬链接到共享库，不复制内容
  * ```
- *
- * 每个技能目录都是 `inject.ts` 的 `mirrorSkill` 产出镜像的**拷贝**。
- *
- * ## 为什么不用 junction
- *
- * 之前用 junction 省磁盘，但 2026-11-02 真机验证时发现判断不了 qoder 是否会
- * 跟随 junction：qodercli 是独立的 bun 可执行文件，而本机受限文件系统会把
- * junction 目标改写成内部路径，Node 自己都读不到（`symlinkSync` 不报错，
- * `lstat` 却是 ENOENT）。「链接建成功但消费端读不到」的表现是技能**静默消失**，
- * 这种只能靠用户发现的故障不值得用一个链接去换磁盘。技能目录很小
- * （SKILL.md + scripts），拷贝的代价低得多，而且 qoder 读到的是普通目录，
- * 怎么处理链接都与我们无关了。
- *
- * 拷贝是幂等的：目标 `SKILL.md` 的 size + mtime 与镜像一致就跳过，不每轮重拷。
- *
- * ## 差集：只给「目标 Agent 自己没有的」
- *
- * 如果目标 Agent 自己的 `~/.qoder/skills/` 里已经有 agently-mail，OPC 不再塞。
- * 与 MCP 分发的理由相同：重复加载轻则冗余、重则冲突覆盖。
  */
 function ensureSkillPlugin(agentId: string): { pluginRoot: string | null; count: number } {
-  if (!PLUGIN_DIR_AGENTS.has(agentId)) return { pluginRoot: null, count: 0 };
+  removeLegacyPluginCopies();
+  const pluginRoot = path.join(SKILL_VIEW_BASE, agentId);
+  const skillsDir = path.join(pluginRoot, 'skills');
+  const manifestDir = path.join(pluginRoot, SKILL_VIEW_MANIFEST_DIR);
+  const manifestPath = path.join(manifestDir, SKILL_VIEW_MANIFEST_NAME);
 
-  const target = targetOf(agentId);
-  if (!target) return { pluginRoot: null, count: 0 };
-
-  // 1. 准备 plugin 壳基础结构
   try {
-    fs.mkdirSync(PLUGIN_SKILLS_DIR, { recursive: true });
-    fs.mkdirSync(PLUGIN_MANIFEST_DIR, { recursive: true });
-    if (!fs.existsSync(PLUGIN_MANIFEST_PATH)) {
+    fs.mkdirSync(skillsDir, { recursive: true });
+    fs.mkdirSync(manifestDir, { recursive: true });
+    if (!fs.existsSync(manifestPath)) {
       fs.writeFileSync(
-        PLUGIN_MANIFEST_PATH,
+        manifestPath,
         JSON.stringify(
           {
             name: 'clab-skill-plugin',
@@ -255,108 +342,37 @@ function ensureSkillPlugin(agentId: string): { pluginRoot: string | null; count:
       );
     }
   } catch (e) {
-    console.error('[extensions] 准备技能 plugin 壳失败:', (e as Error).message);
+    console.error('[extensions] 准备技能 plugin view 失败:', (e as Error).message);
     return { pluginRoot: null, count: 0 };
   }
 
-  // 2. 计算需要分发的技能集合
-  //    条件：enabled && !blocked && 目标 agent 自己没有这条
-  const needed = new Map<string, { item: ReturnType<typeof listItems>[number]; mirrorDir: string }>();
-  const skillItems = listItems('skill');
+  const needed = neededSharedSkills(agentId);
 
-  for (const item of skillItems) {
-    if (!item.enabled || item.blocked || isNativeKnowledgeExtension(item.name)) continue;
-
-    // 目标 Agent 自己的目录里就有这条 → 跳过（它自己会加载）
-    const sources = listSources(item.id);
-    const own = sources.find(s => {
-      if (s.agentId !== agentId) return false;
-      try {
-        return fs.existsSync(path.join(s.path, 'SKILL.md'));
-      } catch {
-        return false;
-      }
-    });
-    if (own) continue;
-
-    // 确保 mirror 已存在（mirrorSkill 幂等：已经有同一签名的 marker 就直接返回路径）
-    const srcDir = sources.map(s => s.path).find(p => {
-      try {
-        return fs.existsSync(path.join(p, 'SKILL.md'));
-      } catch {
-        return false;
-      }
-    }) ?? null;
-
-    const body = item.body ?? (srcDir ? readSkillBody(srcDir) : null);
-    if (!body) continue;
-
-    const mirrorDir = mirrorSkill({
-      name: item.name,
-      body,
-      srcDir,
-      signature: [item.contentHash, item.bodyHash, item.revision].join('|'),
-    });
-    if (!mirrorDir) continue;
-
-    needed.set(item.name, { item, mirrorDir });
-  }
-
-  // 3. 对比现有目录，补缺失、删多余
   try {
-    for (const name of fs.readdirSync(PLUGIN_SKILLS_DIR)) {
-      const full = path.join(PLUGIN_SKILLS_DIR, name);
-      if (!needed.has(name)) {
-        // 这条技能不再需要（禁用/删除/目标 Agent 自己已有）→ 删掉壳里的拷贝
-        try {
-          fs.rmSync(full, { recursive: true, force: true });
-        } catch {
-          /* 删不掉就算了，下次再说 */
-        }
+    const keep = new Set(needed.map(n => n.name));
+    for (const name of fs.readdirSync(skillsDir)) {
+      if (keep.has(name)) continue;
+      try {
+        fs.rmSync(path.join(skillsDir, name), { recursive: true, force: true });
+      } catch {
+        /* 删不掉就下次再试 */
       }
     }
   } catch {
-    /* skills 目录不存在，readdir 抛错——我们 mkdir 已经建过了，这里只是兜底 */
+    /* 目录已被上面 mkdir 建过，这里只是兜底 */
   }
 
-  for (const [name, { mirrorDir }] of needed) {
-    const safeName = safeDirName(name);
-    if (!safeName) continue;
+  const writable: SharedSkill[] = [];
+  for (const skill of needed) {
     try {
-      syncSkillDir(path.join(PLUGIN_SKILLS_DIR, safeName), mirrorDir);
+      syncSkillView(path.join(skillsDir, skill.name), skill.mirrorDir, skill.signature);
+      writable.push(skill);
     } catch (e) {
-      console.error('[extensions] 同步技能目录失败，跳过:', name, (e as Error).message);
+      console.error('[extensions] 同步技能 view 失败，跳过:', skill.name, (e as Error).message);
     }
   }
 
-  return { pluginRoot: SKILL_PLUGIN_ROOT, count: needed.size };
-}
-
-/** 目标目录已经是镜像的那一份？（普通目录，按 `SKILL.md` 的 size + mtime 判） */
-function skillDirSynced(destPath: string, mirrorDir: string): boolean {
-  try {
-    const dest = fs.statSync(path.join(destPath, 'SKILL.md'));
-    const source = fs.statSync(path.join(mirrorDir, 'SKILL.md'));
-    return dest.size === source.size && Math.abs(dest.mtimeMs - source.mtimeMs) < 1;
-  } catch {
-    return false; // 不存在 / 没有 SKILL.md
-  }
-}
-
-/**
- * 把镜像目录拷进 plugin 壳；已经是同一份就跳过（幂等）。
- *
- * `preserveTimestamps: true` 是幂等判据的前提：不快照 mtime 的话，每次拷贝都会
- * 生成新的 mtime，`skillDirSynced` 永远为 false，等于每轮全量重拷。
- */
-function syncSkillDir(destPath: string, mirrorDir: string): void {
-  if (skillDirSynced(destPath, mirrorDir)) return;
-  try {
-    fs.rmSync(destPath, { recursive: true, force: true });
-  } catch {
-    /* 删不掉就让 cpSync 直接报出来 */
-  }
-  fs.cpSync(mirrorDir, destPath, { recursive: true, preserveTimestamps: true });
+  return { pluginRoot, count: writable.length };
 }
 
 function readSkillBody(srcDir: string): string | null {
@@ -368,15 +384,26 @@ function readSkillBody(srcDir: string): string | null {
 }
 
 /**
- * 给 flag 态 Agent 的启动参数里补技能目录。
+ * 给 Agent 的启动参数里补技能挂载项。
  *
- * 目前只对 qoder / qoder-cn 生效（它们的 --plugin-dir 能发现 skills/ 子目录）。
- * 对 gemini 等暂不支持的 flag 态 Agent 返回空数组——不假装支持。
+ * 规则由 `TARGETS[].skillMount` 声明：
+ *  - `plugin-dir`：qoder / qoder-cn，`--plugin-dir <viewRoot>`；
+ *  - `skill-flag`：pi，`--skill <共享库目录>`（可重复，直接指向共享库）。
+ * 没有挂载声明的 Agent 返回空数组，如实承认边界。
  */
 export function skillArgsFor(agentId: string): string[] {
   const safe = safeAgentId(agentId);
   if (!safe) return [];
-  const { pluginRoot, count } = ensureSkillPlugin(safe);
-  if (!pluginRoot || count === 0) return [];
-  return ['--plugin-dir', pluginRoot];
+  const target = targetOf(safe);
+  if (!target?.skillMount) return [];
+  if (target.skillMount === 'plugin-dir') {
+    const { pluginRoot, count } = ensureSkillPlugin(safe);
+    if (!pluginRoot || count === 0) return [];
+    return ['--plugin-dir', pluginRoot];
+  }
+  if (target.skillMount === 'skill-flag') {
+    const dirs = neededSharedSkills(safe).map(s => s.mirrorDir);
+    return dirs.flatMap(dir => ['--skill', dir]);
+  }
+  return [];
 }

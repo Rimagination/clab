@@ -103,7 +103,7 @@ async function read(p) {
 // 1e. 接线：关于页、favicon、托盘和打包配置
 {
   const about = await read('src/components/AboutPanel.tsx').then(b => b.toString('utf8'));
-  ok(about.includes("import appIcon from '../assets/app-icon.png'"), '关于页引用应用图标');
+  ok(about.includes('src={accentLogoFor(accent)}') && about.includes('data-about-logo={accent}'), '关于页引用当前主题的应用图标');
   const html = await read('index.html').then(b => b.toString('utf8'));
   ok(html.includes('href="/favicon.png"'), 'index.html 引用 /favicon.png（32px）');
   ok(html.includes('href="/favicon-16.png"'), 'index.html 另给 16px 一份（标签页不缩大图）');
@@ -168,14 +168,16 @@ if (!existsSync(join(DIST, 'index.html'))) {
      * `<!DOCTYPE` 然后 `console.error`，把「控制台零错误」染红（实测报错原文：
      * `Unexpected token '<', "<!DOCTYPE "... is not valid JSON`）。
      *
-     * 这里只需要页面能渲染出标题栏，所以给空集合就够；不需要真实数据。
+     * 会话页有当前会话时，标题栏才提供收起二级栏的开关。
      */
+    const session = { id: 'titlebar', title: 'Title bar', agent_id: 'codex', kind: 'direct', created_at: new Date().toISOString() };
     await ctx.route('**/api/**', route => {
       const url = route.request().url();
       const json = body =>
         route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
       if (/\/api\/models/.test(url)) return json({ models: [] });
-      if (/\/api\/sessions/.test(url)) return json({ sessions: [] });
+      if (/\/api\/sessions\/titlebar(?:\?|$)/.test(url)) return json({ session, messages: [] });
+      if (/\/api\/sessions/.test(url)) return json({ sessions: [session] });
       if (/\/api\/agents/.test(url)) return json({ agents: [] });
       if (/\/api\/runs\/active/.test(url)) return json({ runs: [] });
       return json({});
@@ -186,7 +188,7 @@ if (!existsSync(join(DIST, 'index.html'))) {
       if (m.type() === 'error') errors.push(m.text());
     });
     page.on('pageerror', e => errors.push(String(e)));
-    await page.goto(base + '/', { waitUntil: 'networkidle' });
+    await page.goto(base + '/chat/titlebar', { waitUntil: 'networkidle' });
     const product = page.locator('[data-titlebar-product]');
     const styles = await product.evaluate(async el => {
       const logo = el.querySelector('img');
@@ -203,10 +205,7 @@ if (!existsSync(join(DIST, 'index.html'))) {
         nameGap: logoRect && nameRect ? Math.round(nameRect.left - logoRect.right) : null,
         barBg: getComputedStyle(bar).backgroundColor,
         typography: [type.fontSize, type.lineHeight, type.fontWeight].join(' / '),
-        role: el.getAttribute('role'),
-        tab: el.getAttribute('tabindex'),
-        label: el.getAttribute('aria-label'),
-        expanded: el.getAttribute('aria-expanded'),
+        logo: logo?.currentSrc,
       };
     });
     ok(styles.name === 'Clab', scheme + ' · 标题栏显示产品名 Clab', styles.name);
@@ -214,8 +213,14 @@ if (!existsSync(join(DIST, 'index.html'))) {
     ok(styles.logoLeft >= 12 && styles.logoLeft <= 24 && styles.nameGap === 8,
       scheme + ' · 标志靠左并位于产品名左侧', `边距 ${styles.logoLeft}px，间隔 ${styles.nameGap}px`);
     ok(styles.typography === '14px / 20px / 700', scheme + ' · 产品名的字号、行高与字重', styles.typography);
-    ok(styles.role === 'button' && styles.tab === '0' && !!styles.label && styles.expanded !== null,
-      scheme + ' · 宽屏名称保留可键盘聚焦的二级栏开关');
+    const toggle = page.locator('[data-titlebar] button[data-sidebar-toggle]');
+    const expanded = await toggle.getAttribute('aria-expanded');
+    await toggle.focus();
+    await page.keyboard.press('Enter');
+    ok(['true','false'].includes(expanded) && !!await toggle.getAttribute('aria-label') &&
+      (await toggle.getAttribute('aria-expanded')) === String(expanded === 'false'),
+      scheme + ' · 标题栏的二级栏开关可用键盘操作');
+    await toggle.press('Enter');
     await page.locator('[data-titlebar]').screenshot({ path: join(OUT, 'logo-titlebar-' + scheme + '.png') });
 
     await page.goto(base + '/settings?section=about', { waitUntil: 'networkidle' });
@@ -225,7 +230,8 @@ if (!existsSync(join(DIST, 'index.html'))) {
       await img.decode().catch(() => {});
       return img.naturalWidth;
     });
-    ok(decoded === 512, scheme + ' · 关于页应用图标成功解码', decoded + 'px');
+    ok(decoded === 256 && (await aboutImage.evaluate(img => img.currentSrc)) === styles.logo,
+      scheme + ' · 关于页图标成功解码且与标题栏一致', decoded + 'px');
     await page.close();
     await ctx.close();
     return { errors, barBg: styles.barBg };
@@ -255,14 +261,14 @@ if (!existsSync(join(DIST, 'index.html'))) {
   // dist 里关于页图标在位（AboutPanel 走 hashed 资源）
   {
     const files = await readdir(join(DIST, 'assets'));
-    const hit = files.find(f => /^app-icon-.*\.png$/.test(f));
+    const hit = files.find(f => /^app-logo-graphite-.*\.png$/.test(f));
     ok(!!hit, 'dist/assets 里有关于页图标资产', hit ?? '未找到');
     if (hit) {
       const ctx = await browser.newContext();
       const r = await ctx.request.get(base + '/assets/' + hit);
       const buf = await r.body();
       const size = pngSize(buf);
-      ok(r.status() === 200 && size?.width === 512, '关于页图标可访问且为 512', `${r.status()} ${size?.width}x${size?.height}`);
+      ok(r.status() === 200 && size?.width === 256 && size.height === 256, '石墨图标可访问且为 256', `${r.status()} ${size?.width}x${size?.height}`);
       await ctx.close();
     }
   }

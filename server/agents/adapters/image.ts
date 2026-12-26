@@ -159,7 +159,7 @@ export class CogViewProvider implements ImageProvider {
       return {
         availability: 'needs-auth',
         message:
-          '未配置智谱 API Key。请在 Clab「设置 → 生图」中配置。',
+          '未配置智谱 API Key。请在 Clab「设置 → 账号与服务 → 智谱图像生成」中配置。',
         models: [...this.models],
         defaultModel: this.defaultModel,
         sizes: IMAGE_SIZES,
@@ -185,7 +185,7 @@ export class CogViewProvider implements ImageProvider {
     const apiKey = resolveCogViewApiKey();
     if (!apiKey) {
       throw new ImageGenerationError(
-        '未配置智谱 API Key。请在 Clab「设置 → 生图」中配置。',
+        '未配置智谱 API Key。请在 Clab「设置 → 账号与服务 → 智谱图像生成」中配置。',
         'auth'
       );
     }

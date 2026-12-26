@@ -556,6 +556,246 @@ function asArray(ev: AgentEvent | AgentEvent[] | null): AgentEvent[] {
   eq(kimiDef.cli!.extractResumeToken?.({ role: 'meta', session_id: 'sess-9' }) ?? '', 'sess-9', 'kimicli：session_id 取续接令牌');
 }
 
+// --- zcode：stream-json 信封（录制自本机 0.18.4） ---
+{
+  const map = mapperOf('zcode');
+  ok(!!map, 'zcode：有行映射器');
+
+  const think = asArray(map!({
+    type: 'model.streaming',
+    eventId: 'e1',
+    payload: { kind: 'reasoning_delta', delta: '先想一下' },
+  }));
+  eq(think[0]?.type, 'thinking', 'zcode：reasoning_delta → thinking');
+  eq((think[0] as any)?.format, 'raw', 'zcode：思考是原文');
+  eq(
+    asArray(map!({ type: 'model.streaming', eventId: 'e2', payload: { kind: 'reasoning_start', delta: '' } })).length,
+    0,
+    'zcode：思考开始帧不渲染'
+  );
+
+  const text = asArray(map!({
+    type: 'model.streaming',
+    eventId: 'e3',
+    payload: { kind: 'text_delta', delta: '好的' },
+  }));
+  eq(text[0]?.type === 'text' ? (text[0] as any).content : '', '好的', 'zcode：text_delta → text');
+
+  eq(
+    asArray(map!({
+      type: 'model.streaming',
+      eventId: 'e4',
+      payload: {
+        kind: 'tool_call',
+        toolCallId: 'call_1',
+        toolName: 'Bash',
+        input: { command: 'echo hi', description: 'Print hi' },
+      },
+    })).length,
+    0,
+    'zcode：tool_call 只缓存入参，不提前开空工具'
+  );
+
+  const scheduled = asArray(map!({
+    type: 'tool.updated',
+    eventId: 'e5',
+    payload: { kind: 'scheduled', toolCallId: 'call_1', toolName: 'Bash' },
+  }));
+  eq(scheduled[0]?.type, 'tool', 'zcode：tool.updated scheduled → tool');
+  eq((scheduled[0] as any)?.input?.command ?? '', 'echo hi', 'zcode：scheduled 省略 input 时用 tool_call 入参补齐');
+
+  eq(
+    asArray(map!({
+      type: 'tool.updated',
+      eventId: 'e6',
+      payload: { kind: 'started', toolCallId: 'call_1', toolName: 'Bash' },
+    })).length,
+    0,
+    'zcode：重复的 started 不重复开工具'
+  );
+
+  const progress1 = asArray(map!({
+    type: 'tool.updated',
+    eventId: 'e7',
+    payload: {
+      kind: 'progress',
+      toolCallId: 'call_1',
+      outputPreview: { fullText: 'line-1\n', text: 'line-1\n' },
+    },
+  }));
+  eq(progress1[0]?.type, 'tool_output', 'zcode：tool.updated progress → tool_output');
+  eq(progress1[0]?.type === 'tool_output' ? progress1[0].content : '', 'line-1\n', 'zcode：首段进度输出');
+
+  const progress2 = asArray(map!({
+    type: 'tool.updated',
+    eventId: 'e8',
+    payload: {
+      kind: 'progress',
+      toolCallId: 'call_1',
+      outputPreview: { fullText: 'line-1\nline-2\n', text: 'line-2\n' },
+    },
+  }));
+  eq(progress2[0]?.type === 'tool_output' ? progress2[0].content : '', 'line-2\n', 'zcode：fullText 累积输出只发增量');
+
+  eq(
+    asArray(map!({
+      type: 'tool.updated',
+      eventId: 'e9',
+      payload: {
+        kind: 'progress',
+        toolCallId: 'call_1',
+        outputPreview: { fullText: 'line-1\nline-2\n', text: 'line-2\n' },
+      },
+    })).length,
+    0,
+    'zcode：重复进度不重复追加'
+  );
+
+  const done = asArray(map!({
+    type: 'tool.updated',
+    eventId: 'e10',
+    payload: {
+      kind: 'result',
+      toolCallId: 'call_1',
+      result: { success: true, content: 'line-1\nline-2', truncated: false },
+    },
+  }));
+  eq(done[0]?.type, 'tool_result', 'zcode：tool.updated result → tool_result');
+  eq(done[0]?.type === 'tool_result' ? done[0].content : '', 'line-1\nline-2', 'zcode：工具结果取 content');
+  eq(done[0]?.type === 'tool_result' ? done[0].isError : true, false, 'zcode：成功结果 isError=false');
+
+  const failed = asArray(map!({
+    type: 'tool.updated',
+    eventId: 'e11',
+    payload: { kind: 'error', toolCallId: 'call_2', toolName: 'Bash', error: { type: 'ExecutionError', message: '权限不足' } },
+  }));
+  eq(failed.map(e => e.type), ['tool', 'tool_result'], 'zcode：没有前置事件时 error 也会补齐工具块');
+  eq(failed[1]?.type === 'tool_result' ? failed[1].content : '', '权限不足', 'zcode：error 使用错误消息');
+  eq(failed[1]?.type === 'tool_result' ? failed[1].isError : false, true, 'zcode：error 结果 isError=true');
+
+  const final = asArray(map!({
+    type: 'result',
+    sessionId: 'sess_1',
+    response: '好的',
+    usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+  }));
+  eq(final.some(e => e.type === 'text'), false, 'zcode：已有正文增量时 result 不重复正文');
+  eq(final.find(e => e.type === 'usage')?.type === 'usage' ? (final.find(e => e.type === 'usage') as any).tokens : 0, 15, 'zcode：最终汇总报告用量');
+
+  const zcodeDef = AGENT_DEFS.find(d => d.descriptor.id === 'zcode')!;
+  eq(
+    zcodeDef.descriptor.eventCapabilities,
+    ['thinking', 'tool', 'tool_output', 'usage'],
+    'zcode：声明思考、工具、工具输出与用量'
+  );
+  eq(
+    zcodeDef.cli!.extractResumeToken?.({
+      type: 'session.titleUpdated',
+      sessionId: 'sess_abc',
+      payload: { title: '运行 bash 命令' },
+    }) ?? '',
+    'sess_abc',
+    'zcode：首条信封就提取续接令牌（中断后仍可继续）'
+  );
+  eq(
+    zcodeDef.cli!.extractResumeToken?.({ type: 'turn.started', sessionId: 42 }) ?? null,
+    null,
+    'zcode：sessionId 非字符串时不提取令牌'
+  );
+}
+
+// --- qoder：--include-partial-messages（stream_event 增量 + 整条 assistant 去重） ---
+{
+  const map = mapperOf('qoder');
+  ok(!!map, 'qoder：有行映射器');
+  const mapEvents = (input: unknown) => asArray(map!(input));
+  const streamEvent = (event: Record<string, unknown>, parent: string | null = null) => ({
+    type: 'stream_event',
+    event,
+    parent_tool_use_id: parent,
+    session_id: 'sid-q',
+  });
+  const assistant = (content: unknown[], parent: string | null = null) => ({
+    type: 'assistant',
+    parent_tool_use_id: parent,
+    message: { content },
+  });
+
+  const start = map!(streamEvent({ type: 'message_start' }));
+  ok(
+    Array.isArray(start) && start.length === 0,
+    'qoder：message_start 已被消费，不进 raw'
+  );
+
+  const thinkDelta = mapEvents(streamEvent({
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'thinking_delta', thinking: '先看看' },
+  }));
+  eq(thinkDelta.map(e => e.type), ['thinking'], 'qoder：thinking_delta → thinking');
+  eq(
+    thinkDelta[0]?.type === 'thinking' ? thinkDelta[0].content : '',
+    '先看看',
+    'qoder：思考增量正文'
+  );
+
+  const textDelta = mapEvents(streamEvent({
+    type: 'content_block_delta',
+    index: 1,
+    delta: { type: 'text_delta', text: '目录里有 ' },
+  }));
+  eq(textDelta.map(e => e.type), ['text'], 'qoder：text_delta → text');
+  eq(textDelta[0]?.type === 'text' ? textDelta[0].content : '', '目录里有 ', 'qoder：正文增量');
+
+  // Qoder 的 assistant 事件每个只含一个块（content 下标从 0 开始），与 stream_event
+  // 的原始 index（thinking=0 / text=1）对不上，必须按 kind + 正文匹配去重。
+  const dedupedThink = map!(assistant([{ type: 'thinking', thinking: '先看看' }]));
+  ok(
+    Array.isArray(dedupedThink) && dedupedThink.length === 0,
+    'qoder：已流式推出的 thinking 不重复下发（下标重排也能对上）'
+  );
+
+  const tail = mapEvents(assistant([{ type: 'text', text: '目录里有 2 个文件。' }]));
+  eq(tail.map(e => e.type), ['text'], 'qoder：整条正文只补未推过的后缀');
+  eq(tail[0]?.type === 'text' ? tail[0].content : '', '2 个文件。', 'qoder：去重后只剩后缀');
+
+  const duplicate = map!(assistant([{ type: 'text', text: '目录里有 2 个文件。' }]));
+  ok(
+    Array.isArray(duplicate) && duplicate.length === 0,
+    'qoder：重复的整条正文不重复追加'
+  );
+
+  const toolEvents = mapEvents(assistant([
+    { type: 'tool_use', id: 'q_t1', name: 'Bash', input: { command: 'ls' } },
+  ]));
+  eq(toolEvents.map(e => e.type), ['tool'], 'qoder：tool_use 整条事件保持映射');
+
+  mapEvents(streamEvent({ type: 'message_start' }));
+  const childDelta = map!(streamEvent({
+    type: 'content_block_delta',
+    index: 0,
+    delta: { type: 'text_delta', text: '子' },
+  }, 'parent_tool'));
+  ok(
+    Array.isArray(childDelta) && childDelta.length === 0,
+    'qoder：子 Agent 的 stream_event 不污染主流程'
+  );
+  const childText = mapEvents(assistant([{ type: 'text', text: '子正文' }], 'parent_tool'));
+  eq(
+    childText[0]?.type === 'text' ? childText[0].content : '',
+    '子正文',
+    'qoder：子 Agent 的整条正文原样下发'
+  );
+
+  const def = AGENT_DEFS.find(d => d.descriptor.id === 'qoder')!;
+  const argv = def.cli!.buildArgs('hi', {
+    runId: 'run-q', sessionId: 'sess-q', messageId: 'msg-q', agentId: 'qoder',
+    prompt: 'hi', cwd: process.cwd(),
+  } as any);
+  ok(argv.includes('--include-partial-messages'), 'qoder：argv 开启 --include-partial-messages');
+  eq(def.cli!.timeoutMs, undefined, 'qoder：不设 20 分钟覆盖，走默认 60 分钟兜底');
+}
+
 // ============= 12. 关键不变量：投影输出喂给前端 reducer，必须与服务端块完全一致 =============
 
 {

@@ -102,6 +102,7 @@ export interface ProcessFlowProps {
   /** 一整轮的块（含思考 / 旁白 / 工具 / 答案文本）——参考页口径：一轮就是一条流 */
   blocks: readonly Block[];
   isStreaming?: boolean;
+  groupMode?: boolean;
   /**
    * 服务端 run_end 盖章的整轮时长（S1-2 单口径）。回合结束后时钟优先用它——
    * 块时间戳只覆盖过程块，答案段的时长不在里面；流式中没有它，用块起点现算。
@@ -142,7 +143,7 @@ function timelineOf(rows: readonly TraceRow[]): TimelineEntry[] {
   return timeline;
 }
 
-export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at, sessionId, messageId }: ProcessFlowProps) {
+export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, durationMs, cwd, at, sessionId, messageId }: ProcessFlowProps) {
   const { t, locale } = useTranslation();
   const timelineId = useId();
 
@@ -258,6 +259,7 @@ export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at, 
       data-flow-pill={state}
     >
       {timeline.map(entry => {
+        if (groupMode && isStreaming && (entry.kind !== 'text' || !entry.answer)) return null;
         if (entry.kind === 'text') return (
           <div className="pf-prose tc-answer min-w-0 max-w-full break-words" key={entry.id}
             data-flow-answer={entry.answer || undefined} data-flow-narration={!entry.answer || undefined}>
@@ -280,7 +282,7 @@ export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at, 
           commands ? t('chat.flow.commandsRan', { n: commands }) : '',
           !activity.editedFiles.length && !commands && activity.files.length
             ? t('chat.trace.summary.read', { n: activity.files.length }) : '',
-        ].filter(Boolean).join(' · ') || (count ? t('chat.flow.activity') : t('chat.trace.thinking'));
+        ].filter(Boolean).join('，') || (count ? t('chat.flow.activity') : t('chat.trace.thinking'));
         const missing = activity.outcome === 'interrupted' || entry.items.some(item => item.completion === 'missing');
         const outcome = missing ? t('chat.trace.noResult') : activity.outcome === 'error'
           ? t('chat.trace.outcome.error') : activity.retries > 0 ? t('chat.trace.outcome.okRetried', { n: activity.retries }) : '';
@@ -297,7 +299,7 @@ export function ProcessFlow({ blocks, isStreaming = false, durationMs, cwd, at, 
                 {active ? (folded ? liveAction : clockText ?? t('chat.trace.executing')) : title}
               </span>
               {!active && outcome && <span className="pf-trace-summary">{outcome}</span>}
-              {isLast && clockText && !clockIsTitle && <span className="pf-time" data-flow-clock={clockMs ?? undefined}>{clockText}</span>}
+              {!groupMode && isLast && clockText && !clockIsTitle && <span className="pf-time" data-flow-clock={clockMs ?? undefined}>{clockText}</span>}
               {folded && stepCount > 0 && stepCount !== commands && <span className="pf-count">{t('chat.trace.stepsCount', { n: stepCount })}</span>}
               {(diff.added > 0 || diff.removed > 0) && (
                 <span className="pf-diff" data-flow-diff-total={`+${diff.added} -${diff.removed}`}>
@@ -391,7 +393,7 @@ function FlowRow({
     meta = t('chat.trace.awaiting');
   } else if (state === 'error') {
     const dur = formatStepDuration(item.durationMs);
-    meta = dur ? `${t('chat.trace.failed')} · ${dur}` : t('chat.trace.failed');
+    meta = dur ? `${t('chat.trace.failed')} ${dur}` : t('chat.trace.failed');
   } else if (state === 'interrupted') {
     meta = t('chat.trace.noResult');
   } else {

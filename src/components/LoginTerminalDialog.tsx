@@ -36,6 +36,7 @@ interface LoginState {
   exitCode: number | null;
   rechecking?: boolean;
   browserAuthUrl?: string;
+  verificationCode?: string;
   connectionVerified?: boolean;
   checkingExisting?: boolean;
   browserFailure?: 'launchFailed' | 'networkFailed' | 'expired';
@@ -45,8 +46,10 @@ interface LoginState {
 export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTerminalDialogProps) {
   const { t } = useTranslation();
   const qoderBrowserAuth = agent.id === 'qoder';
-  const browserAuth = qoderBrowserAuth || Boolean(agent.login?.acpMethodId);
-  const title = qoderBrowserAuth ? t('login.qoder.title') : t('login.terminal.title', { name: agent.name });
+  const museBrowserAuth = agent.id === 'muse-code' && agent.login?.args?.[0] === 'login';
+  const browserAuth = qoderBrowserAuth || museBrowserAuth || Boolean(agent.login?.acpMethodId);
+  const [verificationCode, setVerificationCode] = useState<string>();
+  const title = museBrowserAuth ? t('login.muse.title') : qoderBrowserAuth ? t('login.qoder.title') : t('login.terminal.title', { name: agent.name });
   const [output, setOutput] = useState('');
   const [running, setRunning] = useState(true);
   const [pty, setPty] = useState(true);
@@ -86,9 +89,10 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
           setConnectionVerified(s.connectionVerified);
           setCheckingExisting(Boolean(s.checkingExisting));
           setBrowserFailure(s.browserFailure);
-          const url = qoderBrowserAuth && s.running ? s.browserAuthUrl : undefined;
+          const url = (qoderBrowserAuth || museBrowserAuth) && s.running ? s.browserAuthUrl : undefined;
+          setVerificationCode(museBrowserAuth && s.running ? s.verificationCode : undefined);
           setBrowserAuthUrl(url);
-          if (url && url !== openedUrl) {
+          if (qoderBrowserAuth && url && url !== openedUrl) {
             openedUrl = url;
             const bridge = (window as Window & {
               clab?: { externalOpen?: (target: string) => Promise<boolean> };
@@ -147,7 +151,7 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
         }) : undefined).catch(() => undefined);
       }
     };
-  }, [agent.id, qoderBrowserAuth, retryCount, t]);
+  }, [agent.id, qoderBrowserAuth, museBrowserAuth, retryCount, t]);
 
   // 输出自动滚底
   useEffect(() => {
@@ -168,15 +172,16 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
   const closeLabel = t(browserAuth ? running ? 'login.browser.cancel' : 'agentDetail.close' : 'login.terminal.close');
   const browserPhase = running
     ? checkingExisting ? 'checkingExisting'
-      : qoderBrowserAuth && !browserAuthUrl ? 'preparing' : 'waiting'
+      : (qoderBrowserAuth || museBrowserAuth) && !browserAuthUrl ? 'preparing' : 'waiting'
     : rechecking ? 'rechecking'
       : exitCode !== 0 ? browserFailure ?? 'incomplete'
         : connectionVerified !== true ? 'connectionFailed' : 'done';
-  const browserStatus = t(`login.${qoderBrowserAuth ? 'qoder' : 'browser'}.${browserPhase}` as MessageKey);
+  const browserStatus = t(`login.${museBrowserAuth ? 'muse' : qoderBrowserAuth ? 'qoder' : 'browser'}.${browserPhase}` as MessageKey);
   const retry = () => {
     setError('');
     setOutput('');
     setBrowserAuthUrl(undefined);
+    setVerificationCode(undefined);
     setBrowserOpenFailed(false);
     setBrowserFailure(undefined);
     setCheckingExisting(qoderBrowserAuth);
@@ -212,7 +217,7 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
             {!browserAuth && (
               <p className="truncate text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                 {agent.login?.command} {agent.login?.note ?? ''}
-                {pty ? '' : ` · ${t('login.terminal.pipe')}`}
+                {pty ? '' : ` ${t('login.terminal.pipe')}`}
               </p>
             )}
           </div>
@@ -228,6 +233,8 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
         {browserAuth ? (
           <div className="px-5 py-5 text-body" role="status" data-login-browser-status>
             {error || (browserAuthUrl && browserOpenFailed ? t('login.qoder.browserOpenFailed') : browserStatus)}
+            {verificationCode && <div className="mt-4 font-mono text-title-lg font-semibold tracking-widest"
+              data-muse-verification-code>{verificationCode}</div>}
             {browserAuthUrl && (
               <a
                 href={browserAuthUrl}
@@ -235,7 +242,7 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
                 rel="noopener noreferrer"
                 className="mt-3 block w-fit underline underline-offset-2"
               >
-                {t('login.qoder.openPage')}
+                {t(museBrowserAuth ? 'login.muse.openPage' : 'login.qoder.openPage')}
               </a>
             )}
             {!qoderBrowserAuth && !running && output && (

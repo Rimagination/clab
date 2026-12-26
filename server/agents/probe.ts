@@ -19,6 +19,7 @@ import http from 'http';
 import net from 'net';
 import { homedir } from 'os';
 import path from 'path';
+import { dataDirPath } from '../paths.js';
 
 /** 一次实际可执行的启动目标 */
 export interface LaunchTarget {
@@ -352,6 +353,185 @@ const SHIM_JS_RE = /%dp0%[\\/]([^"%]+?\.(?:js|mjs|cjs))/i;
 const SHIM_BIN_RE = /%dp0%[\\/]([^"%]+?\.(?:exe|com))/gi;
 /** 垫片自带的 node 解释器引用，不是真正的入口 */
 const SHIM_NODE_RE = /(^|[\\/])node\.exe$/i;
+/** 垫片里任意一条 `%dp0%\…` 引用（不限定扩展名，用于无扩展名 node 脚本入口） */
+const SHIM_ANY_REF_RE = /%dp0%[\\/]([^"%]+)/gi;
+const SHIM_KNOWN_EXT_RE = /\.(?:exe|com|js|mjs|cjs|bat|cmd)$/i;
+const SHIM_FILE_EXT_RE = /\.(?:exe|com|js|mjs|cjs)$/i;
+/** 垫片正文里显式写死的绝对 node.exe 路径（如 MiniMax 官方启动器） */
+const SHIM_ABS_NODE_RE =
+  /"([A-Za-z]:[\\/][^"]+\\[nN]ode\.exe)"|([A-Za-z]:[\\/][^\s"]*\\[nN]ode\.exe)/g;
+
+function hasNodeShebang(file: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(64);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const head = buf.subarray(0, n).toString('utf8').replace(/^\uFEFF/, '');
+    return /^#!.*\bnode\b/.test(head);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function explicitNodeInShim(content: string, jsIndex: number): string | null {
+  const lineStart = content.lastIndexOf('\n', jsIndex - 1) + 1;
+  const head = content.slice(lineStart, jsIndex);
+  SHIM_ABS_NODE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SHIM_ABS_NODE_RE.exec(head)) !== null) {
+    const candidate = m[1] ?? m[2];
+    if (candidate && isFile(candidate)) return path.resolve(candidate);
+  }
+  return null;
+}
+
+function resolveShimContent(
+  content: string,
+  dir: string,
+  displayPath: string,
+  depth: number
+): LaunchTarget {
+  const toAbs = (rel: string) => path.join(dir, rel.replace(/[\\/]/g, path.sep));
+
+  // ---- A) 优先找 JS 入口 ----
+  const jsMatch = content.match(SHIM_JS_RE);
+  if (jsMatch) {
+    const scriptPath = toAbs(jsMatch[1]);
+    if (isFile(scriptPath)) {
+      const localNode = path.join(dir, 'node.exe');
+      const command =
+        (jsMatch.index !== undefined ? explicitNodeInShim(content, jsMatch.index) : null) ??
+        (isFile(localNode) ? localNode : nodeExecutable());
+      return { command, prefixArgs: [scriptPath], displayPath };
+    }
+  }
+
+  // ---- B) 没有 JS 入口，找原生二进制（跳过垫片自带的 node.exe）----
+  SHIM_BIN_RE.lastIndex = 0;
+  let binMatch: RegExpExecArray | null;
+  while ((binMatch = SHIM_BIN_RE.exec(content)) !== null) {
+    const rel = binMatch[1];
+    if (SHIM_NODE_RE.test(rel)) continue;
+    const binPathAbs = toAbs(rel);
+    if (!isFile(binPathAbs)) continue;
+    const problem = checkNativeBinary(binPathAbs) ?? undefined;
+    return { command: binPathAbs, prefixArgs: [], displayPath, problem };
+  }
+
+  // ---- A2) 无扩展名的 node 脚本入口（放在 A)/B) 之后，既有解析结果不变）----
+  SHIM_ANY_REF_RE.lastIndex = 0;
+  let bareMatch: RegExpExecArray | null;
+  while ((bareMatch = SHIM_ANY_REF_RE.exec(content)) !== null) {
+    const rel = bareMatch[1];
+    if (SHIM_KNOWN_EXT_RE.test(rel)) continue;
+    const scriptPath = toAbs(rel);
+    if (!isFile(scriptPath) || !hasNodeShebang(scriptPath)) continue;
+    const localNode = path.join(dir, 'node.exe');
+    const command = isFile(localNode) ? localNode : nodeExecutable();
+    const needNodeMode = command === process.execPath && isElectronRuntime();
+    return {
+      command,
+      prefixArgs: [scriptPath],
+      displayPath,
+      ...(needNodeMode ? { env: { ELECTRON_RUN_AS_NODE: '1' } } : {}),
+    };
+  }
+
+  // ---- C) 双层 CALL 转发垫片（MiniMax Code 的 mcode.cmd 这类安装器包装）----
+  if (depth < 2) {
+    const nextCmd = resolveCmdCallForward(content, dir);
+    if (nextCmd && path.resolve(nextCmd) !== path.resolve(displayPath)) {
+      const nextContent = readTextFile(nextCmd);
+      if (nextContent) {
+        const normalized = nextContent.replace(/%~dp0\\?/gi, '%dp0%\\');
+        const forwarded = resolveShimContent(normalized, path.dirname(nextCmd), displayPath, depth + 1);
+        if (forwarded.command !== nextCmd) return forwarded;
+      }
+    }
+  }
+
+  return { command: displayPath, prefixArgs: [], displayPath, ...missingRefProblem(content, dir) };
+}
+
+function resolveCmdCallForward(content: string, dir: string): string | null {
+  const vars: Record<string, string> = {};
+  const setPtrRe = /\bSET\s+\/P\s+([A-Za-z_][A-Za-z0-9_]*)\s*=<\s*"?%~dp0([^"\r\n]+)"?/gi;
+  let m: RegExpExecArray | null;
+  while ((m = setPtrRe.exec(content)) !== null) {
+    const ptrFile = path.join(dir, m[2].trim().replace(/[\\/]/g, path.sep));
+    const ptr = readTextFile(ptrFile);
+    if (ptr) vars[m[1].toUpperCase()] = ptr.split(/\r?\n/)[0].trim();
+  }
+
+  const callRe = /\bCALL\s+"?%~dp0([^"\r\n]+?\.(?:cmd|bat))"?/i;
+  const call = content.match(callRe);
+  if (!call) return null;
+  const expanded = call[1].replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (full, name: string) => {
+    const val = vars[name.toUpperCase()];
+    if (!val || /[\\/"']/.test(val)) return full;
+    return val;
+  });
+  const next = path.join(dir, expanded.replace(/[\\/]/g, path.sep));
+  return isFile(next) ? next : null;
+}
+
+function missingRefProblem(content: string, dir: string): { problem?: string } {
+  SHIM_ANY_REF_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SHIM_ANY_REF_RE.exec(content)) !== null) {
+    const rel = m[1];
+    if (SHIM_NODE_RE.test(rel)) continue;
+    if (!SHIM_FILE_EXT_RE.test(rel)) continue;
+    const abs = path.join(dir, rel.replace(/[\\/]/g, path.sep));
+    if (!isFile(abs)) {
+      return { problem: `垫片指向的文件不存在：${abs}（该 CLI 的安装不完整，重装即可）` };
+    }
+  }
+  return {};
+}
+
+/**
+ * ZCode 会把 builtin 刷新锁/缓存写在自己 active provider 配置旁边。
+ * 安装目录在 Program Files 下只读，直接指过去会 EPERM 或卡住；
+ * 复制一份到 Clab 数据目录，让子进程始终拿到可写的本地副本。
+ */
+function zcodeBuiltinRuntimeFile(source: string): string | null {
+  if (!fs.existsSync(source)) return null;
+  const dir = path.join(dataDirPath, 'zcode-runtime-providers');
+  const target = path.join(dir, 'zcode-builtin.json');
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const srcStat = fs.statSync(source);
+    try {
+      const dstStat = fs.statSync(target);
+      if (dstStat.size === srcStat.size && dstStat.mtimeMs >= srcStat.mtimeMs) return target;
+    } catch { /* create below */ }
+    const tmp = path.join(dir, `zcode-builtin.${process.pid}.${Date.now()}.tmp`);
+    try {
+      fs.copyFileSync(source, tmp);
+      try { fs.chmodSync(tmp, 0o600); } catch { /* Windows ignores POSIX mode. */ }
+      try { fs.renameSync(tmp, target); }
+      catch {
+        try { fs.rmSync(target, { force: true }); } catch { /* ignore */ }
+        fs.renameSync(tmp, target);
+      }
+    } finally {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    }
+    return target;
+  } catch {
+    return source;
+  }
+}
 
 /**
  * 解析 npm `.cmd` / `.bat` 垫片，提取真实的启动目标。
@@ -390,12 +570,11 @@ export function resolveLaunchTarget(binPath: string): LaunchTarget {
       const bundled = path.resolve(path.dirname(binPath), '../config/provider/zcode-builtin.json');
       if (fs.existsSync(bundled)) {
         const personal = path.join(homedir(), '.zcode', 'v2', 'provider_config.json');
-        for (const [key, value] of Object.entries({
-          ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: bundled,
-          ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE: bundled,
-          ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personal,
-        })) {
-          if (!process.env[key] && fs.existsSync(value)) env[key] = value;
+        const existingBuiltin = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
+        const runtimeBuiltin = existingBuiltin ? existingBuiltin : zcodeBuiltinRuntimeFile(bundled);
+        if (runtimeBuiltin) env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = runtimeBuiltin;
+        if (!process.env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE && fs.existsSync(personal)) {
+          env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = personal;
         }
       }
     }
@@ -422,64 +601,7 @@ export function resolveLaunchTarget(binPath: string): LaunchTarget {
     return { command: binPath, prefixArgs: [], displayPath: binPath };
   }
 
-  const dir = path.dirname(binPath);
-  const toAbs = (rel: string) => path.join(dir, rel.replace(/[\\/]/g, path.sep));
-
-  // ---- A) 优先找 JS 入口 ----
-  const jsMatch = content.match(SHIM_JS_RE);
-  if (jsMatch) {
-    const scriptPath = toAbs(jsMatch[1]);
-    if (isFile(scriptPath)) {
-      // 垫片同目录自带 node.exe 就用它；否则退回 PATH 里的 node
-      // （**不能**直接用 process.execPath：打包后它是 Electron 主程序，
-      //  见 nodeExecutable 的说明）
-      const localNode = path.join(dir, 'node.exe');
-      const command = isFile(localNode) ? localNode : nodeExecutable();
-      return { command, prefixArgs: [scriptPath], displayPath: binPath };
-    }
-  }
-
-  // ---- A2) 无扩展名的 node 脚本入口 ----
-  //
-  // 有些 npm 包的 bin 是 `#!/usr/bin/env node` 的**无扩展名**文件
-  // （实测 opencode-ai 的 bin/opencode 就是），A 段正则要求 .js/.mjs/.cjs
-  // 会漏掉它，整个 agent 会被判成「无法解析启动垫片」。
-  // 判据：垫片引用了 %dp0% 下的文件 + 文件首行是 node shebang。
-  const refRe = /%dp0%[\\/]([^"%\s]+)/gi;
-  let refMatch: RegExpExecArray | null;
-  while ((refMatch = refRe.exec(content)) !== null) {
-    const rel = refMatch[1];
-    if (/\.(?:cmd|bat|ps1|exe|com)$/i.test(rel)) continue; // A/B 段已处理
-    if (SHIM_NODE_RE.test(rel)) continue;
-    const candidate = toAbs(rel);
-    if (!isFile(candidate)) continue;
-    let head = '';
-    try {
-      head = fs.readFileSync(candidate, 'utf8').slice(0, 64);
-    } catch {
-      continue;
-    }
-    if (!/^#!.*\bnode\b/i.test(head)) continue;
-    const localNode = path.join(dir, 'node.exe');
-    const command = isFile(localNode) ? localNode : nodeExecutable();
-    return { command, prefixArgs: [candidate], displayPath: binPath };
-  }
-
-  // ---- B) 没有 JS 入口，找原生二进制（跳过垫片自带的 node.exe）----
-  SHIM_BIN_RE.lastIndex = 0;
-  let binMatch: RegExpExecArray | null;
-  while ((binMatch = SHIM_BIN_RE.exec(content)) !== null) {
-    const rel = binMatch[1];
-    if (SHIM_NODE_RE.test(rel)) continue; // 垫片自己的解释器，跳过
-
-    const binPathAbs = toAbs(rel);
-    if (!isFile(binPathAbs)) continue;
-
-    const problem = checkNativeBinary(binPathAbs) ?? undefined;
-    return { command: binPathAbs, prefixArgs: [], displayPath: binPath, problem };
-  }
-
-  return { command: binPath, prefixArgs: [], displayPath: binPath };
+  return resolveShimContent(content, path.dirname(binPath), binPath, 0);
 }
 
 /**
@@ -604,7 +726,27 @@ export function resolvePowerShellShim(binPath: string): LaunchTarget | null {
     return { command: localNode, prefixArgs: [localJs], displayPath: binPath };
   }
 
-  // 2) versions\<版本> 形态。.ps1 里关键三行是：
+  // 2) Muse Code 自更新包装：.ps1 只从同目录 .muse-version 读取活动版本，再执行
+  //    muse-bin-<version>.exe。这里只静态读状态文件，不执行 PowerShell；版本必须
+  //    通过启动器同款正则，避免把状态内容拼成目录外路径。
+  if (ps1.includes('.muse-version') && ps1.includes('muse-bin-')) {
+    const version = readTextFile(path.join(baseDir, '.muse-version'))?.trim();
+    if (version && /^[0-9]+\.[0-9]+\.[0-9]+-R[0-9]+(?:\.[0-9]+)?$/.test(version)) {
+      const binary = path.join(baseDir, `muse-bin-${version}.exe`);
+      if (isFile(binary)) {
+        const problem = checkNativeBinary(binary) ?? undefined;
+        return {
+          command: binary,
+          prefixArgs: [],
+          displayPath: binPath,
+          ...(problem ? { problem } : {}),
+        };
+      }
+    }
+    return null;
+  }
+
+  // 3) versions\<版本> 形态。.ps1 里关键三行是：
   //      $nodePath = "$scriptPath\versions\$versionName\node.exe"
   //      & "$nodePath" "$scriptPath\versions\$versionName\index.js" $args
   //    分别取「赋值行」与「调用行第二个参数」当作路径模板。

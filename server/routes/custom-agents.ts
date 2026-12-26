@@ -32,6 +32,21 @@ import {
   trialCustomCli,
   updateCustomCliSpec,
 } from '../agents/customCliAgents.js';
+import {
+  ACP_REGISTRY_ID_RE,
+  builtinAgentForRegistry,
+  createCustomAcpLocalSpec,
+  createCustomAcpRegistrySpec,
+  customAcpSpecToDefinition,
+  deleteCustomAcpSpec,
+  findCustomAcpSpecsByRegistryAgent,
+  loadCustomAcpSpecs,
+  normalizeLocalAcpInput,
+  publicCustomAcpSpec,
+  resolveLocalAcpCommand,
+  sanitizeRegistryMeta,
+} from '../agents/customAcpAgents.js';
+import { AcpRegistryError, getAcpRegistry, type AcpRegistryErrorReason } from '../agents/acpRegistry.js';
 import { isValidAgentId, registry } from '../agents/registry.js';
 import { getCatalogSummary, getDefaultModelForAgent } from '../agents/modelCatalog.js';
 import {
@@ -42,15 +57,18 @@ import {
   workbuddyState,
 } from '../agents/wbProductProfile.js';
 import { invalidateAllModelCaches } from '../model-cache.js';
-import { isProviderDialect } from '../../shared/providerUrl.js';
+import { isProviderDialect, normalizeBaseUrl } from '../../shared/providerUrl.js';
 import { listCliConfiguredModels } from '../agents/cliConfiguredModels.js';
 import { listProviderModels, testProvider } from '../agents/providerTest.js';
 import { probeAccount } from '../agents/accountProbe.js';
 import { probeCapabilities } from '../agents/capability-probe.js';
+import { latestAgentCall } from '../turn-records.js';
 import { getVerdicts, mergeOfficialExtras, probeModels, readOfficialModels } from '../agents/modelAvailability.js';
 import { qoderModelSettings } from '../agents/qoder-models.js';
 import { readAgentConfigModels } from '../agents/agentConfigModels.js';
-import { boundProvider } from '../shared-providers.js';
+import { boundProvider, sharedModelValue } from '../shared-providers.js';
+import { changeBindings, providerSettings } from '../shared-providers.js';
+import { contactAgentId } from '../../shared/shared-providers.js';
 import { reconcileWorkbuddyResumeTokens } from '../agents/wbRootEpoch.js';
 import { loginFlowStatus, startLoginFlow } from '../agents/loginFlow.js';
 import { verifyCredential } from '../credential-verify.js';
@@ -120,6 +138,10 @@ function resolveProviderKey(body: Record<string, unknown>): { key: string; error
   if (typed) return { key: typed };
   const agentId = typeof body.agentId === "string" ? body.agentId.trim() : "";
   if (agentId.startsWith("custom-")) {
+    const saved = loadCustomSpecs().find(item => item.id === agentId);
+    if (!saved || saved.baseUrl !== normalizeBaseUrl(String(body.baseUrl ?? ''))) {
+      return { key: "", error: "更换接入地址后需重新填写 API Key。" };
+    }
     const stored = getRawCredentialKey(agentId);
     if (stored) return { key: stored };
     const envName = findDef(agentId)?.authEnvs?.find(n => (process.env[n] ?? "").trim());
@@ -173,6 +195,10 @@ app.patch("/api/agents/custom/:agentId", async (req, res) => {
     }
     const norm = normalizeCustomInput(req.body);
     if (!norm.ok) return res.status(400).json({ error: norm.error });
+    const previous = loadCustomSpecs().find(item => item.id === agentId);
+    if (previous && previous.baseUrl !== norm.value.baseUrl && !String(req.body?.apiKey ?? '').trim()) {
+      return res.status(400).json({ error: "更换接入地址后需重新填写 API Key。" });
+    }
     const spec = updateCustomSpec(agentId, norm.value);
     if (!spec) return res.status(404).json({ error: "自建 Agent 不存在" });
 
@@ -199,6 +225,14 @@ app.delete("/api/agents/custom/:agentId", async (req, res) => {
     // 只允许删自建条目：拿一个内置 id 来删必须失败，否则用户能删掉 codex
     if (!agentId.startsWith("custom-")) {
       return res.status(400).json({ error: "只能删除自建 Agent" });
+    }
+    if (agentId.startsWith('custom-shared-')) {
+      const provider = providerSettings().providers.find(p => contactAgentId(p.id) === agentId);
+      if (!provider?.contactModels) return res.status(404).json({ error: '联系人不存在' });
+      changeBindings([], { providerId: provider.id, previous: provider.contactModels, models: null });
+      registry.unregisterCustom(agentId);
+      deps.reloadCustomDefs();
+      return res.json({ ok: true, id: agentId });
     }
     const removed = deleteCustomSpec(agentId);
     if (!removed) return res.status(404).json({ error: "自建 Agent 不存在" });
@@ -324,6 +358,213 @@ app.delete("/api/agents/custom-cli/:agentId", (req, res) => {
   }
 });
 
+// ════════ 搜索 / 添加 ACP Agent（ACP Registry 受管安装 + 本地声明）════════
+// 同样注册在 `/api/agents/:agentId` 之前（A177 规则）。
+
+function customAcpErrorStatus(reason: AcpRegistryErrorReason): number {
+  if (reason === "invalid_input") return 400;
+  if (reason === "agent_not_found") return 404;
+  if (reason === "registry_unavailable") return 502;
+  return 422;
+}
+
+app.get("/api/agents/custom-acp", (_req, res) => {
+  try {
+    res.json({ agents: loadCustomAcpSpecs().map(publicCustomAcpSpec) });
+  } catch (error: any) {
+    console.error("[CustomAcp] List error:", error);
+    res.status(500).json({ error: error?.message || "获取自定义 ACP Agent 失败" });
+  }
+});
+
+app.get("/api/agents/acp-registry/search", async (req, res) => {
+  try {
+    const rawQuery = req.query.q ?? req.query.query;
+    if (rawQuery !== undefined && typeof rawQuery !== "string") {
+      return res.status(400).json({ error: "搜索词格式不正确", reason: "invalid_input" });
+    }
+    const rawLimit = req.query.limit;
+    if (rawLimit !== undefined && typeof rawLimit !== "string") {
+      return res.status(400).json({ error: "搜索条数不正确", reason: "invalid_input" });
+    }
+    const addedRegistryIds: Record<string, string> = {};
+    for (const spec of loadCustomAcpSpecs()) {
+      if (spec.source === "registry" && spec.registry?.agentId) {
+        addedRegistryIds[spec.registry.agentId] = spec.id;
+      }
+    }
+    try {
+      const result = await getAcpRegistry().search({
+        query: rawQuery ?? "",
+        ...(rawLimit !== undefined ? { limit: Number(rawLimit) } : {}),
+        addedRegistryIds,
+      });
+      res.json(result);
+    } catch (error) {
+      if (error instanceof AcpRegistryError) {
+        return res.status(customAcpErrorStatus(error.reason)).json({ error: error.message, reason: error.reason });
+      }
+      throw error;
+    }
+  } catch (error: any) {
+    console.error("[CustomAcp] Registry search error:", error);
+    res.status(500).json({ error: error?.message || "搜索 ACP Registry 失败" });
+  }
+});
+
+app.post("/api/agents/custom-acp/validate-local", (req, res) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const command = typeof body.command === "string" ? body.command.trim() : "";
+    if (!command) {
+      return res.json({ ok: false, command: "", error: "请填写 ACP 启动命令", reason: "empty_command" });
+    }
+    if (command.length > 460 || /[\r\n\0]/.test(command)) {
+      return res.status(400).json({ error: "命令过长或不包含换行", reason: "invalid_input" });
+    }
+    const resolved = resolveLocalAcpCommand(command);
+    if (!resolved.ok) {
+      return res.json({ ok: false, command, error: resolved.error, reason: resolved.code });
+    }
+    res.json({ ok: true, resolvedPath: resolved.resolvedPath, command });
+  } catch (error: any) {
+    console.error("[CustomAcp] Validate local error:", error);
+    res.status(500).json({ error: error?.message || "检测本地 ACP 命令失败" });
+  }
+});
+
+app.post("/api/agents/custom-acp", async (req, res) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const source = body.source === "registry" || body.source === "local" ? body.source : null;
+    if (!source) return res.status(400).json({ error: "请选择添加方式" });
+
+    if (source === "registry") {
+      const agentId = String(body.agentId ?? "").trim();
+      if (!agentId) return res.status(400).json({ error: "请填写 Registry Agent ID" });
+      if (agentId.length > 128 || !ACP_REGISTRY_ID_RE.test(agentId)) {
+        return res.status(400).json({ error: "Registry Agent ID 不合法" });
+      }
+      const builtin = builtinAgentForRegistry(agentId);
+      if (builtin) {
+        const builtinName = findDef(builtin)?.descriptor.name ?? builtin;
+        return res.status(409).json({
+          error: `Agent ${builtinName} 已内置支持，无需重复添加`,
+          reason: "builtin_agent",
+        });
+      }
+      const existing = findCustomAcpSpecsByRegistryAgent(agentId);
+      if (existing.length > 0) {
+        return res.status(409).json({ error: "该 Agent 已添加", reason: "already_added", id: existing[0]!.id });
+      }
+
+      let prepared;
+      try {
+        prepared = await getAcpRegistry().prepare(agentId);
+      } catch (error) {
+        if (error instanceof AcpRegistryError) {
+          return res.status(customAcpErrorStatus(error.reason)).json({
+            error: error.message,
+            reason: error.reason,
+          });
+        }
+        throw error;
+      }
+
+      // prepare 期间可能有并发请求已经添加了同一个 Registry Agent
+      const addedMeanwhile = findCustomAcpSpecsByRegistryAgent(agentId);
+      if (addedMeanwhile.length > 0) {
+        return res.status(409).json({ error: "该 Agent 已添加", reason: "already_added", id: addedMeanwhile[0]!.id });
+      }
+
+      const registryMeta = sanitizeRegistryMeta({
+        agentId: prepared.agent.id,
+        version: prepared.agent.version,
+        distribution: prepared.distribution,
+        website: prepared.agent.website,
+        repository: prepared.agent.repository,
+        authors: prepared.agent.authors,
+        license: prepared.agent.license,
+        icon: prepared.agent.icon,
+      });
+      if (!registryMeta) {
+        return res.status(500).json({ error: "Registry 条目信息不完整，无法添加" });
+      }
+      const spec = createCustomAcpRegistrySpec({
+        name: prepared.agent.name,
+        command: prepared.executablePath,
+        args: prepared.args,
+        env: prepared.env,
+        description: prepared.agent.description,
+        registry: registryMeta,
+      });
+      deps.reloadCustomDefs();
+      registry.registerCustom(customAcpSpecToDefinition(spec));
+      try {
+        await registry.probeOne(spec.id, true);
+      } catch (probeError) {
+        console.warn("[CustomAcp] Probe after add failed:", probeError);
+      }
+      return res.json({ agent: registry.get(spec.id), id: spec.id });
+    }
+
+    const norm = normalizeLocalAcpInput(body);
+    if (!norm.ok) return res.status(400).json({ error: norm.error });
+    const resolved = resolveLocalAcpCommand(norm.value.command);
+    if (!resolved.ok) return res.status(400).json({ error: resolved.error, reason: resolved.code });
+    const spec = createCustomAcpLocalSpec({ ...norm.value, resolvedPath: resolved.resolvedPath });
+    deps.reloadCustomDefs();
+    registry.registerCustom(customAcpSpecToDefinition(spec));
+    try {
+      await registry.probeOne(spec.id, true);
+    } catch (probeError) {
+      console.warn("[CustomAcp] Probe after add failed:", probeError);
+    }
+    return res.json({ agent: registry.get(spec.id), id: spec.id });
+  } catch (error: any) {
+    console.error("[CustomAcp] Create error:", error);
+    res.status(500).json({ error: error?.message || "添加 ACP Agent 失败" });
+  }
+});
+
+app.delete("/api/agents/custom-acp/:agentId", async (req, res) => {
+  try {
+    const { agentId } = req.params;
+    if (!agentId.startsWith("customacp-")) {
+      return res.status(400).json({ error: "只能删除添加的 ACP Agent" });
+    }
+    const removed = deleteCustomAcpSpec(agentId);
+    if (!removed) return res.status(404).json({ error: "ACP Agent 不存在" });
+    const releasedLogo = clearAgentLogo(agentId);
+    if (releasedLogo) deleteAvatarFileIfUnused(releasedLogo);
+    registry.unregisterCustom(agentId);
+    deps.reloadCustomDefs();
+
+    let removedRuntime = false;
+    let runtimeWarning: string | undefined;
+    const registryAgentId = removed.source === "registry" ? removed.registry?.agentId : undefined;
+    if (registryAgentId && findCustomAcpSpecsByRegistryAgent(registryAgentId).length === 0) {
+      try {
+        const result = await getAcpRegistry().uninstall(registryAgentId);
+        removedRuntime = result.removed;
+      } catch (error: any) {
+        // 声明已经移除；清理失败只做提示，不回滚删除
+        runtimeWarning = error?.message || "清理受管运行组件失败";
+        console.warn("[CustomAcp] Uninstall runtime error:", error);
+      }
+    }
+    res.json({
+      ok: true,
+      id: agentId,
+      removedRuntime,
+      ...(runtimeWarning ? { runtimeWarning } : {}),
+    });
+  } catch (error: any) {
+    console.error("[CustomAcp] Delete error:", error);
+    res.status(500).json({ error: error?.message || "删除 ACP Agent 失败" });
+  }
+});
+
 /**
  * A177：只探测**一个** Agent。
  *
@@ -416,7 +657,9 @@ app.get("/api/agents/:agentId", async (req, res) => {
     if (req.query.probe === '1') await registry.probeOne(agentId, true);
     const agent = registry.get(agentId);
     if (!agent) return res.status(404).json({ error: "Agent 不存在" });
-    res.json({ agent: withObservedCapabilities([agent])[0] });
+    res.json({ agent: withObservedCapabilities([agent])[0],
+      ...(req.query.lastCall === '1' ? { lastCall: latestAgentCall(agentId) } : {}),
+    });
   } catch (error: any) {
     console.error("[Agent] Error:", error);
     res.status(500).json({ error: error?.message || "获取 Agent 失败" });
@@ -440,10 +683,12 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
     const agentId = req.params.agentId;
     const shared = boundProvider(agentId);
     if (shared) {
-      const note = '在设置 → 登录配置 → 共享模型配置中更改模型。';
-      return res.json({ models: [{ modelId: shared.model, name: shared.model, providerName: shared.name }],
-        configured: [], defaultModel: shared.model, selectable: false, source: 'agent-config', note,
-        provenance: agentModelsProvenance('共享配置 · ' + shared.name, note) });
+      const modelId = sharedModelValue(agentId, shared);
+      const available = agentId !== 'deepseek-harness' || (await registry.modelsFor(agentId, req.query.refresh === '1'))
+        .some(model => model.modelId === modelId);
+      return res.json({ models: available ? [{ modelId, name: shared.model, providerName: shared.name }] : [],
+        configured: [], defaultModel: available ? modelId : '', selectable: false, source: 'agent-config',
+        sharedProvider: { name: shared.name, model: shared.model, automatic: false, available } });
     }
     const definition = findDef(agentId);
     /**
@@ -451,8 +696,8 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
      *
      * 绝不塞进 `models` 数组：那会改变 `list.length > 0` 的判定，把
      * `unknown` / `manual` 两档挤成 `catalog`，A151 的四档闸门会全线变红。
-     * 归属只认「这个 Agent 真的接受 --model」，不吃模型参数的 Agent
-     * （zcode 的只读档）拿到空数组 —— 给它选项就是点了不生效的假控件。
+     * 归属只认「这个 Agent 真的接受 --model」，不吃模型参数且无自有切换
+     * 通道的 Agent 拿到空数组 —— 给它选项就是点了不生效的假控件。
      */
     const baseConfigured = agentAcceptsModel(agentId)
       ? listCliConfiguredModels().filter(m => m.agentIds.includes(agentId))
@@ -468,7 +713,7 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
     const userRoutes = modelRoutesForAgent(agentId).map(route => ({
       id: routeToValue(route),
       label: route.displayName ?? routeLabel(route),
-      source: `用户自定义路由 · ${route.providerId ?? route.modelId}`,
+      source: `用户自定义路由：${route.providerId ?? route.modelId}`,
       agentIds: [agentId],
     }));
     const configuredIds = new Set(baseConfigured.map(m => m.id));
@@ -476,14 +721,14 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
       ...baseConfigured,
       ...userRoutes.filter(route => !configuredIds.has(route.id)),
     ].filter(model => agentId !== 'qoder' || qoderModelSettings(model.id).enabled);
-    const models = await registry.modelsFor(agentId);
+    const models = await registry.modelsFor(agentId, req.query.refresh === '1');
     // 一并给出该 Agent 自己的默认模型：列表按 provider 分组后，第一条
     // 不再等于「默认模型」（opencode 的默认是 zai/glm-4.7，而列表第一条
     // 是 OpenCode Zen 的免费模型）。前端据此选初始值，不靠下标猜。
     //
     // 两级来源：定义表里写死的（opencode）优先，其次是 CLI **自己声明的**
     // （codex 的 `~/.codex/config.toml`）。都没有就不给，前端退化成列表第一条。
-    const defaultModel =
+    const defaultModel = registry.runtimeDefaultModel(agentId) ??
       definition?.defaultModel ?? (await getDefaultModelForAgent(agentId));
 
     // 目录为空时，再问一次「这个 Agent 自己的配置里写了什么」。
@@ -491,8 +736,8 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
     // 为什么要有这一档（A151）：ZCode 没有枚举命令、也没有 --model，
     // 但它把模型清单写在 `~/.zcode/v2/*.json` 里。不读这一层，
     // 界面就只剩一句「模型由 Agent 决定」——用户以为连清单都没有。
-    // 读出来的是**只读**清单：`selectable: false` 必须原样透给前端，
-    // 否则就成了「点了不生效」的假控件。
+    // 是否能在本应用切换由配置读取层声明并原样透给前端：
+    // ZCode 通过临时 provider overlay 按轮切换，Kimi Code 的 --model 直接生效。
     if (models.length === 0) {
       const fromConfig = readAgentConfigModels(agentId);
       if (fromConfig) {
@@ -501,14 +746,25 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
           configured,
           defaultModel: fromConfig.currentModel ?? defaultModel ?? "",
           source: "agent-config",
-          // ZCode 这类改不了（只读展示），Kimi Code 的 --model 真会生效；
-          // 由配置读取层声明，避免把「能切」的也锁死。
           selectable: fromConfig.selectable ?? false,
           note: fromConfig.note,
           provenance: agentModelsProvenance(
-            `${agentId} 自己的本地配置（只读）`,
-            "这份清单从配置文件读出，本应用不能切换；未向服务方校验套餐/额度"
+            fromConfig.selectable
+              ? `${agentId} 自己的本地配置（本应用可按次切换）`
+              : `${agentId} 自己的本地配置（只读）`,
+            fromConfig.selectable
+              ? "这份清单从配置文件读出，切换只用于本应用调用，不改写 Agent 配置；未向服务方校验套餐/额度"
+              : "这份清单从配置文件读出，本应用不能切换；未向服务方校验套餐/额度"
           ),
+        });
+      }
+
+      if (configured.length === 0) {
+        const fallback = await registry.fallbackModelFor(agentId, models);
+        if (fallback) return res.json({
+          models: [{ modelId: fallback.model, name: fallback.model, providerName: fallback.name }],
+          configured, defaultModel: fallback.model, selectable: false, source: 'agent-config',
+          sharedProvider: { name: fallback.name, model: fallback.model, automatic: true, available: true },
         });
       }
 
@@ -520,13 +776,13 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
          （见 agentAcceptsModel 的注释）。 */
     }
 
-    /* qoder 家族：`--list-models` 只吐账号自己的 3 条，而官方文案表里
-       还有十几个真模型。两边合并，并按**实测标定结果**过滤：
-       标过且被判 invalid 的直接丢掉（放上去就是点了被静默替换的假控件），
-       没标过的标 `verified: false`，界面标「未验证」、选之前先标定。 */
+    /* qoder 家族：`--list-models` 是当前账号的实时清单，成功返回时直接以它为准，
+       不再叠加官方文案表里的历史模型（否则已下线/当前账号没有的条目会带着
+       「未验证」混进菜单）。只有 CLI 枚举为空时，才退回官方文案表兜底，并按
+       实测标定结果过滤：invalid 丢掉，没标过的标 `verified: false`。 */
     let list = models;
     let unverified: string[] = [];
-    if (agentId === "qoder" || agentId === "qoder-cn") {
+    if ((agentId === "qoder" || agentId === "qoder-cn") && models.length === 0) {
       const official = readOfficialModels(agentId);
       if (official.length > 0) {
         const merged = mergeOfficialExtras(list, official, getVerdicts(agentId));
@@ -562,7 +818,7 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
       configured,
       defaultModel,
       source: list.length > 0 ? "catalog" : "unknown",
-      selectable: list.length > 0,
+      selectable: list.length > 0 || configured.length > 0,
       unverified,
       provenance:
         list.length > 0

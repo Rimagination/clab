@@ -469,7 +469,7 @@ async function main(): Promise<void> {
 
   ok('回答区渲染知识库引用', read('src/components/ChatMessages.tsx').includes('<KbAnswerCitations')
     && read('src/components/kb/KbAnswerCitations.tsx').includes('data-kb-refs'));
-  ok('知识库面板提供逐 Agent 开关', read('src/components/kb/KnowledgeBasePanel.tsx').includes('data-kb-tool-toggle'));
+  ok('知识库设置提供逐 Agent 开关', read('src/components/kb/KbSettingsPanel.tsx').includes('data-kb-tool-toggle'));
   ok('前端调用工具策略接口', read('src/components/kb/kbApi.ts').includes('/api/kb/tool-policy'));
   ok('服务端注册工具策略接口', read('server/kb/routes.ts').includes('/api/kb/tool-policy'));
   ok('单聊消费 kb_refs 事件', read('src/hooks/useChat.ts').includes("case 'kb_refs'"));
@@ -572,12 +572,6 @@ async function main(): Promise<void> {
     ok('服务端拒绝跨会话的选段凭证', wrongSession.status === 400 && (await wrongSession.text()).includes('当前会话'));
     const invalid = await jsonPost('/api/chat', { sessionId: sA.id, message: '解释一下', knowledgePicks: [{ locator: 'C:/some-file.pdf', snippet: '伪造片段' }] });
     ok('客户端拼装的路径和引文不能成为可用来源', invalid.status === 400);
-    const drafts = await import('../src/components/kb/composerPicks.js');
-    const pending = { id: picked.hits[0].id, token: nativeToken, title: '现场记录' };
-    drafts.addComposerPicks(sA.id, [pending]);
-    ok('未发送的选段只在原会话草稿中可见', drafts.composerPicks(sA.id)[0]?.token === nativeToken && !drafts.composerPicks(sGroup.id).length);
-    drafts.removeComposerPicks(sA.id, [nativeToken]);
-    ok('发送前可移除所选片段', drafts.composerPicks(sA.id).length === 0);
     const oldHit = await (await jsonPost('/api/kb/search', { query: '并发写冲突', scope: 'workspace', sessionId: sGroup.id, forComposer: true })).json();
     const chosen = oldHit.hits.find((h: {sessionId: string}) => h.sessionId === sHistory.id) ?? oldHit.hits[0];
     ok('群聊可明确选用历史对话原文，未挂载继续检索工具', !!chosen?.pickToken &&

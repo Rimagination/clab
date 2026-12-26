@@ -77,20 +77,20 @@ function workOverview(sessions: DbSession[], groups: DbSession[]) {
   const chapterLabel = (chapter: (typeof chapters)[number]['chapter']) =>
     `第 ${Number(chapter.id.slice(2))} 章《${chapter.title}》`;
   const running = [
-    ...active.map(({ group, chapter }) => `${group.title} · ${chapterLabel(chapter)}${chapterStage(chapter) ? `，正在${chapterStage(chapter)}` : ''}`),
+    ...active.map(({ group, chapter }) => `${group.title} ${chapterLabel(chapter)}${chapterStage(chapter) ? `，正在${chapterStage(chapter)}` : ''}`),
     ...projectRuns.map(run => run.title),
     ...sessions.filter(session => !session.archived_at && activeSessionIds.has(session.id)).map(session => session.title),
   ];
   const completed = chapters.filter(item => item.chapter.status === 'complete').slice(0, 3);
   const attention = chapters.filter(item => item.chapter.status === 'decision').slice(0, 3);
   const interrupted = chapters.filter(item => item.chapter.status === 'failed').slice(0, 2);
-  const lines = (labels: string[]) => labels.map(label => `· ${label}`).join('\n');
+  const lines = (labels: string[]) => labels.map(label => `${label}`).join('\n');
   return [
     running.length ? `正在进行\n${lines(running.slice(0, 6))}` : '现在没有正在运行的任务。',
-    attention.length && `等你决定\n${lines(attention.map(({ group, chapter }) => `${group.title} · ${chapterLabel(chapter)}`))}`,
+    attention.length && `等你决定\n${lines(attention.map(({ group, chapter }) => `${group.title} ${chapterLabel(chapter)}`))}`,
     interrupted.length && `可继续\n${lines(interrupted.map(({ group, chapter }) =>
-      `${group.title} · ${chapterLabel(chapter)}${chapterStage(chapter) ? `，上次停在${chapterStage(chapter)}` : ''}`))}`,
-    completed.length && `最近完成\n${lines(completed.map(({ group, chapter }) => `${group.title} · ${chapterLabel(chapter)}`))}`,
+      `${group.title} ${chapterLabel(chapter)}${chapterStage(chapter) ? `，上次停在${chapterStage(chapter)}` : ''}`))}`,
+    completed.length && `最近完成\n${lines(completed.map(({ group, chapter }) => `${group.title} ${chapterLabel(chapter)}`))}`,
   ].filter(Boolean).join('\n\n');
 }
 
@@ -123,7 +123,7 @@ export function personalAssistant(text: string, remembered?: AssistantSelection,
   const groups = sessions.filter(isResearchGroup);
   const lookup = plan ? plan.action === 'groups' : /找(?:一下|到)?|列出|哪(?:些|几个)|有哪些/.test(text) && /课题组/.test(text);
   const matched = plan?.sessionId ? groups.filter(group => group.id === plan.sessionId) : matchGroups(groups, text);
-  if (matched.length > 1) return { text: `你指的是哪个课题组？\n${matched.slice(0, 8).map(group => `· ${group.title}`).join('\n')}` };
+  if (matched.length > 1) return { text: `你指的是哪个课题组？\n${matched.slice(0, 8).map(group => `${group.title}`).join('\n')}` };
   const quote = /《([^》]+)》/.exec(text)?.[1];
   if (!plan?.sessionId && quote && !matched.length) return { text: `我没查到「${quote}」。${groups.length ? `目前的课题组有 ${groups.slice(0, 4).map(group => group.title).join('、')}。` : ''}` };
   const token = /第\s*([0-9０-９零一二三四五六七八九十]{1,3})\s*章/.exec(text)?.[1];
@@ -138,7 +138,7 @@ export function personalAssistant(text: string, remembered?: AssistantSelection,
   }
   const session = matched[0] ?? current;
   if (lookup && !session) return {
-    text: groups.length ? `课题组\n${groups.slice(0, 12).map(group => `· ${group.title}`).join('\n')}\n\n可以继续发「查《组名》第三章进度」。` : '当前还没有可用的研究课题组。',
+    text: groups.length ? `课题组\n${groups.slice(0, 12).map(group => `${group.title}`).join('\n')}\n\n可以继续发「查《组名》第三章进度」。` : '当前还没有可用的研究课题组。',
   };
   const chapterId = plan?.chapterId ?? (token ? `ch${String(chapterNumber(token.normalize('NFKC'))).padStart(2, '0')}` :
     remembered && remembered.sessionId === session?.id ? remembered.chapterId : undefined);
@@ -152,16 +152,16 @@ export function personalAssistant(text: string, remembered?: AssistantSelection,
   if (!chapter) {
     if (advance) return { selection, text: '请指定要推进的章号。' };
     const recent = book.chapters.filter(item => item.status !== 'idle').slice(0, 8);
-    return { selection, text: `${session.title}\n${recent.map(item => `第 ${Number(item.id.slice(2))} 章 ${item.title} · ${chapterStatuses[item.status]}`).join('\n') || '还没有启动的章节任务。'}` };
+    return { selection, text: `${session.title}\n${recent.map(item => `第 ${Number(item.id.slice(2))} 章 ${item.title}（${chapterStatuses[item.status]}）`).join('\n') || '还没有启动的章节任务。'}` };
   }
-  const label = `${session.title} · 第 ${Number(chapter.id.slice(2))} 章《${chapter.title}》`;
+  const label = `${session.title} 第 ${Number(chapter.id.slice(2))} 章《${chapter.title}》`;
   if (!advance) {
     const result = assistantBookResult(session, chapter.id);
     const stage = chapterStage(chapter);
     const completed = chapter.status === 'complete' && result
       ? results ? `\n\n${compare(result)}\n\n完整前后稿见 ${bookLocation}。` : `，${result.changes.length} 处正文改动通过终审。`
       : '';
-    return { selection, text: `${label}\n${chapterStatuses[chapter.status]}${stage ? ` · ${stage}` : ''}${result?.decision ? `\n${result.decision.question}` : ''}${completed}` };
+    return { selection, text: `${label}\n${chapterStatuses[chapter.status]}${stage ? `（${stage}）` : ''}${result?.decision ? `\n${result.decision.question}` : ''}${completed}` };
   }
   if (!chapter.hasDraft) return { selection, text: '这章还没有可编辑的原稿。' };
   const instructionId = randomUUID();
@@ -189,6 +189,9 @@ export async function converseWithAssistant(text: string, history: AssistantMess
   const privateMemories = recallAssistantMemory(text);
   if (recallRequest && !privateMemories.length && !switching) return { text: '我没有找到相关的已启用私有记忆。' };
   const { agentId, model } = await resolveAssistantModel(choice);
+  // These adapters isolate the tool-free planning request. Other agents execute
+  // through the ordinary session with its existing permissions and approvals.
+  if (agentId !== 'codex' && agentId !== 'antigravity') return { text: '', delegate: true };
   const modelLabel = assistantModelLabel({ agentId, model });
   const unavailable = (message: string): AssistantReply => {
     if (switching) throw new Error(message);

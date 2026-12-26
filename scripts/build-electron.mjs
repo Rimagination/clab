@@ -56,6 +56,24 @@ await build({
 });
 
 /**
+ * 「我的助理」的 Clab 受控能力 stdio MCP server，同样单独打一份。
+ *
+ * 由 Codex SDK 按轮以 MCP 子进程拉起（见 server/assistant-control.ts），
+ * 只通过回环 HTTP 调宿主控制接口，不直接读库或写文件。
+ */
+await build({
+  entryPoints: ['server/assistant/clab-mcp-main.ts'],
+  outfile: `${OUT_DIR}/clab-mcp.cjs`,
+  bundle: true,
+  platform: 'node',
+  target: 'node22',
+  format: 'cjs',
+  packages: 'external',
+  sourcemap: true,
+  logLevel: 'info',
+});
+
+/**
  * M01：harness 子进程单独打一份。
  *
  * 它由 main 以 `ELECTRON_RUN_AS_NODE=1` spawn（设计 §10.1 方案 A）：server
@@ -107,6 +125,11 @@ try {
   // macOS 托盘模板图标（main.ts 的 createTray 在 darwin 上读这一套）
   await cp('build/tray-iconTemplate.png', `${OUT_DIR}/tray-iconTemplate.png`).catch(() => {});
   await cp('build/tray-iconTemplate@2x.png', `${OUT_DIR}/tray-iconTemplate@2x.png`).catch(() => {});
+  // 主题色对应的任务栏/Dock 图标（make-accent-taskbar-icons.mjs 生成）
+  for (const preset of ['graphite', 'tsinghua', 'wechat', 'claude', 'ocean']) {
+    await cp(`build/icon-${preset}.ico`, `${OUT_DIR}/icon-${preset}.ico`);
+    await cp(`build/icon-${preset}.png`, `${OUT_DIR}/icon-${preset}.png`);
+  }
 } catch {
   console.warn('⚠ 未找到 build/icon.png 或 build/tray-icon.ico，跳过窗口/托盘图标（先运行 node scripts/make-icons.mjs）');
 }
@@ -159,8 +182,9 @@ if (await readFile('dist/index.html').catch(() => null)) {
     }
   }
   for (const filename of ['package-lock.json', 'LICENSE', 'THIRD-PARTY-LICENSES.txt', ...
-    ['harness.cjs', 'kb-mcp.cjs', 'sdk-settings-shim.cjs'].map(name => `${OUT_DIR}/${name}`)]) await include(filename);
+    ['harness.cjs', 'kb-mcp.cjs', 'clab-mcp.cjs', 'sdk-settings-shim.cjs'].map(name => `${OUT_DIR}/${name}`)]) await include(filename);
   await includeDirectory('dist');
+  if (await readFile('connect/dist/index.html').catch(() => null)) await includeDirectory('connect/dist');
   await includeDirectory(`${OUT_DIR}/group-chat-skills`);
   await writeFile(`${OUT_DIR}/ssh-workspace-runtime.json.gz`, gzipSync(JSON.stringify(files)));
 }

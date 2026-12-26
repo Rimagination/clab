@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Tag } from 'tdesign-react';
 import { Check, ChevronDown } from 'lucide-react';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
-import { SharedProviderSettings } from './SharedProviderSettings';
 import { agentEntryAction, agentStatusViewOf, type RegisteredAgent } from '../types';
 import { AgentAvatar } from './AgentAvatar';
 import { useTranslation, type MessageKey } from '../i18n';
@@ -34,13 +33,15 @@ interface AgentCredentialSettingsProps {
   hiddenAgents: RegisteredAgent[];
   workbuddyStatus: string;
   workbuddyContent: ReactNode;
+  onOpenWorkbuddy: () => void;
   onViewAgent: (agentId: string) => void;
   onSaved?: () => void;
   onStartChat?: (agent: RegisteredAgent) => void;
+  children?: ReactNode;
 }
 
 export function AgentCredentialSettings({
-  agents, hiddenAgents, workbuddyStatus, workbuddyContent, onViewAgent, onSaved, onStartChat,
+  agents, hiddenAgents, workbuddyStatus, workbuddyContent, onOpenWorkbuddy, onViewAgent, onSaved, onStartChat, children,
 }: AgentCredentialSettingsProps) {
   const { t } = useTranslation();
   const [list, setList] = useState<CredentialView[]>([]);
@@ -85,7 +86,8 @@ export function AgentCredentialSettings({
 
   return (
     <div className="space-y-2" data-agent-credentials>
-      <SharedProviderSettings onSaved={() => { void load(); onSaved?.(); }} />
+      {children}
+      <h2 className="tc-section-title pb-1 pt-4" data-agent-credentials-title>{t('settings.login.agentCredentials')}</h2>
       {loading && <p className="text-xs text-[var(--td-text-color-placeholder)]">{t('settings.credential.loading')}</p>}
       {error && <p className="text-xs text-[var(--td-error-color)]">{t('settings.credential.loadFailed', { error })}</p>}
       {[...roster.values()].map(({ id, name, agent }) => {
@@ -107,7 +109,11 @@ export function AgentCredentialSettings({
           >
             <button
               type="button"
-              onClick={() => setEditing(isEditing ? null : id)}
+              onClick={() => {
+                setEditing(isEditing ? null : id);
+                // 登录探测会启动 WorkBuddy CLI，查看其他服务时沿用助手列表的状态。
+                if (workbuddy && !isEditing) onOpenWorkbuddy();
+              }}
               aria-expanded={isEditing}
               className="flex w-full items-center gap-2 px-3 py-2.5 text-left"
               data-credential-toggle={id}
@@ -119,13 +125,13 @@ export function AgentCredentialSettings({
               >
                 {name}
               </span>
-              {item?.sharedProviderName ? <span className="text-caption">共享 · {item.sharedProviderName}</span> : workbuddy || !item ? (
+              {item?.sharedProviderName ? <span className="text-caption">{t('settings.credential.sharedProvider', { name: item.sharedProviderName })}</span> : workbuddy || !item ? (
                 <span className="max-w-40 truncate text-caption text-[var(--td-text-color-secondary)]">
-                  {workbuddy ? workbuddyStatus : statusLabel}
+                  {workbuddy && isEditing ? workbuddyStatus : statusLabel}
                 </span>
               ) : item.agentId === 'claude' && item.configured ? (!isEditing && (
                 <span className="max-w-36 truncate text-caption text-[var(--td-text-color-secondary)]">
-                  {item.activeProfile && item.activeProfile !== 'default' ? item.activeProfile : '已配置'}
+                  {item.activeProfile && item.activeProfile !== 'default' ? item.activeProfile : t('settings.credential.configured')}
                 </span>
               )) : item.configured ? (
                 <Tag size="small" variant="light" theme="success" icon={<Check size={11} />}>

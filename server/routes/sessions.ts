@@ -19,24 +19,34 @@ import { registry } from '../agents/registry.js';
 import type { PermissionMode } from '../agents/types.js';
 import { restoreSdkImages } from '../agents/adapters/sdkToolResults.js';
 import { runHub, isSessionWorkActive } from '../run-hub.js';
+import { gitWriting, sessionMoving } from '../workspace-activity.js';
+import { isolateSession } from '../worktree-review.js';
 import { isProjectTaskSessionReserved } from '../project-task-runs.js';
 import { activeResearchSessionIds, resumeArchivedResearch } from '../research-queue.js';
 import { deleteLibraryConversation } from '../library/store.js';
 import { resolveModelForAgent, SDK_DEFAULT_MODEL } from '../model-routing.js';
 import { AUTO_SESSION_TITLE } from '../../shared/session-title.js';
 import { GROUP_MEMORY_LIMIT } from '../../shared/group-memory.js';
+import { isGroupReplyOwner } from '../../shared/group-reply-owner.js';
+import { parseOrchestrationMode } from '../../shared/orchestration.js';
 import { PERMISSION_MODE_LABEL } from '../../shared/scenarios.js';
 import { validateDirectory } from '../workspaceDir.js';
 import { dismissedCount, dismiss, restoreAllDismissed } from '../dismissed-dirs.js';
 import { dataDirPath } from '../paths.js';
 import { ensureAssistantSession } from '../assistant-session.js';
-import { AI_CROSS_SESSION_ID } from '../../shared/ai-cross.js';
+import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
+import { ensureStarterGroup } from '../starter-group.js';
 import { CHAT_VIDEO_PATH, chatVideoFile, chatVideoLink, chatVideoMime } from '../../shared/chat-video.js';
+import { CHAT_DOCUMENT_PATH, chatDocumentFile, chatDocumentLink, documentExtension } from '../../shared/chat-media.js';
+import { CHAT_AUDIO_PATH, chatAudioFile, chatAudioLink, chatAudioMime } from '../../shared/chat-media.js';
+import { VIDEO_PREVIEW_PATH, validVideoId } from '../../shared/video-preview.js';
+import { videoPreview } from '../video-preview.js';
 import { CHAT_IMAGE_PATH, chatImageFile } from '../../shared/markdown-image.js';
 import { FS_ERROR_TEXT, listDir, readFileInside, resolveInside, type FsErrorCode } from '../fs.js';
 import { resolveMessageImage } from '../library/images.js';
 import { readOfficePreview } from '../office-preview.js';
 import { messageProviderReceipts } from '../turn-records.js';
+import { deleteNativeConversation, NativeDeletionError, nativeDeletionInProgress, nativeDeletionOptions, sessionNativeIdentity } from '../native-conversation-delete.js';
 
 /** 见 index.ts 迁出前的注释：坏 JSON 列退化成 null，不让一条坏消息拖垮整个会话。 */
 function parseJsonColumn(raw: string | null | undefined): unknown {
@@ -81,6 +91,7 @@ function prewarmForSession(session: {
   permission_mode?: string | null;
 }): void {
   try {
+    if (nativeDeletionInProgress(session.id)) return;
     if ((session.kind ?? 'direct') !== 'direct') return;
     if (!session.agent_id) return;
     registry.prewarm(session.agent_id, {
@@ -128,17 +139,19 @@ function permissionModeOf(raw: unknown): { error?: string; value?: string | null
 }
 
 export function registerSessionRoutes(app: Express): void {
-  const isRunning = (sessionId: string) => isSessionWorkActive(sessionId) || isProjectTaskSessionReserved(sessionId)
-    || activeResearchSessionIds().includes(sessionId);
+  const isRunning = (sessionId: string) => sessionMoving(sessionId) || isSessionWorkActive(sessionId) || isProjectTaskSessionReserved(sessionId)
+    || activeResearchSessionIds().includes(sessionId) || nativeDeletionInProgress(sessionId);
 
   // 获取所有会话（包含消息数量）
   app.get("/api/sessions", (req, res) => {
     try {
       try { ensureAssistantSession(); }
       catch (error) { console.warn('[Sessions] 我的助理初始化失败', error); }
-      try { if (!isRunning(AI_CROSS_SESSION_ID)) db.ensureAiCrossSession(); }
-      catch (error) { console.warn('[Sessions] AI Cross 群初始化失败', error); }
-      res.json({ sessions: db.getSessionsWithMessageCounts(req.query.includeArchived === '1') });
+      let discussionPending = false;
+      try { discussionPending = ensureStarterGroup(isRunning); }
+      catch (error) { console.warn('[Sessions] 讨论群初始化失败', error); }
+      res.json({ sessions: db.getSessionsWithMessageCounts(req.query.includeArchived === '1'),
+        ...(discussionPending && { discussionPending }) });
     } catch (error: any) {
       console.error("[Sessions] Error:", error);
       res.status(500).json({ error: error?.message || "获取会话失败" });
@@ -198,6 +211,7 @@ export function registerSessionRoutes(app: Express): void {
         session,
         project: getSessionProject(sessionId) ?? null,
         messages: parsedMessages,
+        switches: db.getSwitchesBySession(sessionId),
         dangling,
       });
 
@@ -206,6 +220,55 @@ export function registerSessionRoutes(app: Express): void {
     } catch (error: any) {
       console.error("[Session] Error:", error);
       res.status(500).json({ error: error?.message || "获取会话失败" });
+    }
+  });
+
+  // 切换会话模型（一对一）。模型在下一轮生效；只有真正发生切换才记一条状态。
+  app.put("/api/sessions/:sessionId/model", (req, res) => {
+    try {
+      const { sessionId } = req.params;
+      const rawModel = req.body?.model;
+      if (typeof rawModel !== 'string') {
+        return res.status(400).json({ error: '请选择有效的模型。' });
+      }
+      const model = rawModel.trim();
+      if (!model || model.length > 1024 || /[\u0000-\u001f\u007f]/.test(model)) {
+        return res.status(400).json({ error: '请选择有效的模型。' });
+      }
+
+      const session = db.getSession(sessionId);
+      if (!session) return res.status(404).json({ error: '会话不存在' });
+      if (session.archived_at) {
+        return res.status(409).json({ error: '已归档的会话不能切换模型。' });
+      }
+      if (sessionId === ASSISTANT_SESSION_ID) {
+        return res.status(409).json({ error: '「我的助理」请通过助理绑定更新模型。' });
+      }
+      if (session.kind === 'group') {
+        return res.status(400).json({ error: '群聊没有单一模型可切换。' });
+      }
+      if ('expectedAgentId' in (req.body ?? {}) && req.body.expectedAgentId !== (session.agent_id ?? null)) {
+        return res.status(409).json({ error: '会话的 Agent 已变更，请重新打开会话。' });
+      }
+      if ((session.model ?? '') === model) {
+        return res.json({ success: true, model, switchEvent: null });
+      }
+
+      const switchEvent = db.withTransaction(() => {
+        db.updateSession(sessionId, { model });
+        return db.createSessionSwitch({
+          sessionId,
+          kind: 'model',
+          fromAgentId: session.agent_id ?? null,
+          fromModel: session.model ?? '',
+          toAgentId: session.agent_id ?? null,
+          toModel: model,
+        });
+      });
+      res.json({ success: true, model, switchEvent });
+    } catch (error: any) {
+      console.error("[Switch Model] Error:", error);
+      res.status(500).json({ error: error?.message || "切换模型失败" });
     }
   });
 
@@ -223,6 +286,7 @@ export function registerSessionRoutes(app: Express): void {
         kind = "direct",
         agentIds = null,
         orchestration = null,
+        groupReplyOwner = null,
         // P4：工作目录 + 场景绑定（均可选）
         cwd = null,
         // A62：思考强度档位（可选）。只在该模型真有档位表时才由前端下发，
@@ -242,6 +306,10 @@ export function registerSessionRoutes(app: Express): void {
         return res.status(400).json({ error: '无效的归档状态或分区名称' });
       }
       if (id && db.getSession(id)) return res.status(409).json({ error: '会话已存在，请刷新后重试' });
+      const groupMode = kind === 'group' ? parseOrchestrationMode(orchestration) : undefined;
+      if (kind === 'group' && orchestration != null && !groupMode) {
+        return res.status(400).json({ error: '未知的群聊编排模式' });
+      }
       const modeCheck = permissionModeOf(permissionMode);
       if (modeCheck.error) return res.status(400).json({ error: modeCheck.error });
       const now = new Date().toISOString();
@@ -260,6 +328,10 @@ export function registerSessionRoutes(app: Express): void {
       const agentIdsJson = Array.isArray(agentIds)
         ? JSON.stringify(agentIds.filter((v: unknown) => typeof v === 'string'))
         : (typeof agentIds === 'string' ? agentIds : null);
+      const groupMembers = parseJsonColumn(agentIdsJson);
+      if (groupReplyOwner !== null && (kind !== 'group' || !isGroupReplyOwner(groupReplyOwner, Array.isArray(groupMembers) ? groupMembers : []))) {
+        return res.status(400).json({ error: '请选择我的助理或本群成员作为默认回复人。' });
+      }
 
       // A98：按工作目录关联项目。同一个目录的多个会话共用一个项目，
       // 记忆也随之共用 —— 这正是「项目记忆」这个概念的落点。
@@ -280,7 +352,8 @@ export function registerSessionRoutes(app: Express): void {
         sdk_session_id: null,
         kind: kind === 'group' ? 'group' : 'direct',
         agent_ids: kind === 'group' ? agentIdsJson : null,
-        orchestration: kind === 'group' ? orchestration : null,
+        orchestration: groupMode ?? null,
+        group_reply_owner: kind === 'group' ? groupReplyOwner : null,
         // P4：工作目录与场景绑定随会话一起落库，刷新后仍在
         cwd: typeof cwd === 'string' && cwd ? cwd : null,
         reasoning_effort: typeof reasoningEffort === 'string' && reasoningEffort ? reasoningEffort : null,
@@ -311,11 +384,24 @@ export function registerSessionRoutes(app: Express): void {
    * 只对**确定不存在**的值说不，查不明白的放过。
    */
 
+  app.post('/api/sessions/:sessionId/worktree', async (req, res) => {
+    const id = req.params.sessionId;
+    if (typeof req.body?.cwd !== 'string' || (req.body.baseBranch !== undefined && typeof req.body.baseBranch !== 'string')) {
+      return res.status(400).json({ error: '请选择工作目录和基准分支。' });
+    }
+    if (isRunning(id) || id === ASSISTANT_SESSION_ID) return res.status(409).json({ error: '请在空闲的普通会话中创建工作树。' });
+    try {
+      const result = await isolateSession(id, req.body.cwd, req.body.baseBranch, req.body.head);
+      registry.getProvider(db.getSession(id)?.agent_id || '')?.resetSession?.(id);
+      res.status(201).json(result);
+    } catch (error) { res.status(409).json({ error: (error as Error).message }); }
+  });
+
   // 更新会话
   app.patch("/api/sessions/:sessionId", (req, res) => {
     try {
       const { sessionId } = req.params;
-      const { title, model, orchestration, agentIds, cwd, reasoningEffort, scenarioId, systemPrompt, pinned, agentId, permissionMode, groupMemory, sidebarSection } = req.body;
+      const { title, model, orchestration, agentIds, cwd, reasoningEffort, scenarioId, systemPrompt, pinned, agentId, permissionMode, groupMemory, sidebarSection, groupReplyOwner } = req.body;
       // A123：权限档位。非法值 400，不静默纠正 —— 见 permissionModeOf 的说明
       const modeCheck = permissionModeOf(permissionMode);
       if (modeCheck.error) return res.status(400).json({ error: modeCheck.error });
@@ -350,16 +436,40 @@ export function registerSessionRoutes(app: Express): void {
        */
       if (typeof agentId === 'string' && agentId) updates.agent_id = agentId;
       // 群聊头部可以随时改编排模式与成员，这里一并支持
-      if (typeof orchestration === 'string') updates.orchestration = orchestration;
+      if (typeof orchestration === 'string') {
+        const mode = parseOrchestrationMode(orchestration);
+        if (!mode) return res.status(400).json({ error: '未知的群聊编排模式' });
+        updates.orchestration = mode;
+      }
       if (Array.isArray(agentIds)) {
         updates.agent_ids = JSON.stringify(
           agentIds.filter((v: unknown): v is string => typeof v === 'string')
         );
       }
+      if (groupReplyOwner !== undefined || updates.agent_ids !== undefined) {
+        const session = db.getSession(sessionId);
+        if (groupReplyOwner !== undefined && session?.kind !== 'group') {
+          return res.status(400).json({ error: '只有群聊可以设置默认回复人。' });
+        }
+        const parsed = parseJsonColumn(updates.agent_ids ?? session?.agent_ids);
+        const members = Array.isArray(parsed) ? parsed : [];
+        if (groupReplyOwner !== undefined) {
+          if (groupReplyOwner !== null && !isGroupReplyOwner(groupReplyOwner, members)) {
+            return res.status(400).json({ error: '请选择我的助理或本群成员作为默认回复人。' });
+          }
+          updates.group_reply_owner = groupReplyOwner;
+        } else if (session?.group_reply_owner && !isGroupReplyOwner(session.group_reply_owner, members)) {
+          updates.group_reply_owner = null;
+        }
+      }
       // P4：工作目录与场景绑定可随时改（空串表示清除 → 存 null）
       // A63：非空值先过目录校验，确定不存在的直接 400 —— 不把坏值写进库，
       // 也不等用户发消息时才在 spawn ENOENT 里发现。
       if (typeof cwd === 'string' || cwd === null) {
+        const previous = db.getSession(sessionId)?.cwd;
+        if ((previous ?? '') !== (cwd ?? '') && (isRunning(sessionId) || (previous && gitWriting(previous)))) {
+          return res.status(409).json({ error: '请等当前任务或工作区操作结束后再切换目录。' });
+        }
         if (cwd && validateDirectory(cwd) === 'not-found') {
           return res.status(400).json({ error: `工作目录不存在：${cwd}` });
         }
@@ -619,10 +729,19 @@ export function registerSessionRoutes(app: Express): void {
     res.type(image.mime).sendFile(image.abs);
   });
 
-  app.get(CHAT_VIDEO_PATH, (req, res) => {
+  app.get(VIDEO_PREVIEW_PATH, async (req, res) => {
+    const { provider, id } = req.query;
+    if (typeof provider !== 'string' || typeof id !== 'string' || !validVideoId(provider, id)) return res.sendStatus(400);
+    const preview = await videoPreview(provider, id).catch(() => ({}));
+    res.set('Cache-Control', 'private, max-age=600').json(preview);
+  });
+
+  app.get([CHAT_VIDEO_PATH, CHAT_AUDIO_PATH, CHAT_DOCUMENT_PATH], (req, res) => {
+    const document = req.path === CHAT_DOCUMENT_PATH;
+    const audio = req.path === CHAT_AUDIO_PATH;
     const messageId = typeof req.query.messageId === 'string' ? req.query.messageId : '';
     const source = typeof req.query.source === 'string' ? req.query.source : '';
-    const file = chatVideoFile(source);
+    const file = document ? chatDocumentFile(source) : audio ? chatAudioFile(source) : chatVideoFile(source);
     if (!messageId || !file) return res.sendStatus(400);
 
     const message = db.getMessage(messageId);
@@ -631,21 +750,26 @@ export function registerSessionRoutes(app: Express): void {
     if (!session) return res.sendStatus(404);
 
     // Serve files cited by the saved message, including in chats using the default tool directory.
-    const linked = message.content.split('\n').some(line => chatVideoLink(line)?.source === source);
-    if (!linked) {
+    const parseLink = document ? chatDocumentLink : audio ? chatAudioLink : chatVideoLink;
+    const citesFile = (text: string) => text.split('\n').some(line => parseLink(line)?.source === source);
+    if (!citesFile(message.content)) {
       const blocks = parseJsonColumn(message.blocks);
-      if (!Array.isArray(blocks) || !blocks.some(block => block?.type === 'artifact' &&
-          block.uri === source && typeof block.mediaType === 'string' && block.mediaType.startsWith('video/'))) {
-        return res.sendStatus(404);
-      }
+      const linked = Array.isArray(blocks) && blocks.some(block => {
+        if (block?.type === 'text' && typeof block.text === 'string') return citesFile(block.text);
+        // An agent can omit its MIME type. The requested and resolved extensions are checked separately.
+        return block?.type === 'artifact' && block.uri === source;
+      });
+      if (!linked) return res.sendStatus(404);
     }
 
     const root = session.cwd || process.cwd();
     if (/^[A-Za-z]:\//.test(file) && !path.isAbsolute(file)) return res.sendStatus(403);
     const resolved = resolveInside(root, path.isAbsolute(file) ? path.relative(root, file) : file);
     if ('error' in resolved) return res.sendStatus(FS_STATUS[resolved.error]);
-    const mime = chatVideoMime(resolved.abs);
-    if (!mime || !fs.statSync(resolved.abs, { throwIfNoEntry: false })?.isFile()) return res.sendStatus(404);
+    const stat = fs.statSync(resolved.abs, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return res.sendStatus(404);
+    const mime = document ? 'application/octet-stream' : audio ? chatAudioMime(resolved.abs) : chatVideoMime(resolved.abs);
+    if (!mime || (document && documentExtension(resolved.abs) !== documentExtension(file))) return res.sendStatus(404);
 
     // Express handles byte ranges so the player can start and seek without loading the entire file.
     res.set({
@@ -655,6 +779,10 @@ export function registerSessionRoutes(app: Express): void {
       'Content-Security-Policy': "default-src 'none'",
       'Cross-Origin-Resource-Policy': 'same-origin',
     });
+    if (document) {
+      if (stat.size > 64 * 1024 * 1024) return res.sendStatus(413);
+      res.attachment(path.basename(resolved.abs)).type(mime);
+    }
     res.sendFile(resolved.abs);
   });
 
@@ -720,11 +848,24 @@ export function registerSessionRoutes(app: Express): void {
     }
   });
 
-  // 永久删除会话
-  app.delete("/api/sessions/:sessionId", (req, res) => {
+  app.get('/api/sessions/:sessionId/native', async (req, res) => {
+    const session = db.getSession(req.params.sessionId);
+    if (!session) return res.status(404).json({ error: '会话不存在' });
+    res.set('Cache-Control', 'no-store').json(await nativeDeletionOptions(sessionNativeIdentity(session)));
+  });
+
+  // 永久删除会话。删除原生会话必须使用单独的入口。
+  app.delete(['/api/sessions/:sessionId', '/api/sessions/:sessionId/native'], async (req, res) => {
     try {
       const { sessionId } = req.params;
       if (isRunning(sessionId)) return res.status(409).json({ error: '请先停止此会话中正在运行的任务' });
+      const session = db.getSession(sessionId);
+      const native = req.path.split('/').filter(Boolean).length === 4;
+      if (native && !session) return res.status(404).json({ error: '会话不存在' });
+      const deletedLibraryKeys = native && session ? await deleteNativeConversation(sessionNativeIdentity(session), req.header('x-clab-native-session'), () => {
+        const current = db.getSession(sessionId);
+        return current && sessionNativeIdentity(current);
+      }) : [];
       const success = db.deleteSession(sessionId);
       deleteLibraryConversation(`own:${sessionId}`);
 
@@ -733,8 +874,9 @@ export function registerSessionRoutes(app: Express): void {
       }
 
       runHub.forgetFinishedSession(sessionId);
-      res.json({ success: true });
+      res.json({ success: true, ...(native ? { deletedLibraryKeys } : {}) });
     } catch (error: any) {
+      if (error instanceof NativeDeletionError) return res.status(error.status).json({ error: error.message });
       console.error("[Delete Session] Error:", error);
       res.status(500).json({ error: error?.message || "删除会话失败" });
     }

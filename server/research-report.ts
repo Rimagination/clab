@@ -25,7 +25,9 @@ export function reportBlocks(body: string): ReportSpan[] {
   });
 }
 
-export function bindReportClaims(body: string, versions: Register['versions']): ResearchClaimBinding[] {
+/** Keep unreferenced spans for the project audit. Report repairs and audits use
+ * identical offsets, including citations placed after sentence punctuation. */
+export function reportSentences(body: string) {
   return reportBlocks(body).flatMap(block => {
     // 按原文位置切分，支持同一段里引用不同来源的结论独立复核。
     const spans: { start: number; end: number }[] = [];
@@ -37,12 +39,17 @@ export function bindReportClaims(body: string, versions: Register['versions']): 
       const end = part.index + part.segment.length;
       if (start < end) spans.push({ start, end });
     }
-    return spans.flatMap(({ start, end }) => {
-      const cited = [...block.text.slice(start, end).matchAll(citations)]
-        .map(match => match[1].toUpperCase()).filter(id => versions[id]);
-      return cited.length ? [{ start: block.start + start, end: block.start + end,
-        versions: Object.fromEntries(cited.map(id => [id, versions[id]])) }] : [];
-    });
+    return spans.map(({ start, end }) => ({
+      start: block.start + start, end: block.start + end,
+      citations: [...new Set([...block.text.slice(start, end).matchAll(citations)].map(match => match[1].toUpperCase()))],
+    }));
+  });
+}
+
+export function bindReportClaims(body: string, versions: Register['versions']): ResearchClaimBinding[] {
+  return reportSentences(body).flatMap(({ start, end, citations }) => {
+    const cited = citations.filter(id => versions[id]);
+    return cited.length ? [{ start, end, versions: Object.fromEntries(cited.map(id => [id, versions[id]])) }] : [];
   });
 }
 

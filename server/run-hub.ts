@@ -20,7 +20,7 @@
  * 用落库的 blocks 快照就够了。这里只保留最近 4096 条 / 2 分钟。
  */
 
-import { applyRunEvent } from '../shared/blocks.js';
+import { applyRunEvent, runActivity } from '../shared/blocks.js';
 import type { Block, RunEvent } from '../shared/blocks.js';
 import type { Request, RequestHandler, Response } from 'express';
 
@@ -159,6 +159,14 @@ class RunHub {
 
   isFinished(runId: string): boolean {
     return this.runs.get(runId)?.finishedAt != null;
+  }
+
+  activity(runId: string) {
+    return runActivity(this.runs.get(runId)?.blocks ?? []);
+  }
+
+  sessionOf(runId: string) {
+    return this.runs.get(runId)?.sessionId;
   }
 
   /** 注册（或替换）这一 run 的中止动作。run 已不存在就不注册，交给调用方的 404 兜底 */

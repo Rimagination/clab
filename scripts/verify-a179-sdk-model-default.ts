@@ -21,6 +21,7 @@ import {
   SDK_MODEL_FALLBACK,
   PLATFORM_DEFAULT_MODEL,
 } from '../server/model-routing.js';
+import { prefsAsInlineScript, savePrefs } from '../server/preferences.js';
 
 const root = path.resolve(import.meta.dirname, '..');
 const failures: string[] = [];
@@ -99,10 +100,68 @@ function ok(cond: boolean, label: string, detail?: string) {
   ok(!runner.includes('resolveModelForAgent('), 'turn-runner 不得绕过失效模型回退');
 }
 
-console.log(`A179 结果：通过 ${total - failures.length}，失败 ${failures.length}`);
-if (failures.length) {
-  console.log('\n✗ 失败项：');
-  for (const f of failures) console.log(`  · ${f}`);
-  process.exit(1);
+// ── 5. 名片「默认模型」（第 1 种语义）：未显式指定时回落到逐 Agent 偏好，显式请求优先 ──
+{
+  savePrefs({ agentDefaultModels: { workbuddy: 'wb-card-default', opencode: 'zai/glm-4.7', 'custom-agent': 'custom-pref-m' } });
+  eq(resolveModelForAgent('workbuddy', undefined), 'wb-card-default', 'WorkBuddy 未指定模型时优先用名片保存的默认模型');
+  eq(resolveModelForAgent('workbuddy', ''), 'wb-card-default', '空串请求回落到名片保存的默认模型');
+  eq(resolveModelForAgent('workbuddy', 'hy3-explicit'), 'hy3-explicit', '显式请求模型优先于名片默认模型');
+  eq(resolveModelForAgent('custom-agent', undefined), 'custom-pref-m', '自定义 Agent 未指定模型时也用名片默认模型');
+  eq(resolveModelForAgent('custom-agent', null), 'custom-pref-m', 'null 请求同样走名片默认模型');
+  ok(prefsAsInlineScript().includes('wb-card-default'), '逐 Agent 默认模型随首帧 window.__CLAB_PREFS__ 同步注入');
+
+  // 白名单内模型按原白名单规则校验（opencode 的 zai/glm-4.7 在定义表/目录白名单内才透传）
+  savePrefs({ agentDefaultModels: null });
+  eq(resolveModelForAgent('workbuddy', ''), 'default-model', '清空 agentDefaultModels 后恢复 SDK 默认 default-model');
 }
-console.log('✓ SDK 默认模型、兜底清单与旧会话失效模型回退均符合预期');
+
+async function checkCardStats() {
+  // ── 6. 名片三项指标：只读 chat.db runs，近 20 轮均值与本地周一零点口径 ──
+  await import('../server/db.js');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { dataDirPath } = await import('../server/paths.js');
+  const { computeAgentCardStats } = await import('../server/metrics.js');
+  const writable = new DatabaseSync(path.join(dataDirPath, 'chat.db'));
+  try {
+    writable.exec('DELETE FROM runs WHERE agent_id LIKE \'stat-card-%\'');
+    const monday = new Date();
+    monday.setHours(0, 0, 0, 0);
+    monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+    const inWeekBase = monday.getTime() + 3600_000;
+    const lastWeekBase = monday.getTime() - 3600_000;
+    const ins = writable.prepare(
+      'INSERT INTO runs (id, session_id, agent_id, status, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    for (let k = 0; k < 20; k++) {
+      const fin = inWeekBase - k * 60_000;
+      ins.run(`stat-card-in-${k}`, 's1', 'stat-card-agent', 'finished', new Date(fin - (k + 1) * 1000).toISOString(), new Date(fin).toISOString());
+    }
+    for (let k = 0; k < 5; k++) {
+      const fin = lastWeekBase - k * 60_000;
+      ins.run(`stat-card-old-${k}`, 's1', 'stat-card-agent', 'finished', new Date(fin - 999_000).toISOString(), new Date(fin).toISOString());
+    }
+    ins.run('stat-card-failed', 's1', 'stat-card-agent', 'failed', new Date(inWeekBase - 1000).toISOString(), new Date(inWeekBase).toISOString());
+  } finally {
+    writable.close();
+  }
+  const s = computeAgentCardStats('stat-card-agent');
+  eq(s.turns, 25, '名片轮次只计 finished（不计 failed）');
+  eq(s.sampleN, 20, '均值样本最多取近 20 轮');
+  eq(s.avgMs, 10500, '近 20 轮平均耗时忽略更早轮次与失败轮（ms 单位正确）');
+  eq(s.week, 20, '本周交付只计本地周一 00:00 之后完成的 finished 轮次');
+  eq(computeAgentCardStats('stat-card-none'), { turns: 0, avgMs: null, sampleN: 0, week: 0 }, '无样本 Agent 返回诚实 0 与 null');
+  eq(computeAgentCardStats(''), { turns: 0, avgMs: null, sampleN: 0, week: 0 }, '空 agentId 返回空指标');
+}
+
+void checkCardStats().then(() => {
+  console.log(`A179 结果：通过 ${total - failures.length}，失败 ${failures.length}`);
+  if (failures.length) {
+    console.log('\n✗ 失败项：');
+    for (const f of failures) console.log(`  · ${f}`);
+    process.exit(1);
+  }
+  console.log('✓ SDK 默认模型、兜底清单、旧会话失效模型回退与名片指标统计均符合预期');
+}).catch(err => {
+  console.error('A179 未捕获异常：', err);
+  process.exit(1);
+});

@@ -171,7 +171,7 @@ await page.goto(base, { waitUntil: 'networkidle' });
     const text = (await usageEl.first().getAttribute('data-usage')) ?? '';
     // 2026-11-20：耗时段走 formatHandledDurationText 统一口径（<1 分按秒、
     // ≥1 分分+秒），2340ms → 「2 秒」。夹具三列是 2340ms / $0.05 / 12345。
-    ok(text === '2 秒 · $0.05 · 12.3k tokens', 'usage 文案与 formatUsage 一致', text);
+    ok(text === '2 秒 $0.05 12.3k tokens', 'usage 文案与 formatUsage 一致', text);
   }
   // 老消息（没有三列）不能出现 usage 行 —— 这是「不假装花了 0 元」的断言
   const oldBubble = page.locator('.tc-bubble-assistant:has-text("迁移前的老回复")');
@@ -214,11 +214,11 @@ await page.keyboard.press('Escape');
   ok(md.includes('- 模型：claude-sonnet-4-5'), '导出：模型进元信息');
   ok(md.includes('- 场景：开发'), '导出：场景中文标签');
   ok(md.includes('- 工作目录：E:/proj/demo'), '导出：工作目录');
-  ok(md.includes('## 🧑 我 ·'), '导出：用户消息小节');
-  ok(/## 🤖 WorkBuddy · .*（2\.3s · \$0\.05 · 12\.3k tokens）/.test(md), '导出：助手消息带作者与用量', md.split('\n').find(l => l.startsWith('## 🤖')) ?? '');
+  ok(md.includes('## 🧑 我 '), '导出：用户消息小节');
+  ok(/## 🤖 WorkBuddy [^\n]*（2\.3s \$0\.05 12\.3k tokens）/.test(md), '导出：助手消息带作者与用量', md.split('\n').find(l => l.startsWith('## 🤖')) ?? '');
   ok(md.includes('问题在第三行，已改成先判空。'), '导出：助手正文');
   ok(md.includes('这是迁移前的老回复，没有用量数据。'), '导出：老消息正文也在');
-  ok(!md.includes('（2.3s · $0.05 · 12.3k tokens）\n\n这是迁移前'), '导出：老消息没有伪造用量');
+  ok(!md.includes('（2.3s $0.05 12.3k tokens）\n\n这是迁移前'), '导出：老消息没有伪造用量');
   ok(md.includes('✅ `Edit` E:/proj/demo/src/a.ts'), '导出：工具调用摘要');
   // 老消息的小节头部不该带用量括号
   const oldHeader = md.split('\n').find(l => l.includes('这是迁移前的老回复'));

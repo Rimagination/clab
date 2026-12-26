@@ -147,12 +147,12 @@ export function ResearchQueueBar({ research, active, draft, process, localExperi
           }}>
           <EnumSelect label={t('chat.research.task.evidence')} size="compact"
             value={editing.sourceId} onChange={sourceId => setRefresh({ ...editing, sourceId, url: '' })}
-            options={available.map(source => ({ value: source.id, label: `${source.id} · ${source.title}` }))} />
+            options={available.map(source => ({ value: source.id, label: `${source.id} ${source.title}` }))} />
           <input className="tc-input min-w-40 flex-1" type="url" aria-label={t('chat.research.task.newEvidenceUrl')}
             placeholder={t('chat.research.task.newEvidenceUrl')} value={editing.url}
             onChange={event => setRefresh({ ...editing, url: event.target.value })} />
           <button type="submit" className="tc-btn-secondary" disabled={pending}>{t('chat.research.task.recheckEvidence')}</button>
-          <button type="button" className="tc-icon-btn grid size-6 place-items-center" aria-label={t('settings.common.cancel')} onClick={() => setRefresh(undefined)}><X size={13} /></button>
+          <button type="button" className="tc-icon-btn grid size-8 shrink-0 place-items-center" aria-label={t('settings.common.cancel')} onClick={() => setRefresh(undefined)}><X size={14} /></button>
         </form>}
         {process}
         {task && ((localExperiment && task.canRunExperiment) || task.experiment || experimentPending || task.experimentIssue) &&
@@ -164,7 +164,7 @@ export function ResearchQueueBar({ research, active, draft, process, localExperi
                 {experimentPending.reviewing ? t('chat.research.experiment.reviewing') : experimentPending.total
                   ? t('chat.research.experiment.checkpoint', { saved: experimentPending.saved, total: experimentPending.total })
                   : t('chat.research.experiment.preparing')}
-                {experimentPending.currentStep && <> · {experimentPending.currentStep}</>}
+                {experimentPending.currentStep && <> {experimentPending.currentStep}</>}
               </p>
               {canContinue && canResumeHere && <div className="my-1 flex flex-wrap items-center gap-2">
                 <button type="button" className="tc-btn-secondary" disabled={pending}
@@ -190,20 +190,20 @@ export function ResearchQueueBar({ research, active, draft, process, localExperi
               })}</p>
               {!!task.experiment.data.length && <ul className="space-y-1" aria-label={t('chat.research.experiment.data')}>
                 {task.experiment.data.map(input => <li key={input.id} title={input.version}>
-                  {input.id} · {input.path} · <code>{input.version.slice(0, 12)}</code>
+                  {input.id} {input.path} <code>{input.version.slice(0, 12)}</code>
                 </li>)}
               </ul>}
               <ul className="research-experiment-steps">
                 {task.experiment.steps.map(step => <li key={step.id}>
-                  <p title={step.scriptVersion}><strong>{step.id}</strong> · {step.script} · <code>{step.scriptVersion.slice(0, 12)}</code> · {step.ran
+                  <p title={step.scriptVersion}><strong>{step.id}</strong> {step.script} <code>{step.scriptVersion.slice(0, 12)}</code> {step.ran
                     ? `${(step.ms / 1000).toFixed(2)} s` : t('chat.research.experiment.reused')}</p>
                   {!!Object.keys(step.inputs).length && <p className="text-[var(--td-text-color-secondary)]">{t('chat.research.experiment.inputs')} {Object.keys(step.inputs).join(', ')}</p>}
                   <ul className="pl-3">
                     {step.outputs.map(output => <li key={output.id} title={output.version}>
-                      <span>{artifactCitation(output.id)} · </span>
+                      <span>{artifactCitation(output.id)} </span>
                       {localExperiment ? <button type="button" className="underline" onClick={() => void research.downloadArtifact(task.id, output)}>{output.path}</button>
                         : output.path}
-                      <code> · {output.version.slice(0, 12)}</code>
+                      <code> {output.version.slice(0, 12)}</code>
                     </li>)}
                   </ul>
                 </li>)}
@@ -215,8 +215,8 @@ export function ResearchQueueBar({ research, active, draft, process, localExperi
           {waitingItems.map(item => <li key={item.id} className="flex items-center gap-2 text-[var(--td-text-color-secondary)]">
             <span className="shrink-0">{item.status === 'interrupted' ? '已中断' : item.mode === 'steer' ? '方向修正' : '待执行'}</span>
             <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
-            <button type="button" className="tc-icon-btn grid size-6 place-items-center" aria-label="移除待办研究任务"
-              disabled={pending} onClick={() => void research.remove(item.id)}><X size={13} /></button>
+            <button type="button" className="tc-icon-btn grid size-8 shrink-0 place-items-center" aria-label="移除待办研究任务"
+              disabled={pending} onClick={() => void research.remove(item.id)}><X size={14} /></button>
           </li>)}
         </ul>}
         </div>

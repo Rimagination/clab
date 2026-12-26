@@ -1,0 +1,282 @@
+// Real Clab server, disposable directory, scripted providers and an optional loopback-only browser.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { collaborationHost } from './lib/collaboration-host.mjs';
+import { ASSISTANT_SESSION_ID as root } from '../shared/assistant-session.ts';
+
+const {db,headers,local,close,calls}=await collaborationHost();
+const {registry}=await import('../server/agents/registry.ts');
+const {setAssistantControlHost}=await import('../server/assistant-control.ts');
+const {setDelegationLink}=await import('../server/assistant/session-links.ts');
+setAssistantControlHost(Number(new URL(local).port),'127.0.0.1');
+const agents=['qoder','pi','opencode'];
+const group='group-test';
+const now=new Date().toISOString();
+const plan={assignments:[
+  {id:'a',agentId:'pi',subtask:'核对材料'},
+  {id:'b',agentId:'opencode',subtask:'生成初稿',dependsOn:['a']},
+  {id:'c',agentId:'pi',subtask:'独立测试'},
+  {id:'d',agentId:'opencode',subtask:'校对初稿',dependsOn:['b']},
+]};
+registry.stream=async function*(agent,ctx) {
+  calls.push({agent,prompt:ctx.prompt});
+  yield {type:'init',sessionId:ctx.sessionId,model:ctx.model};
+  yield {type:'text',content:ctx.prompt.includes('只负责规划')?JSON.stringify(plan):
+    (ctx.prompt.includes('仅修订指定子任务')?'修订稿':'原始交付')+' '+agent+' #'+calls.length};
+  yield {type:'done',tokens:10};
+};
+async function request(path,body,expected=200) {
+  const r=await fetch(local+'/api/'+path,{method:body?'POST':'GET',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const data=await r.text();
+  assert.equal(r.status,expected,path+' '+data.slice(-360));
+  if(expected!==200) return;
+  if(r.headers.get('content-type').includes('application/json')) return JSON.parse(data);
+  assert.ok(data.includes('"type":"done"'),data.slice(-400));
+}
+const list=async()=> (await request('child-chats')).nodes;
+const get=id=>request('child-chats/'+id);
+const act=(node,action='adopt',extra={},code)=>request('child-chats/'+node.id+'/'+action,
+  {version:node.version,parentId:node.parentId,...extra},code);
+const revise=(n,extra={},code)=>request('group-chat',{sessionId:group,requireExistingSession:true,agentIds:agents,
+  orchestration:'dispatch',message:'只考虑最新证据',replyTarget:{agentId:n.agentId},childRevision:{id:n.id,version:n.version},...extra},code);
+let browser;
+try {
+  await request('sessions');
+  assert.ok(db.getSession(root));
+  for (const [id,parent] of [['first',root],['nested','first'],['unrelated',root]]) {
+    db.createSession({id,kind:'direct',agent_id:'pi',title:'任务 '+id,model:'',created_at:now,updated_at:now});
+    setDelegationLink(id,parent,id==='unrelated'?undefined:'run-'+id);
+    for(const role of ['user','assistant']) db.createMessage({id:id+role,session_id:id,role,created_at:now,content:role+' '+id});
+    db.markRunStarted('run-'+id,id,'pi');
+    db.markRunFinished('run-'+id,'finished');
+  }
+  assert.equal((await fetch(local+'/api/child-chats')).ok,false);
+  assert.equal((await fetch(local+'/api/child-chats',{headers:{...headers,Origin:'https://example.invalid'}})).status,403);
+  const {bridgePath}=await import('../server/remote-boundary.ts');
+  assert.equal(bridgePath('/api/child-chats','GET'),false);
+  assert.equal(bridgePath('/api/child-chats/first/adopt','POST'),false);
+  const tree=await list();
+  assert.equal(tree.find(n=>n.id==='first').parentId,root);
+  assert.equal(tree.find(n=>n.id==='nested').parentId,'first');
+  assert.ok(!tree.find(n=>n.id==='unrelated'));
+  await request('child-chats/unrelated',undefined,404);
+  db.default.exec(`
+    INSERT INTO turn_usage (id,session_id,round_id,message_id,agent_id,status,started)
+      VALUES ('use','first','round','firstassistant','pi','ok',1);
+    INSERT INTO turn_file_reviews (session_id,round_id,status) VALUES ('first','round','ready');
+    INSERT INTO turn_file_changes (id,session_id,round_id,path) VALUES ('file','first','round','docs/notes.md');
+  `);
+  const first=await get('first');
+  assert.deepEqual(first.entries.map(e=>e.text),['user first','assistant first']);
+  assert.deepEqual(first.entries.at(-1).files,['docs/notes.md']);
+  assert.ok(first.canAdopt);
+  await act(first.node,'adopt',{parentId:'isolated'},409);
+  const posted=await act(first.node);
+  assert.match(db.getMessage(posted.note).content,/assistant first/);
+  await act(first.node,'adopt',{},409);
+  console.log('PASS nested delegation, ordinary contacts excluded, owner scope, original messages and guarded parent notification');
+
+  db.createMessage({id:'tools',session_id:'shared',role:'assistant',content:'parent-only',created_at:now,blocks:JSON.stringify([
+    {type:'thinking',text:'never-return-this'}, {type:'tool',name:'Agent',toolId:'T',status:'completed',
+      input:{description:'原生核对',prompt:'核对三项'},output:'核对完成'},
+    {type:'tool',name:'Read',toolId:'R',parentToolId:'T',input:{path:'docs.md',token:'key-only'},status:'completed',output:'文本'},
+    {type:'tool',name:'Task',toolId:'S',parentToolId:'T',input:{description:'下级检查'},status:'failed',isError:true},
+    {type:'tool',name:'Read',toolId:'N',input:{path:'other-only'},status:'completed'}
+  ])});
+  const native=(await list()).filter(n=>n.kind==='native');
+  assert.equal(native.length,2);
+  const read=native.find(n=>n.parentId==='shared');
+  assert.ok(native.some(n=>n.parentId===read.id && n.status==='failed'));
+  const detail=await get(read.id);
+  assert.equal(detail.canAdopt||detail.canCorrect,false);
+  assert.match(JSON.stringify(detail.entries),/docs.md/);
+  assert.doesNotMatch(JSON.stringify(detail),/parent-only|never-return-this|other-only|key-only/);
+  await act(read,'adopt',{},409);
+  await act(read,'pin',{pinned:true});
+  assert.equal((await get(read.id)).node.pinned,true);
+  await act(read,'pin',{pinned:false});
+  console.log('PASS native tree, read-only boundary, scoped tools, pin and unpin');
+
+  db.createSession({id:group,title:'小组验证',kind:'group',model:'',agent_id:null,agent_ids:JSON.stringify(agents),
+    orchestration:'dispatch',created_at:now,updated_at:now});
+  await request('group-chat',{sessionId:group,message:'实现一个搜索功能，写测试并逐项验证',agentIds:agents,orchestration:'dispatch',worktree:false});
+  const groupRows=(await list()).filter(n=>n.sessionId===group);
+  assert.equal(groupRows.length,4,JSON.stringify(groupRows.map(n=>[n.title,n.agentId,n.status])));
+  const [a,b,c,d]=plan.assignments.map(task=>groupRows.find(n=>n.title===task.subtask));
+  const before=await get(a.id);
+  assert.equal(before.entries.length,2);
+  assert.equal(before.node.adopted,1);
+  assert.deepEqual((await get(b.id)).dependencies,[{id:a.id,title:a.title}]);
+  assert.equal(before.canCorrect,true,before.notice);
+  const start=calls.length;
+  db.default.prepare("UPDATE child_tracks SET required=? WHERE id=?").run('["missing-fixture-ability"]',a.id);
+  assert.equal((await get(a.id)).canCorrect,false);
+  await revise(a,{},409);
+  db.default.prepare("UPDATE child_tracks SET required='[]' WHERE id=?").run(a.id);
+  await revise(a,{childRevision:{id:a.id,version:'old'}},409);
+  await revise(a,{permissionMode:'full'},400);
+  await revise(a,{sessionId:'shared'},400);
+  assert.equal(calls.length,start);
+  await revise(a,{replyTarget:{agentId:'opencode'}});
+  assert.equal(calls.length,start+1);
+  assert.equal(calls.at(-1).agent,'opencode');
+  const revised=await get(a.id);
+  assert.equal(revised.node.status,'pending');
+  assert.ok(revised.canAdopt);
+  assert.deepEqual(revised.entries.map(e=>e.revision),[undefined,1,undefined,2]);
+  assert.equal(revised.entries[1].text,before.entries[1].text);
+  const {groupHistory}=await import('../server/child-records.ts');
+  const context=()=>groupHistory(group,db.getMessagesBySession(group)).map(m=>m.content).join('\n');
+  assert.doesNotMatch(context(),/修订稿|只考虑最新证据/);
+  assert.equal((await get(b.id)).canCorrect,false);
+  await revise(a,{},409);
+  await act(a,'adopt',{},409);
+  assert.equal((await get(b.id)).node.status,'finished');
+  console.log('PASS isolated group revision and reassignment, revision history, stale client and permission override rejected');
+  const adopted=await act(revised.node);
+  assert.ok(context().includes(revised.entries[3].text));
+  assert.ok(!context().includes(before.entries[1].text));
+  assert.deepEqual(adopted.affected.sort(),[b.id,d.id].sort());
+  assert.equal((await get(a.id)).node.adopted,2);
+  assert.equal((await get(c.id)).node.version,c.version);
+  assert.equal((await get(d.id)).canCorrect,false);
+  const outdated=await get(b.id);
+  assert.equal(outdated.node.status,'stale');
+  assert.equal(outdated.canCorrect,true);
+  assert.equal(calls.length,start+1);
+  await revise(outdated.node);
+  assert.equal(calls.length,start+2);
+  assert.ok(!context().includes(outdated.entries.at(-1).text));
+  assert.ok(calls.at(-1).prompt.includes(revised.entries[3].text));
+  assert.ok(!calls.at(-1).prompt.includes(before.entries[1].text));
+  await act((await get(b.id)).node);
+  assert.equal((await get(d.id)).canCorrect,true);
+  console.log('PASS explicit adoption, transitive stale marking, ordered redo with latest input and unaffected branch preserved');
+  // Re-open the same temporary database and delegation file in a fresh process, with no in-memory indexes.
+  execFileSync(process.execPath,['--import','tsx','--input-type=module','-e',`
+    import assert from 'node:assert/strict';
+    import {groupTasks, outputs} from './server/child-records.ts';
+    import {assistantTaskIds} from './server/assistant/session-links.ts';
+    import db from './server/db.ts';
+    assert.ok(assistantTaskIds().includes('nested'));
+    const track=groupTasks().find(t=>t.task==='a');
+    assert.equal(outputs(track.id)[1].message,track.adopted);
+    assert.equal(db.prepare('SELECT count(*) AS c FROM child_native').get().c,2);
+    db.close();
+  `],{stdio:'pipe',timeout:30000});
+  console.log('PASS fresh process reloads delegation tree, adopted versions, file references and native index');
+
+  const named='named-members';
+  db.createSession({id:named,title:'点名检查',kind:'group',model:'',agent_id:null,agent_ids:JSON.stringify(agents),
+    orchestration:'dispatch',created_at:now,updated_at:now});
+  const ask=message=>request('group-chat',{sessionId:named,message,agentIds:agents,orchestration:'dispatch',worktree:false});
+  const namedRows=async()=>(await list()).filter(n=>n.sessionId===named);
+  await ask('你好');
+  await ask('@Pi 解释一下');
+  assert.equal((await namedRows()).length,0);
+  await ask('@Pi @OpenCode 请各自给出建议');
+  assert.deepEqual((await namedRows()).map(n=>n.agentId).sort(),['opencode','pi']);
+  const pick=(await namedRows())[0];
+  await revise(pick,{sessionId:named});
+  const second=await get(pick.id);
+  assert.equal(second.node.status,'pending');
+  await revise(second.node,{sessionId:named,message:'再精简一次'});
+  const third=await get(pick.id);
+  assert.equal(third.node.count,3);
+  assert.equal(third.node.adopted,1);
+  await act(second.node,'adopt',{},409);
+  await act(third.node);
+  assert.equal((await get(pick.id)).node.adopted,3);
+  await ask('大家怎么看这个方案？');
+  assert.ok((await namedRows()).some(n=>n.title.includes('独立发言')));
+  console.log('PASS solo replies excluded, named members grouped, repeated revisions work, superseded draft rejected, discussion recorded');
+
+  if(process.argv.includes('--ui')) {
+    const {chromium}=await import('playwright-core');
+    const {resolveChromePath}=await import('./lib/chrome.mjs');
+    browser=await chromium.launch({executablePath:resolveChromePath()});
+    const page=await browser.newPage({extraHTTPHeaders:headers,viewport:{width:1240,height:820},serviceWorkers:'block'});
+    page.setDefaultTimeout(10000);
+    const errors=[];
+    page.on('pageerror',e=>errors.push(e.message));
+    await page.route('**/*',r=>r.request().url().startsWith(local+'/') ? r.continue() : r.abort());
+    await page.route(/\/api\/(?:agents\/[^/]+\/)?models(?:\?|$)/,r=>r.fulfill({json:{models:[]}}));
+    await page.goto(local+'/chat/'+group);
+    const treeButton=id=>page.locator('[data-child-tree="'+id+'"] > button');
+    const row=id=>page.locator('[data-child-row="'+id+'"] > button');
+    const dialog=page.locator('[data-child-dialog]');
+    await treeButton(root).waitFor();
+    assert.equal(await treeButton(root).getAttribute('aria-expanded'),'false');
+    assert.equal(await page.locator('[data-conversation-item="first"]').count(),0);
+    await treeButton(root).click();
+    await treeButton('first').click();
+    await row('nested').click();
+    await dialog.locator('[data-child-open]').click();
+    await page.locator('[data-child-links]').waitFor();
+    await page.goto(local+'/chat/'+group);
+    await row('nested').waitFor();
+    const search=page.locator('[data-conversation-panel] .tc-sidebar-search input');
+    await search.fill('生成初稿');
+    await page.locator('[data-child-matches] [data-child-row="'+b.id+'"] > button').click();
+    await dialog.locator('[data-child-compare]').click();
+    assert.equal(await dialog.locator('[data-child-entry]').count(),2);
+    const upstream=dialog.locator('[data-child-related="dependencies"]');
+    await upstream.locator('summary').click();
+    await upstream.locator('button').click();
+    await dialog.locator('[data-child-entry="'+revised.entries[3].id+'"]').waitFor();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    await search.fill('');
+    await treeButton(group).click();
+    await row(d.id).click();
+    await dialog.locator('[data-child-correct]').click();
+    await dialog.locator('textarea').fill('按最新版更新最后一项');
+    await dialog.locator('[data-child-send]').click();
+    await dialog.locator('[data-child-adopt]').click();
+    if(process.env.CLAB_CHILD_CAPTURE) await page.screenshot({path:process.env.CLAB_CHILD_CAPTURE});
+    await dialog.locator('[data-child-confirm]').click();
+    await dialog.getByText(/已同步到上级/).waitFor();
+    await dialog.locator('input[type=search]').fill('最后一项');
+    assert.equal(await dialog.locator('[data-child-entry]').count(),1);
+    await dialog.locator('[data-child-pin]').click();
+    await page.locator('[data-child-pinned] [data-child-row="'+d.id+'"]').waitFor();
+    assert.equal(await row(d.id).count(),1);
+    await page.setViewportSize({width:390,height:780});
+    assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+2 && el.getBoundingClientRect().right<=innerWidth+1));
+    await page.setViewportSize({width:1240,height:820});
+    await page.goto(local+'/chat/shared');
+    await treeButton('shared').click();
+    await row(read.id).click();
+    await dialog.locator('[data-child-correct]').click();
+    await dialog.locator('textarea').fill('核实第三项');
+    const callCount=calls.length;
+    await dialog.locator('[data-child-send]').click();
+    const sender=page.locator('t-chat-sender textarea').first();
+    await sender.waitFor();
+    assert.match(await sender.inputValue(),/核实第三项/);
+    assert.equal(calls.length,callCount);
+    await row('nested').click();
+    await dialog.locator('[data-child-correct]').click();
+    await dialog.locator('textarea').fill('只补充二级任务');
+    await dialog.locator('[data-child-send]').click();
+    await dialog.locator('[data-child-compare]').waitFor();
+    assert.equal(calls.length,callCount+1);
+    assert.ok(db.getMessagesBySession('nested').some(m=>m.content==='只补充二级任务'));
+    assert.ok(!db.getMessagesBySession('first').some(m=>m.content==='只补充二级任务'));
+    assert.deepEqual(errors,[]);
+    console.log('PASS desktop tree, expansion, targeted correction, adoption, comparison, both searches, dependencies, pin, narrow layout and draft only');
+  }
+  db.default.prepare('UPDATE sessions SET archived_at=? WHERE id=?').run(now,group);
+  await request('child-chats/'+a.id,undefined,404);
+  assert.ok(!(await list()).some(n=>n.sessionId===group));
+  db.default.prepare('UPDATE sessions SET archived_at=NULL WHERE id=?').run(group);
+  assert.equal((await get(a.id)).node.adopted,2);
+  db.default.prepare('DELETE FROM messages WHERE id=?').run('tools');
+  await request('child-chats/'+read.id,undefined,404);
+  db.default.prepare('DELETE FROM sessions WHERE id=?').run(group);
+  await request('child-chats/'+a.id,undefined,404);
+  console.log('PASS deleted sources removed from index');
+} finally {
+  await browser?.close();
+  await close();
+}

@@ -269,7 +269,7 @@ export function VerifyPanel({ sessionId, messageId, cwd, rows, onUpdated, defaul
           <span className="tc-verify-meta">
             {merged
               .map(([, v]) => `${v.label} ${t(STATUS_KEY[v.status])}${v.durationMs ? ` ${fmtDuration(v.durationMs)}` : ''}`)
-              .join(' · ')}
+              .join('，')}
           </span>
         )}
         {merged.length === 0 && detected && commands.length > 0 && (

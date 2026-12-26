@@ -316,7 +316,7 @@ export function reindexMemory(): { core: number; user: number; skills: number; p
   for (const scope of listProjectScopes()) {
     const body = fs.existsSync(scope.corePath) ? fs.readFileSync(scope.corePath, 'utf8') : '';
     if (body.trim()) {
-      indexMemory('core', coreKey(scope), `项目记忆 · ${scope.key}`, body, scope.key);
+      indexMemory('core', coreKey(scope), `项目记忆：${scope.key}`, body, scope.key);
       projects += 1;
     }
     for (const f of readSkillsFrom(scope.skillsDir, 'project')) {
@@ -385,7 +385,7 @@ export function writeCoreMemory(text: string, cwd?: string | null): WriteResult 
     const r = writeFile(scope.corePath, text, CORE_MEMORY_BUDGET);
     // 空内容不建索引：否则检索会命中一条「空记忆」，点开什么都没有
     if (text.trim()) {
-      indexMemory('core', coreKey(scope), `项目记忆 · ${scope.key}`, text, scope.key);
+      indexMemory('core', coreKey(scope), `项目记忆：${scope.key}`, text, scope.key);
     } else {
       deleteMemory(coreKey(scope));
     }

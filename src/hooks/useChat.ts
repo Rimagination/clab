@@ -31,6 +31,7 @@ import {
   type TimingSummary,
 } from '../utils/runTiming';
 import { api } from '../api';
+import { savedDraftsKey } from '../composerActions';
 import { useTranslation } from '../i18n';
 
 const STORAGE_KEYS = {
@@ -103,6 +104,9 @@ interface NewChatOptions {
   imageModel?: string;
   keepComposerDraft?: boolean;
   resumePausedMessageId?: string;
+  queueItemId?: string;
+  continueQueue?: boolean;
+  queueRun?: { runId: string; userId: string };
   onAccepted?: () => void;
   knowledgePicks?: string[];
 }
@@ -243,6 +247,7 @@ interface Turn {
    * 不补这一下，thinking 块的 spinner 与秒表会一直挂着（假停止观感）。
    */
   seal?: () => void;
+  flushPending?: () => void;
 }
 
 export function useChat(options: UseChatOptions) {
@@ -284,6 +289,15 @@ export function useChat(options: UseChatOptions) {
    * 但**不同会话之间互不影响**，这才是用户要的。
    */
   const turnsRef = useRef<Map<string, Turn>>(new Map());
+  useEffect(() => {
+    if (!currentSessionId) return;
+    const reveal = () => {
+      if (!document.hidden) turnsRef.current.get(currentSessionId)?.flushPending?.();
+    };
+    reveal();
+    document.addEventListener('visibilitychange', reveal);
+    return () => document.removeEventListener('visibilitychange', reveal);
+  }, [currentSessionId]);
   /** 正在跑的会话 id。派生给 UI 的 `isLoading` 只反映**当前会话** */
   const [runningIds, setRunningIds] = useState<string[]>([]);
   const [pausingIds, setPausingIds] = useState<string[]>([]);
@@ -353,10 +367,16 @@ export function useChat(options: UseChatOptions) {
   const isLoading = currentSessionId ? runningIds.includes(currentSessionId) : false;
 
   const saveInput = useCallback((value: string) => writeDraft(currentSessionId, value), [currentSessionId, writeDraft]);
+  const appendDraftToSession = useCallback((id: string, note: string) => {
+    writeDraft(id, [readDraft(id).trimEnd(), note].filter(Boolean).join('\n\n'));
+  }, [readDraft, writeDraft]);
   const clearInputIfUnchanged = useCallback((value: string) => writeDraft(currentSessionId, '', value), [currentSessionId, writeDraft]);
   const discardDraft = useCallback((id: string) => {
     draftValues.current.delete(id);
-    try { localStorage.removeItem(STORAGE_KEYS.draftPrefix + id); }
+    try {
+      localStorage.removeItem(STORAGE_KEYS.draftPrefix + id);
+      localStorage.removeItem(savedDraftsKey(id));
+    }
     catch { /* Storage can be unavailable. */ }
   }, []);
 
@@ -435,7 +455,9 @@ export function useChat(options: UseChatOptions) {
     resumeChoice?: 'continue' | 'fresh' | 'skip'
   ) => {
     if (!messageContent.trim()) return;
-    const imagePrompt = regen || newChatOptions?.resumePausedMessageId ? undefined : imagePromptFromMessage(messageContent);
+    const watching = newChatOptions?.queueRun;
+    const imagePrompt = regen || newChatOptions?.resumePausedMessageId || watching || newChatOptions?.queueItemId
+      ? undefined : imagePromptFromMessage(messageContent);
     if (imagePrompt === '') {
       MessagePlugin.warning('请在 /生图 后输入图像描述。');
       return false;
@@ -451,6 +473,7 @@ export function useChat(options: UseChatOptions) {
        让他先点停止再发，等于把一次意图拆成两次操作。被打断的那轮照旧
        落库（部分产出保留），新指令成为下一轮。 */
     const busy = currentSessionId ? turnsRef.current.get(currentSessionId) : undefined;
+    if (watching && (busy || !currentSessionId || currentSession?.isLocal)) return false;
     if (busy?.pause || (busy && !busy.stopped && newChatOptions?.resumePausedMessageId)) return false;
     // `stopped` 的不算忙：用户按了停止之后 Map 里那条要等 finally 才摘掉，
     // 这中间他完全可能马上重发一条 —— 那一下不该被自己刚才的停止挡住。
@@ -474,7 +497,7 @@ export function useChat(options: UseChatOptions) {
       : null;
     const effectiveResumeChoice = newChatOptions?.resumePausedMessageId ? undefined
       : resumeChoice ?? (pendingHere && !isContinueRequest(messageContent) ? 'fresh' : undefined);
-    if (!resumeChoice && pendingHere) setResumePrompt(null);
+    if (pendingHere) setResumePrompt(null);
 
     let sessionId = currentSessionId;
     let currentCwd = currentSession?.cwd;
@@ -545,7 +568,7 @@ export function useChat(options: UseChatOptions) {
     }
 
     const imageMode = imagePrompt !== undefined || newChatOptions?.generateImage === true;
-    const tempUserMessageId = uuidv4();
+    const tempUserMessageId = watching?.userId ?? newChatOptions?.queueItemId ?? uuidv4();
     const tempAssistantMessageId = uuidv4();
     const draftOwner = currentSessionId;
     const sentDraft = readDraft(draftOwner);
@@ -557,7 +580,7 @@ export function useChat(options: UseChatOptions) {
       composerCleared = true;
     };
     const deliverySessionId = sessionId;
-    let deliveryPending = !!onDelivery && !!deliverySessionId && !regen;
+    let deliveryPending = !!onDelivery && !!deliverySessionId && !regen && !watching;
     const reportDelivery = (status: MessageDelivery['status']) => {
       if (deliverySessionId) onDelivery?.({ sessionId: deliverySessionId, messageId: tempUserMessageId, text: messageContent, status });
       if (status !== 'pending') deliveryPending = false;
@@ -619,7 +642,7 @@ export function useChat(options: UseChatOptions) {
     const controller = new AbortController();
     const turn: Turn = {
       controller,
-      runId: null,
+      runId: watching?.runId ?? null,
       stopped: false,
       canPause: !imageMode && !regen,
       // sessionId 理论上一定有（新对话路径在上面已经造好本地会话），
@@ -660,13 +683,15 @@ export function useChat(options: UseChatOptions) {
      * 默认开启：窗口被遮挡/最小化时 rAF 根本不触发，且 rafId 一旦非空
      * schedule() 就再不排新帧 —— 整轮 delta 闷在内存里，直到切回窗口
      * 才「一整块跳出来」（2026-10-19 用户实测复现的形态）。
-     * 所以每次 schedule() 都同时挂一个 120ms 的 setTimeout 双保险。
+     * 当前会话额外挂一个 120ms 的 setTimeout 双保险。切到其他会话后只更新列表预览。
      */
     let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let runId: string | null = null;
     let lastSeq = 0;
 
     const flushNow = () => {
+      // A timeout, stop or terminal event can win the race with the animation frame.
+      if (rafId != null) cancelAnimationFrame(rafId);
       rafId = null;
       if (fallbackTimer != null) {
         clearTimeout(fallbackTimer);
@@ -682,11 +707,21 @@ export function useChat(options: UseChatOptions) {
       });
     };
 
+    turn.flushPending = () => { if (fallbackTimer != null) flushNow(); };
+    let firstTextPending = true;
     const schedule = () => {
-      // 两条路谁先到都只提交一次（flushNow 开头把另一条取消），
-      // 内容最迟 120ms 后必达 React 状态，不再依赖窗口可见。
-      if (rafId == null) rafId = requestAnimationFrame(flushNow);
-      if (fallbackTimer == null) fallbackTimer = setTimeout(flushNow, 120);
+      // Inactive chats still consume every SSE event. Coalesce their list previews
+      // at most four times a second, and drain on focus, stop and completion.
+      const current = realSessionId === currentSessionIdRef.current;
+      if (!document.hidden && current) {
+        if (firstTextPending && blocks.some(block => block.type === 'text' && !!block.text)) {
+          firstTextPending = false;
+          flushNow();
+          return;
+        }
+        if (rafId == null) rafId = requestAnimationFrame(flushNow);
+      }
+      if (fallbackTimer == null) fallbackTimer = setTimeout(flushNow, current ? 120 : 250);
     };
 
     /**
@@ -703,17 +738,21 @@ export function useChat(options: UseChatOptions) {
     const patchAssistant = (patch: Partial<Message>) => {
       setSessions(prev => prev.map(s => {
         if (s.id !== realSessionId) return s;
-        return {
-          ...s,
-          messages: s.messages.map(m =>
-            m.id === realAssistantMessageId ? { ...m, ...patch } : m
-          ),
-        };
+        const tail = s.messages.length - 1;
+        const index = s.messages[tail]?.id === realAssistantMessageId ? tail :
+          s.messages.findIndex(message => message.id === realAssistantMessageId);
+        if (index < 0) return s;
+        const messages = s.messages.slice();
+        messages[index] = { ...messages[index], ...patch };
+        return { ...s, messages };
       }));
     };
 
     try {
-      const response = await api.stream(imageMode ? '/api/image' : '/api/chat', {
+      // The server owns automatic delivery. Rejoining its existing stream must never POST a second turn.
+      const response = watching
+        ? await api.stream(`/api/runs/${encodeURIComponent(watching.runId)}/stream?after=0`, { signal: controller.signal })
+        : await api.stream(imageMode ? '/api/image' : '/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         // A122：停止时掐掉这条流（生图端点同样受益：断开即中止）
@@ -740,6 +779,7 @@ export function useChat(options: UseChatOptions) {
           clientMessageId: tempUserMessageId,
           requireExistingSession: !!currentSession && !currentSession.isLocal,
           message: messageContent,
+          promptSuggestions: !regen && !newChatOptions?.keepComposerDraft,
           knowledgePicks: newChatOptions?.knowledgePicks,
           model: selectedModel,
           systemPrompt,
@@ -765,6 +805,8 @@ export function useChat(options: UseChatOptions) {
           // A207：用户已确认「继续 / 新建 / 跳过」，本轮不再弹同一个确认
           ...(effectiveResumeChoice ? { resumeChoice: effectiveResumeChoice } : {}),
           resumePausedMessageId: newChatOptions?.resumePausedMessageId,
+          queueItemId: newChatOptions?.queueItemId,
+          continueQueue: newChatOptions?.continueQueue,
         })
       });
 
@@ -821,7 +863,7 @@ export function useChat(options: UseChatOptions) {
 
         errorText = `${imageMode ? '生图失败' : '请求失败'}：${detail}`;
         if (deliveryPending) reportDelivery(response.status >= 500 || response.status === 408 ? 'unknown' : 'rejected');
-        else if (newChatOptions?.resumePausedMessageId) {
+        else if (newChatOptions?.resumePausedMessageId || newChatOptions?.queueItemId) {
           setSessions(prev => prev.map(s => s.id === sessionId ? {
             ...s, messages: s.messages.filter(m => m.id !== tempUserMessageId && m.id !== tempAssistantMessageId),
           } : s));
@@ -1066,6 +1108,9 @@ export function useChat(options: UseChatOptions) {
             }
             patchAssistant({
               isStreaming: false,
+              ...(data.canSuggestPrompt && data.status === 'ok' && !turn.stopped &&
+                (currentSessionIdRef.current === realSessionId || currentSessionIdRef.current === sessionId)
+                ? { suggestionRunId: data.runId } : {}),
               durationMs: typeof data.durationMs === 'number' ? data.durationMs : undefined,
               cost: typeof data.cost === 'number' ? data.cost : undefined,
               tokens: typeof data.tokens === 'number' ? data.tokens : undefined,
@@ -1188,7 +1233,7 @@ export function useChat(options: UseChatOptions) {
    * 「刚刚看到的」；前端重发一遍内容即可，后端不会重复落库。
    */
   const regenerate = useCallback(
-    async (message: Message) => {
+    async (message: Message, action?: { freshNative?: boolean }) => {
       if (isLoading) return;
       const msgs = currentSession?.messages ?? [];
       const idx = msgs.findIndex(m => m.id === message.id);
@@ -1207,7 +1252,13 @@ export function useChat(options: UseChatOptions) {
       const options = image || message.imageGeneration
         ? { generateImage: true, imageSize: image?.size, imageModel: image?.model ?? message.model }
         : undefined;
-      await sendMessage(prompt, options, undefined, { replaceMessageId: message.id });
+      await sendMessage(
+        prompt,
+        options,
+        undefined,
+        { replaceMessageId: message.id },
+        action?.freshNative ? 'fresh' : undefined
+      );
     },
     [currentSession, isLoading, sendMessage]
   );
@@ -1265,8 +1316,10 @@ export function useChat(options: UseChatOptions) {
     runningIds,
     inputValue,
     setInputValue: saveInput,
+    appendDraftToSession,
     clearInputIfUnchanged,
     discardDraft,
+    hasComposerDraft: (id: string) => Boolean(draftValues.current.get(id)?.trim()),
     sendMessage,
     regenerate,
     handleStop,

@@ -1,22 +1,21 @@
-import { CompactButton } from './CompactButton';
-import { useState, useEffect, useCallback, type CSSProperties } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, type CSSProperties } from 'react';
+import { SettingsNavigation, sections, type SettingsSectionKey } from './SettingsNavigation';
+import { WorkspaceSettings, type WorkspaceSettingsProps } from './WorkspaceSettings';
+import { modifierRequiredForSend, saveSendWithModifier } from '../prefs';
+import './settings-page.css';
 import { useSearchParams } from 'react-router-dom';
 import { useOverflowY } from '../hooks/useOverflowY';
 import { emitEnvChanged } from '../lib/credentialEvents';
 import { 
-  Form, 
   Input, 
-  Textarea, 
   Button, 
-  Tooltip,
-  Popconfirm,
   MessagePlugin,
   Loading,
   Link,
   Tag,
   Switch
 } from 'tdesign-react';
-import { AppWindow, Bot, ChevronLeft, Sparkles, Code, FileText, Globe, Lightbulb, Monitor, Sun, Moon, KeyRound, X, Shield, Layers, Palette, Info, UserRound, Plus, PencilLine, Trash2, Check, CircleCheck, CircleX, RefreshCw, Power, Minimize2, HelpCircle, Network } from 'lucide-react';
+import { AppWindow, Globe, Monitor, Sun, Moon, Trash2, Check, CircleCheck, CircleX, RefreshCw, Power, Minimize2, HelpCircle } from 'lucide-react';
 import { EnumSelect } from './EnumSelect';
 import { SettingDisclosure } from './SettingDisclosure';
 import { ImageSettings } from './ImageSettings';
@@ -33,17 +32,20 @@ import {
   type InterfaceLanguage,
   type MessageKey,
 } from '../i18n';
-import { ProviderSettings } from './ProviderSettings';
+import { SharedProviderSettings } from './SharedProviderSettings';
 import { ModelCatalogSettings } from './ModelCatalogSettings';
 import { ModelRouteSettings } from './ModelRouteSettings';
 import { MemoryPanel } from './MemoryPanel';
+import { KbSettingsPanel } from './kb/KbSettingsPanel';
 import { PermissionRulesPanel } from './PermissionRulesPanel';
 import { ProfilePanel } from './ProfilePanel';
+import { PureModeSetting } from './PureModeSetting';
+import { PromptSuggestionSetting } from './PromptSuggestionSetting';
 import { CollaborationPanel } from './CollaborationPanel';
 import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { WechatBinding } from './WechatBinding';
 import AboutPanel from './AboutPanel';
-import { CustomAgent, PermissionMode, ThemePreference, RegisteredAgent } from '../types';
+import { ThemePreference, RegisteredAgent } from '../types';
 import {
   TRANSPARENCY_DEFAULT,
   TRANSPARENCY_MAX,
@@ -62,15 +64,12 @@ import {
   type GlowPrefs,
 } from '../uiPrefs';
 import { api } from '../api';
+import { ACCENT_PRESET_OPTIONS, useAccentPreset } from '../accentPreset';
 
-interface SettingsPageProps {
-  agents: CustomAgent[];
+interface SettingsPageProps extends WorkspaceSettingsProps {
   registeredAgents: RegisteredAgent[];
   hiddenAgents: RegisteredAgent[];
   onViewAgent: (agentId: string) => void;
-  onAdd: (agent: Omit<CustomAgent, 'id' | 'createdAt' | 'updatedAt'>) => CustomAgent;
-  onUpdate: (id: string, updates: Partial<Omit<CustomAgent, 'id' | 'createdAt'>>) => void;
-  onDelete: (id: string) => void;
   remoteChatSessionId?: string;
   /** 当前主题偏好（跟随系统 / 浅色 / 深色） */
   themePreference: ThemePreference;
@@ -133,65 +132,6 @@ const THEME_OPTIONS: Array<{
 
 type LoginMethod = 'env' | 'cli' | 'none';
 
-/**
- * A28：设置页从「一长条」改成「分区」。
- *
- * 之前三个分区（外观 / 登录配置 / Agent 配置）首尾相连堆在同一页里，
- * 加起来近 600 行高，找一个设置要从头滚到尾。现在左侧一条分区导航 +
- * 右侧只渲染当前分区 —— 一次只面对一组设置。
- *
- * ⚠️ 三个 key 是硬编码的三块内容，不是从数据生成的：它们各自依赖不同的
- * 后端数据（登录状态 / agents 列表），抽成数据驱动只会把条件渲染藏得更深。
- */
-type SettingsSectionKey =
-  | 'profile'
-  | 'memory'
-  | 'permission'
-  | 'appearance'
-  | 'login'
-  | 'models'
-  | 'image'
-  | 'agents'
-  | 'collab'
-  | 'about';
-
-const SETTINGS_SECTIONS: Array<{
-  key: SettingsSectionKey;
-  labelKey: MessageKey;
-  hintKey: MessageKey;
-  Icon: typeof Monitor;
-}> = [
-  // A115（需求「增加用户更换自己头像和昵称的功能」）：排第一。
-  // 这是唯一一项「关于我而不是关于软件」的设置，放在最前面才找得到 ——
-  // 设置页的通行做法是把个人资料摆在首位。
-  {
-    key: 'profile',
-    labelKey: 'settings.section.profile',
-    hintKey: 'settings.section.profileHint',
-    Icon: UserRound,
-  },
-  { key: 'memory', labelKey: 'settings.section.memory', hintKey: 'settings.section.memoryHint', Icon: Lightbulb },
-  {
-    key: 'permission',
-    labelKey: 'settings.section.permission',
-    hintKey: 'settings.section.permissionHint',
-    Icon: Shield,
-  },
-  {
-    key: 'appearance',
-    labelKey: 'settings.section.appearance',
-    hintKey: 'settings.section.appearanceHint',
-    Icon: Palette,
-  },
-  { key: 'login', labelKey: 'settings.section.login', hintKey: 'settings.section.loginHint', Icon: KeyRound },
-  { key: 'models', labelKey: 'settings.section.models', hintKey: 'settings.section.modelsHint', Icon: Layers },
-  { key: 'image', labelKey: 'settings.section.image', hintKey: 'settings.section.imageHint', Icon: Sparkles },
-  { key: 'agents', labelKey: 'settings.section.agents', hintKey: 'settings.section.agentsHint', Icon: Bot },
-  { key: 'collab', labelKey: 'settings.section.collab', hintKey: 'settings.section.collabHint', Icon: Network },
-  // 排最后：这是「偶尔来一次」的分区，不该抢占前六项的位置
-  { key: 'about', labelKey: 'settings.section.about', hintKey: 'settings.section.aboutHint', Icon: Info },
-];
-
 interface LoginStatus {
   isLoggedIn: boolean;
   checking: boolean;
@@ -207,80 +147,6 @@ interface LoginStatus {
     baseUrl?: string;
   };
 }
-
-const PRESET_ICONS = [
-  { name: 'Bot', icon: Bot },
-  { name: 'Sparkles', icon: Sparkles },
-  { name: 'Code', icon: Code },
-  { name: 'FileText', icon: FileText },
-  { name: 'Globe', icon: Globe },
-  { name: 'Lightbulb', icon: Lightbulb },
-];
-
-// 预设色板 —— 全部取自腾讯调色板。
-// 原先混入了 Material Design 的 #a25eb5 / #5c6bc0 / #26a69a，
-// 与相邻的腾讯蓝/绿放在一排时明显是两个体系，故统一替换为
-// 腾讯紫 #834EC2、腾讯靛 #4B5EAA、腾讯青 #0E7A5F（与"擅长领域"标签同源）。
-const PRESET_COLORS = [
-  '#1f1f1f', '#5f5e5a', '#00a870', '#ed7b2f',
-  '#e34d59', '#834ec2', '#b0479e', '#0e7a8c',
-];
-
-// UI-审查 P1：选项名从英文原词改为中英一致的 label key（复用 ChatInput 的同一组文案），
-// 避免把「全放行」这种危险档显示成英文原词 + 绿色（绿=安全的暗示是误导）。
-const PERMISSION_MODES: {
-  value: PermissionMode;
-  labelKey: MessageKey;
-  descKey: MessageKey;
-  danger?: boolean;
-}[] = [
-  { value: 'default', labelKey: 'chat.permission.default', descKey: 'chat.permission.defaultDesc' },
-  { value: 'acceptEdits', labelKey: 'chat.permission.acceptEdits', descKey: 'chat.permission.acceptEditsDesc' },
-  { value: 'plan', labelKey: 'chat.permission.plan', descKey: 'chat.permission.planDesc' },
-  {
-    value: 'bypassPermissions',
-    labelKey: 'chat.permission.bypass',
-    descKey: 'chat.permission.bypassDesc',
-    danger: true,
-  },
-];
-
-const PRESET_TEMPLATES: Array<{
-  nameKey: MessageKey;
-  descKey: MessageKey;
-  systemPrompt: string;
-  icon: string;
-  color: string;
-}> = [
-  {
-    nameKey: 'settings.agents.template.codeName',
-    descKey: 'settings.agents.template.codeDesc',
-    systemPrompt: '你是一个专业的编程助手。你擅长编写、审查和解释代码。请提供清晰、高效且符合最佳实践的代码解决方案。在解释时，请考虑代码的可读性、性能和可维护性。',
-    icon: 'Code',
-    color: '#0e7a8c',
-  },
-  {
-    nameKey: 'settings.agents.template.writeName',
-    descKey: 'settings.agents.template.writeDesc',
-    systemPrompt: '你是一个专业的写作助手。你擅长撰写、编辑和优化各类文档，包括文章、报告、邮件等。请帮助用户提升文字表达的清晰度、逻辑性和吸引力。',
-    icon: 'FileText',
-    color: '#00a870',
-  },
-  {
-    nameKey: 'settings.agents.template.translateName',
-    descKey: 'settings.agents.template.translateDesc',
-    systemPrompt: '你是一个专业的翻译助手。你精通多种语言，能够提供准确、自然、符合语境的翻译。请在翻译时保持原文的语气和风格，同时确保目标语言的地道表达。',
-    icon: 'Globe',
-    color: '#ed7b2f',
-  },
-  {
-    nameKey: 'settings.agents.template.creativeName',
-    descKey: 'settings.agents.template.creativeDesc',
-    systemPrompt: '你是一个富有创意的助手。你善于头脑风暴、提供创新想法和独特视角。请帮助用户突破思维定式，探索新的可能性，激发创造力。',
-    icon: 'Lightbulb',
-    color: '#834ec2',
-  },
-];
 
 /**
  * T5-3：「打开登录终端」的目标条目。
@@ -317,13 +183,10 @@ function GroupDivider() {
 }
 
 export function SettingsPage({
-  agents, 
+  sessions, onSchedules, onRestore,
   registeredAgents,
   hiddenAgents,
   onViewAgent,
-  onAdd, 
-  onUpdate, 
-  onDelete,
   remoteChatSessionId,
   themePreference,
   onThemePreferenceChange,
@@ -334,19 +197,24 @@ export function SettingsPage({
   onClose
 }: SettingsPageProps) {
   const { t } = useTranslation();
+  const [accentPreset, setAccentPreset] = useAccentPreset();
   const [settingsParams, setSettingsParams] = useSearchParams();
   const credentialTarget = settingsParams.get('agent');
-  const [editingAgent, setEditingAgent] = useState<CustomAgent | null>(null);
-  const [isCreating, setIsCreating] = useState(false);
-  const [formData, setFormData] = useState({
-    name: '',
-    description: '',
-    systemPrompt: '',
-    icon: 'Bot',
-    color: '#1f1f1f',
-    permissionMode: 'default' as PermissionMode,
-  });
-  
+  const raw = settingsParams.get('section');
+  const serviceLink = settingsParams.get('shared') === '1' || settingsParams.has('provider');
+  const requested = serviceLink ? 'providers' : raw === 'language' ? 'appearance' : raw === 'image' ? 'login' : raw || (credentialTarget ? 'login' : 'profile');
+  const [providerView, resetProviderView] = useState(0);
+  const current = sections.find(item => item.key === requested) ?? sections[0];
+  const section = current.key;
+  const [target, setTarget] = useState<{ section: SettingsSectionKey; selector: string }>();
+  const [modifiedSend, setModifiedSend] = useState(modifierRequiredForSend);
+  const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
+  const setSection = (key: SettingsSectionKey, selector?: string) => {
+    if (key === 'providers' && section === key) resetProviderView(i => i + 1);
+    setTarget(selector ? { section: key, selector } : undefined);
+    if (key !== section || settingsParams.size > 1 || raw === 'image') setSettingsParams(key === 'profile' ? {} : { section: key });
+    else if (!selector) panelScrollEl?.scrollTo(0, 0);
+  };
   // 登录状态
   const [loginStatus, setLoginStatus] = useState<LoginStatus>({
     isLoggedIn: false,
@@ -449,11 +317,6 @@ export function SettingsPage({
     }
   };
 
-  // 初始化时检查登录状态
-  useEffect(() => {
-    checkLoginStatus();
-  }, [checkLoginStatus]);
-
   /**
    * 从「获取」卡片跳过来时定位到那条凭据行（A71）。
    *
@@ -485,97 +348,36 @@ export function SettingsPage({
     };
   }, [credentialTarget]);
 
-  const resetForm = () => {
-    setFormData({
-      name: '',
-      description: '',
-      systemPrompt: '',
-      icon: 'Bot',
-      color: '#1f1f1f',
-      permissionMode: 'default',
-    });
-    setEditingAgent(null);
-    setIsCreating(false);
-  };
-
-  const handleEdit = (agent: CustomAgent) => {
-    if (agent.id === 'default') return;
-    setEditingAgent(agent);
-    setFormData({
-      name: agent.name,
-      description: agent.description || '',
-      systemPrompt: agent.systemPrompt,
-      icon: agent.icon || 'Bot',
-      color: agent.color || '#1f1f1f',
-      permissionMode: agent.permissionMode || 'default',
-    });
-    setIsCreating(true);
-  };
-
-  const handleSave = () => {
-    if (!formData.name.trim() || !formData.systemPrompt.trim()) {
-      MessagePlugin.warning(t('settings.agents.nameRequired'));
-      return;
-    }
-
-    if (editingAgent) {
-      onUpdate(editingAgent.id, formData);
-      MessagePlugin.success(t('settings.agents.updated'));
-    } else {
-      onAdd(formData);
-      MessagePlugin.success(t('settings.agents.created'));
-    }
-    resetForm();
-  };
-
-  const handleUseTemplate = (template: typeof PRESET_TEMPLATES[0]) => {
-    setFormData({
-      name: t(template.nameKey),
-      description: t(template.descKey),
-      systemPrompt: template.systemPrompt,
-      icon: template.icon,
-      color: template.color,
-      // 模板里没有权限模式，沿用用户当前的选择，别把他刚改过的值重置掉
-      permissionMode: formData.permissionMode,
-    });
-    setIsCreating(true);
-  };
-
-  const handleDelete = (id: string) => {
-    onDelete(id);
-    MessagePlugin.success(t('settings.agents.deleted'));
-  };
-
-  const getIconComponent = (iconName: string) => {
-    const preset = PRESET_ICONS.find(p => p.name === iconName);
-    return preset ? preset.icon : Bot;
-  };
-
-  const customAgents = agents.filter(a => a.id !== 'default');
-
-  const section = SETTINGS_SECTIONS.find(item => item.key === settingsParams.get('section'))?.key ?? 'profile';
-  const setSection = (key: SettingsSectionKey) => {
-    if (key !== section) setSettingsParams(key === 'profile' ? {} : { section: key });
-  };
-
-  /**
-   * A138：切换分区时内容区回到顶部。
-   *
-   * 这是「弹窗固定高度」的配套，不是可选项。改成固定 700px 之后，短内容分区
-   * 也会有一个固定高度的滚动容器：从「记忆」滚到一半切到「关于与隐私」，
-   * 两边的内容都比容器高，浏览器**不会**帮你把 scrollTop 夹回来 ——
-   * 用户会落在新分区的半截，看着像内容丢了。
-   *
-   * 用 `scrollTop = 0` 而不是 `scrollTo({ behavior:'smooth' })`：
-   * 切分区是「换了一页」，不该有滚动动画抢在内容替换之前跑。
-   */
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (panelScrollEl) panelScrollEl.scrollTop = 0;
   }, [section, panelScrollEl]);
 
-  // A129：通讯录「+ → 添加模型厂商」带 `provider=add` 过来时，厂商表单
-  // 直接展开。不这么做的话，用户落在「登录配置」顶部还得自己往下找。
-  const autoOpenProvider = settingsParams.get('provider') === 'add';
+  // A search hit can be inside a disclosure, or arrive after an async settings request.
+  useEffect(() => {
+    if (!panelScrollEl || !target) return;
+    if (section !== target.section) { setTarget(undefined); return; }
+    const reveal = () => {
+      const row = panelScrollEl.querySelector<HTMLElement>(target.selector);
+      if (!row) return false;
+      const details = row.closest('details');
+      if (details) details.open = true;
+      row.querySelector<HTMLButtonElement>('[data-credential-toggle][aria-expanded="false"]')?.click();
+      const focus = details?.querySelector('summary') ?? row;
+      if (!focus.hasAttribute('tabindex') && !focus.matches('button, input, summary')) focus.tabIndex = -1;
+      focus.focus({ preventScroll: true });
+      focus.scrollIntoView({ block: details || row.offsetHeight > panelScrollEl.clientHeight ? 'start' : 'nearest', inline: 'nearest' });
+      focus.classList.remove('settings-match');
+      void focus.offsetWidth;
+      focus.classList.add('settings-match');
+      setTarget(undefined);
+      return true;
+    };
+    if (reveal()) return;
+    const observer = new MutationObserver(() => { if (reveal()) observer.disconnect(); });
+    observer.observe(panelScrollEl, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [panelScrollEl, section, target]);
+
 
   const workbuddyContent = section === 'login' && (
     <div className="space-y-4" data-workbuddy-credentials>
@@ -794,7 +596,7 @@ export function SettingsPage({
           T5-1：归入组一「WorkBuddy 登录」。 */}
       <div className="mt-8" data-workbuddy-profile-section>
         <h3
-          className="mb-3 flex items-center gap-1.5 text-sm font-medium"
+          className="tc-section-title mb-3 flex items-center gap-1.5"
           style={{ color: 'var(--td-text-color-primary)' }}
         >
           {t('settings.wbProfile.title')}
@@ -812,128 +614,56 @@ export function SettingsPage({
   );
 
   return (
-    <div
-      className="flex min-w-0 flex-1 flex-col"
-      style={{ backgroundColor: 'var(--tc-surface-content)' }}
-    >
-      <h1 className="sr-only">{t('settings.title')}</h1>
-      {(onBack || onClose) && (
-        <header className="flex shrink-0 items-center gap-2 px-4 pt-3">
-          {onBack && (
-            <button type="button" className="tc-icon-btn h-7 w-7 text-[var(--td-text-color-secondary)]" aria-label={t('settings.back')} onClick={onBack}>
-              <ChevronLeft size={16} aria-hidden="true" />
-            </button>
-          )}
-          {onClose && (
-            <button type="button" className="tc-icon-btn ml-auto h-7 w-7 text-[var(--td-text-color-secondary)]" aria-label={t('settings.close')} onClick={onClose} data-settings-close>
-              <X size={16} aria-hidden="true" />
-            </button>
-          )}
+    <div className="settings-shell">
+      <SettingsNavigation current={section} onSelect={setSection} onClose={onClose} onBack={onBack} />
+      <div className="settings-content">
+        <header className="settings-heading">
+          <h2 id="settings-heading">{t(current.label)}</h2>
         </header>
-      )}
+        <div ref={panelScrollRef} className="settings-scroll tc-scroll-fade"
+          role="region" aria-labelledby="settings-heading" data-fade={panelOverflowing ? '1' : undefined}>
+          <div className="settings-body" data-settings-panel={section}>
 
-      <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
-        {/* 左侧分区导航。宽屏才占位，窄屏换成下面那条横向滚动条 ——
-            mp 宽度下再切一条竖栏会把内容挤成一拃宽。 */}
-        <nav
-          /* i18n pilot：168px 是按「助手人设」「关于与隐私」这类四字中文量出来的；
-             英文最长项 `Assistant personas`（17 字符）加上图标与内边距约 186px。
-             固定栏宽放宽到 188px，避免英文标签被 ellipsis 吞掉。宽屏下内容区
-             仍有 452px 以上，窄屏本来就换成横向药丸，不受影响。 */
-          className="hidden w-[188px] shrink-0 flex-col gap-1 overflow-y-auto border-r py-4 pl-4 pr-2 sm:flex"
-          style={{ borderColor: 'var(--tc-divider)' }}
-          aria-label={t('settings.sections')}
-        >
-          {SETTINGS_SECTIONS.map(({ key, labelKey, hintKey, Icon }) => {
-            const active = section === key;
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setSection(key)}
-                aria-current={active ? 'page' : undefined}
-                // A37：每一项下面那行灰色小字去掉了（需求「取消组件内的小字」）。
-                // 信息没有丢 —— 挂到 title 上，悬停仍能看到这一区管什么；
-                // 常驻显示时它只是把三个按钮各撑高一行，读起来像目录。
-                title={t(hintKey)}
-                className="relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--tc-fill-hover)]"
-                style={{
-                  backgroundColor: active ? 'var(--td-brand-color-light)' : 'transparent',
-                  /* A134：选中态加 1px 内嵌品牌色边框，与悬停态的淡底明显区分。
-                     用 inset box-shadow 而不是 border，避免改变按钮尺寸（border
-                     会让宽度 +2px，选中/取消时整行横向跳动）。 */
-                  boxShadow: active ? 'inset 0 0 0 1px var(--td-brand-color)' : 'none',
-                  color: active ? 'var(--td-brand-color)' : 'var(--td-text-color-primary)',
-                }}
-                data-settings-section={key}
-              >
-                <Icon size={16} className="shrink-0" />
-                {/* `text-sm` 是本项目唯一一处 Tailwind 裸字号；换成 --text-body-lg(14px)，
-                    与设置页其余文字同一刻度 */}
-                <span className="text-body-lg">{t(labelKey)}</span>
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* 窄屏：分区变成横向滚动的药丸。只显示标签不显示 hint ——
-            一屏要放三个，hint 会把每个药丸撑到两行。 */}
-        <nav
-          className="scrollbar-none flex min-w-0 shrink-0 items-center gap-2 overflow-x-auto border-b px-4 py-2 sm:hidden"
-          style={{ borderColor: 'var(--tc-divider)' }}
-          aria-label={t('settings.sections')}
-        >
-          {SETTINGS_SECTIONS.map(({ key, labelKey, Icon }) => {
-            const active = section === key;
-            return (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setSection(key)}
-                aria-current={active ? 'page' : undefined}
-                className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-secondary transition-colors"
-                style={{
-                  backgroundColor: active ? 'var(--td-brand-color-light)' : 'var(--td-bg-color-component)',
-                  // A115：与宽屏那条导航同一套对比度口径（见上面对未选中项的说明）。
-                  // 药丸上多一层 border：未选中态的底是 --td-bg-color-component，
-                  // 和面板底只差一档，没有边线时三个药丸会糊成一片。
-                  // A115 续：边线走 --tc-edge-strong（7% 墨，控件轮廓档）——
-                  // 原来的 10% 是「把界面切成格子」的老语言，7% 在一排
-                  // 小药丸上仍然立得住。
-                  color: active ? 'var(--td-brand-color)' : 'var(--td-text-color-primary)',
-                  border: active ? '1px solid transparent' : '1px solid var(--tc-edge-strong)',
-                }}
-              >
-                <Icon size={14} />
-                {t(labelKey)}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* 底部留白比顶部大一档：参考图的滚动区在裁切位置看不到底边，
-            但「最后一行不贴边」是硬要求 —— 24px 在深色下仍会让末行文字
-            贴着弹窗圆角，故取下 32 / 上 24。 */}
-        <div
-          ref={panelScrollRef}
-          className="tc-scroll-fade min-h-0 min-w-0 flex-1 overflow-y-auto px-4 pb-8 pt-6 sm:px-6"
-          data-fade={panelOverflowing ? '1' : undefined}
-        >
-          <div className="w-full space-y-8" data-settings-panel={section}>
-
-        {/* ── 我的资料（A115）────────────────────────────────────
-            需求「增加用户更换自己头像和昵称的功能，昵称可以被 agent 识别」。
-            昵称由服务端存（server/user-profile.ts）并在 registry.stream() 时
-            注入 systemPrompt —— 所以这里的保存是一次 PUT，不是纯本地 state。
-            头像只在本机界面上用，但和昵称放一起改，用户少一个入口。 */}
-        {section === 'profile' && <ProfilePanel />}
-        {section === 'image' && <ImageSettings />}
-
-        {/* ── 记忆（A38）────────────────────────────────────────
-            导航里排第一，但**默认落点仍是外观**：一是指定默认分区会让
-            一批按「进来就该看到主题卡」断言的探针失效；二是「外观」确实是
-            用户调得最频繁的那一项。要改默认只需要动上面的 useState。 */}
+        {section === 'profile' && <>
+          <ProfilePanel />
+          <section>
+            <h2 className="tc-section-title">{t('settings.appearance.groupWindow')}</h2>
+            <div className="clab-setting-surface settings-enums">
+              <CloseBehaviorSetting />
+              <LinkOpenModeSetting />
+            </div>
+          </section>
+          <section data-shortcuts>
+            <h2 className="tc-section-title">{t('settings.shortcuts')}</h2>
+            <div className="clab-setting-surface">
+              {[[t('settings.globalSearch'), 'K'], [t('settings.openSettings'), ','], [t('settings.search'), 'F']].map(([label, key]) =>
+                <div className="clab-setting-row" key={key}>
+                  <span>{label}</span><span className="settings-keys"><kbd>{mod}</kbd><kbd>{key}</kbd></span>
+                </div>)}
+            </div>
+          </section>
+        </>}
+        {section === 'chat' && <>
+          <section data-send-key>
+            <h2 className="tc-section-title">{t('settings.input')}</h2>
+            <div className="clab-setting-surface">
+              <div className="clab-setting-row">
+                <div className="clab-setting-row__text">
+                  <h3 className="clab-setting-row__heading">{t('settings.sendKey')}</h3>
+                  <p className="clab-setting-row__hint">{t(modifiedSend ? 'settings.enterNewline' : 'settings.shiftNewline')}</p>
+                </div>
+                <EnumSelect label={t('settings.sendKey')} value={modifiedSend ? 'modifier' : 'enter'}
+                  options={[{ value: 'enter', label: 'Enter' }, { value: 'modifier', label: mod + ' + Enter' }]}
+                  onChange={value => { saveSendWithModifier(value === 'modifier'); setModifiedSend(value === 'modifier'); }} />
+              </div>
+            </div>
+          </section>
+          <PromptSuggestionSetting />
+          <PureModeSetting />
+        </>}
+        {section === 'workspace' && <WorkspaceSettings sessions={sessions} onSchedules={onSchedules} onRestore={onRestore} />}
         {section === 'memory' && <MemoryPanel />}
+        {section === 'knowledge' && <KbSettingsPanel />}
 
         {/* ── 权限门禁（A40）────────────────────────────────────
             紧挨着「记忆」：两者都是「跨会话的行为配置」，区别是
@@ -954,136 +684,70 @@ export function SettingsPage({
           </>
         )}
 
-        {/* ── 外观 ────────────────────────────────────────────────
-            放在最前面：它是唯一一个「一进来就该看到」的设置，
-            而且不依赖任何后端数据 —— 就算登录检查还在转圈，
-            用户也已经能把界面调成自己喜欢的深浅色。
-            T1-1：内容区大标题取消（弹窗标题 + 导航选中态已足够）。
-            T4-1：退一步方案 —— 区内拆「界面 / 窗口行为」两个分组，
-            通栏分割线 + 组标题，不再从头滚到尾找不到边界。 */}
-        {section === 'appearance' && (
-        <div>
-          <h2 className="tc-section-title">{t('settings.appearance.groupInterface')}</h2>
-
-          {/* 语言区两项紧挨着（语义独立：一个管界面文案，一个管 Agent 回答正文）。
-              界面语言排在前面：它决定这一页其余文案的语言，属于「先选语言再调外观」
-              的阅读顺序。 */}
-          <InterfaceLanguageSetting />
-          <AnswerLanguageSetting />
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            {THEME_OPTIONS.map(({ value, labelKey, hintKey, Icon }) => {
-              const selected = themePreference === value;
-              return (
-                <button
-                  key={value}
-                  type="button"
-                  onClick={() => onThemePreferenceChange(value)}
-                  aria-pressed={selected}
-                  // A37：给探针一个稳定锚点。原先脚本按「固定浅色」这句说明文字
-                  // 定位按钮，而那行字本轮被删掉了 —— 用 data 属性定位不再受文案影响。
-                  data-theme-option={value}
-                  // A37：按钮里的灰色小字（「跟着 Windows 的深浅色设置走」等）
-                  // 去掉 —— 三个按钮的标签本身已经说清了全部意思，
-                  // 那行字只是把「跟随系统」四个字又解释了一遍。
-                  // 需要时悬停仍能看到（title）。
-                  title={t(hintKey)}
-                  className="relative flex items-center gap-3 rounded-lg p-3 text-left transition-all"
-                  style={{
-                    // 选中态用品牌色描边 + 淡底，不用实心填充：
-                    // 三张卡片并排，填实心会让视觉重心全压在被选中的那张上。
-                    backgroundColor: selected ? 'var(--td-brand-color-light)' : 'var(--td-bg-color-component)',
-                    // A37：描边 1.5px → 1px（需求「选中按钮后的描边调整细一些」）。
-                    // 1.5px 在 100% 不透明时像一圈实线，1px 才是「选中提示」的分量。
-                    // 两态都占 1px（未选中透明），选中/切换时卡片不跳。
-                    border: `1px solid ${selected ? 'var(--td-brand-color)' : 'transparent'}`,
-                  }}
-                >
-                  {/* T4-5：选中主题卡加对勾角标。A37 的用户反馈把描边压到了 1px，
-                      单靠 1px 描边 + 淡底在效果图口径下不够「一眼选中」——
-                      角标把选中态抬回来，描边维持 1px 不与 A37 打架。 */}
-                  {selected && (
-                    <span
-                      className="absolute -right-1.5 -top-1.5 flex h-[18px] w-[18px] items-center justify-center rounded-full"
-                      style={{ backgroundColor: 'var(--td-brand-color)', color: '#fff' }}
-                      data-theme-check
-                      aria-hidden
-                    >
-                      <Check size={11} />
-                    </span>
-                  )}
-                  {/* 图标盒：三枚本来就是 lucide 的线性图标（Sun / Moon / Monitor，
-                      路径 fill:none、stroke 2 → 18px 下有效描边 1.5px）。看起来「实心」
-                      的是外面那圈 36×36 色块：选中态品牌色实心 + 反色图标，白色笔画
-                      落在黑底上糊成一团。色块去掉、只留下尺寸与对齐用的空盒；选中态
-                      仍由卡片描边 + 淡底表达，图标保持单色（不因选中加色或加粗）。 */}
-                  <span
-                    className="flex h-9 w-9 shrink-0 items-center justify-center"
-                    style={{ color: 'var(--td-text-color-secondary)' }}
-                  >
-                    <Icon size={18} />
-                  </span>
-                  <span
-                    className="min-w-0 text-body-lg font-medium"
-                    style={{ color: 'var(--td-text-color-primary)' }}
-                  >
-                    {t(labelKey)}
+        {section === 'appearance' && <>
+          <section>
+            <h2 className="tc-section-title">{t('settings.theme')}</h2>
+            <div className="settings-themes" data-themes>
+              {THEME_OPTIONS.map(({ value, labelKey, hintKey, Icon }) => (
+                <button key={value} type="button" onClick={() => onThemePreferenceChange(value)}
+                  aria-pressed={themePreference === value} data-theme-option={value} title={t(hintKey)}>
+                  <span className="settings-preview" aria-hidden><span /><span /></span>
+                  <span className="settings-choice"><Icon size={14} />{t(labelKey)}
+                    {themePreference === value && <Check size={14} data-theme-check aria-hidden />}
                   </span>
                 </button>
-              );
-            })}
-          </div>
+              ))}
+            </div>
+            <div className="settings-accent-title">
+              <h3 className="tc-section-title">{t('settings.appearance.accentPreset')}</h3>
+              <InfoHint label={t('settings.appearance.accentPreset')} text={t('settings.appearance.accentPresetHint')} />
+            </div>
+            <div data-accent-cards>
+              {ACCENT_PRESET_OPTIONS.map(({ value, labelKey, swatch }) => (
+                <button key={value} type="button" onClick={() => setAccentPreset(value)} aria-pressed={accentPreset === value}
+                  title={t(labelKey)} data-accent-option={value}>
+                  <span className="settings-swatch" style={{ backgroundColor: swatch }} aria-hidden>
+                    {accentPreset === value && <Check size={14} data-accent-check />}
+                  </span>
+                  {t(labelKey)}
+                </button>
+              ))}
+            </div>
+          </section>
+          <section>
+            <h2 className="tc-section-title">{t('settings.section.language')}</h2>
+            <div className="clab-setting-surface settings-enums">
+              <InterfaceLanguageSetting />
+              <AnswerLanguageSetting />
+            </div>
+          </section>
+          {document.documentElement.dataset.clabGlass === '1' && <section>
+            <h2 className="tc-section-title">{t('settings.effects')}</h2>
+            <div className="clab-setting-surface settings-effects"><AppearanceSliders /></div>
+          </section>}
+        </>}
 
-          {/* A35：三个滑杆 + 一个统一的「还原」（T4-4 改文案）。
-              原来这里是 <TransparencySlider /> 与 <GlowSettings /> 各写一行，
-              两个组件各自管自己的复位入口（透明度靠双击、光斑靠一颗小链接），
-              用户找不到「一起还原」的办法。 */}
-          <AppearanceSliders />
-
-          <GroupDivider />
-
-          <h2 className="tc-section-title">{t('settings.appearance.groupWindow')}</h2>
-
-          <CloseBehaviorSetting />
-
-          <LinkOpenModeSetting />
-        </div>
+        {section === 'providers' && (
+          <SharedProviderSettings key={providerView} onSaved={onCredentialsSaved}
+            targetId={settingsParams.get('provider')} />
         )}
 
         {section === 'login' && (
-        <div>
           <div data-agent-credentials-section>
-            <h2 className="tc-section-title mb-3">{t('settings.login.agentCredentials')}</h2>
             <AgentCredentialSettings
               agents={registeredAgents}
               hiddenAgents={hiddenAgents}
               onViewAgent={onViewAgent}
               onSaved={onCredentialsSaved}
               onStartChat={onStartAgentChat}
+              onOpenWorkbuddy={checkLoginStatus}
               workbuddyStatus={loginStatus.checking ? t('settings.login.checking')
                 : t(loginStatus.isLoggedIn ? 'settings.login.detected' : 'settings.login.notLoggedIn')}
               workbuddyContent={workbuddyContent}
-            />
-          </div>
-
-          {/* ── 自定义模型厂商（A129）────────────────────────────────
-              原先这个入口在通讯录「+ → 自定义 Agent」，与这里的 Key 配置
-              各存一半：那边存地址和模型，这边存 Key。合并到同一页之后，
-              用户填完地址能立刻拉模型清单、测连通，再保存。 */}
-          <div className="mt-8" data-provider-section>
-            <h3
-              className="mb-3 flex items-center gap-1.5 text-sm font-medium"
-              style={{ color: 'var(--td-text-color-primary)' }}
             >
-              {t('settings.login.method4')}
-              <InfoHint
-                label={t('settings.login.method4HintLabel')}
-                text={t('settings.login.method4Hint')}
-              />
-            </h3>
-            <ProviderSettings onChanged={onCredentialsSaved} autoOpen={autoOpenProvider} />
+              <ImageSettings initiallyOpen={raw === 'image'} />
+            </AgentCredentialSettings>
           </div>
-        </div>
         )}
 
         {/* ── 模型清单 ────────────────────────────────────────────
@@ -1094,271 +758,17 @@ export function SettingsPage({
         {section === 'models' && (
         <div className="space-y-8">
           <ModelCatalogSettings onRefreshed={onModelsRefreshed} />
-          {/* 用户登记的自定义 provider/model 路由。作为「模型清单」的子块，
-              不新增导航分区（a28/a37 钉死了分区数量），保存/删除走事件总线
+          {/* 用户登记的自定义 provider/model 路由。保存/删除走事件总线
               让聊天模型菜单立即重取。 */}
           <ModelRouteSettings />
         </div>
         )}
 
-        {/* ── 自定义助手（T7-1 改名：原「助手人设」，更早叫「自定义 Agent」） */}
-        {section === 'agents' && (
-        <div>
-          <div className="space-y-6">
-              {/* 创建/编辑表单 */}
-              {isCreating ? (
-                <div 
-                  className="p-5 rounded-xl border"
-                  style={{ 
-                    backgroundColor: 'var(--td-bg-color-container)',
-                    borderColor: 'var(--td-component-border)'
-                  }}
-                >
-                  <div className="space-y-4">
-                    <div className="flex justify-between items-center mb-2">
-                      <h4 className="text-base font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-                        {editingAgent ? t('settings.agents.editTitle') : t('settings.agents.createTitle')}
-                      </h4>
-                      <Button variant="text" onClick={resetForm}>{t('settings.common.cancel')}</Button>
-                    </div>
-                    
-                    <Form labelAlign="top">
-                      <Form.FormItem label={t('settings.agents.nameLabel')} requiredMark>
-                        <Input 
-                          value={formData.name}
-                          onChange={(v) => setFormData(prev => ({ ...prev, name: v as string }))}
-                          placeholder={t('settings.agents.namePlaceholder')}
-                        />
-                      </Form.FormItem>
-                      
-                      <Form.FormItem label={t('settings.agents.descLabel')}>
-                        <Input 
-                          value={formData.description}
-                          onChange={(v) => setFormData(prev => ({ ...prev, description: v as string }))}
-                          placeholder={t('settings.agents.descPlaceholder')}
-                        />
-                      </Form.FormItem>
-                      
-                      <Form.FormItem label={t('settings.agents.iconColorLabel')}>
-                        <div className="flex gap-4">
-                          <div className="flex gap-2">
-                            {PRESET_ICONS.map(({ name, icon: Icon }) => (
-                              <button
-                                key={name}
-                                type="button"
-                                className="w-9 h-9 rounded-lg flex items-center justify-center transition-all border-2"
-                                style={{
-                                  backgroundColor: formData.icon === name ? formData.color : 'transparent',
-                                  color: formData.icon === name ? 'white' : 'var(--td-text-color-secondary)',
-                                  borderColor: formData.icon === name ? formData.color : 'var(--td-component-border)',
-                                }}
-                                onClick={() => setFormData(prev => ({ ...prev, icon: name }))}
-                              >
-                                <Icon size={18} />
-                              </button>
-                            ))}
-                          </div>
-                          <div className="flex gap-1.5 items-center">
-                            {PRESET_COLORS.map(color => (
-                              <button
-                                key={color}
-                                type="button"
-                                className="w-7 h-7 rounded-full flex items-center justify-center transition-transform hover:scale-110"
-                                style={{ backgroundColor: color }}
-                                onClick={() => setFormData(prev => ({ ...prev, color }))}
-                              >
-                                {formData.color === color && <Check style={{ color: 'white' }} size={14} />}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      </Form.FormItem>
-                      
-                      <Form.FormItem label={t('settings.agents.permissionLabel')}>
-                        <EnumSelect<PermissionMode> label={t('settings.agents.permissionLabel')} size="field" showHints
-                          value={formData.permissionMode}
-                          onChange={permissionMode => setFormData(prev => ({ ...prev, permissionMode }))}
-                          options={PERMISSION_MODES.map(mode => ({
-                            value: mode.value, label: t(mode.labelKey), hint: t(mode.descKey), tone: mode.danger ? 'danger' : undefined,
-                          }))}
-                          optionAttrs={value => ({ 'data-permission-mode': value })} />
-                      </Form.FormItem>
-                      
-                      <Form.FormItem label={t('settings.agents.systemPromptLabel')} requiredMark>
-                        <Textarea 
-                          value={formData.systemPrompt}
-                          onChange={(v) => setFormData(prev => ({ ...prev, systemPrompt: v as string }))}
-                          placeholder={t('settings.agents.systemPromptPlaceholder')}
-                          autosize={{ minRows: 4, maxRows: 8 }}
-                        />
-                      </Form.FormItem>
-                    </Form>
-                    
-                    <div className="flex justify-end gap-2 pt-2">
-                      <Button variant="outline" onClick={resetForm}>{t('settings.common.cancel')}</Button>
-                      <Button theme="primary" onClick={handleSave}>
-                        {editingAgent ? t('settings.agents.saveChanges') : t('settings.agents.create')}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  {/* 快速模板。
-                      T7-2（UI 优化 2026-11-18）：模板卡补一行描述小字 + 右侧
-                      「使用模板」—— 描述原是「选哪个」的决策依据，却只藏在
-                      悬停 title 里；描述取自原悬停文案（settings.agents.template.*Desc）。
-                      点击行为不变：整卡可点，直接进表单预填，「使用模板」只是
-                      把这件事说出口。区说明见上方 intro；这里再区分一下
-                      「模板（起点）」与「我的 Agent（成品）」。 */}
-                  <div>
-                    <h4 className="text-sm font-medium mb-1" style={{ color: 'var(--td-text-color-secondary)' }}>
-                      {t('settings.agents.quickCreate')}
-                    </h4>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      {PRESET_TEMPLATES.map(template => {
-                        const Icon = getIconComponent(template.icon);
-                        return (
-                          <div
-                            key={template.nameKey}
-                            data-agent-template
-                            // A37：内置助手不再用彩色块（需求「不要彩色填充」）。
-                            // 四个模板各一个高饱和色块，一屏看下来像四条色带，
-                            // 而它们只是「快捷入口」—— 真正的身份色属于用户自己
-                            // 创建的 Agent（下面「我的 Agent」里仍保留）。
-                            title={t(template.descKey)}
-                            className="flex cursor-pointer items-center gap-3 rounded-lg p-3 transition-all hover:shadow-card"
-                            style={{ backgroundColor: 'var(--td-bg-color-component)' }}
-                            onClick={() => handleUseTemplate(template)}
-                          >
-                            <div
-                              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
-                              style={{
-                                backgroundColor: 'var(--td-bg-color-container)',
-                                color: 'var(--td-text-color-secondary)',
-                              }}
-                            >
-                              <Icon size={18} />
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div
-                                className="truncate font-medium"
-                                style={{ color: 'var(--td-text-color-primary)' }}
-                              >
-                                {t(template.nameKey)}
-                              </div>
-                              {/* T7-2：描述常驻可见（原仅悬停 title） */}
-                              <div
-                                className="truncate text-caption"
-                                style={{ color: 'var(--td-text-color-secondary)' }}
-                              >
-                                {t(template.descKey)}
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* 自定义创建按钮。
-                      A37：① 文案「从头创建 Agent」→「创建 Agent」；
-                      ② `variant="dashed" + block` 是一条横贯整栏的虚线大框，
-                      比上面的模板卡片还显眼 —— 它只是一个入口，不该抢主位；
-                      改成和「配置环境变量」同规格的 outline 小按钮，左对齐。 */}
-                  <div>
-                    {/* A137：分区级入口，与「配置环境变量」同档 —— A37 的注释里
-                        就写明「改成和「配置环境变量」同规格的 outline 小按钮」，
-                        所以这两颗必须一起动，不能只升一颗（那就破了 A37 的约定）。 */}
-                    <Button
-                      icon={<Plus />}
-                      variant="outline"
-                      onClick={() => setIsCreating(true)}
-                      data-create-agent
-                    >
-                      {t('settings.agents.create')}
-                    </Button>
-                  </div>
-
-                  {/* 已有的自定义 Agent */}
-                  {customAgents.length > 0 && (
-                    <div>
-                      <h4 className="text-sm font-medium mb-3" style={{ color: 'var(--td-text-color-secondary)' }}>
-                        {t('settings.agents.myAgents', { n: customAgents.length })}
-                      </h4>
-                      <div className="space-y-2">
-                        {customAgents.map(agent => {
-                          const Icon = getIconComponent(agent.icon || 'Bot');
-                          return (
-                            <div 
-                              key={agent.id} 
-                              className="p-3 rounded-lg"
-                              style={{ backgroundColor: 'var(--td-bg-color-component)' }}
-                            >
-                              <div className="flex items-center gap-3">
-                                <div 
-                                  className="tc-tile w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0"
-                                  style={{ '--tile': agent.color || '#1f1f1f' } as CSSProperties}
-                                >
-                                  <Icon size={20} />
-                                </div>
-                                {/* A37：名称下那行描述去掉了（需求「取消 agent 下方的小字」）。
-                                    描述仍在 title 里，悬停可见 —— 列表要的是「一眼扫完」，
-                                    每行多一行小字会把行高翻倍、扫读反而更慢。 */}
-                                <div
-                                  className="min-w-0 flex-1 truncate font-medium"
-                                  style={{ color: 'var(--td-text-color-primary)' }}
-                                  title={agent.description || agent.systemPrompt.slice(0, 50) + '...'}
-                                >
-                                  {agent.name}
-                                </div>
-                                <div className="flex gap-1">
-                                  <Tooltip content={t('settings.agents.editTooltip')}>
-                                    <CompactButton 
-                                      variant="text" 
-                                      shape="circle"
-                                      icon={<PencilLine />}
-                                      onClick={() => handleEdit(agent)}
-                                    />
-                                  </Tooltip>
-                                  <Popconfirm
-                                    content={t('settings.agents.deleteConfirm')}
-                                    onConfirm={() => handleDelete(agent.id)}
-                                  >
-                                    <Tooltip content={t('settings.agents.deleteTooltip')}>
-                                      <CompactButton 
-                                        variant="text" 
-                                        shape="circle"
-                                        icon={<Trash2 />}
-                                      />
-                                    </Tooltip>
-                                  </Popconfirm>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* ── 关于与隐私 ──────────────────────────────────────────
-            A141：版本信息、隐私承诺、官网/源码/反馈入口与点星引导。
-            遥测模块已整体删除，这一页不再有统计开关 —— 没有可关的东西，
-            给一个灰着的开关反而是误导。
-            放在最后：用户平时不会来，但报 issue 前会被指引到这里。 */}
-        {section === 'collab' && <>
-          <section className="border-b border-[var(--tc-edge)] pb-4 mb-4">
-            <WechatBinding />
-          </section>
-          <RemoteAccessPanel sessionId={remoteChatSessionId} />
-          <SettingDisclosure className="clab-setting-surface" label="Agent 互联设置">
-            <div className="mt-3"><CollaborationPanel /></div>
+        {section === 'collab' && <RemoteAccessPanel sessionId={remoteChatSessionId} />}
+        {section === 'channels' && <>
+          <div className="clab-setting-surface settings-wechat"><WechatBinding /></div>
+          <SettingDisclosure data-interop className="clab-setting-surface" label={t('settings.collab.interop')}>
+            <CollaborationPanel />
           </SettingDisclosure>
         </>}
 
@@ -1561,13 +971,10 @@ function InterfaceLanguageSetting() {
     label: t(o.labelKey),
     hint: t(o.hintKey),
   }));
-  const current = options.find(option => option.value === language) ?? options[0];
-
   return (
     <div
       className="clab-enum-setting"
       data-interface-language-setting
-      // T4-1：本行是「界面」组的第一行，组标题下不再画行分隔线（效果图口径）。
       style={{ borderTop: 'none' }}
     >
       <div className="clab-enum-setting__row">
@@ -1633,8 +1040,6 @@ function AnswerLanguageSetting() {
     label: t(o.labelKey),
     hint: t(o.hintKey),
   }));
-  const current = options.find(option => option.value === language) ?? options[0];
-
   return (
     <div className="clab-enum-setting" data-answer-language-setting>
       <div className="clab-enum-setting__row">
@@ -1709,16 +1114,12 @@ function TransparencySlider({ resetToken = 0 }: { resetToken?: number }) {
     setValue(saveTransparency(TRANSPARENCY_DEFAULT));
   }, [resetToken]);
 
-  // 玻璃不可用（浏览器开发态 / Win10 / Win11 21H2）时这条滑动条没有作用对象：
-  // 表面色根本不会变半透明。与其让它看起来能用，不如禁用并说明原因。
-  const glassOn = document.documentElement.dataset.clabGlass === '1';
-
   // 滑块中心在轨道上的位置：两端各留半个滑块（14px / 2 = 7px）
   const posOf = (v: number) =>
     `calc(7px + (100% - 14px) * ${(v - TRANSPARENCY_MIN) / (TRANSPARENCY_MAX - TRANSPARENCY_MIN)})`;
 
   return (
-    <div className="mt-6">
+    <div data-transparency>
       <div className="mb-3 flex items-baseline justify-between">
         <span className="flex items-center gap-1.5">
           <span className="text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
@@ -1767,7 +1168,6 @@ function TransparencySlider({ resetToken = 0 }: { resetToken?: number }) {
           max={TRANSPARENCY_MAX}
           step={1}
           value={value}
-          disabled={!glassOn}
           aria-label={t('settings.transparency.label')}
           aria-valuetext={`${value}%`}
           onChange={e => {
@@ -1856,7 +1256,7 @@ function GlowSettings({ resetToken = 0 }: { resetToken?: number }) {
   const sizeDefault = themeGlowSize();
 
   return (
-    <div className="mt-5 space-y-4">
+    <div data-pointer-glow className="mt-5 space-y-4">
       {/* 开关 */}
       <div className="flex items-start justify-between gap-4">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -1865,6 +1265,7 @@ function GlowSettings({ resetToken = 0 }: { resetToken?: number }) {
           </span>
         </div>
         <Switch
+          className="tc-switch-hit"
           value={prefs.enabled}
           onChange={v => patch({ enabled: !!v })}
           aria-label={t('settings.glow.switch')}
@@ -1943,7 +1344,7 @@ function AppearanceSliders() {
           data-glow-reset
           data-ui-prefs-reset
           title={t('settings.glow.resetTitle')}
-          className="flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+          className="inline-flex min-h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-3 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
           style={{
             color: 'var(--td-text-color-secondary)',
             // A115 续：控件轮廓 --tc-edge-strong（7% 墨）—— 这是一颗
@@ -1952,7 +1353,7 @@ function AppearanceSliders() {
             border: '1px solid var(--tc-edge-strong)',
           }}
         >
-          <RefreshCw size={13} />
+          <RefreshCw size={14} />
           {t('settings.glow.reset')}
         </button>
       </div>
@@ -2233,7 +1634,7 @@ function PermissionGrantsSection() {
                     <span
                       className="inline-flex items-center"
                       style={{
-                        height: 18,
+                        minHeight: 18,
                         padding: '0 8px',
                         borderRadius: 9,
                         fontSize: 'var(--text-caption)',
@@ -2265,6 +1666,7 @@ function PermissionGrantsSection() {
                       variant="text"
                       disabled={revoking === key}
                       onClick={() => void revoke(grant)}
+                      aria-label={t('settings.permissionMgr.revoke')}
                       title={t('settings.permissionMgr.revoke')}
                       data-permission-revoke={grant.id}
                       data-permission-revoke-agent={grant.agent_id}
@@ -2279,9 +1681,6 @@ function PermissionGrantsSection() {
           </tbody>
         </table>
       )}
-
-      <p className="tc-hint" data-permission-mgr-hint style={{ marginTop: 8 }}>
-      </p>
     </section>
   );
 }
@@ -2389,8 +1788,6 @@ function RemoteApprovalSection() {
     <section data-remote-approval>
       {/* T3-1：组三标题与「自定义规则 / 持久授权」同一刻度（tc-section-title） */}
       <h2 className="tc-section-title">{t('settings.remote.title')}</h2>
-      <p className="tc-hint" style={{ marginBottom: 12 }}>
-      </p>
 
       {/* 渠道：四个等权选项，选中走品牌色描边（与外观区主题卡同一形态） */}
       <div className="mb-3 flex flex-wrap gap-2" data-remote-kind>
@@ -2402,11 +1799,11 @@ function RemoteApprovalSection() {
               type="button"
               onClick={() => setKind(k.key)}
               aria-pressed={selected}
-              className="rounded-lg px-3 py-1.5 text-caption transition-colors"
+              className="inline-flex h-8 items-center rounded-lg px-3 text-body transition-colors hover:bg-[var(--tc-fill-hover)]"
               style={{
-                border: `1px solid ${selected ? 'var(--td-brand-color)' : 'var(--tc-edge)'}`,
+                border: `1px solid ${selected ? 'var(--td-brand-color)' : 'var(--tc-edge-strong)'}`,
                 color: selected ? 'var(--td-brand-color)' : 'var(--td-text-color-secondary)',
-                backgroundColor: selected ? 'var(--td-brand-color-light)' : 'transparent',
+                backgroundColor: selected ? 'var(--td-brand-color-light)' : undefined,
               }}
             >
               {t(k.labelKey)}
@@ -2416,7 +1813,7 @@ function RemoteApprovalSection() {
       </div>
 
       <div className="mb-3">
-        <label className="mb-1 block text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
+        <label htmlFor="remote-webhook-url" className="mb-1 block text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
           {t('settings.remote.webhookUrl')}
         </label>
         {/* T3-5（2026-11-19）：已配置态显示掩码值（urlTail，服务端只回尾段）+「更换」按钮，
@@ -2442,13 +1839,13 @@ function RemoteApprovalSection() {
         ) : (
           <div className="flex items-center gap-2">
             <input
+              id="remote-webhook-url"
               value={url}
               onChange={e => setUrl(e.target.value)}
               placeholder={hasUrl ? t('settings.remote.urlSaved') : 'https://…'}
               spellCheck={false}
               data-remote-url
-              className="h-9 flex-1 rounded-lg px-3 font-mono text-body outline-none"
-              style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}
+              className="tc-input h-9 min-w-0 flex-1 px-3 font-mono text-body"
             />
             {hasUrl && (
               <Button
@@ -2465,17 +1862,17 @@ function RemoteApprovalSection() {
       </div>
 
       <div className="mb-3">
-        <label className="mb-1 block text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
+        <label htmlFor="remote-external-base" className="mb-1 block text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
           {t('settings.remote.externalBase')}
         </label>
         <input
+          id="remote-external-base"
           value={externalBaseUrl}
           onChange={e => setExternalBaseUrl(e.target.value)}
           placeholder={t('settings.remote.externalBasePlaceholder')}
           spellCheck={false}
           data-remote-external
-          className="h-9 w-full rounded-lg px-3 font-mono text-body outline-none"
-          style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}
+          className="tc-input h-9 w-full px-3 font-mono text-body"
         />
         <p
           className="tc-hint"
@@ -2493,18 +1890,18 @@ function RemoteApprovalSection() {
       </div>
 
       <div className="mb-3 space-y-2">
-        <label className="flex items-center gap-2 text-body">
+        <label className="flex min-h-8 cursor-pointer items-center gap-2 text-body">
           <input type="checkbox" checked={workflowNotifications}
             onChange={event => setWorkflowNotifications(event.currentTarget.checked)} />
-          发送定时任务和项目任务进度更新
+          {t('settings.remote.workflowUpdates')}
         </label>
-        {workflowNotifications && <label className="block text-caption">
-          手机续聊站点地址
+        {workflowNotifications && <label className="block text-secondary">
+          {t('settings.remote.workflowUrl')}
           <input className="tc-input mt-1 block w-full px-3 py-2" value={workflowBaseUrl}
             placeholder="https://clab.example.com" onChange={event => setWorkflowBaseUrl(event.currentTarget.value)} />
         </label>}
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button
           variant="outline"
           className="tc-btn-secondary"
@@ -2515,8 +1912,8 @@ function RemoteApprovalSection() {
           {enabled ? t('settings.remote.disable') : t('settings.remote.enable')}
         </Button>
         <Button variant="outline" className="tc-btn-secondary" disabled={saving}
-          onClick={() => void save().then(ok => { if (ok) MessagePlugin.success('通知设置已保存'); })}>
-          保存通知设置
+          onClick={() => void save().then(ok => { if (ok) MessagePlugin.success(t('settings.remote.notificationSaved')); })}>
+          {t('settings.remote.saveNotifications')}
         </Button>
         <Button variant="outline" className="tc-btn-secondary" onClick={test} disabled={testing} data-remote-test>
           {t('settings.remote.test')}
@@ -2527,8 +1924,6 @@ function RemoteApprovalSection() {
           </span>
         )}
       </div>
-      <p className="tc-hint" style={{ marginTop: 8 }}>
-      </p>
     </section>
   );
 }

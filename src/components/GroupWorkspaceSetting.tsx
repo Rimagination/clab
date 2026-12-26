@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Check, ChevronRight, Folder, Search } from 'lucide-react';
 import { api } from '../api';
+import { useTranslation } from '../i18n';
 import { dirName, hasNativeDialogs, pickDirectory } from '../workspace';
 
 type ProjectChoice = { path: string; name: string };
@@ -10,6 +11,7 @@ export function GroupWorkspaceSetting({ cwd, onSave, children }: {
   onSave: (path: string) => Promise<void>;
   children?: ReactNode;
 }) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(cwd ?? '');
   const [projects, setProjects] = useState<ProjectChoice[]>([]);
@@ -56,7 +58,7 @@ export function GroupWorkspaceSetting({ cwd, onSave, children }: {
   async function save() {
     const path = draft.trim();
     if (path && !/^(?:[a-z]:[\\/]|\/|\\\\[^\\]+\\[^\\]+)/i.test(path)) {
-      setError('请输入原主机上的完整文件夹路径。');
+      setError(t('groupWorkspace.pathRequired'));
       return;
     }
     setBusy(true);
@@ -65,7 +67,7 @@ export function GroupWorkspaceSetting({ cwd, onSave, children }: {
       await onSave(path);
       setOpen(false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '保存失败，请重试。');
+      setError(cause instanceof Error ? cause.message : t('groupWorkspace.saveFailed'));
     } finally {
       setBusy(false);
     }
@@ -74,22 +76,22 @@ export function GroupWorkspaceSetting({ cwd, onSave, children }: {
   return <div>
     <button type="button" className="group-setting-row" aria-expanded={open} disabled={busy}
       onClick={() => { setDraft(cwd ?? ''); setError(''); setPickerOpen(false); setQuery(''); setOpen(!open); }}>
-      <Folder size={16} aria-hidden="true" /><span>工作目录</span>
-      <small className="max-w-[48%] truncate" title={cwd}>{cwd ? dirName(cwd) || cwd : '未绑定'}</small>
+      <Folder size={16} aria-hidden="true" /><span>{t('groupWorkspace.title')}</span>
+      <small className="max-w-[48%] truncate" title={cwd}>{cwd ? dirName(cwd) || cwd : t('groupWorkspace.unassigned')}</small>
       <ChevronRight size={14} aria-hidden="true" className="group-setting-chevron" />
     </button>
     {open && <form className="group-setting-content group-workspace-form" onSubmit={event => { event.preventDefault(); void save(); }}>
       <div className="flex items-end gap-2">
-        <label className="block min-w-0 flex-1">原主机文件夹
-          <input className="tc-input mt-1 block h-8 w-full min-w-0 px-2" value={draft} title={draft} placeholder="输入完整路径"
+        <label className="block min-w-0 flex-1">{t('groupWorkspace.hostFolder')}
+          <input className="tc-input mt-1 block h-8 w-full min-w-0 px-2" value={draft} title={draft} placeholder={t('groupWorkspace.pathPlaceholder')}
             disabled={busy} onChange={event => { setDraft(event.target.value); setError(''); }} />
         </label>
         {hasNativeDialogs() && <button type="button" className="tc-btn-secondary" disabled={busy}
-          onClick={async () => { const path = await pickDirectory(); if (path) { setDraft(path); setError(''); } }}>浏览…</button>}
+          onClick={async () => { const path = await pickDirectory(); if (path) { setDraft(path); setError(''); } }}>{t('groupWorkspace.browse')}</button>}
       </div>
       <button ref={pickerButton} type="button" className="group-workspace-picker-button" disabled={busy}
         aria-expanded={pickerOpen} aria-controls={pickerId} onClick={() => { setQuery(''); setPickerOpen(!pickerOpen); }}>
-        <ChevronRight size={14} aria-hidden="true" />选择已有项目
+        <ChevronRight size={14} aria-hidden="true" />{t('groupWorkspace.chooseProject')}
       </button>
       {pickerOpen && <div id={pickerId} className="group-workspace-picker" onKeyDown={event => {
         if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closePicker(); }
@@ -97,16 +99,16 @@ export function GroupWorkspaceSetting({ cwd, onSave, children }: {
         <div className="group-workspace-search">
           <Search size={14} aria-hidden="true" />
           <input ref={search} type="search" value={query} onChange={event => setQuery(event.currentTarget.value)}
-            aria-label="搜索项目或路径" placeholder="搜索项目或路径" onKeyDown={event => {
+            aria-label={t('groupWorkspace.searchProjects')} placeholder={t('groupWorkspace.searchProjects')} onKeyDown={event => {
               if (event.key !== 'Enter') return;
               event.preventDefault();
               if (matches.length === 1) selectProject(matches[0].path);
             }} />
         </div>
-        {listError ? <p role="status">项目列表暂不可用，可直接输入路径。</p>
-          : loadingProjects && projects.length === 0 ? <p role="status">正在读取项目…</p>
-          : matches.length === 0 ? <p role="status">{filter ? '没有匹配的项目。' : '还没有项目。'}</p>
-          : <ul className="group-worktree-list" aria-label="已有项目">
+        {listError ? <p role="status">{t('groupWorkspace.unavailable')}</p>
+          : loadingProjects && projects.length === 0 ? <p role="status">{t('chat.actions.loadingProjects')}</p>
+          : matches.length === 0 ? <p role="status">{filter ? t('groupWorkspace.noMatch') : t('groupWorkspace.noProjects')}</p>
+          : <ul className="group-worktree-list" aria-label={t('groupWorkspace.existingProjects')}>
             {matches.map(project => <li key={project.path} className="min-w-0">
               <button type="button" aria-pressed={project.path === draft} title={project.path} onClick={() => selectProject(project.path)}>
                 <span>
@@ -121,7 +123,7 @@ export function GroupWorkspaceSetting({ cwd, onSave, children }: {
       {error && <p role="alert" className="text-[var(--td-error-color)]">{error}</p>}
       <div className="flex justify-end">
         <button type="submit" className="tc-btn-brand" disabled={busy || draft.trim() === (cwd ?? '')}>
-          {busy ? '保存中…' : !draft.trim() && cwd ? '解除绑定' : '保存文件夹'}
+          {busy ? t('groupWorkspace.saving') : !draft.trim() && cwd ? t('groupWorkspace.unlink') : t('groupWorkspace.save')}
         </button>
       </div>
     </form>}

@@ -1,3 +1,5 @@
+import type { AgentEvent } from './types.js';
+
 /**
  * 一轮对话的首字时间戳旁路（A210）。
  *
@@ -83,4 +85,27 @@ export function isFirstContentEvent(event: { type: string; channel?: string; blo
     return event.block?.type === 'text';
   }
   return false;
+}
+
+/** Measure text at the adapter boundary, before presentation buffering or formatting. */
+export function observeTurnText() {
+  const started = performance.now();
+  let first: number | undefined;
+  let last: number | undefined;
+  let hasOtherWork = false;
+  return {
+    accept(event: AgentEvent) {
+      if (event.type === 'tool' || event.type === 'thinking') hasOtherWork = true;
+      if (event.type !== 'text' || !event.content) return;
+      if (event.fullMessage) hasOtherWork = true;
+      const now = performance.now();
+      first ??= now;
+      last = now;
+    },
+    result() {
+      const span = first !== undefined && last !== undefined ? last - first : 0;
+      return { firstTextMs: first === undefined ? undefined : first - started,
+        textSpanMs: !hasOtherWork && span >= 1 ? span : undefined };
+    },
+  };
 }

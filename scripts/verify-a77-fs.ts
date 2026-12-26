@@ -257,25 +257,16 @@ async function main() {
     // 「窄屏由面板自身切换抽屉形态」，showWorkspace 不再依赖 compact。
     // 这四条原口径在该提交后一直失真（整链此前从未跑到本段才暴露）。
     ok(
-      showWs.includes('workspaceOpen && !!currentSession'),
+      showWs.includes('workspaceOpen && !hideDraftDrawer') && showWs.includes('!!currentSession'),
       '契约：显示条件 = 开关 + 有会话（窄屏形态由面板自身负责，C2 抽屉）'
     );
     ok(app.includes('<WorkspacePanel'), '契约：App.tsx 挂载 WorkspacePanel');
-    ok(
-      app.includes('onToggleWorkspace={openWorkspace}'),
-      '契约：开关常传（展开/收起入口由头部与面板栏头按状态分工，C2 抽屉）'
-    );
-
-    const header = read('src/components/ChatHeader.tsx');
-    ok(header.includes('onToggleWorkspace?: () => void'), '契约：ChatHeader 接收开关回调');
-    ok(
-      header.includes('{onToggleWorkspace && !workspaceOpen && ('),
-      '契约：只在工作区收起时画展开钮（展开态的收起入口在面板栏头，不摆两处）'
-    );
-    ok(
-      header.includes('data-workspace-toggle="expand"') && header.includes('aria-label='),
-      '契约：展开钮有可达性标注（aria-label + 稳定测试锚点）'
-    );
+    ok(app.includes('showWorkspace ? closeWorkspace : openWorkspace'), '契约：在原位展开和收起工作区');
+    const controls = read('src/components/ConversationPanels.tsx');
+    ok(controls.includes('data-workspace-toggle=') && controls.includes('aria-expanded={rightOpen}') &&
+      controls.includes('aria-label={rightLabel}'), '契约：工作区开关有名称和展开状态');
+    ok(!read('src/components/ChatHeader.tsx').includes('data-workspace-toggle') &&
+      !panel.includes('data-workspace-toggle'), '契约：聊天和工作区栏头没有重复开关');
   }
 
   fs.rmSync(tmp, { recursive: true, force: true });

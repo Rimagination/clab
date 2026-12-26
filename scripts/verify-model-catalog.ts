@@ -206,12 +206,12 @@ function honestEmptySummary(catalogSrc: string): boolean {
 {
   eq(
     describeModel({ cost: { input: 0, output: 0 }, limit: { context: 200000 }, modalities: { input: ['text'] }, reasoning: true }),
-    '上下文 200K · 文本 · 支持推理',
+    '上下文 200K，文本，支持推理',
     '说明：免费模型不带价格段（角标已写明免费）'
   );
   eq(
     describeModel({ cost: { input: 0.44819, output: 2.09153 }, limit: { context: 205000 } }),
-    '$0.448/2.092/M · 上下文 205K',
+    '$0.448/2.092/M，上下文 205K',
     '说明：单价最多三位小数，不留一长串尾数'
   );
   eq(
@@ -334,7 +334,7 @@ function honestEmptySummary(catalogSrc: string): boolean {
   eq(models[2].multiplier, '0.34x', 'SDK：倍率右对齐显示 0.34x（不是美元）');
   eq(
     models[1].description,
-    '混元思考模型 · 上下文 192K',
+    '混元思考模型，上下文 192K',
     'SDK：说明 = 中文简介 + 上下文（倍率单独右对齐，不再混进说明里）'
   );
   eq(models[0].name, 'Auto', 'SDK：显示名取 SDK 的 name');
@@ -412,8 +412,8 @@ function honestEmptySummary(catalogSrc: string): boolean {
   eq(c.map(m => m.id), ['gpt-6.1-sol', 'gpt-6-sol'], 'Codex：只取 visibility=list，并按 priority 排序（不是字母序）');
   eq(
     c[0].description,
-    '上下文 272K · 文本/图像 · Latest workhorse model.',
-    'Codex：第二行 = 上下文 · 模态 · 官方描述（硬事实在前，弹层截断时先丢描述）'
+    '上下文 272K，文本/图像，Latest workhorse model.',
+    'Codex：第二行 = 上下文、模态、官方描述（硬事实在前，弹层截断时先丢描述）'
   );
   eq(parseCodexModels('not json').length, 0, 'Codex：JSON 解析失败 → 空列表（不抛异常）');
   eq(parseCodexModels('{"models":[]}').length, 0, 'Codex：空目录 → 空列表');
@@ -826,7 +826,8 @@ function honestEmptySummary(catalogSrc: string): boolean {
 
   const settingsSrc = read('src/components/SettingsPage.tsx');
   ok(
-    settingsSrc.includes("key: 'models'") && settingsSrc.includes('<ModelCatalogSettings'),
+    read('src/components/SettingsNavigation.tsx').includes("key: 'models'") &&
+      settingsSrc.includes("section === 'models'") && settingsSrc.includes('<ModelCatalogSettings'),
     '刷新：设置页必须有「模型清单」分区并挂上组件'
   );
   ok(
@@ -1143,9 +1144,17 @@ function honestEmptySummary(catalogSrc: string): boolean {
     hermes: 'hermes 没有 cli 通道（走 ACP），无法传 --model',
     kimicode: 'kimicode 没有 cli 通道，无法传 --model',
     'deepseek-harness': 'DSH 没有 cli 通道（走 ACP）；模型来自 session/new 的 configOptions 现发现（session-config source）+ 用户自定义路由，不走静态目录',
-    zcode: 'zcode 0.17.0 无 --model、无枚举命令；模型只能读配置文件（P1 处理）',
+    zcode: 'zcode 无 --model、无枚举命令；自定义 provider 模型从 ~/.zcode/v2/provider_config.json 读，按轮临时 overlay 切换，账号套餐与登录仍在 ZCode 管理',
     workbuddy: 'SDK 清单（sdk-models + 官方产品配置），不走 CLI 枚举',
     doubao: 'http 通道，模型由用户在设置里填',
+    deveco: '模型是 CLI 内置的 deveco/* 两条（GLM-5.3 / DeepSeek-V4.1-Flash-1017），没有列表枚举命令 ⇒ 走定义里的 models',
+    'grok-build': 'grok 接受 -m，但未找到模型枚举命令（2026-12-01 调研）⇒ 走手动填',
+    'devin-cli': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
+    'codebuddy-code': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
+    'mimo-code': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
+    'minimax-code': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
+    'glm-acp-agent': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
+    'muse-code': '模型来自 ACP session/new；尚未实测客户端切换模型是否生效，模型选择权先留在 Agent 侧',
   };
 
   const declared = [...defsSrc.matchAll(/^ {6}id: '([a-z][a-z0-9-]*)',$/gm)].map(m => m[1] as string);
@@ -1162,12 +1171,12 @@ function honestEmptySummary(catalogSrc: string): boolean {
   }
 }
 
-// ── 8. 只读清单（A151）：读配置 → 接口透出 → 界面真的禁用 ──────────
+// ── 8. 配置清单（A151）：读配置 → 接口透出 → 界面按次切换 ──────────
 //
 // zcode 那条路有三段，任何一段断了都表现为「界面还是那句话」：
 //   ① `agentConfigModels.ts` 读它自己的配置（只读，一个字都不写回）；
-//   ② `/api/agents/:id/models` 把可切换性原样透出去（缺省 false）；
-//   ③ `ChatInput` / `ModelSelectPopup` 据此禁用点击。
+//   ② `/api/agents/:id/models` 把来源、可切换性与说明原样透出去（可切换性缺省 false）；
+//   ③ `ChatInput` / `ModelSelectPopup` 据此决定行能否点击。
 // 单测只钉得住 ①，所以 ②③ 用源码契约钉。
 {
   const routeSrc = [read('server/index.ts'), read('server/routes/custom-agents.ts')].join('\n');
@@ -1176,26 +1185,29 @@ function honestEmptySummary(catalogSrc: string): boolean {
   const cfgSrc = read('server/agents/agentConfigModels.ts');
 
   ok(/readAgentConfigModels/.test(routeSrc), 'A151：模型接口要问一次 Agent 自己的配置');
-  /* 可切换性由配置读取层自己声明：缺省 false（ZCode 只认自己设置里的选择），
-     只有 `--model` 真会生效的那家（Kimi Code）才显式给 true。 */
-  ok(/selectable:\s*fromConfig\.selectable\s*\?\?\s*false/.test(routeSrc),
+  /* 可切换性由配置读取层自己声明：缺省 false；
+     ZCode（按轮临时 overlay）与 Kimi Code（--model）才显式给 true。 */
+  ok(/fromConfig\.selectable\s*\?\?\s*false/.test(routeSrc) && /selectable[,:]/.test(routeSrc),
     'A151：清单可切换性由配置读取层声明（缺省只读）');
-  ok(/source:\s*"agent-config"/.test(routeSrc), 'A151：只读清单的来源标记为 agent-config');
+  ok(/source:\s*"agent-config"/.test(routeSrc), 'A151：配置清单的来源标记为 agent-config');
+  ok(/note:\s*fromConfig\.note/.test(routeSrc), 'A151：配置清单的切换边界说明要原样透出');
 
   ok(/modelSource\?\.selectable\s*\?\?\s*true/.test(inputSrc), 'A151：ChatInput 认 selectable（不传按可选处理）');
-  /* P3 之后这条多了一个条件：手动模式没有列表但**能改**，不能被判成只读。 */
-  ok(/readonly=\{!canPickModel && !manualModel\}/.test(inputSrc),
-    'A151：只读清单要传给浮层的 readonly（手动模式除外）');
-  ok(/data-model-popup-note/.test(popupSrc), 'A151：只读浮层底部要有一句解释（替换「添加模型」）');
-  ok(/onClick=\{readonly \? undefined/.test(popupSrc), 'A151：只读行不许绑定点击');
-  ok(/data-model-current/.test(popupSrc), 'A151：只读清单要标出「当前用的是哪条」');
+  /* P3 之后这条多了条件：手动模式没有列表但**能改**，不能被判成只读；
+     本机配置里发现的可选组（configuredModels）同样不该把浮层判成只读。 */
+  ok(/readonly=\{!canPickModel && !canPickConfigured && !manualModel\}/.test(inputSrc),
+    'A151：不可选清单才传给浮层 readonly（手动与配置可选组除外）');
+  ok(/data-model-popup-note/.test(popupSrc), 'A151：不可选浮层底部要有一句解释');
+  ok(/onClick=\{readonly \? undefined/.test(popupSrc), 'A151：不可选行不许绑定点击');
+  ok(/data-model-current/.test(popupSrc), 'A151：不可选清单要标出「当前用的是哪条」');
 
   ok(/\.zcode/.test(cfgSrc) && /provider_config\.json/.test(cfgSrc), 'A151：zcode 读的是它自己的配置目录');
   ok(!/apiKey/.test(cfgSrc.replace(/\/\*[\s\S]*?\*\//g, '')), 'A151：读配置时不许碰 apiKey 字段');
 
   /* 只读纪律（用户明确要求：不代写第三方配置文件）：
      ① 这个模块一个字都不许写回 `~/.zcode` / `~/.kimi-code`；
-     ② ZCode 不声明 selectable（⇒ 接口层缺省 false，点了不生效的按钮一个都不做）；
+     ② ZCode 显式声明 selectable:true —— 切换靠 `shared-providers.ts` 的临时
+        personal overlay 按轮传给子进程，不改写 ZCode 自己的配置；
      ③ Kimi 显式 true —— 它的 `--model` 真生效，只读的只是「默认值」。 */
   ok(!/writeFile|appendFile|createWriteStream|renameSync|unlinkSync/.test(cfgSrc),
     'A151：读配置的模块不许写回第三方配置（只读）');
@@ -1203,8 +1215,11 @@ function honestEmptySummary(catalogSrc: string): boolean {
     cfgSrc.indexOf('export function readZcodeModels'),
     cfgSrc.indexOf('export function readKimiModels')
   );
-  ok(zcodeBody.length > 0 && !/selectable/.test(zcodeBody),
-    'A151：zcode 不声明 selectable（只读清单不能被「顺手」放开）');
+  ok(zcodeBody.length > 0 && /selectable:\s*true/.test(zcodeBody),
+    'A151：zcode 声明 selectable:true（按次临时 overlay 切换）');
+  ok(/ZCODE_NATIVE_MODEL/.test(zcodeBody) && /encodeZcodeModelId/.test(zcodeBody),
+    'A151：zcode 清单保留「跟随 ZCode 设置」并用复合键区分同名模型');
+  ok(/不改写/.test(zcodeBody), 'A151：zcode 说明切换不改写自己的设置');
   ok(/selectable:\s*true/.test(cfgSrc.slice(cfgSrc.indexOf('export function readKimiModels'))),
     'A151：kimi 声明 selectable:true（--model 生效，只读的是配置里的默认值）');
 }
@@ -1292,6 +1307,8 @@ function honestEmptySummary(catalogSrc: string): boolean {
   const appSrc = read('src/App.tsx');
   ok(/\/api\/agents\/:agentId\/models\/probe/.test(routeSrc2), 'A151：标定接口存在');
   ok(/mergeOfficialExtras/.test(routeSrc2), 'A151：模型接口按标定结果过滤官方清单');
+  ok(/\(agentId === "qoder" \|\| agentId === "qoder-cn"\)\s*&&\s*models\.length === 0/.test(routeSrc2),
+    'A151：Qoder CLI 已返回实时清单时，不再把官方历史文案表叠加进来');
   ok(/onSelectUnverified/.test(popupSrc2) && /verified === false/.test(popupSrc2),
     'A151：浮层对「未验证」行先标定再选中');
   ok(/onSelectUnverified/.test(inputSrc2) && /onSelectUnverified/.test(chatSrc),

@@ -1,0 +1,189 @@
+import db from './db.js';
+import { parseProviderReceipt } from './turn-records.js';
+import { attributeUsage } from './usage-attribution.js';
+import { turnUsageDuration, usageValue } from '../shared/turn-usage.js';
+import { isUsageAverage, USAGE_METRICS, type UsageBreakdown, type UsageChannel, type UsageDashboard,
+  type UsageDimension, type UsageMeasures, type UsageMetric, type UsageRequest, type UsageSummary, type UsageWindow } from '../shared/usage-dashboard.js';
+
+const RECENT_LIMIT = 50;
+type Row = { id: string; agent_id: string; model: string | null; status: string; started: number; ended: number | null;
+  duration_ms: number | null; tokens: number | null; first_text_ms: number | null; text_span_ms: number | null;
+  output_tokens: number | null; input_tokens: number | null; generated_tokens: number | null; cached_input_tokens: number | null;
+  session_kind: string | null; message_model: string | null; native_id: string | null;
+  cost_usd: number | null; traffic_bytes: number | null; provider_receipt: string | null;
+  qoder_credits: number | null; qoder_session_credits: number | null; tokens_omitted: number };
+
+function median(samples: number[]) {
+  if (!samples.length) return null;
+  samples.sort((a, b) => a - b);
+  return (samples[Math.floor((samples.length - 1) / 2)] + samples[Math.floor(samples.length / 2)]) / 2;
+}
+
+type Samples = Record<UsageMetric, { sum: number; count: number }>;
+
+function samples(): Samples {
+  return {
+    tokens: { sum: 0, count: 0 }, cost: { sum: 0, count: 0 }, requests: { sum: 0, count: 0 },
+    speed: { sum: 0, count: 0 }, firstText: { sum: 0, count: 0 }, traffic: { sum: 0, count: 0 },
+  };
+}
+
+function addSamples(bag: Samples, values: Record<UsageMetric, number | null>) {
+  for (const metric of USAGE_METRICS) {
+    const value = values[metric];
+    if (value === null) continue;
+    bag[metric].sum += value;
+    bag[metric].count++;
+  }
+}
+
+function measures(bag: Samples): UsageMeasures {
+  return Object.fromEntries(USAGE_METRICS.map(metric => {
+    const { sum, count } = bag[metric];
+    return [metric, { value: count ? isUsageAverage(metric) ? sum / count : sum : null, samples: count }];
+  })) as UsageMeasures;
+}
+
+function totals() {
+  return {
+    samples: samples(), failed: 0, running: 0, matchedInput: 0, matchedCache: 0, cacheSamples: 0,
+    inputTokens: null as number | null, outputTokens: null as number | null, cachedTokens: null as number | null,
+    credits: null as number | null,
+  };
+}
+
+function addTotals(total: ReturnType<typeof totals>, row: UsageRequest, cached: number | null,
+  values: Record<UsageMetric, number | null>) {
+  addSamples(total.samples, values);
+  if (row.status === 'error') total.failed++;
+  if (row.status === 'running') total.running++;
+  if (row.inputTokens !== null) total.inputTokens = (total.inputTokens ?? 0) + row.inputTokens;
+  if (row.generatedTokens !== null) total.outputTokens = (total.outputTokens ?? 0) + row.generatedTokens;
+  if (cached !== null) total.cachedTokens = (total.cachedTokens ?? 0) + cached;
+  if (row.qoderCredits !== null) total.credits = (total.credits ?? 0) + row.qoderCredits;
+  const input = row.inputTokens ?? 0;
+  if (input > 0 && cached !== null && cached <= input) {
+    total.matchedInput += input;
+    total.matchedCache += cached;
+    total.cacheSamples++;
+  }
+}
+
+function summary(total: ReturnType<typeof totals>): UsageSummary {
+  const { inputTokens, outputTokens, cachedTokens, credits, failed, running, matchedInput, matchedCache, cacheSamples } = total;
+  return { inputTokens, outputTokens, cachedTokens, credits, failed, running, metrics: measures(total.samples),
+    cacheHitRate: { value: matchedInput ? matchedCache / matchedInput : null, samples: cacheSamples } };
+}
+
+function breakdownKey(dimension: UsageDimension, row: UsageRequest): Omit<UsageBreakdown, 'summary' | 'buckets'> {
+  const byProvider = dimension === 'provider' || dimension === 'modelProvider';
+  const model = dimension === 'model' || dimension === 'modelProvider' ? row.model : null;
+  const provider = byProvider ? row.provider ?? row.host : null;
+  const agentId = dimension === 'agent' || (byProvider && !provider) ? row.agentId : null;
+  return { id: JSON.stringify([model, provider, agentId]), agentId, model, provider, host: null, modelReported: Boolean(model && row.modelReported) };
+}
+
+export function readUsageDashboard(days: UsageWindow, model: string | undefined, channel: string | undefined,
+  now = Date.now(), dimension: UsageDimension = 'model', selectedGroup?: string): UsageDashboard {
+  const start = now - days * 86_400_000;
+  const stepMs = (days === 1 ? 1 : days === 7 ? 12 : 24) * 3_600_000;
+  const first = Math.floor(start / stepMs) * stepMs;
+  const starts = Array.from({ length: Math.floor((now - first) / stepMs) + 1 }, (_, index) => first + index * stepMs);
+  const rows = db.prepare(`SELECT u.id, u.agent_id, u.model, u.status, u.started, u.ended, u.duration_ms, u.tokens,
+    u.provider_receipt, u.first_text_ms, u.text_span_ms, u.output_tokens, u.input_tokens, u.generated_tokens, u.cached_input_tokens,
+    m.model AS message_model, CASE WHEN s.kind='direct' AND s.agent_id=u.agent_id THEN s.sdk_session_id END AS native_id,
+    s.kind AS session_kind, COALESCE(u.cost_usd, m.cost) AS cost_usd, u.traffic_bytes, u.qoder_credits, u.qoder_session_credits, u.tokens_omitted
+    FROM turn_usage u LEFT JOIN messages m ON m.id=u.message_id AND m.session_id=u.session_id
+    LEFT JOIN sessions s ON s.id=u.session_id
+    WHERE u.started BETWEEN ? AND ? AND u.status <> 'skipped' ORDER BY u.started DESC, u.id DESC`)
+    .iterate(start, now) as unknown as Iterable<Row>;
+
+  const models = new Set<string>();
+  const groups = new Map<string, { route: UsageChannel; first: number[]; speed: number[] }>();
+  const requests: UsageRequest[] = [];
+  const overview = totals();
+  const breakdown = new Map<string, { key: ReturnType<typeof breakdownKey>; total: ReturnType<typeof totals>; buckets: Map<number, Samples> }>();
+  let total = 0;
+  for (const row of rows) {
+    const recorded = parseProviderReceipt(row.provider_receipt);
+    if (recorded?.notCalled) continue;
+    const receipt = attributeUsage(row, recorded);
+    const provider = receipt?.providerName ?? null;
+    const host = receipt?.providerHost ?? null;
+    const modelReported = Boolean(receipt?.reportedModel);
+    const requestedModel = receipt.requestedModel ?? null;
+    const routeModel = receipt?.reportedModel ?? requestedModel;
+    if (routeModel) models.add(routeModel);
+    if (model && routeModel !== model) continue;
+
+    const agentId = provider || host ? null : row.agent_id;
+    const id = JSON.stringify([provider, host, agentId, routeModel]);
+    let group = groups.get(id);
+    if (!group) {
+      group = { route: { id, provider, host, model: routeModel, modelReported, agentId, calls: 0, rateLimited: 0,
+        firstTextMs: null, firstTextSamples: 0, tokensPerSecond: null, speedSamples: 0 }, first: [], speed: [] };
+      groups.set(id, group);
+    }
+    group.route.calls++;
+    group.route.modelReported ||= modelReported;
+    const failure = receipt?.failure?.kind ?? null;
+    if (failure === 'rate-limit') group.route.rateLimited++;
+    const firstTextMs = usageValue(row.first_text_ms);
+    const tokensPerSecond = row.status === 'ok' && row.output_tokens != null && row.output_tokens > 0
+      && row.text_span_ms != null && row.text_span_ms >= 1 ? row.output_tokens / (row.text_span_ms / 1000) : null;
+    if (row.status === 'ok' && firstTextMs !== null) group.first.push(firstTextMs);
+    if (tokensPerSecond !== null) group.speed.push(tokensPerSecond);
+
+    if (channel && id !== channel) continue;
+    const inputTokens = usageValue(row.input_tokens);
+    const cached = usageValue(row.cached_input_tokens);
+    const cacheHitRate = inputTokens !== null && inputTokens > 0 && cached !== null && cached <= inputTokens
+      ? cached / inputTokens : null;
+    const sessionKind = row.session_kind === 'direct' || row.session_kind === 'group' ? row.session_kind : null;
+    const request: UsageRequest = {
+      id: row.id, agentId: row.agent_id, provider, host, model: routeModel, modelReported, requestedModel, sessionKind,
+      started: row.started, status: row.status, failure,
+      durationMs: turnUsageDuration({ status: row.status, started: row.started, ended: row.ended, durationMs: row.duration_ms }),
+      firstTextMs, tokensPerSecond, tokens: row.tokens_omitted === 1 ? null : usageValue(row.tokens), costUsd: usageValue(row.cost_usd),
+      trafficBytes: usageValue(row.traffic_bytes),
+      qoderCredits: usageValue(row.qoder_credits), tokensOmitted: row.tokens_omitted === 1,
+      qoderSessionCredits: usageValue(row.qoder_session_credits),
+      inputTokens, generatedTokens: usageValue(row.generated_tokens), cacheHitRate,
+    };
+    const key = breakdownKey(dimension, request);
+    if (selectedGroup && key.id !== selectedGroup) continue;
+    total++;
+    if (requests.length < RECENT_LIMIT) requests.push(request);
+
+    const values = { tokens: request.tokens, cost: request.costUsd, requests: 1, speed: request.tokensPerSecond,
+      firstText: row.status === 'ok' ? firstTextMs : null, traffic: request.trafficBytes };
+    addTotals(overview, request, cached, values);
+    let segment = breakdown.get(key.id);
+    if (!segment) {
+      segment = { key, total: totals(), buckets: new Map() };
+      breakdown.set(key.id, segment);
+    }
+    segment.key.modelReported ||= key.modelReported;
+    addTotals(segment.total, request, cached, values);
+    const index = Math.floor((row.started - first) / stepMs);
+    let bucket = segment.buckets.get(index);
+    if (!bucket) {
+      bucket = samples();
+      segment.buckets.set(index, bucket);
+    }
+    addSamples(bucket, values);
+  }
+
+  const channels = [...groups.values()].map(({ route, first, speed }) => ({ ...route,
+    firstTextMs: median(first), firstTextSamples: first.length, tokensPerSecond: median(speed), speedSamples: speed.length,
+  })).sort((a, b) => b.calls - a.calls);
+  const segments = [...breakdown.values()].map(({ key, total: segmentTotal, buckets }) => ({
+    ...key, summary: summary(segmentTotal),
+    buckets: starts.map((_, index) => {
+      const bucket = buckets.get(index);
+      return bucket ? measures(bucket) : null;
+    }),
+  }));
+  return { channels, requests, models: [...models].sort((a, b) => a.localeCompare(b)), total,
+    analysis: { dimension, summary: summary(overview), groups: segments, starts, stepMs } };
+}

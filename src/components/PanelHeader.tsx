@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { ChevronLeft } from 'lucide-react';
+import { useTranslation } from '../i18n';
 
 /**
  * 统一标题栏 —— 全应用「标题栏长什么样」只在这里定义一次。
@@ -156,11 +157,12 @@ export function PanelHeader({
   surface = 'chrome',
   divider = true,
   onBack,
-  backLabel = '返回',
+  backLabel,
   actionsAlign = 'center',
   className = '',
   rowClassName = '',
 }: PanelHeaderProps) {
+  const { t } = useTranslation();
   const isPage = level === 'page';
   // 页面级用 h1、栏级用 h2：标题层级与视觉层级保持一致
   const TitleTag = isPage ? 'h1' : 'h2';
@@ -207,8 +209,8 @@ export function PanelHeader({
           <button
             type="button"
             onClick={onBack}
-            title={backLabel}
-            aria-label={backLabel}
+            title={backLabel ?? t('settings.back')}
+            aria-label={backLabel ?? t('settings.back')}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--td-text-color-secondary)] transition-colors hover:bg-[var(--tc-hover-chrome)] hover:text-[var(--td-text-color-primary)]"
           >
             <ChevronLeft size={18} />

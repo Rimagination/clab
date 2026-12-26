@@ -46,7 +46,8 @@ export function registerSshScheduleRoutes(app: Express, ssh: ReturnType<typeof r
       tail === '/preview' || tail.endsWith('/run') || tail.endsWith('/resume') ? ['POST'] : ['PATCH', 'DELETE'];
     if (!allowed.includes(method)) return res.sendStatus(405);
     try {
-      if (!tail && method === 'POST') ssh.enrollScheduleHost(hostId);
+
+      if (ssh.syncPaused(hostId)) return res.status(409).json({ error: '同步已暂停，请在远程访问中重新连接完整工作区。' });
       const reply = await ssh.requestScheduleHost(hostId, '/api/schedules' + tail, method,
         ['POST', 'PATCH'].includes(method) ? req.body : undefined);
       if (tail === '/targets' && reply.status === 404) {
@@ -61,6 +62,6 @@ export function registerSshScheduleRoutes(app: Express, ssh: ReturnType<typeof r
       }
       const body = await reply.json().catch(() => ({ error: '远程主机没有返回有效的定时任务结果。' }));
       res.status(reply.status).json(body);
-    } catch (error) { res.status(502).json({ error: (error as Error).message }); }
+    } catch { if (!res.headersSent) res.status(502).json({ error: '未收到远程主机的确认，请检查连接和任务记录。' }); }
   });
 }

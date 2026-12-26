@@ -86,6 +86,50 @@ export function computeWorkActivity(): WorkActivityDay[] {
   }
 }
 
+export interface AgentCardStats {
+  turns: number;
+  avgMs: number | null;
+  sampleN: number;
+  week: number;
+}
+
+/** 名片三个真实指标：已完成轮次、近 20 轮平均耗时、本周交付（本地周一 00:00 起）。只读 chat.db。 */
+export function computeAgentCardStats(agentId: string): AgentCardStats {
+  const empty: AgentCardStats = { turns: 0, avgMs: null, sampleN: 0, week: 0 };
+  if (!agentId || !agentId.trim()) return empty;
+  const chat = openRo(path.join(dataDirPath, 'chat.db'));
+  if (!chat) return empty;
+  try {
+    if (!tableExists(chat, 'runs')) return empty;
+    const id = agentId.trim();
+    const total = chat
+      .prepare("SELECT COUNT(*) n FROM runs WHERE agent_id = ? AND status = 'finished'")
+      .get(id) as { n?: number } | undefined;
+    const monday = new Date();
+    monday.setHours(0, 0, 0, 0);
+    monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+    const weekRow = chat
+      .prepare("SELECT COUNT(*) n FROM runs WHERE agent_id = ? AND status = 'finished' AND unixepoch(finished_at) >= ?")
+      .get(id, monday.getTime() / 1000) as { n?: number } | undefined;
+    const recent = chat
+      .prepare(`SELECT (julianday(finished_at) - julianday(started_at)) * 86400000 AS ms
+        FROM runs WHERE agent_id = ? AND status = 'finished' AND finished_at IS NOT NULL
+        ORDER BY finished_at DESC LIMIT 20`)
+      .all(id) as unknown as Array<{ ms?: number }>;
+    const samples = recent.map(r => Number(r?.ms)).filter(ms => Number.isFinite(ms) && ms >= 0);
+    return {
+      turns: num(total?.n),
+      avgMs: samples.length ? Math.round(samples.reduce((a, b) => a + b, 0) / samples.length) : null,
+      sampleN: samples.length,
+      week: num(weekRow?.n),
+    };
+  } catch {
+    return empty;
+  } finally {
+    chat.close();
+  }
+}
+
 export interface MetricsOverview {
   generatedAt: string;
   sessions: { total: number; direct: number; group: number };

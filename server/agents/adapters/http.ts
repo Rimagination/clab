@@ -37,13 +37,17 @@
 import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
+import { StringDecoder } from 'node:string_decoder';
 import { AsyncQueue, linkAbort } from '../channel.js';
 import type { AgentDefinition, HttpSpec } from '../definitions.js';
 import { chatUrlOf } from '../../../shared/providerUrl.js';
+import { usageValue } from '../../../shared/turn-usage.js';
 import { withMemoryContext } from '../../memory.js';
 import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
 import { getRawCredentialKey } from '../../agent-credentials.js';
+import { sharedProviderById } from '../../shared-providers.js';
+import { contactEndpoint } from '../../../shared/provider-endpoints.js';
 import { checkHostReachable } from '../probe.js';
 import { appendFailureAdvice, recoveryHintFor } from '../recovery.js';
 import type {
@@ -185,7 +189,7 @@ function geminiSse(payload: unknown, emit: (ev: AgentEvent) => void): void {
  * 结果是一段合法回复被静默吞掉 —— 界面上表现为「调用成功但没有任何输出」，
  * 比报错更难查。这里对三种方言各取一次完整回复。
  */
-function extractWholeText(payload: unknown, dialect: HttpSpec['dialect']): string {
+export function extractWholeText(payload: unknown, dialect: HttpSpec['dialect']): string {
   const o = payload as {
     choices?: Array<{ message?: { content?: string | null } }>;
     content?: Array<{ type?: string; text?: string }>;
@@ -260,6 +264,13 @@ export class HttpAdapter implements AgentProvider {
   }
 
   private credential() {
+    if (this.spec.sharedProviderId) {
+      const p = sharedProviderById(this.spec.sharedProviderId);
+      const target = p?.contactModels && contactEndpoint(p);
+      if (!p || !target || target.baseUrl !== this.spec.baseUrl || target.dialect !== this.spec.dialect ||
+          target.authType !== this.spec.authType) return null;
+      return { key: p.key, source: '模型服务 ' + p.name };
+    }
     if (this.def.credential?.injectEnv === false) {
       const saved = getRawCredentialKey(this.descriptor.id);
       if (saved) return { key: saved, source: 'Clab 登录配置' };
@@ -357,6 +368,10 @@ export class HttpAdapter implements AgentProvider {
     // 本次请求用的模型。Gemini 的模型名在路径里，所以模型必须在拼 URL 之前定下来。
     // 也必须先于 init 事件声明：init 要把本轮实际使用的模型报给前端。
     const model = ctx.model ?? this.spec.defaultModel ?? '';
+    if (ctx.promptSuggestion && model) {
+      ctx.promptSuggestion.http = { key, model, dialect: this.spec.dialect, authType: this.spec.authType,
+        url: this.spec.baseUrl ? chatUrlOf(this.spec.baseUrl, this.spec.dialect, model) : this.spec.url };
+    }
 
     yield { type: 'init', sessionId: ctx.sessionId, model: ctx.isolatedReview ? undefined : model || undefined, source: 'native' };
 
@@ -374,14 +389,40 @@ export class HttpAdapter implements AgentProvider {
     const emit = (ev: AgentEvent) => queue.push(ev);
     const emitReply = ctx.isolatedReview ? emitReviewReply(emit) : emit;
     let observedModel: string | undefined;
-    const observeModel = (payload: unknown) => {
-      if (!ctx.isolatedReview || !payload || typeof payload !== 'object') return;
-      const response = payload as { model?: unknown; modelVersion?: unknown; message?: { model?: unknown } };
+    let inputTokens: number | null = null;
+    let outputTokens: number | null = null;
+    let totalTokens: number | null = null;
+    let cachedInputTokens: number | null = null;
+    let cacheCreationTokens: number | null = null;
+    let generatedTokens: number | null = null;
+    let reasoning = false;
+    const observeResponse = (payload: unknown) => {
+      if (!payload || typeof payload !== 'object') return;
+      type Usage = { input_tokens?: number; output_tokens?: number; total_tokens?: number; completion_tokens?: number;
+        prompt_tokens?: number; prompt_tokens_details?: { cached_tokens?: number }; cache_read_input_tokens?: number;
+        cache_creation_input_tokens?: number; completion_tokens_details?: { reasoning_tokens?: number } };
+      const response = payload as { model?: unknown; modelVersion?: unknown; usage?: Usage; message?: { model?: unknown; usage?: Usage };
+        usageMetadata?: { totalTokenCount?: number; candidatesTokenCount?: number; promptTokenCount?: number;
+          cachedContentTokenCount?: number }; delta?: { type?: string } };
       const value = response.model ?? response.message?.model ?? response.modelVersion;
       if (typeof value === 'string' && value && value !== observedModel) {
         observedModel = value;
-        emit({ type: 'init', sessionId: ctx.sessionId, model: value, source: 'native' });
+        emit({ type: 'init', sessionId: ctx.sessionId, ...(ctx.isolatedReview && { model: value }), source: 'native',
+          receipt: { reportedModel: value } });
       }
+      const usage = response.usage ?? response.message?.usage;
+      const metadata = response.usageMetadata;
+      inputTokens = usageValue(usage?.input_tokens ?? usage?.prompt_tokens ?? metadata?.promptTokenCount) ?? inputTokens;
+      totalTokens = usageValue(usage?.total_tokens ?? metadata?.totalTokenCount) ?? totalTokens;
+      cachedInputTokens = usageValue(usage?.cache_read_input_tokens ?? usage?.prompt_tokens_details?.cached_tokens
+        ?? metadata?.cachedContentTokenCount) ?? cachedInputTokens;
+      cacheCreationTokens = usageValue(usage?.cache_creation_input_tokens) ?? cacheCreationTokens;
+      const completion = usageValue(usage?.completion_tokens);
+      const hidden = usageValue(usage?.completion_tokens_details?.reasoning_tokens) ?? 0;
+      generatedTokens = completion ?? usageValue(usage?.output_tokens ?? metadata?.candidatesTokenCount) ?? generatedTokens;
+      outputTokens = (completion !== null ? usageValue(completion - hidden)
+        : usageValue(usage?.output_tokens ?? metadata?.candidatesTokenCount)) ?? outputTokens;
+      reasoning ||= response.delta?.type === 'thinking_delta';
     };
     const handler: SseHandler =
       this.spec.dialect === 'openai'
@@ -396,13 +437,23 @@ export class HttpAdapter implements AgentProvider {
     // 的变量，在 finally 里会把它当作 never，于是 `unlinkAbort?.()` 编译不过。
     const abortLink: { off: (() => void) | null } = { off: null };
     let errDetail = '';
+    let trafficBytes: number | undefined;
 
     const finish = (errMessage?: string) => {
       if (errMessage) {
         errDetail = errMessage;
         emit({ type: 'error', message: errMessage });
       }
-      emit({ type: 'done', durationMs: Date.now() - started });
+      const input = inputTokens === null ? undefined : this.spec.dialect === 'anthropic'
+        ? inputTokens + (cachedInputTokens ?? 0) + (cacheCreationTokens ?? 0) : inputTokens;
+      const tokens = totalTokens ?? (input === undefined || generatedTokens === null ? undefined : input + generatedTokens);
+      emit({ type: 'done', durationMs: Date.now() - started, tokens, trafficBytes,
+        outputTokens: reasoning ? undefined : outputTokens ?? undefined,
+        tokenBreakdown: {
+          input,
+          generated: generatedTokens ?? undefined,
+          cachedInput: cachedInputTokens ?? undefined,
+        } });
       queue.close();
     };
 
@@ -414,6 +465,8 @@ export class HttpAdapter implements AgentProvider {
       try {
         await new Promise<void>((resolve, reject) => {
         const parsed = new URL(requestUrl);
+        emit({ type: 'init', sessionId: ctx.sessionId, receipt: { source: 'agent', providerName: this.descriptor.name,
+          providerHost: parsed.host, requestedModel: model } });
         const isHttps = parsed.protocol === 'https:';
         const port = Number(parsed.port) || (isHttps ? 443 : 80);
 
@@ -430,13 +483,17 @@ export class HttpAdapter implements AgentProvider {
         // A167：技能清单叠在记忆之后。HTTP 型 Agent 没有本地技能目录，
         // 清单里走的是「正文内联」那条路（见 extensions/inject.ts）。
         // A209：回答语言追加在最末（自动档原样返回，不产生 system 消息）
-        const systemPrompt = ctx.isolatedReview ? '' : withAnswerLanguage(
-          withExtensionsContext(
-            withMemoryContext(ctx.systemPrompt, ctx.memoryCwd),
-            this.descriptor.id
-          ),
-          ctx.answerLanguage
-        );
+        const systemPrompt = ctx.isolatedReview
+          ? ''
+          : ctx.pureMode
+            ? ctx.systemPrompt
+            : withAnswerLanguage(
+                withExtensionsContext(
+                  withMemoryContext(ctx.systemPrompt, ctx.memoryCwd),
+                  this.descriptor.id
+                ),
+                ctx.answerLanguage
+              );
         const history = ctx.isolatedReview ? [] : ctx.history ?? [];
 
         if (this.spec.dialect === 'openai') {
@@ -454,7 +511,8 @@ export class HttpAdapter implements AgentProvider {
           };
           if (this.spec.temperature !== undefined) body.temperature = this.spec.temperature;
         } else if (this.spec.dialect === 'anthropic') {
-          headers['x-api-key'] = key;
+          if (this.spec.authType === 'bearer') headers.authorization = 'Bearer ' + key;
+          else headers['x-api-key'] = key;
           headers['anthropic-version'] = '2023-06-01';
           body = {
             model,
@@ -482,7 +540,8 @@ export class HttpAdapter implements AgentProvider {
         }
 
         const payload = JSON.stringify(body);
-        headers['content-length'] = String(Buffer.byteLength(payload));
+        const requestBytes = Buffer.byteLength(payload);
+        headers['content-length'] = String(requestBytes);
 
         const proxy = proxyUrl();
         const requestOnce = (useTunnel: boolean) => {
@@ -509,13 +568,21 @@ export class HttpAdapter implements AgentProvider {
 
           const transport = isHttps ? https : http;
           const req = transport.request(opts, res => {
+            res.on('error', reject);
+            const decoder = new StringDecoder('utf8');
+            const readBody = (consume: (text: string) => void) => {
+              res.on('data', (chunk: Buffer) => {
+                trafficBytes = (trafficBytes ?? 0) + chunk.length;
+                consume(decoder.write(chunk));
+              });
+              res.on('end', () => consume(decoder.end()));
+            };
             const code = res.statusCode ?? 0;
             if (code < 200 || code >= 300) {
               // 非 2xx：读完整 body 当错误信息。各家把真正的理由放在 body 里
               // （限流、模型名写错、key 无效……），只看状态码等于浪费一次排查。
               let buf = '';
-              res.setEncoding('utf8');
-              res.on('data', c => (buf += c));
+              readBody(chunk => { buf += chunk; });
               res.on('end', () => {
                 const detail = buf.slice(0, 400) || res.statusMessage;
                 const message = appendFailureAdvice(
@@ -544,7 +611,7 @@ export class HttpAdapter implements AgentProvider {
               if (!data || data === '[DONE]') return;
               try {
                 const payload = JSON.parse(data);
-                observeModel(payload);
+                observeResponse(payload);
                 handler(payload, emitReply);
               } catch {
                 // 单行解析失败不该中断整条流：SSE 里常见心跳/注释行
@@ -555,12 +622,11 @@ export class HttpAdapter implements AgentProvider {
             // 不认这种响应的话，回复会被逐行当 SSE 丢掉，表现为「成功但无输出」。
             if (!String(res.headers['content-type'] ?? '').includes('text/event-stream')) {
               let raw = '';
-              res.setEncoding('utf8');
-              res.on('data', c => (raw += c));
+              readBody(chunk => { raw += chunk; });
               res.on('end', () => {
                 try {
                   const payload = JSON.parse(raw);
-                  observeModel(payload);
+                  observeResponse(payload);
                   const text = extractWholeText(payload, this.spec.dialect);
                   if (text) emitReply({ type: 'text', content: text });
                   resolve();
@@ -568,13 +634,11 @@ export class HttpAdapter implements AgentProvider {
                   reject(err instanceof Error ? err : new Error(String(err)));
                 }
               });
-              res.on('error', reject);
               return;
             }
 
-            res.setEncoding('utf8');
             let lineBuf = '';
-            res.on('data', chunk => {
+            readBody(chunk => {
               lineBuf += chunk;
               const lines = lineBuf.split(/\r?\n/);
               lineBuf = lines.pop() ?? '';
@@ -584,7 +648,6 @@ export class HttpAdapter implements AgentProvider {
               if (lineBuf.trim()) onLine(lineBuf);
               resolve();
             });
-            res.on('error', reject);
           });
 
           const timer = setTimeout(() => {
@@ -594,6 +657,7 @@ export class HttpAdapter implements AgentProvider {
           timer.unref?.();
 
           req.on('error', (err: Error) => reject(err));
+          req.once('finish', () => { trafficBytes = (trafficBytes ?? 0) + requestBytes; });
           activeRequest = req;
           this.running.set(ctx.sessionId, req);
           req.end(payload);

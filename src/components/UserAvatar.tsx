@@ -118,7 +118,7 @@ export function AvatarPickerGrid({
               aria-pressed={active}
               data-avatar-option={id || 'default'}
               onClick={() => onChange(id)}
-              className="group flex w-[58px] flex-col items-center gap-1.5 rounded-lg px-1 py-1.5 text-caption focus-visible:outline-2 focus-visible:outline-offset-2"
+              className="group flex w-[58px] flex-col items-center gap-1.5 rounded-lg px-1 py-1.5 text-secondary focus-visible:outline-2 focus-visible:outline-offset-2"
               style={{
                 color: active ? 'var(--td-brand-color)' : 'var(--td-text-color-secondary)',
                 outlineColor: 'var(--td-brand-color)',

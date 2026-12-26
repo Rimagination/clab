@@ -6,13 +6,15 @@
  *      有些是真的没有清单，有些是**我们没接**（cursor 官方一直有
  *      `cursor-agent models`，实测 270 条）；
  *   ② 「zcode 为什么不显示 z.ai 和 Start Plan 这些套餐」——
- *      它把清单写在 `~/.zcode/v2/*.json` 里，只是没人读；
+ *      它把清单写在 `~/.zcode/v2/*.json` 里；现在可独立调用的自定义 provider
+ *      模型进入可选清单，账号套餐与登录仍在 ZCode 自己那里管理；
  *   ③ 「qoder 家族也没展示完整」—— 官方清单 ≠ CLI 清单 ≠ 真能路由，
  *      这一条本轮只做诊断，不在本闸门范围内。
  *
  * 所以本脚本钉三件事：
- *   [2] 接口层：cursor 真的被枚举进目录；zcode 真的从配置读出来了，
- *       并且 `selectable: false` 必须原样透出（否则就是「点了不生效」的假控件）。
+ *   [2] 接口层：cursor 真的被枚举进目录；zcode 的模型从配置读出来、
+ *       用「跟随 ZCode 设置」+ 复合键模型清单按次切换，并且 `selectable: true`
+ *       与「不改写 ZCode 设置」的说明原样透出（否则就是假控件或误导）。
  *       ⚠️ 这两处原先直接打主服务端，于是**绿不绿取决于本机装没装 CLI / 有没有
  *       `~/.zcode` 配置**（本机恰好枚举出 276 条时全绿，缓存被清成 0 条时就 5 条红，
  *       换台机器连 zcode 那 13 条都读不到）。现在改为另起一个专用服务端：
@@ -20,8 +22,8 @@
  *       两份夹具都在 `scripts/fixtures/`；[3] 的 UI 用这个服务端返回的**真实响应**
  *       做 route 夹具。本机真实状态只嗅探、只打印、不参与判红。
  *       夹具与服务端解析器之间另有契约自检（同 [4] 的 qoder 夹具），不许悄悄失效。
- *   [3] UI 层：只读清单打开后**行不可点**、底部是解释而不是「添加模型」、
- *       并且标出「当前」用的是哪一条；
+ *   [3] UI 层：zcode 的可切换清单打开后**行能点选**、刚点的复合键保持选中、
+ *       底部保留配置入口与「不改写 ZCode」的说明；
  *   [4][5] 可用性标定（P2）：判 invalid 的模型必须从菜单里消失、判 routed 的
  *       必须留下并去掉「未验证」角标、没标过的标「未验证」；界面上点一条
  *       「未验证」的，必须先打一次标定接口，通过才写进会话。
@@ -61,6 +63,9 @@ const { mergeOfficialExtras, readOfficialModels } = await import(
 // [2] 的 cursor 夹具要用真实解析器反算一遍，形状变了必须红。
 const { parseCursorModels, parseCursorDefaultModel, parsePiModels } = await import(
   '../server/agents/modelCatalog.ts'
+);
+const { encodeZcodeModelId, parseZcodeModelId, ZCODE_NATIVE_MODEL } = await import(
+  '../shared/zcode-model.ts'
 );
 
 let pass = 0;
@@ -280,9 +285,9 @@ try {
      fixturePiIds.length - 1,
     '[夹具] 反向探针：样本少一条模型 → 解析器反算对不上');
 
-  ok(zcodeFixtureFiles.files.length === 5 &&
-     new Set(zcodeFixtureFiles.files.map(f => f.path)).size === 5,
-    '[夹具] 固定 HOME 文件树齐 5 份（ZCode 4 份 + Kimi config.toml）');
+  ok(zcodeFixtureFiles.files.length === 4 &&
+     new Set(zcodeFixtureFiles.files.map(f => f.path)).size === 4,
+    '[夹具] 固定 HOME 文件树齐 4 份（ZCode 3 份 + Kimi config.toml）');
 
   // ★ 反向探针：把夹具改坏，上面的自检必须能发现 —— 否则自检本身是摆设。
   const brokenStdout = catalogFixture.cursorStdout.replace(' - Fixture GPT 5.2', '');
@@ -315,52 +320,87 @@ try {
     '[2] 每条显示名都取自 details（不是 id 的复制）');
 
   const zcode = await json(await fetch(`${fixtureBase}/api/agents/zcode/models`));
-  ok(Array.isArray(zcode.models) && zcode.models.length > 0, '[2] zcode 从自己的配置里读出了清单',
+  ok(Array.isArray(zcode.models) && zcode.models.length === 8,
+    '[2] zcode 从固定 HOME 读出「跟随设置」+ 两个自定义 provider 的 7 条模型',
     `${zcode.models?.length ?? 0} 条`);
   ok(zcode.source === 'agent-config', '[2] zcode 的来源是 agent-config', String(zcode.source));
-  ok(zcode.selectable === false, '[2] zcode 的清单是只读的（selectable:false）');
-  ok(typeof zcode.note === 'string' && zcode.note.includes('不支持命令行切换'),
-    '[2] zcode 给出「为什么不能在这里切」的说明', String(zcode.note ?? '').slice(0, 24));
-  // 用户原话里的那两类条目必须真的出现：套餐 + 自定义 provider 的模型名
-  ok((zcode.models ?? []).some(m => /Coding Plan|Start Plan/i.test(m.name)),
-    '[2] 套餐条目在（z.ai / Start Plan 这类）',
-    (zcode.models ?? []).map(m => m.name).filter(n => /Plan/.test(n)).join(' / '));
-  ok((zcode.models ?? []).some(m => /自定义 provider/.test(m.description ?? '')),
-    '[2] 自定义 provider 的真实模型名在');
+  ok(zcode.selectable === true, '[2] zcode 的清单可按次切换（selectable:true）');
+  ok(typeof zcode.note === 'string' && zcode.note.includes('不改写') && zcode.note.includes('ZCode'),
+    '[2] zcode 说明切换只用于本应用调用、不改写 ZCode 设置', String(zcode.note ?? '').slice(0, 32));
 
-  /* 「当前用的那条」必须能在清单里被指出来。
-     zcode 的清单（config.json 的内置项 + provider_config 的自定义模型）与
-     `currentModel`（rollout 里最近真正跑过的模型）是**两套命名空间**：
-     本机实测 currentModel = GLM-5.3-Flash 挂在 `account:zai-start-plan` 套餐上，
-     而清单 13 条里一条都不是它。后端不补这一行，界面上十几行就**一条高亮都没有**，
-     用户只能说「这些好像都不是我在用的」。
-     这条断言钉的是**契约**（清单必须能指认当前模型），不依赖本机清单里恰好有没有它。 */
-  const zcodeIds = (zcode.models ?? []).map(m => m.modelId);
+  const zcodeModels = zcode.models ?? [];
+  const nativeRow = zcodeModels.find(m => m.modelId === ZCODE_NATIVE_MODEL);
+  ok(!!nativeRow && nativeRow.name === '跟随 ZCode 设置' && nativeRow.provider === 'native' && nativeRow.providerName === 'ZCode',
+    '[2] 首条保留「跟随 ZCode 设置」作为回退入口', nativeRow ? `${nativeRow.name} / ${nativeRow.providerName}` : '缺失');
+  ok(zcodeModels.every(m => !/^(account|builtin):/.test(m.provider ?? '')),
+    '[2] 账号套餐与内置 provider 不进入可选清单',
+    zcodeModels.map(m => m.provider).filter(p => /^(account|builtin):/.test(p ?? '')).join(' / '));
+  ok(zcodeModels.every(m => m.modelId === ZCODE_NATIVE_MODEL || !!parseZcodeModelId(m.modelId)),
+    '[2] 自定义模型都用可逆复合键编码（provider/model）');
+  ok(zcodeModels.every(m => m.modelId === ZCODE_NATIVE_MODEL || m.description?.includes('自定义 provider')),
+    '[2] 自定义条目标明来自自定义 provider');
+
+  const dupRows = zcodeModels.filter(m => m.name === 'fixture-custom-01');
+  ok(dupRows.length === 2 && dupRows[0].modelId !== dupRows[1].modelId,
+    '[2] 两个 provider 的同名模型并存且复合键不同',
+    dupRows.map(m => `${m.providerName}:${m.modelId}`).join(' | '));
+  ok(dupRows.some(m => m.providerName === 'Fixture Provider A') && dupRows.some(m => m.providerName === 'Fixture Provider B'),
+    '[2] 同名模型按 providerName 区分');
+  ok(new Set(zcodeModels.map(m => m.modelId)).size === zcodeModels.length,
+    '[2] 清单内 modelId 唯一');
+
+  for (const sample of [
+    { providerId: 'fixture-provider-a', modelId: 'fixture-custom-03' },
+    { providerId: 'p/with slash', modelId: 'm:with:colon%percent/中文' },
+  ]) {
+    const roundTrip = parseZcodeModelId(encodeZcodeModelId(sample.providerId, sample.modelId));
+    ok(roundTrip?.providerId === sample.providerId && roundTrip?.modelId === sample.modelId,
+      '[2] 复合键编码可逆', sample.modelId);
+  }
+  ok(parseZcodeModelId(ZCODE_NATIVE_MODEL) === null && parseZcodeModelId('zcode:missing-slash') === null,
+    '[2] 哨兵值与非法编码不会解析成 provider/model');
+
+  const zcodeIds = zcodeModels.map(m => m.modelId);
   ok(!!zcode.defaultModel && zcodeIds.includes(zcode.defaultModel),
     '[2] 清单必须包含当前模型（否则界面一条「当前」都标不出来）',
     `${zcode.defaultModel} ∈ ${zcodeIds.length} 条`);
+  const expectedCurrent = encodeZcodeModelId('fixture-provider-a', 'fixture-custom-03');
+  ok(zcode.defaultModel === expectedCurrent,
+    '[2] 当前模型按 rollout 的 providerId+modelId 精确指向，而非按同名猜',
+    `${zcode.defaultModel}`);
+  const currentRow = zcodeModels.find(m => m.modelId === zcode.defaultModel);
+  ok(currentRow?.name === 'fixture-custom-03' && currentRow?.providerName === 'Fixture Provider A' && currentRow?.provider === 'fixture-provider-a',
+    '[2] 当前行展示真实模型名与 provider 归属',
+    `${currentRow?.name} / ${currentRow?.providerName}`);
+  ok(!zcodeModels.some(m => m.modelId === encodeZcodeModelId('account:fixture-start-plan', 'fixture-plan-model')),
+    '[2] 只出现在账号 provider 里的模型不会出现在清单里');
 
-  /* 补进来的那一行要**明说**它不在配置清单里 —— 它是「事实」不是「可选项」，
-     不许让用户以为能在这里切过去。 */
-  const currentRow = (zcode.models ?? []).find(m => m.modelId === zcode.defaultModel);
-  if (currentRow && currentRow.provider === 'runtime') {
-    ok(/不在\s*ZCode\s*配置的清单里|不在配置清单里/.test(currentRow.description ?? ''),
-      '[2] 补进来的「当前」行明说它不在配置清单里', String(currentRow.description ?? '').slice(0, 40));
-    ok(currentRow.providerName === '最近一次运行',
-      '[2] 「当前」行标了来源（最近一次运行）', String(currentRow.providerName ?? ''));
-  }
+  const serializedZcode = JSON.stringify(zcode);
+  ok(!serializedZcode.includes('fixture-a-key') && !serializedZcode.includes('fixture-b-key'),
+    '[2] 接口响应不泄露 provider 凭据');
 
-  /* 套餐状态是**快照**，过期就不许冒充事实。
-     本机实测那份 `coding-plan-cache.json` 的 `entryStatus.updatedAt` 停在 2026-09-18，
-     而用户 2026-10-30 才领的 Weekend Build —— 原样输出就是「未订阅该套餐」，
-     真相只是「照片 44 天前拍的」。
-     这里钉源码（接口层拿不到 stale 标志）：降级逻辑一旦被删掉就红。 */
-  const modelsSrc = fs.readFileSync(path.join(ROOT, 'server/agents/agentConfigModels.ts'), 'utf8');
-  ok(/entryStatus\?\.updatedAt/.test(modelsSrc),
+  /* 套餐快照降级与过期处理已随套餐只读探测迁到 accountProbe.ts；
+     这里钉住它们仍然留在源码里（接口层拿不到 stale 标志）。 */
+  const probeSrc = fs.readFileSync(path.join(ROOT, 'server/agents/accountProbe.ts'), 'utf8');
+  ok(/entryStatus\?\.updatedAt/.test(probeSrc),
     '[2] 套餐状态读快照时间（entryStatus.updatedAt）');
-  ok(/PLAN_SNAPSHOT_STALE_MS/.test(modelsSrc) && /planStale/.test(modelsSrc),
+  ok(/PLAN_SNAPSHOT_STALE_MS/.test(probeSrc) && /stale === true && rawStatus !== 'unknown'/.test(probeSrc),
     '[2] 过期快照降级为「状态未知」（不拿旧照片冒充未订阅）');
-  ok(/缓存快照/.test(modelsSrc), '[2] 降级后仍把上次看到的样子留在括号里');
+  ok(/缓存快照/.test(probeSrc), '[2] 降级后仍把上次看到的样子留在括号里');
+
+  /* ZCode 的 builtin 刷新锁会写在配置旁边，安装目录只读会 EPERM/卡住。
+     闸门钉住：探针把 builtin 复制到 Clab 可写数据目录，不再注入只读 BUNDLED 变量；
+     CLI 适配器删掉外部残留的 BUNDLED 变量，并把按次模型 overlay 挂上、结束时清理。 */
+  const launchSrc = fs.readFileSync(path.join(ROOT, 'server/agents/probe.ts'), 'utf8');
+  ok(/zcode-runtime-providers/.test(launchSrc) &&
+      /env\.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = runtimeBuiltin/.test(launchSrc) &&
+      !/env\.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE\s*=/.test(launchSrc),
+    '[2] 探针把 ZCode builtin 配置指到可写运行时副本，不注入只读 BUNDLED 变量');
+  const cliSrc = fs.readFileSync(path.join(ROOT, 'server/agents/adapters/cli.ts'), 'utf8');
+  ok(/delete env\.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE/.test(cliSrc) &&
+      /zcodePersonalProviderFile\(zcodeModel\.providerId, zcodeModel\.modelId\)/.test(cliSrc) &&
+      /cleanupProvider = native\.cleanup/.test(cliSrc),
+    '[2] CLI 适配器清掉 BUNDLED 变量，按次挂上选中的模型 overlay 并在子进程结束时清理');
 
   // 对照：既没目录也没配置文件时，必须维持 unknown（不许假装有清单）。
   //
@@ -523,7 +563,9 @@ try {
 
   /* —— 接口行为：CLI 枚举 0 个时，官方清单仍必须被合并进来。
      用一个独立服务端钉住：HOME/USERPROFILE 指向夹具目录，PATH 里剔掉 qoder
-     目录（qoder 的 extraPaths 也走 %USERPROFILE%，所以 CLI 一定是 0 条）。
+     目录以及任何真放了 qodercli 可执行文件的目录（例如 npm 全局 bin），
+     APPDATA/LOCALAPPDATA 也重定向（userAgentBinDirs 会搜 APPDATA 下的 npm 目录），
+     保证 qodercli 一定找不到、CLI 一定是 0 条。
      这是在验后端分支顺序 —— 旧代码会在 manual 分支提前 return，官方表永远
      没机会合并。 */
   console.log('\n[4b] 接口行为：CLI 枚举为空时的官方清单合并');
@@ -531,7 +573,8 @@ try {
   const epBase = `http://127.0.0.1:${epPort}`;
   const noQoderPath = (process.env.PATH || '')
     .split(path.delimiter)
-    .filter(p => !/qoder/i.test(p))
+    .filter(p => p && !/qoder/i.test(p) &&
+      !['qodercli.cmd', 'qodercli.exe', 'qodercli.bat', 'qodercli'].some(f => fs.existsSync(path.join(p, f))))
     .join(path.delimiter);
   // 先放一份「官方表也为空」的夹具：两个来源都空，才能验 manual 回退。
   writeFixtureHome(fixtureHome, { ...fixture, locales: { 'zh-CN': {} } });
@@ -544,6 +587,9 @@ try {
       PORT: String(epPort),
       CLAB_DATA_DIR: path.join(TMP, 'endpoint-data'),
       USERPROFILE: fixtureHome,
+      HOME: fixtureHome,
+      APPDATA: path.join(fixtureHome, 'appdata-roaming'),
+      LOCALAPPDATA: path.join(fixtureHome, 'appdata-local'),
       PATH: noQoderPath,
       NODE_OPTIONS: '',
     },
@@ -667,13 +713,13 @@ try {
   ok(after.agents?.qoder?.[invalidId]?.verdict === 'invalid',
     '[4] 写别的 Agent 的结果不会冲掉已有记录（merge 不是覆盖）');
 
-  // ============= [3] UI：只读清单真的点不动 =============
-  console.log('\n[3] UI：zcode 的只读模型浮层');
+  // ============= [3] UI：可切换清单真的能选中 =============
+  console.log('\n[3] UI：zcode 的模型浮层可按次切换');
   const created = await json(
     await fetch(`${base}/api/sessions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agentId: 'zcode', title: 'A151 只读清单' }),
+      body: JSON.stringify({ agentId: 'zcode', title: 'A151 模型切换' }),
     })
   );
   const sessionId = created.session?.id;
@@ -685,8 +731,8 @@ try {
   const pageErrors = [];
   page.on('pageerror', e => pageErrors.push(e.message));
 
-  /* [3] 的只读清单走 [2] 夹具服务端返回的**真实响应**（不是手编 JSON）：
-     前端渲染与点击仍然是真的，但不再依赖本机 ~/.zcode 恰好有 13 条配置。 */
+  /* [3] 的模型清单走 [2] 夹具服务端返回的**真实响应**（不是手编 JSON）：
+     前端渲染与点击仍然是真的，但不再依赖本机 ~/.zcode 恰好有配置。 */
   const zcodeRouteHits = [];
   await page.route('**/api/agents/zcode/models', route => {
     zcodeRouteHits.push(route.request().url());
@@ -699,10 +745,15 @@ try {
   /* 固定 2.5s 在冷启动/机器忙时不够：元素晚一拍出现，断言就判假，而后面
      click() 会自动等待反而成功。先显式等挂载，断言强度不变。 */
   await trigger.first().waitFor({ state: 'attached', timeout: 20000 }).catch(() => {});
-  ok((await trigger.count()) === 1, '[3] 模型触发器存在（只读清单也要能打开看）');
+  ok((await trigger.count()) === 1, '[3] 模型触发器存在');
+  await page.waitForFunction(
+    sel => document.querySelector(sel)?.textContent?.includes('fixture-custom-03'),
+    '[data-model-trigger]',
+    { timeout: 20000 }
+  ).catch(() => {});
   const triggerText = (await trigger.innerText().catch(() => '')).trim();
-  ok(triggerText.includes('模型由 Agent 决定'), '[3] 触发器上不写模型名（写了就等于说「现在用的是它」）',
-    triggerText);
+  ok(triggerText.includes('fixture-custom-03'),
+    '[3] 触发器显示当前模型名（不再退回「配置模型」）', triggerText);
 
   await trigger.click();
   await page.waitForTimeout(400);
@@ -711,7 +762,7 @@ try {
 
   const rows = page.locator('[data-model-row]');
   const rowCount = await rows.count();
-  ok(rowCount >= 10, '[3] 清单真的渲染出来了', `${rowCount} 行`);
+  ok(rowCount >= 8, '[3] 清单真的渲染出来了', `${rowCount} 行`);
   /* 肯定式：上面「行渲染出来了」在 route 没生效、UI 仍吃本机数据时也会绿。
      必须自证清单确实来自夹具响应，否则 [3] 整段可能仍在依赖本机 ~/.zcode。 */
   ok(zcodeRouteHits.length > 0, '[3] 清单确实来自夹具响应（route 命中过）',
@@ -720,42 +771,54 @@ try {
     `${rowCount} vs ${zcode.models.length}`);
 
   const readonlyRows = await page.locator('[data-model-row][data-model-readonly="1"]').count();
-  ok(readonlyRows === rowCount, '[3] 每一行都标了只读', `${readonlyRows}/${rowCount}`);
+  ok(readonlyRows === 0, '[3] 没有一行是只读的（可切换清单）', `${readonlyRows}/${rowCount}`);
+  ok((await page.locator('[data-model-row][aria-disabled="true"]').count()) === 0,
+    '[3] 行不带 aria-disabled');
 
   const addBtn = await page.locator('[data-model-popup-add]').count();
-  ok(addBtn === 0, '[3] 底部没有「添加模型」（它指向枚举刷新，对配置清单没意义）');
+  ok(addBtn === 1, '[3] 底部保留「共享模型服务」配置入口');
   const note = (await page.locator('[data-model-popup-note]').innerText().catch(() => '')).trim();
-  ok(note.includes('不能切换') || note.includes('不支持'), '[3] 底部是解释文案', note.slice(0, 30));
+  ok(note.includes('不改写') && note.includes('ZCode'), '[3] 底部说明按次切换、不改写 ZCode', note.slice(0, 40));
 
-  // 点一行：浮层必须还在、触发器文字不变 —— 只读行的 onClick 是 undefined。
-  //
-  // ⚠️ 这里**不能用 locator.click()**：行上挂了 `aria-disabled`，Playwright 的
-  // 可操作性检查会一直等「element is not enabled」直到超时（上一版就卡在这）。
-  // 也不用 force:true（那等于绕过真实命中测试，证明不了什么）。
-  // 正确做法是用**真实鼠标坐标**打过去 —— 命中测试照跑，事件照发，
-  // 如果真绑了 onClick 就会生效。这正是要验证的「点了没反应」。
-  /* ⚠️ 不能假设「DOM 第一行」还在可视区里。
-     `data-model-row` 是**选中**标记（`selected ? '1' : '0'`），打开浮层时那段
-     effect 会把 `[data-model-row="1"]` 滚进可见区 —— 只读清单以前永远没有选中项
-     （currentId 恒空），所以它一直是死代码、从不滚动；一旦「当前」行补进清单
-     （本轮修复），列表就真的滚到那一行了，第一行被顶出容器（实测 y=89 vs 容器
-     441），点击坐标落在浮层外 ⇒ 浮层被关掉，后面几条断言全被带红。
-     所以：先挑一行**确实落在列表可视区内**的，再用真实坐标打，并用
-     elementFromPoint 自证这一击落在该行上（项目纪律：不许 force、不许派事件）。 */
+  // 选中标记：可切换清单会先自动落到后端给的当前模型，并恰好高亮这一行。
+  const selectedRows = page.locator('[data-model-row="1"]');
+  ok((await selectedRows.count()) === 1, '[3] 恰好一行被选中');
+  const selectedId = (await selectedRows.first().getAttribute('data-model-id')) ?? '';
+  ok(selectedId === String(zcode.defaultModel), '[3] 默认选中项 = 后端给的当前模型',
+    `${selectedId} vs ${zcode.defaultModel}`);
+  ok((await page.locator('[data-model-current="1"]').count()) === 0,
+    '[3] 可切换模式用 ✓ 而不是「当前」角标');
+  ok((await page.locator('[data-model-current-tag]').count()) === 0,
+    '[3] 不显示只读态「当前」角标');
+
+  /* 打开浮层时，选中的那行必须被滚进可见区 —— 否则用户要在一长串里自己找。
+     这条同时是下面坐标问题的**产品侧**判据：不是「闸门绕开了滚动」，
+     而是「滚动本身是对的」。 */
   const listBox = await page.locator('[data-model-popup-list]').boundingBox();
+  const curBox = await selectedRows.first().boundingBox();
+  ok(
+    !!curBox && !!listBox && curBox.y >= listBox.y - 1 &&
+      curBox.y + curBox.height <= listBox.y + listBox.height + 1,
+    '[3] 打开浮层时选中那行被滚进可见区',
+    curBox && listBox ? `row ${Math.round(curBox.y)} vs list ${Math.round(listBox.y)}..${Math.round(listBox.y + listBox.height)}` : ''
+  );
+
+  /* 点一行**确实落在列表可视区内**的非选中行，用真实鼠标坐标打过去：
+     不用 locator.click() 的 force，靠 elementFromPoint 自证命中该行。 */
   const visible = [];
   for (let i = 0; i < rowCount; i++) {
     const b = await rows.nth(i).boundingBox();
     if (!b || !listBox) continue;
     const cy = b.y + b.height / 2;
-    if (cy > listBox.y + 4 && cy < listBox.y + listBox.height - 4) visible.push({ i, b });
+    const id = await rows.nth(i).getAttribute('data-model-id');
+    if (id && id !== selectedId && cy > listBox.y + 4 && cy < listBox.y + listBox.height - 4) {
+      visible.push({ i, b, id });
+    }
   }
-  ok(visible.length > 0, '[3] 列表里至少有一行真的落在可视区内', `${visible.length}/${rowCount}`);
+  ok(visible.length > 0, '[3] 列表里有一行非选中项落在可视区内', `${visible.length}/${rowCount}`);
 
   const hitRow = visible[0];
-  const hitRowId = await rows.nth(hitRow.i).getAttribute('data-model-id');
-  ok((await rows.nth(hitRow.i).getAttribute('aria-disabled')) === 'true',
-    '[3] 只读行标了 aria-disabled（读屏器也知道点不动）');
+  const hitRowId = hitRow.id;
   const tx = hitRow.b.x + hitRow.b.width / 2;
   const ty = hitRow.b.y + hitRow.b.height / 2;
   const hitId = await page.evaluate(([x, y]) => {
@@ -764,30 +827,24 @@ try {
   }, [tx, ty]);
   ok(hitId === hitRowId, '[3] 点击坐标确实落在该行上（命中测试自证）', `${hitId} vs ${hitRowId}`);
 
+  const hitName = zcode.models.find(m => m.modelId === hitRowId)?.name;
+  ok(!!hitName, '[3] 点击目标在后端清单里有对应模型名', String(hitName));
   await page.mouse.click(tx, ty);
-  await page.waitForTimeout(300);
-  ok((await popup.count()) === 1, '[3] 点只读行不会关掉浮层（没有「选中」这个动作）');
-  ok((await trigger.innerText()).trim() === triggerText, '[3] 点只读行不会改触发器上的文字');
+  await page.waitForTimeout(400);
+  ok((await popup.count()) === 0, '[3] 点一行后浮层关闭（真的选中了）');
+  ok((await trigger.innerText()).trim() === hitName, '[3] 触发器文字更新为点选的模型',
+    `${(await trigger.innerText()).trim()} vs ${hitName}`);
 
-  // 「当前」标记：只读清单里必须有一条被标成当前，且它就是后端给的那条
-  const currentRows = page.locator('[data-model-current="1"]');
-  ok((await currentRows.count()) === 1, '[3] 恰好一条被标成「当前」');
-  const currentId = (await currentRows.first().getAttribute('data-model-id')) ?? '';
-  ok(currentId === String(zcode.defaultModel), '[3] 「当前」那条 = 后端给的最近使用模型',
-    `${currentId} vs ${zcode.defaultModel}`);
+  // 重新打开：选中行必须是刚点的那条（复合键不串行）。
+  await trigger.click();
+  await page.waitForTimeout(400);
+  ok((await popup.count()) === 1, '[3] 重新打开浮层');
+  const selectedAgain = await page.locator('[data-model-row="1"]').getAttribute('data-model-id');
+  ok(selectedAgain === hitRowId, '[3] 重新打开后选中项保持为刚点的复合键',
+    `${selectedAgain} vs ${hitRowId}`);
+  ok((await page.locator('[data-model-row="1"]').count()) === 1, '[3] 重新打开后仍恰好一行选中');
 
-  /* 打开浮层时，「当前」那行必须被滚进可见区 —— 否则用户要在一长串里自己找。
-     这条同时是上面坐标问题的**产品侧**判据：不是「闸门绕开了滚动」，
-     而是「滚动本身是对的」。 */
-  const curBox = await currentRows.first().boundingBox();
-  ok(
-    !!curBox && !!listBox && curBox.y >= listBox.y - 1 &&
-      curBox.y + curBox.height <= listBox.y + listBox.height + 1,
-    '[3] 打开浮层时「当前」那行被滚进可见区',
-    curBox && listBox ? `row ${Math.round(curBox.y)} vs list ${Math.round(listBox.y)}..${Math.round(listBox.y + listBox.height)}` : ''
-  );
-
-  ok(!!hitRowId && currentId.length > 0, '[3] 行 id 非空（否则上面几条是假绿）');
+  ok(!!hitRowId && selectedId.length > 0, '[3] 行 id 非空（否则上面几条是假绿）');
 
   ok(pageErrors.length === 0, '[3] 没有未捕获异常', pageErrors.slice(0, 2).join(' | '));
 
@@ -959,10 +1016,12 @@ try {
   // 这一段钉三件事：① 谁该进这一档（判据是 buildArgs 自己，不是手写表）；
   // ② 谁**不**该进（没有 cli 通道的，填了也传不下去）；
   // ③ 三种标定结论的处置必须分开：ok/routed 选中、invalid 拦住、unknown 交用户。
-  console.log('\n[6] 模型清单来源：能枚举的给清单、能读配置的只读、都没有才手填');
-  /* 只剩三家手填：gemini 45s 挂起、claude 没有枚举命令、agy 未登录拿不到清单
-     （实测理由见 verify-model-catalog 的 NO_ENUMERATION）。 */
-  const MANUAL_EXPECT = ['gemini', 'claude', 'antigravity'];
+  console.log('\n[6] 模型清单来源：能枚举的给清单、能读配置的按次切换、都没有才手填');
+  /* 只剩两家手填：gemini 45s 挂起、claude 没有枚举命令
+     （实测理由见 verify-model-catalog 的 NO_ENUMERATION）。
+     antigravity 已迁官方 ACP（modelSelection: 'client'），由 session/new 提供
+     模型清单，不接受 --model，单独在下面断言（与 verify-model-catalog 一致）。 */
+  const MANUAL_EXPECT = ['gemini', 'claude'];
   for (const id of MANUAL_EXPECT) {
     const r = await json(await fetch(`${base}/api/agents/${id}/models`));
     ok(r.source === 'manual' && r.manual === true && r.selectable === true,
@@ -970,6 +1029,15 @@ try {
     ok(Array.isArray(r.models) && r.models.length === 0,
       `[6] ${id} 的清单是空的（不许编一份出来）`);
   }
+  const agyModels = await json(await fetch(`${base}/api/agents/antigravity/models`));
+  ok(agyModels.source !== 'manual' && !agyModels.manual,
+    '[6] antigravity 走 ACP 模型发现（不给 --model 手填框）',
+    `${agyModels.source}/${agyModels.models?.length ?? 0} 条`);
+  ok(agyModels.source === 'catalog'
+    ? (agyModels.models ?? []).length > 0 && agyModels.selectable === true
+    : agyModels.source === 'unknown' && (agyModels.models ?? []).length === 0,
+    '[6] antigravity 清单来自 ACP 且可选，或本机不可用时诚实为空（不编静态清单）',
+    `${agyModels.source}/${agyModels.models?.length ?? 0}/selectable=${agyModels.selectable}`);
   // 反面对照①：没有 cli 通道的 Agent 绝不能给输入框 —— 填了也传不下去
   for (const id of ['doubao', 'hermes', 'kimicode']) {
     const r = await json(await fetch(`${base}/api/agents/${id}/models`));
@@ -1004,9 +1072,13 @@ try {
   // 反面对照②：能枚举 / 能读配置的不许退化成手动
   const cursor2 = await json(await fetch(`${fixtureBase}/api/agents/cursor/models`));
   ok(cursor2.source === 'catalog' && !cursor2.manual, '[6] 能枚举的 Agent 不走手动模式', cursor2.source);
+  /* zcode：配置清单现在可按次切换（经每轮临时 personal provider 传给子进程），
+     但仍然只能从配置里读，不能靠命令行枚举。 */
   const zcode2 = await json(await fetch(`${fixtureBase}/api/agents/zcode/models`));
   ok(zcode2.source === 'agent-config' && !zcode2.manual, '[6] 能读配置的 Agent 不走手动模式', zcode2.source);
-  ok(zcode2.selectable === false, '[6] zcode 的只读清单没有被「顺手」放开');
+  ok(zcode2.selectable === true, '[6] zcode 的配置清单可按次切换');
+  ok(typeof zcode2.note === 'string' && zcode2.note.includes('不改写'),
+    '[6] zcode 说明切换不改写自己的设置', String(zcode2.note ?? '').slice(0, 24));
 
   const gCreated = await json(
     await fetch(`${base}/api/sessions`, {
@@ -1061,9 +1133,16 @@ try {
   await gTrigger.click();
   await page3.waitForTimeout(400);
   ok((await page3.locator('[data-model-popup][data-model-popup-manual="1"]').count()) === 1,
-    '[6] 浮层是手动模式');
-  ok((await page3.locator('[data-model-manual-input]').count()) === 1, '[6] 有输入框');
+    '[6] 浮层标记手动能力（统一外壳内处理）');
+  const manualPopupText = await page3.locator('[data-model-popup]').innerText();
+  ok(manualPopupText.includes('选择模型') && (await page3.locator('[data-model-manual-entry]').count()) === 1,
+    '[6] 首屏是标准「选择模型」外壳并带固定手动入口');
+  ok((await page3.locator('[data-model-manual-input]').count()) === 0, '[6] 输入框默认收在入口内不直接露出');
   ok((await page3.locator('[data-model-row]').count()) === 0, '[6] 没有假列表');
+  ok((await page3.locator('[data-model-popup-configure]').count()) === 1, '[6] 底部共享模型设置入口仍在');
+  await page3.locator('[data-model-manual-entry]').click();
+  await page3.waitForTimeout(150);
+  ok((await page3.locator('[data-model-manual-input]').count()) === 1, '[6] 点入口后就地展开输入框');
   ok((await page3.locator('[data-model-popup-add]').count()) === 0,
     '[6] 没有「添加模型」（这类 Agent 永远枚举不出东西，刷新也是空）');
   const manualNote = (await page3.locator('[data-model-popup-note]').innerText().catch(() => '')).trim();
@@ -1099,6 +1178,8 @@ try {
   // 再打开：输入框要带出当前值（否则用户看不到现在用的是哪个）
   await gTrigger.click();
   await page3.waitForTimeout(400);
+  await page3.locator('[data-model-manual-entry]').click();
+  await page3.waitForTimeout(150);
   ok((await page3.locator('[data-model-manual-input]').inputValue()) === 'gemini-2.5-pro',
     '[6] 再打开时输入框带出当前值');
   ok(page3Errors.length === 0, '[6] 没有未捕获异常', page3Errors.slice(0, 2).join(' | '));
@@ -1114,7 +1195,7 @@ try {
    *   · 每行不许带 `data-model-readonly="1"`（只读行才是那个假控件）；
    *   · 底部必须有「添加模型」（只读时它才消失）；
    *   · 点一行必须真的选中并关掉浮层（只读行点了浮层不动）。
-   * 这三条与 [3] 的 zcode 只读断言正好互为反例：同一份前端，两种结论。 */
+   * 这三条与只读清单的旧断言正好互为反例：同一份前端，两种结论。 */
   console.log('\n[7] WorkBuddy：平台模型清单可切换（A161）');
   const wbCreated = await json(
     await fetch(`${base}/api/sessions`, {

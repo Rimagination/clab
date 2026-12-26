@@ -1,367 +1,413 @@
 /**
- * 生成 README 用的界面截图。
- *
- * 全离线：静态服务器托管 dist/ + Playwright 拦 /api/** 喂示例数据。
- * 之所以不用真实服务端，是因为截图一旦含真实对话、本机路径或桌面内容，
- * 就会随仓库一起公开 —— 这个项目的历史上已经踩过一次（.render-check 里的
- * 整屏截图被 filter-repo 清掉了）。夹具里的数据全部是编的。
- *
- * 运行：npm run build && node scripts/make-screenshots.mjs
- * 输出：docs/screenshots/*.png
+ * Render the built Clab UI with a fresh profile, an offline origin and invented data.
+ * npm run screenshots                    → PNGs for the README
+ * npm run screenshots -- --motion         → also export website clips + README GIF (FFmpeg)
+ * npm run screenshots -- --motion team    → regenerate one scene
  */
-import { createServer } from 'node:http';
-import { readFile, mkdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdir, readFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { extname, join, resolve, sep } from 'node:path';
 import { chromium } from 'playwright-core';
+import { tsImport } from 'tsx/esm/api';
+import { resolveChromePath } from './lib/chrome.mjs';
+import { now, response, groupReply, orderHistory, continuation } from './fixtures/product-demo.mjs';
 
-const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
-const OUT = join(ROOT, 'docs', 'screenshots');
+const dist = resolve(process.env.CLAB_VERIFY_DIST || 'dist');
+const docs = resolve('docs/screenshots');
+const assets = resolve('website/assets');
+const args = process.argv.slice(2);
+const animate = args.includes('--motion');
+const preview = args.includes('--preview');
+const requested = args.filter(arg => !arg.startsWith('--'));
+const debug = resolve('.render-check/product');
+const origin = 'https://clab.test';
+const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
+  '.svg': 'image/svg+xml', '.json': 'application/json', '.png': 'image/png',
+  '.webp': 'image/webp', '.woff2': 'font/woff2' };
+const png = { contacts: '01-contacts', inbox: '02-chat', team: '03-group', settings: '04-settings' };
 
-/** Chrome 路径：环境变量优先，其次各平台常见位置 */
-function findChrome() {
-  if (process.env.CHROME_PATH && existsSync(process.env.CHROME_PATH)) return process.env.CHROME_PATH;
-  const candidates = [
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ];
-  return candidates.find(p => existsSync(p));
+async function serve(route) {
+  const url = new URL(route.request().url());
+  if (url.origin !== origin) return route.abort();
+  if (url.pathname === '/api/group-chat') return route.fulfill({contentType: 'text/event-stream', body: groupReply()});
+  if (url.pathname.startsWith('/api/')) return route.fulfill({ json: response(url) });
+  const file = resolve(dist, '.' + decodeURIComponent(url.pathname));
+  if (!file.startsWith(dist + sep)) return route.abort();
+  const ext = extname(file);
+  const body = await readFile(ext ? file : join(dist, 'index.html')).catch(() => null);
+  if (!body) return route.fulfill({ status: 404 });
+  return route.fulfill({ contentType: mime[ext || '.html'] || 'application/octet-stream', body });
 }
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-  '.woff2': 'font/woff2',
+function ffmpeg(...params) {
+  execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-y', '-filter_threads', '3', ...params], { stdio: 'inherit' });
+}
+
+// The frames are Chromium screenshots. Only the pointer is drawn by the recorder,
+// so mouse gestures are visible in headless mode, including over native popovers.
+async function capture(name, path, run) {
+  const mobile = name === 'remote';
+  const theme = name === 'group' ? 'dark' : 'light';
+  const viewport = mobile ? {width: 420, height: 750} : {width: 1152, height: 816};
+  const ctx = await browser.newContext({ viewport, deviceScaleFactor: 2, locale: 'zh-CN',
+    colorScheme: theme, serviceWorkers: 'block' });
+  const folder = await mkdtemp(join(tmpdir(), 'clab-showcase-'));
+  const frames = [];
+  const page = await ctx.newPage();
+  const problems = [];
+  page.on('pageerror', error => problems.push(error.message));
+  page.setDefaultTimeout(4300);
+  await ctx.route('**/*', serve);
+  await ctx.addInitScript(({theme, now, mobile, ticking}) => {
+    localStorage.setItem('theme', theme);
+    if (mobile) window.__CLAB_REMOTE_CHAT__ = true;
+    const RealDate = Date;
+    const start = performance.now();
+    const time = () => ticking ? now + Math.floor(performance.now() - start) : now;
+    window.Date = class extends RealDate {
+      constructor(...args) { super(...(args.length ? args : [time()])); }
+      static now() { return time(); }
+    };
+  }, {theme, now, mobile, ticking: name === 'switch'});
+  const stem = join(assets, 'product-' + name);
+  const recording = animate && !preview && name !== 'settings';
+  const wait = ms => page.waitForTimeout(ms);
+  const snap = () => page.screenshot({ animations: 'disabled', caret: 'hide' });
+  let last;
+  async function frame(seconds) {
+    if (!recording) return;
+    const file = String(frames.length) + '.png';
+    await writeFile(join(folder, file), await snap());
+    frames.push("file '" + file + "'\nduration " + seconds);
+  }
+  async function hold(duration = 1.15) {
+    await wait(180);
+    await frame(duration);
+  }
+  async function poster(key = name) {
+    await wait(300);
+    await page.evaluate(() => document.querySelector('[data-recorder]')?.hidePopover());
+    const image = await snap();
+    if (preview) return writeFile(join(debug, key + '.png'), image);
+    if (png[key]) await writeFile(join(docs, png[key] + '.png'), image);
+    if (animate && key !== 'settings') {
+      const file = join(folder, key + '.png');
+      await writeFile(file, image);
+      ffmpeg('-i', file, '-c:v', 'libwebp', '-lossless', '1', '-compression_level', '4',
+        join(assets, 'product-' + key + '.webp'));
+    }
+  }
+  async function move(locator, pressed = false) {
+    await locator.waitFor();
+    await locator.scrollIntoViewIfNeeded();
+    const box = await locator.boundingBox();
+    const x = box.x + Math.min(100, box.width / 2), y = box.y + box.height / 2;
+    if (!recording) return page.mouse.move(x, y);
+    const [sx, sy] = last || [viewport.width * .62, viewport.height * .7];
+    const length = Math.hypot(sx - x, sy - y);
+    const count = Math.min(12, Math.max(5, Math.ceil(length / 54)));
+    for (let i = 1; i <= count; i++) {
+      const t = (1 - Math.cos(i / count * Math.PI)) / 2;
+      const mx = sx + (x - sx) * t, my = sy + (y - sy) * t;
+      await page.mouse.move(mx, my);
+      await page.evaluate(({mx, my, pressed}) => {
+        const cursor = document.querySelector('[data-recorder]');
+        cursor.showPopover();
+        cursor.style.translate = (mx - 10) + 'px ' + (my - 10) + 'px';
+        cursor.style.background = pressed ? '#853dba48' : 'transparent';
+      }, {mx, my, pressed: pressed && i === count});
+      await frame(i === count ? .16 : .04);
+    }
+    last = [x, y];
+  }
+  async function click(locator, button = 'left') {
+    await move(locator, true);
+    await locator.click({ button });
+    await page.evaluate(() => {
+      const cursor = document.querySelector('[data-recorder]');
+      if (cursor) cursor.style.background = 'transparent';
+    });
+    await wait(220);
+  }
+  async function write(input, value) {
+    const before = await input.inputValue();
+    const chars = Array.from(value);
+    const stride = recording ? Math.max(1, Math.ceil(chars.length / 12)) : chars.length;
+    for (let i = 0; i < chars.length; i += stride) {
+      await input.fill(before + chars.slice(0, i + stride).join(''));
+      if (i + stride < chars.length) await frame(.08);
+    }
+  }
+  try {
+    await page.goto(origin + path, { waitUntil: 'networkidle', timeout: 15000 });
+    await page.evaluate(() => document.fonts.ready);
+    // The sidebar only shows a preview once the conversation has been opened.
+    if (path.startsWith('/chat/') && name !== 'contacts') {
+      const current = path.slice('/chat/'.length);
+      const rows = page.locator('[data-conversation-item]');
+      await rows.first().waitFor();
+      const ids = await rows.evaluateAll(nodes => nodes.map(node => node.dataset.conversationItem));
+      for (const id of [...ids.filter(id => id !== current), current]) {
+        await page.locator('[data-conversation-item="' + id + '"] > [role="button"]').click();
+        await page.locator('[data-message-id^="' + id + '-"]').first().waitFor();
+      }
+      await page.mouse.move(5, 5);
+    }
+    await wait(480);
+    if (recording) await page.evaluate(() => {
+      const pointer = document.createElement('div');
+      pointer.popover = 'manual';
+      pointer.dataset.recorder = '';
+      pointer.style.cssText = 'position:fixed;inset:0 auto auto 0;pointer-events:none;width:28px;height:28px;border:0;border-radius:50%;padding:0;margin:0;overflow:visible;background:transparent';
+      pointer.innerHTML = '<svg width="32" height="34" viewBox="0 0 32 34" style="filter:drop-shadow(0 1px 1px #0005)"><path stroke="white" stroke-width="1.5" stroke-linejoin="round" fill="#231a2b" d="M10 10L11 29L16 24L20 32L24 30L20 22L27 22Z"/></svg>';
+      document.body.append(pointer);
+    });
+    await run({ page, click, hold, poster, move, write,
+      input: page.locator('t-chat-sender textarea').first(),
+      button: (name, root = page) => root.getByRole('button', { name, exact: true }),
+    });
+    if (problems.length) throw Error(problems.join('\n'));
+    if (recording) {
+      await writeFile(join(folder, 'list.txt'), frames.join('\n') + "\nfile '" + (frames.length - 1) + ".png'\n");
+      ffmpeg('-f', 'concat', '-safe', '0', '-i', join(folder, 'list.txt'),
+        '-vf', 'fps=25,scale=' + (mobile ? '840' : '1920') + ':-2:flags=lanczos',
+        '-c:v', 'libx264', '-threads', '4', '-preset', 'fast', '-crf', '15', '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart', '-an', stem + '.mp4');
+      if (name === 'team') {
+        ffmpeg('-i', stem + '.mp4', '-filter_complex_threads', '2', '-filter_complex',
+          'fps=12.5,scale=1440:-2:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle',
+          '-loop', '0', join(docs, 'clab-team.gif'));
+      }
+    }
+    console.log('Rendered', name, frames.length);
+  } catch (error) {
+    await page.screenshot({path: join(debug, name + '-error.png')});
+    console.error(name, error.message, problems, (await page.locator('body').innerText()).slice(-330));
+    process.exitCode = 1;
+  } finally {
+    await ctx.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+}
+
+const scenes = {
+  team: ['/chat/s-group', async ({ page, input, button, hold, poster, click, write }) => {
+    await input.waitFor();
+    await poster();
+    await hold(1.7);
+    await input.fill('@');
+    await hold(.75);
+    const menu = page.getByRole('dialog', { name: '指定回复成员和模型' });
+    await click(page.getByRole('option', { name: 'Codex', exact: true }));
+    await hold(.55);
+    await click(page.locator('[data-group-model-trigger]'));
+    await hold(.8);
+    await click(button('Claude Code', menu));
+    await hold(.85);
+    await click(button('选择 Claude Code 的模型', menu));
+    await hold(1);
+    await click(button('Claude Opus 4.6', menu));
+    await hold(1.25);
+    await poster('members');
+    await click(button('完成', menu));
+    await write(input, '各写一版升级通知，控制在 60 字以内。');
+    await hold(1.25);
+    await input.press('Enter');
+    await page.locator('[data-msg-list]').getByText(/20:30 恢复导出/).last().waitFor();
+    await page.locator('[data-group-model-trigger]').getByText('智能协作').waitFor();
+    await page.mouse.move(5, 5);
+    await page.evaluate(() => document.querySelector('[data-recorder]')?.hidePopover());
+    await hold(2.8);
+  }],
+  inbox: ['/chat/s-direct', async ({ page, click, hold, poster }) => {
+    const session = id => page.locator('[data-conversation-item="' + id + '"] > [role="button"]');
+    await page.locator('#msg-s-direct-1').waitFor();
+    await poster();
+    await hold(1.85);
+    await click(session('s-verify'));
+    await page.locator('#msg-s-verify-1').waitFor();
+    await hold(1.65);
+    await click(session('s-group'));
+    await page.locator('#msg-s-group-3').waitFor();
+    await hold(1.8);
+    await click(session('s-direct'));
+    await hold(1.3);
+  }],
+  group: ['/chat/s-group', async ({ page, click, hold, poster, button }) => {
+    await hold(.85);
+    await click(button('智能体协作'));
+    const dialog = page.getByRole('dialog', { name: '智能体协作' });
+    await dialog.getByRole('region', { name: '协作指令' }).filter({ hasNotText: '未设置' }).waitFor();
+    await hold(.8);
+    await click(dialog.locator('[data-orchestration-menu]'));
+    await hold(1.55);
+    await poster('modes');
+    await click(dialog.getByRole('option').filter({hasText: '任务执行'}));
+    await hold(1);
+    const verify = dialog.getByRole('checkbox', { name: '强制独立验收' });
+    await click(verify);
+    await hold(1.1);
+    await poster();
+    await click(button('切换模式', dialog));
+    await hold(.85);
+    await page.keyboard.press('Escape');
+    await page.locator('[data-group-model-trigger]').getByText('分工与验收').waitFor();
+    await hold(1.6);
+  }],
+  trace: ['/chat/s-direct', async ({page, input, hold, click, poster}) => {
+    const options = page.locator('[data-composer-actions]').getByRole('option');
+    await hold(1.25);
+    await input.fill('/');
+    await hold(1.3);
+    await click(options.filter({hasText: '提示词模板'}));
+    await page.getByRole('textbox', { name: '搜索模板' }).waitFor();
+    await hold(2.1);
+    await poster();
+    await click(options.filter({hasText: '周报'}));
+    await hold(2.2);
+  }],
+  switch: ['/chat/s-orders', async ({ page, input, click, hold, poster, write }) => {
+    // Use the same summary builder as the handoff route. Agent replies stay offline.
+    const { historySummary } = await tsImport('../server/history.ts', import.meta.url);
+    const history = [...orderHistory];
+    const sessionId = history[0].session_id;
+    const trigger = page.locator('[data-chat-agent-switch]');
+    await trigger.filter({ hasText: 'ZCode' }).waitFor();
+    await hold(2.8);
+    for (const { agentId, question, answer } of continuation) {
+      const previous = history.at(-1);
+      const handoffSummary = historySummary(history);
+      await page.route(origin + '/api/sessions/' + sessionId + '/handoff', async route => {
+        const { expectedAgentId, targetAgentId } = route.request().postDataJSON();
+        if (expectedAgentId !== previous.author_agent_id || targetAgentId !== agentId) return route.abort();
+        const createdAt = await page.evaluate(() => new Date().toISOString());
+        return route.fulfill({ json: { ok: true, carried: true, switchEvent: {
+          id: 'switch-' + agentId, sessionId, kind: 'agent', createdAt, handoffSummary,
+          fromAgentId: expectedAgentId, fromModel: previous.model, toAgentId: agentId, toModel: '',
+        } } });
+      }, { times: 1 });
+      const messageId = 'answer-' + agentId;
+      await page.route(origin + '/api/chat', route => {
+        const req = route.request().postDataJSON();
+        if (req.agentId !== agentId || req.sessionId !== sessionId || req.message !== question) return route.abort();
+        history.push({ role: 'user', content: req.message },
+          { role: 'assistant', content: answer, author_agent_id: agentId, model: req.model });
+        const events = [
+          { type: 'run_start', sessionId, agentId, messageId, model: req.model, modelEffective: req.model },
+          { type: 'snapshot', blocks: [{ type: 'text', id: messageId, state: 'done', text: answer }] },
+          { type: 'run_end', status: 'ok', tokens: agentId === 'pi' ? 584 : 932 },
+        ];
+        const body = events.map((event, i) => 'data: ' + JSON.stringify({ ...event, runId: messageId, seq: i + 1 }) + '\n\n').join('');
+        return route.fulfill({ contentType: 'text/event-stream', body });
+      }, { times: 1 });
+      await click(trigger);
+      await hold(.5);
+      await click(page.locator('button[data-agent="' + agentId + '"]'));
+      await page.locator('[data-handoff-summary] div').filter({ hasText: handoffSummary }).last().waitFor({ state: 'attached' });
+      await page.mouse.move(5, 5);
+      await page.evaluate(() => document.querySelector('[data-recorder]')?.hidePopover());
+      await hold(1.1);
+      await write(input, question);
+      await hold(1);
+      await input.press('Enter');
+      await page.locator('#msg-' + messageId).filter({ hasText: '187,200' }).waitFor();
+      await hold(agentId === 'pi' ? 2.6 : 3.6);
+    }
+    await poster();
+  }],
+  handoff: ['/chat/s-direct', async ({ page, click, hold, poster, button, write }) => {
+    const dialog = page.locator('[data-handoff-dialog]');
+    await hold(.9);
+    await click(page.locator('[data-conversation-item="s-direct"]'), 'right');
+    await hold(.85);
+    await click(page.getByRole('menuitem', {name: '转发会话', exact: true}));
+    await hold(.7);
+    await click(button('已有会话', dialog));
+    await hold(.85);
+    await click(dialog.locator('[data-handoff-option="s-verify"]'));
+    await write(dialog.locator('textarea'), '请检查提纲里还有哪些问题会暗示答案。');
+    await hold(2.2);
+    await poster();
+  }],
+  research: ['/chat/s-research', async ({ page, click, hold, poster }) => {
+    const activity = page.locator('[data-research-activity] > summary');
+    const report = page.locator('[data-research-report]');
+    await report.evaluate(node => node.scrollIntoView({block:'start', behavior:'instant'}));
+    await poster();
+    await hold(1.65);
+    await click(activity);
+    await hold(1.6);
+    await click(page.locator('[data-research-experiment] > summary'));
+    await hold(2);
+    await click(activity);
+    await hold(1.5);
+  }],
+  review: ['/chat/s-release', async ({ page, click, hold, poster, button }) => {
+    await page.locator('[data-workspace-toggle="expand"]').click();
+    await page.getByRole('tab', { name: '改动', exact: true }).click();
+    await button('审查 GitHub PR').click();
+    const panel = page.locator('[data-pr-review]');
+    await panel.getByRole('combobox', { name: '打开的 PR' }).click();
+    await panel.getByRole('option', { name: /^#42 / }).click();
+    await panel.locator('[data-pr-comments]').getByText(/关闭菜单时/).waitFor();
+    await button('停止跟踪', panel).waitFor();
+    await page.mouse.move(10, 10);
+    await poster();
+    await hold(2.1);
+    await click(panel.getByText(/改动文件/).first());
+    await click(panel.getByRole('button', { name: /^src\/Menu.tsx/ }));
+    await panel.locator('details[open] pre').scrollIntoViewIfNeeded();
+    await hold(1.9);
+    await click(button('交回原任务', panel));
+    await panel.waitFor({state:'hidden'});
+    await hold(2.25);
+  }],
+  remote: ['/remote', async ({page, click, hold, poster, write}) => {
+    const session = page.getByRole('button', { name: /移动端菜单发布检查/ });
+    await session.waitFor();
+    await page.locator('[data-open-remote-inbox]').filter({ hasText: /待处理\s*\d+/ }).waitFor();
+    await hold(1.45);
+    await click(session);
+    const draft = page.getByRole('textbox', { name: '续聊消息' });
+    await draft.waitFor();
+    await hold(1.8);
+    await write(draft, '把键盘和窄屏的验证结果加到发布说明。');
+    await poster();
+    await hold(2.25);
+  }],
+  contacts: ['/chat/s-direct', async ({page, button, hold, click, poster}) => {
+    await button('通讯录').click();
+    for (const id of ['codex', 'claude', 'gemini']) {
+      const row = page.locator('[data-agent-row="' + id + '"]');
+      if (id === 'codex') await row.click();
+      else await click(row);
+      // Never record the loading placeholders, even on a slow render.
+      await page.locator('[data-profile-description]').waitFor();
+      await page.locator('[data-profile-fold="ident"] summary .truncate').waitFor();
+      await page.locator('[data-profile-fold="cap"] summary .truncate').waitFor();
+      for (const metric of ['turns', 'avg', 'week']) {
+        await page.locator('[data-stat-' + metric + ']').filter({ hasText: /\d/ }).waitFor();
+      }
+      await hold(id === 'codex' ? 1.8 : 2.4);
+      if (id === 'codex') await poster();
+    }
+  }],
+  settings: ['/settings', async ({page, poster}) => {
+    await page.locator('[data-settings-section="permission"]').first().click();
+    await page.locator('[data-permission-rules-panel] input').first().waitFor();
+    await page.locator('[data-permission-grant-row]').first().waitFor();
+    await page.locator('[data-remote-url-masked]').waitFor();
+    await poster();
+  }],
 };
 
-// ── 示例数据（全部虚构）─────────────────────────────────────────────
-
-const AGENTS = [
-  {
-    id: 'workbuddy', name: 'WorkBuddy', vendor: '腾讯', kind: 'sdk', icon: 'workbuddy',
-    color: '#0EC8A9', description: '通用编码与自动化助手',
-    capabilities: ['chat', 'code', 'tools'],
-    status: { availability: 'ready', version: '2.4.1' },
-    permissionSupport: { enforced: ['default', 'acceptEdits', 'plan', 'bypassPermissions'] },
-  },
-  {
-    id: 'codex', name: 'Codex', vendor: 'OpenAI', kind: 'cli', icon: 'codex',
-    color: '#10A37F', description: '擅长重构与长上下文推理',
-    capabilities: ['chat', 'code'],
-    status: { availability: 'ready', version: '0.51.0' },
-    permissionSupport: { enforced: ['default', 'acceptEdits'] },
-  },
-  {
-    id: 'claude', name: 'Claude Code', vendor: 'Anthropic', kind: 'cli', icon: 'claude',
-    color: '#D97757', description: '擅长长上下文重构与代码审查',
-    capabilities: ['chat', 'code', 'write'],
-    status: { availability: 'ready', version: '1.0.44' },
-    permissionSupport: { enforced: ['default', 'acceptEdits', 'plan'] },
-  },
-  {
-    id: 'gemini', name: 'Gemini CLI', vendor: 'Google', kind: 'cli', icon: 'gemini',
-    color: '#4285F4', description: '多模态与大规模检索',
-    capabilities: ['chat', 'search'],
-    status: { availability: 'needs-auth', version: '0.9.2' },
-    permissionSupport: { enforced: ['default'] },
-  },
-];
-
-const MODELS = [
-  { modelId: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', description: '均衡' },
-  { modelId: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', description: '快' },
-];
-
-/**
- * 固定的「现在」。
- *
- * 会话列表的时间标签由 ConversationList.formatTime 现算（今天 `22:45`、
- * 昨天 `昨天`、更早 `11月6日`），夹具只固定 created_at 是不够的 —— 换个
- * 钟点或换个日期跑，标签就变了，截图会反复把仓库弄脏。
- *
- * 所以两件事一起做：夹具的 T0 用这个常量，页面里的无参 `new Date()` /
- * `Date.now()` 也钉到同一时刻（见 newPage 里的 init script）。
- * 取一个「今天」的钟点，列表显示仍是 `HH:mm`，与旧截图观感一致。
- */
-const FIXED_NOW = new Date(2026, 10, 6, 22, 50, 0).getTime();
-
-const T0 = FIXED_NOW;
-
-const SESSIONS = [
-  {
-    id: 's-direct', title: 'WorkBuddy', agent_id: 'workbuddy', model: 'claude-sonnet-4-5',
-    kind: 'direct', agent_ids: null, orchestration: null, created_at: new Date(T0 - 36e5).toISOString(),
-  },
-  {
-    id: 's-group', title: '整理示例商品模块', agent_id: 'workbuddy', model: 'claude-sonnet-4-5',
-    kind: 'group', agent_ids: ['codex', 'claude'], orchestration: 'dispatch',
-    created_at: new Date(T0 - 72e5).toISOString(),
-  },
-];
-
-// 截图里的对话全部是编的：项目名、文件名、模块名、数量与耗时都不对应任何
-// 真实工程。改这里时保持这一点 —— 这些字会随图片直接公开。
-const ASK = '这个演示项目的构建有点慢，帮我看看卡在哪一步';
-
-const ANSWER = [
-  '我看了 `demo-shop` 里的 24 个构建任务，瓶颈不在类型检查，而在**重复拷贝静态资源**。',
-  '',
-  '### 结论',
-  '',
-  '每个页面任务都单独拷贝一次 `public/`，冷启动要 1.2–1.8s。',
-  '主流程串行跑 32 步，光是重复拷贝就占了将近一半的时间。',
-  '',
-  '### 建议',
-  '',
-  '- 把资源拷贝提到流程外层，各步骤只传输出目录进来',
-  '- 每步之间的重复清理改成复用同一份缓存',
-  '- 独立 `DEMO_CACHE_DIR` 保留，步骤之间清缓存即可，不必重跑',
-  '',
-  '按这个改，主流程大概能从 9 分钟压到 3 分钟以内。',
-].join('\n');
-
-const MESSAGES = [
-  {
-    id: 'm1', session_id: 's-direct', role: 'user', content: ASK,
-    created_at: new Date(T0 - 3e5).toISOString(),
-  },
-  {
-    id: 'm2', session_id: 's-direct', role: 'assistant', content: ANSWER,
-    model: 'claude-sonnet-4-5', author_agent_id: 'workbuddy',
-    created_at: new Date(T0 - 2e5).toISOString(), duration_ms: 32_000,
-    blocks: [
-      { id: 'b1', type: 'thinking', text: '先看主流程是怎么组织的，再量一下每一步的耗时分布。', state: 'done', format: 'raw' },
-      {
-        id: 'b2', type: 'tool', toolId: 't1', name: 'Read', status: 'completed',
-        input: { path: 'demo-shop/package.json' }, output: '24 个构建任务',
-        startedAt: T0 - 1.8e5, endedAt: T0 - 1.7e5,
-      },
-      {
-        id: 'b3', type: 'tool', toolId: 't2', name: 'Grep', status: 'completed',
-        input: { pattern: 'copy\\(' }, output: '32 处命中',
-        startedAt: T0 - 1.6e5, endedAt: T0 - 1.5e5,
-      },
-      { id: 'b4', type: 'text', text: ANSWER, state: 'done' },
-    ],
-  },
-  {
-    id: 'g1', session_id: 's-group', role: 'user',
-    content: '整理示例商品模块：Codex 负责接口整理，Claude 负责补测试',
-    created_at: new Date(T0 - 6e5).toISOString(),
-  },
-  {
-    id: 'g2', session_id: 's-group', role: 'assistant',
-    content: [
-      '接口整理完了，`catalog.ts` 按职责分成 `catalog.list.ts` / `catalog.edit.ts` / `catalog.model.ts`。',
-      '',
-      '三个接口的行为没变，只是把查询从路由里挪进了数据层。改完 `tsc -b` 是干净的。',
-    ].join('\n'),
-    model: 'gpt-5-codex', author_agent_id: 'codex',
-    created_at: new Date(T0 - 4e5).toISOString(), duration_ms: 96_000,
-  },
-  {
-    id: 'g3', session_id: 's-group', role: 'assistant',
-    content: [
-      '接口整理完之后我补了 9 条测试，覆盖数据层的边界：',
-      '',
-      '- 空结果与 `null` 要分开（前者返回 `[]`，后者抛错）',
-      '- 并发改同一条记录时后写的覆盖先写的，这一点按现有行为钉住了',
-      '',
-      '有一个旧用例原本断言的是「返回 undefined」，实际一直是 `[]` —— 那条是错的，我改了断言并在提交信息里写明。',
-    ].join('\n'),
-    model: 'claude-sonnet-4-5', author_agent_id: 'claude',
-    created_at: new Date(T0 - 1e5).toISOString(), duration_ms: 71_000,
-  },
-];
-
-// ── 静态服务 ────────────────────────────────────────────────────────
-
-if (!existsSync(DIST)) {
-  console.error('找不到 dist/ —— 先跑 npm run build');
-  process.exit(1);
+await mkdir(debug, {recursive: true});
+await mkdir(docs, {recursive: true});
+const browser = await chromium.launch({ executablePath: resolveChromePath(), headless: true });
+try {
+  const names = requested.length ? requested : Object.keys(animate || preview ? scenes : png);
+  for (const name of names) await capture(name, ...scenes[name]);
+} finally {
+  await browser.close();
 }
-
-const server = createServer(async (req, res) => {
-  try {
-    let p = decodeURIComponent(req.url.split('?')[0]);
-    if (p === '/') p = '/index.html';
-    let file = join(DIST, p);
-    let body;
-    try {
-      body = await readFile(file);
-    } catch {
-      file = join(DIST, 'index.html');
-      body = await readFile(file);
-    }
-    res.writeHead(200, { 'Content-Type': MIME[extname(file)] || 'application/octet-stream' });
-    res.end(body);
-  } catch (e) {
-    res.writeHead(500).end(String(e));
-  }
-});
-await new Promise(r => server.listen(0, '127.0.0.1', r));
-const base = `http://127.0.0.1:${server.address().port}`;
-
-const chrome = findChrome();
-if (!chrome) {
-  console.error('找不到 Chrome —— 用 CHROME_PATH 指定可执行文件路径');
-  process.exit(1);
-}
-
-await mkdir(OUT, { recursive: true });
-
-const browser = await chromium.launch({ executablePath: chrome, headless: true });
-const errors = [];
-
-async function newPage(initScript, { theme = 'light' } = {}) {
-  const ctx = await browser.newContext({
-    viewport: { width: 1440, height: 900 },
-    deviceScaleFactor: 2,
-    colorScheme: theme,
-  });
-  if (initScript) await ctx.addInitScript(initScript);
-  // 钉住「现在」：只改无参 `new Date()` 与 `Date.now()`，setTimeout /
-  // setInterval 仍走真实时钟，页面该跑的过渡与等待不受影响。
-  await ctx.addInitScript(fixedNow => {
-    const RealDate = Date;
-    class FrozenDate extends RealDate {
-      constructor(...args) {
-        if (args.length === 0) super(fixedNow);
-        else super(...args);
-      }
-      static now() {
-        return fixedNow;
-      }
-    }
-    window.Date = FrozenDate;
-  }, FIXED_NOW);
-  const page = await ctx.newPage();
-  page.on('pageerror', e => errors.push(String(e)));
-  page.on('console', m => {
-    if (m.type() === 'error') errors.push(m.text());
-  });
-  await ctx.route('**/api/**', async route => {
-    const url = route.request().url();
-    const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
-    if (url.includes('/api/runs/active')) return json({ runs: [] });
-    if (url.includes('/api/chat')) {
-      return route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'data: {"type":"done"}\n' });
-    }
-    if (url.includes('/api/permission-response')) return json({ ok: true });
-    if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
-    if (/\/api\/agents(\?|$)/.test(url)) return json({ agents: AGENTS });
-    if (/\/api\/models/.test(url)) return json({ models: MODELS, defaultModel: 'claude-sonnet-4-5' });
-    if (/\/api\/agents\/[^/]+\/models/.test(url)) {
-      const id = url.split('/api/agents/')[1].split('/')[0];
-      return json({
-        models: id === 'workbuddy' ? MODELS : [],
-        defaultModel: 'claude-sonnet-4-5',
-        source: id === 'workbuddy' ? 'catalog' : 'unknown',
-        selectable: id === 'workbuddy',
-      });
-    }
-    if (/\/api\/sessions\/[^/]+$/.test(url)) {
-      const id = url.split('/api/sessions/')[1].split('?')[0];
-      return json({
-        session: SESSIONS.find(s => s.id === id) ?? SESSIONS[0],
-        messages: MESSAGES.filter(m => m.session_id === id),
-      });
-    }
-    if (/\/api\/sessions/.test(url)) return json({ sessions: SESSIONS });
-    if (url.includes('/api/projects')) return json({ projects: [] });
-    if (url.includes('/api/tasks')) return json({ tasks: [] });
-    return json({});
-  });
-  return { ctx, page };
-}
-
-/** 等页面真的画完：网络静默 + 再给一拍给 CSS 过渡 */
-async function settle(page, url) {
-  await page.goto(base + url, { waitUntil: 'networkidle' });
-  await page.waitForTimeout(900);
-}
-
-const shots = [];
-
-// 1. 通讯录（`/` 默认落在会话列表，要点左侧导航切过去）
-{
-  const { ctx, page } = await newPage();
-  await settle(page, '/');
-  await page.click('[aria-label="通讯录"]');
-  await page.waitForTimeout(700);
-  const file = join(OUT, '01-contacts.png');
-  await page.screenshot({ path: file });
-  shots.push(file);
-  await ctx.close();
-}
-
-// 2. 单聊（含执行轨迹）
-{
-  const { ctx, page } = await newPage();
-  await settle(page, '/chat/s-direct');
-  const file = join(OUT, '02-chat.png');
-  await page.screenshot({ path: file });
-  shots.push(file);
-  await ctx.close();
-}
-
-// 3. 群聊（两个 Agent 各回一段）
-//
-// 这一张固定出深色版：README 其余三张都是亮色，深色色阶需要一张实图。
-// 两条都要给 —— `colorScheme` 让「跟随系统」落到深色，`localStorage.theme`
-// 是 useTheme 在没有 Electron 注入时的首选来源（见 src/hooks/useTheme.ts），
-// 只给前者在某些启动顺序下仍可能先画出浅色。
-{
-  const { ctx, page } = await newPage(
-    () => {
-      try {
-        localStorage.setItem('theme', 'dark');
-      } catch {
-        // 隐私模式下 localStorage 会抛，颜色仍可由 colorScheme 兜底
-      }
-    },
-    { theme: 'dark' },
-  );
-  await settle(page, '/chat/s-group');
-  const file = join(OUT, '03-group.png');
-  await page.screenshot({ path: file });
-  shots.push(file);
-  await ctx.close();
-}
-
-// 4. 设置 → 模型清单（展示「模型从哪来」这个能力，比空白的外观页有信息量）
-//
-// 不用「关于与隐私」：那一页的版本行来自 Electron preload 的
-// window.clab.appInfo()，纯浏览器里没有 ⇒ 会降级成「正在读取构建信息…」。
-// 试着注入过 window.clab，但它是终端/浏览器预览共用的一座桥，
-// 桥存在而方法缺失会让设置页直接崩 —— 不值得为一行版本号冒这个险。
-{
-  const { ctx, page } = await newPage();
-  await settle(page, '/settings');
-  await page.click('[data-settings-section="permission"]');
-  await page.waitForTimeout(900);
-  const file = join(OUT, '04-settings.png');
-  await page.screenshot({ path: file });
-  shots.push(file);
-  await ctx.close();
-}
-
-await browser.close();
-server.close();
-
-if (errors.length) {
-  console.log(`\n⚠ 页面有 ${errors.length} 个未捕获异常：`);
-  for (const e of errors.slice(0, 5)) console.log('   ', e.slice(0, 160));
-}
-
-console.log('\n截图已生成：');
-for (const f of shots) console.log('  ', f.replace(ROOT + '\\', '').replace(ROOT + '/', ''));

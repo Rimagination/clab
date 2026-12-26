@@ -10,7 +10,7 @@ export interface KbTrace {
 }
 
 export interface KbPanelRequest {
-  view: 'search' | 'references';
+  view: 'references';
   sessionId?: string;
   trace?: KbTrace;
   citationId?: string;

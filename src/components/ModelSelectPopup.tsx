@@ -22,12 +22,13 @@
  *
  * · 「添加模型」**不是**在这里新建模型，而是跳「设置 → 模型清单」去刷新枚举。
    浮层里能选的只有厂商已经报上来的模型；摆一个「新增模型」表单是假控件。
- * · 没有 `models` 时调用方根本不渲染本组件（Agent 自己管模型，见 ChatInput）。
+ * · 所有 Agent 共用同一标准菜单外壳：首屏永远是「选择模型」列表，
+   推理强度从统一入口进入子视图，手动填模型名从固定入口就地展开输入框。
  */
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Brain, Check, ChevronRight, Info, Plus, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Brain, Check, ChevronRight, Info, PencilLine, Plus, RotateCcw } from 'lucide-react';
 import { Switch, Tooltip } from 'tdesign-react';
 import type { Model, CliConfiguredModel } from '../types';
 import { modelTagKind } from '../../shared/model-tag';
@@ -51,15 +52,18 @@ export interface ModelSelectPopupProps {
   onClose: () => void;
   /** 「添加模型」：去设置页刷新模型清单 */
   onAddModel: () => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
   anchor: DOMRect;
   triggerRef: RefObject<HTMLButtonElement>;
   reasoning?: NonNullable<Model['reasoning']> & { value: string; onChange: (value: string) => void };
   /**
    * 只读清单（A151）。
    *
-   * 这份清单是从 Agent **自己的配置**里读出来的（目前只有 ZCode），
+   * 这份清单是从 Agent **自己的配置**里读出来的，
    * 本应用改不了它 —— 所以能看、能知道现在用的是哪个，但点了不会改。
-   * 只读时：行不可点、没有 ✓、底部不出现「添加模型」，改成一句解释。
+   * 只读时：用同样的列表行样式展示并标「当前」，行不可点，底部注明原因，
+   * 不出现「添加模型」勾选标记。
    */
   readonly?: boolean;
   /** 只读时底部那句解释（后端随清单一起给） */
@@ -91,7 +95,8 @@ export interface ModelSelectPopupProps {
    * 手动填模型名模式（P3）。
    *
    * 这一类 Agent（gemini / claude / pi / antigravity / kimicli）接受 `--model`
-   * 但没有枚举命令，所以没有列表可点 —— 浮层整块换成「输入框 + 确认」。
+   * 但没有枚举命令，没有可点列表 —— 菜单保持标准外壳，提供固定入口行，
+   * 点击在菜单内就地展开「输入框 + 确认」，不再整块换成表单。
    * 与 `readonly` 互斥：只读是「看得到、改不了」，手动是「看不到、能改」。
    */
   manual?: boolean;
@@ -118,6 +123,8 @@ export function ModelSelectPopup({
   onSetModelEnabled,
   onClose,
   onAddModel,
+  onRefresh,
+  refreshing,
   anchor,
   readonly = false,
   note,
@@ -131,12 +138,12 @@ export function ModelSelectPopup({
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const effortTrackRef = useRef<HTMLDivElement>(null);
-  const [choosingModel, setChoosingModel] = useState(false);
+  const [view, setView] = useState<'models' | 'reasoning'>('models');
   const [managingModels, setManagingModels] = useState(false);
   const [savingModel, setSavingModel] = useState(false);
   const [manageError, setManageError] = useState(false);
   const [dragPosition, setDragPosition] = useState<number | null>(null);
-  const showReasoning = !!reasoning && !choosingModel;
+  const showReasoning = view === 'reasoning' && !!reasoning;
   const models = useMemo(() => allModels.filter(model => model.enabled !== false), [allModels]);
 
   const toggleEnabled = async (model: Model) => {
@@ -180,10 +187,11 @@ export function ModelSelectPopup({
   const [verifyError, setVerifyError] = useState('');
 
   /* ── 手动模式（P3）的状态 ──
-     这一类 Agent 没有列表，浮层里只有一个输入框。填完先标定一次：
+     这一类 Agent 没有枚举列表，入口就地展开输入框。填完先标定一次：
      通过就写进会话；CLI 明确说没这个名字就不许选；CLI 没回应（超时/没装）
      则允许用户点「仍然使用」自己拍板 —— 三种结论的处置必须分开，
      否则像 claude 本机缺 native binary 的情况会被永久锁死。 */
+  const [manualExpanded, setManualExpanded] = useState(false);
   const [manualValue, setManualValue] = useState(value || '');
   const [manualBusy, setManualBusy] = useState(false);
   const [manualMsg, setManualMsg] = useState('');
@@ -194,6 +202,7 @@ export function ModelSelectPopup({
     if (!v || manualBusy) return;
     if (!onSelectUnverified) {
       onChange(v);
+      onClose();
       return;
     }
     setManualBusy(true);
@@ -203,9 +212,10 @@ export function ModelSelectPopup({
       const r = await onSelectUnverified(v);
       if (r.ok) {
         onChange(v);
+        onClose();
         return;
       }
-      setManualMsg(r.message || 'CLI 没有确认这个模型名');
+      setManualMsg(r.message || t('chat.input.manualNotConfirmed'));
       setManualCanForce(r.verdict === 'unknown');
     } finally {
       setManualBusy(false);
@@ -214,8 +224,8 @@ export function ModelSelectPopup({
 
   const selectModel = (id: string) => {
     onChange(id);
-    setChoosingModel(false);
-    panelRef.current?.focus({ preventScroll: true });
+    setView('models');
+    onClose();
   };
 
   const pick = async (m: Model) => {
@@ -226,7 +236,7 @@ export function ModelSelectPopup({
       try {
         const r = await onSelectUnverified(m.modelId);
         if (r.ok) selectModel(m.modelId);
-        else setVerifyError(r.message || '该模型在本机不可用');
+        else setVerifyError(r.message || t('chat.input.manualUnavailable'));
       } finally {
         setVerifying(null);
       }
@@ -235,21 +245,24 @@ export function ModelSelectPopup({
     selectModel(m.modelId);
   };
 
-  // 进入模型列表时，把当前模型滚进可见区。
+  // 模型列表在视图中时，把当前模型滚进可见区，并让键盘游标可直接接管。
   useEffect(() => {
-    const el = listRef.current?.querySelector<HTMLElement>('[data-model-row="1"]');
+    if (managingModels || showReasoning) return;
+    const el = listRef.current?.querySelector<HTMLElement>('[data-model-row="1"]') ??
+      listRef.current?.querySelector<HTMLElement>('[data-model-row]');
     el?.scrollIntoView({ block: 'nearest' });
-    if (document.activeElement === triggerRef.current) panelRef.current?.focus({ preventScroll: true });
-  }, [showReasoning, triggerRef, value]);
+    const active = document.activeElement;
+    if (!panelRef.current?.contains(active) || active === panelRef.current || active === triggerRef.current) {
+      (el ?? panelRef.current)?.focus({ preventScroll: true });
+    }
+  }, [showReasoning, managingModels, triggerRef, value]);
 
-  const openModelList = () => {
-    const index = models.findIndex(model => model.modelId === value);
-    setCursor(Math.max(0, index));
-    setChoosingModel(true);
+  const openReasoning = () => {
+    setView('reasoning');
     panelRef.current?.focus({ preventScroll: true });
   };
-  const backToReasoning = () => {
-    setChoosingModel(false);
+  const backToModels = () => {
+    setView('models');
     panelRef.current?.focus({ preventScroll: true });
   };
 
@@ -277,8 +290,8 @@ export function ModelSelectPopup({
           panelRef.current?.focus({ preventScroll: true });
           return;
         }
-        if (choosingModel && reasoning) {
-          backToReasoning();
+        if (showReasoning) {
+          backToModels();
           return;
         }
         if (panelRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
@@ -307,15 +320,15 @@ export function ModelSelectPopup({
     // pick 依赖 verifying / onSelectUnverified，一并列进来
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cursor, models, manual, onChange, onClose, readonly, triggerRef, verifying, onSelectUnverified,
-    choosingModel, reasoning, showReasoning, managingModels]);
+    showReasoning, managingModels]);
 
   const width = Math.min(PANEL_WIDTH, window.innerWidth - 24);
   const left = Math.max(12, Math.min(anchor.right - width, window.innerWidth - width - 12));
   const roomAbove = anchor.top - 20;
   const roomBelow = window.innerHeight - anchor.bottom - 20;
   const opensUp = roomAbove >= roomBelow;
-  const modelName = models.find(model => model.modelId === value)?.name || value;
   const steps = [{ value: '', label: t('chat.input.default') }, ...(reasoning?.levels ?? [])];
+  const currentEffortLabel = steps.find(level => level.value === (reasoning?.value ?? ''))?.label ?? t('chat.input.default');
   const maxStep = steps.length - 1;
   const savedStep = Math.max(0, steps.findIndex(level => level.value === reasoning?.value));
   const position = dragPosition ?? savedStep;
@@ -335,7 +348,7 @@ export function ModelSelectPopup({
       ref={panelRef}
       tabIndex={-1}
       role="dialog"
-      aria-label={manual ? '指定模型' : t(managingModels ? 'chat.input.manageModels' : showReasoning ? 'chat.input.modelAndReasoning' : 'chat.input.chooseModel')}
+      aria-label={t(managingModels ? 'chat.input.manageModels' : showReasoning ? 'chat.input.modelAndReasoning' : 'chat.input.chooseModel')}
       data-model-popup
       data-model-popup-manual={manual ? '1' : '0'}
       className="clab-choice-panel fixed z-[60] flex flex-col overflow-y-auto overscroll-contain rounded-xl shadow-popup outline-none"
@@ -355,8 +368,8 @@ export function ModelSelectPopup({
                 setManagingModels(false);
                 panelRef.current?.focus({ preventScroll: true });
               }}
-              className="grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--tc-fill-hover)]">
-              <ArrowLeft size={15} aria-hidden="true" />
+              className="grid h-8 w-8 place-items-center rounded-md hover:bg-[var(--tc-fill-hover)]">
+              <ArrowLeft size={16} aria-hidden="true" />
             </button>
             <span className="text-body font-medium">{t('chat.input.manageModels')}</span>
           </div>
@@ -370,7 +383,7 @@ export function ModelSelectPopup({
                   title={model.multiplier ? undefined : t('chat.input.modelMultiplierUnknown')}>
                   {model.multiplier ?? '—'}
                 </span>
-                <Switch size="small" aria-label={model.name} aria-checked={model.enabled !== false} value={model.enabled !== false}
+                <Switch className="tc-switch-hit" size="small" aria-label={model.name} aria-checked={model.enabled !== false} value={model.enabled !== false}
                   disabled={savingModel} onChange={() => void toggleEnabled(model)} />
               </div>
             ))}
@@ -382,7 +395,12 @@ export function ModelSelectPopup({
       ) : reasoning && showReasoning ? (
         <section className="shrink-0 p-3" data-reasoning-select
           aria-label={t('chat.input.reasoning')}>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <button type="button" data-back-to-models onClick={backToModels}
+              aria-label={t('chat.input.chooseModel')} title={t('chat.input.chooseModel')}
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-md hover:bg-[var(--tc-fill-hover)]">
+              <ArrowLeft size={16} aria-hidden="true" />
+            </button>
             <span className="flex items-center gap-1.5 text-body font-medium">
               <Brain size={14} aria-hidden="true" />
               {t('chat.input.reasoning')}
@@ -393,7 +411,7 @@ export function ModelSelectPopup({
             <button type="button" data-reset-effort
               aria-label={t('chat.input.resetReasoning')} title={t('chat.input.resetReasoning')}
               disabled={stepIndex === 0} onClick={() => reasoning.onChange('')}
-              className="grid h-7 w-7 place-items-center rounded-md text-[var(--td-text-color-secondary)] enabled:hover:bg-[var(--tc-fill-hover)] disabled:opacity-40">
+              className="grid h-8 w-8 place-items-center rounded-md text-[var(--td-text-color-secondary)] enabled:hover:bg-[var(--tc-fill-hover)] disabled:opacity-40">
               <RotateCcw size={14} aria-hidden="true" />
             </button>
           </div>
@@ -437,12 +455,10 @@ export function ModelSelectPopup({
               </div>
             </div>
           </div>
-          <button type="button" data-open-model-list onClick={openModelList}
-            aria-label={`${t('chat.input.chooseModel')} · ${modelName}`} title={modelName}
-            className="flex min-h-9 w-full items-center gap-2 rounded-lg border border-[var(--tc-divider)] px-2.5 text-left text-body hover:bg-[var(--tc-fill-hover)]">
-            <span className="min-w-0 flex-1 truncate">{modelName}</span>
-            <ChevronRight size={15} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true" />
-          </button>
+          <div className="mt-2 truncate text-center text-caption text-[var(--td-text-color-secondary)]"
+            title={models.find(model => model.modelId === value)?.name || value}>
+            {models.find(model => model.modelId === value)?.name || value}
+          </div>
         </section>
       ) : <>
       {/* ── 标题栏 ── */}
@@ -450,74 +466,64 @@ export function ModelSelectPopup({
         className="flex shrink-0 items-center gap-1.5 px-3 py-2.5"
         style={{ borderBottom: '1px solid var(--tc-divider)' }}
       >
-        {choosingModel && reasoning && (
-          <button type="button" data-back-to-effort onClick={backToReasoning}
-            aria-label={t('chat.input.backToReasoning')} title={t('chat.input.backToReasoning')}
-            className="mr-0.5 grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--tc-fill-hover)]">
-            <ArrowLeft size={15} aria-hidden="true" />
-          </button>
-        )}
         <span className="text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-          {manual ? '指定模型' : choosingModel ? t('chat.input.chooseModel') : '内置模型'}
+          {t('chat.input.chooseModel')}
         </span>
         <Tooltip
           content={
             <span style={{ fontSize: 'var(--text-secondary)', lineHeight: 1.6 }}>
-              {manual ? (
-                <>
-                  这个 Agent 没有列出模型的命令，但它接受 --model。
-                  <br />
-                  填一个模型名，会先跑一次确认 CLI 认不认这个名字。
-                </>
-              ) : (
-                <>
-                  这里只列当前 Agent 已经报上来的模型。
-                  <br />
-                  清单由各厂商官方接口提供，装好 CLI 后点下方「添加模型」去设置里刷新。
-                </>
-              )}
+              {t(manual ? 'chat.input.manualModelNote' : 'chat.input.modelListNote')}
             </span>
           }
           theme="light"
         >
-          <Info size={13} style={{ color: 'var(--td-text-color-placeholder)' }} data-model-popup-info />
+          <Info size={14} style={{ color: 'var(--td-text-color-placeholder)' }} data-model-popup-info />
         </Tooltip>
         {/* M-4（审查报告）：模型总数 ≤5 时不显示计数 —— 两个模型配一个「2」
             是分组开销大于信息量；>5 时计数才值得占一个角。 */}
-        {onSetModelEnabled && !manual && !readonly ? (
-          <button type="button" className="ml-auto rounded-md px-2 py-1 text-caption hover:bg-[var(--tc-fill-hover)]"
-            onClick={() => {
-              setManageError(false);
-              setManagingModels(true);
-              panelRef.current?.focus({ preventScroll: true });
-            }}>
-            {t('chat.input.manageModels')}
-          </button>
-        ) : (
-          <span className="ml-auto text-caption tabular-nums" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            {manual ? '手动' : models.length > 5 ? models.length : null}
-          </span>
-        )}
+        <span className="ml-auto text-caption tabular-nums" style={{ color: 'var(--td-text-color-secondary)' }}>
+          {models.length > 5 ? models.length : null}
+        </span>
       </div>
 
-      <div ref={listRef} data-model-popup-list={manual ? undefined : ''} className="min-h-0 flex-1 overflow-y-auto"
+      <div ref={listRef} data-model-popup-list="" className="min-h-0 flex-1 overflow-y-auto"
         style={{ maxHeight: LIST_MAX_HEIGHT }}>
-      {!manual && models.length === 0 && onSetModelEnabled && (
+      {!manual && models.length === 0 && (
         <p className="px-3 py-3 text-caption text-[var(--td-text-color-secondary)]">
-          {t('chat.input.noEnabledModels')}
+          {t(onSetModelEnabled ? 'chat.input.noEnabledModels' : 'chat.input.modelByAgentHint')}
         </p>
       )}
-      {manual ? (
-        /* ── 手动模式（P3）：输入框 + 确认 ──
-           没有列表可点，所以整块换掉。填完先标定一次：通过才写进会话，
-           CLI 明确说没这个名字就不许选，CLI 没回应则由用户自己拍板。 */
+      {manual && (
+        <div className="py-1">
+          <button
+            type="button"
+            data-model-manual-entry
+            aria-expanded={manualExpanded}
+            onClick={() => {
+              setManualExpanded(v => !v);
+              setManualMsg('');
+              setManualCanForce(false);
+            }}
+            className="mx-1 flex min-h-9 w-[calc(100%_-_8px)] items-center gap-2 rounded-lg px-2.5 text-left transition-colors hover:bg-[var(--tc-fill-hover)]"
+            style={{ color: 'var(--td-text-color-primary)' }}
+          >
+            <PencilLine size={15} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true" />
+            <span className="min-w-0 flex-1 truncate text-body leading-5">{t('chat.input.manualModel')}</span>
+            {value && !manualExpanded && (
+              <span className="max-w-[112px] shrink-0 truncate text-caption text-[var(--td-text-color-secondary)]">{value}</span>
+            )}
+            <ChevronRight size={14}
+              className={`shrink-0 text-[var(--td-text-color-secondary)] transition-transform ${manualExpanded ? 'rotate-90' : ''}`}
+              aria-hidden="true" />
+          </button>
+          {manualExpanded && (
         <div className="px-3 py-2.5" data-model-manual-form>
           <label
-            className="mb-1 block text-caption"
+            className="mb-1 block text-secondary"
             style={{ color: 'var(--td-text-color-secondary)' }}
             htmlFor="clab-manual-model"
           >
-            模型名（原样传给 CLI 的 --model）
+            {t('chat.input.manualModelLabel')}
           </label>
           <div className="flex items-center gap-1.5">
             <input
@@ -531,16 +537,10 @@ export function ModelSelectPopup({
                   void confirmManual();
                 }
               }}
-              placeholder="例如 gemini-2.5-pro"
+              placeholder={t('chat.input.manualModelPlaceholder')}
               spellCheck={false}
               autoComplete="off"
-              className="min-w-0 flex-1 rounded-lg px-2 text-body outline-none"
-              style={{
-                height: 'var(--tc-btn-height)',
-                border: '1px solid var(--tc-edge-strong)',
-                backgroundColor: 'var(--tc-surface-content)',
-                color: 'var(--td-text-color-primary)',
-              }}
+              className="tc-input h-8 min-w-0 flex-1 px-2 text-body"
             />
             <button
               type="button"
@@ -549,7 +549,7 @@ export function ModelSelectPopup({
               onClick={() => void confirmManual()}
               className="tc-btn-brand shrink-0"
             >
-              {manualBusy ? '确认中…' : '确认'}
+              {t(manualBusy ? 'chat.input.confirming' : 'chat.input.confirm')}
             </button>
           </div>
           {manualMsg && (
@@ -565,17 +565,20 @@ export function ModelSelectPopup({
             <button
               type="button"
               data-model-manual-force
-              onClick={() => onChange(manualValue.trim())}
-              className="mt-1.5 w-full rounded-lg py-1.5 text-caption transition-colors hover:bg-[var(--tc-hover-chrome)]"
+              onClick={() => { onChange(manualValue.trim()); onClose(); }}
+              className="mt-1.5 flex h-8 w-full items-center justify-center rounded-lg text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
               style={{ color: 'var(--td-text-color-primary)' }}
             >
-              仍然使用这个名称
+              {t('chat.input.useAnyway')}
             </button>
           )}
         </div>
-      ) : (
-        <>
+          )}
+        </div>
+      )}
+
       {/* ── 列表 ── */}
+      {models.length > 0 && (
       <div className="py-1">
         {models.map((m, i) => {
           /* 只读时「选中」的语义换成「当前用的是这条」：`value` 是会话里
@@ -595,6 +598,7 @@ export function ModelSelectPopup({
               data-model-readonly={readonly ? '1' : '0'}
               data-model-current={isCurrent ? '1' : '0'}
               onClick={readonly ? undefined : () => void pick(m)}
+              title={m.providerName ? `${m.name}（${m.providerName}）` : m.name}
               onMouseEnter={() => setCursor(i)}
               onFocus={() => setCursor(i)}
               /* A75：三件事一次对齐。
@@ -607,7 +611,7 @@ export function ModelSelectPopup({
                *    没有填充，正是原话里的「选中回显态填充色不一致」。
                * 3. 行改成左右内缩 4px + 圆角，与 menuItem.ts 那套菜单行同
                *    外形；否则全宽的直角底色会在浮层的圆角处溢出。 */
-              className="mx-1 flex w-[calc(100%_-_8px)] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors"
+              className="mx-1 flex min-h-9 w-[calc(100%_-_8px)] items-center gap-2 rounded-lg px-2.5 text-left transition-colors"
               style={{
                 backgroundColor: selected
                   ? 'var(--tc-fill-selected)'
@@ -620,39 +624,29 @@ export function ModelSelectPopup({
               }}
             >
               <ModelAvatar id={m.modelId} name={m.name} provider={m.providerName} />
-              <span className="min-w-0 flex-1">
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-body leading-5">{m.name}</span>
-                  {m.tag && (
-                    <span
-                      className="shrink-0 rounded px-1 text-caption"
-                      style={tagStyle(m.tag)}
-                    >
-                      {m.tag}
-                    </span>
-                  )}
-                  {/* A151：官方清单里有、本机还没打过的那些。
-                      不标出来，用户会以为「列出来就是能用」——而实测
-                      `Qwen3.7-Plus` 会被 CLI 静默换成别的模型。 */}
-                  {m.verified === false && (
-                    <span
-                      className="shrink-0 rounded px-1 text-caption"
-                      style={{
-                        color: 'var(--td-text-color-placeholder)',
-                        backgroundColor: 'var(--td-bg-color-component)',
-                      }}
-                      data-model-unverified
-                    >
-                      {verifying === m.modelId ? '验证中…' : '未验证'}
-                    </span>
-                  )}
-                </span>
-                {m.providerName && (
+              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span className="truncate text-body leading-5">{m.name}</span>
+                {m.tag && (
                   <span
-                    className="block truncate text-caption leading-4"
-                    style={{ color: 'var(--td-text-color-secondary)' }}
+                    className="shrink-0 rounded px-1 text-caption"
+                    style={tagStyle(m.tag)}
                   >
-                    {m.providerName}
+                    {m.tag}
+                  </span>
+                )}
+                {/* A151：官方清单里有、本机还没打过的那些。
+                    不标出来，用户会以为「列出来就是能用」——而实测
+                    `Qwen3.7-Plus` 会被 CLI 静默换成别的模型。 */}
+                {m.verified === false && (
+                  <span
+                    className="shrink-0 rounded px-1 text-caption"
+                    style={{
+                      color: 'var(--td-text-color-placeholder)',
+                      backgroundColor: 'var(--td-bg-color-component)',
+                    }}
+                    data-model-unverified
+                  >
+                    {t(verifying === m.modelId ? 'chat.input.verifying' : 'chat.input.unverified')}
                   </span>
                 )}
               </span>
@@ -675,7 +669,7 @@ export function ModelSelectPopup({
                   style={{ color: 'var(--td-text-color-secondary)', backgroundColor: 'var(--td-bg-color-component)' }}
                   data-model-current-tag
                 >
-                  当前
+                  {t('chat.input.current')}
                 </span>
               ) : !readonly && selected ? (
                 <Check size={14} className="shrink-0" style={{ color: 'var(--td-brand-color)' }} />
@@ -684,7 +678,6 @@ export function ModelSelectPopup({
           );
         })}
       </div>
-        </>
       )}
 
       {/* ── 本机 CLI 配置（独立分组）──
@@ -707,7 +700,7 @@ export function ModelSelectPopup({
                 className="text-caption font-medium"
                 style={{ color: 'var(--td-text-color-secondary)' }}
               >
-                {userOnlyGroup ? '自定义路由' : wbOnlyGroup ? 'WorkBuddy 自定义模型' : '本机 CLI 配置'}
+                {t(userOnlyGroup ? 'chat.input.configuredCustomRoute' : wbOnlyGroup ? 'chat.input.configuredWb' : 'chat.input.configuredCli')}
               </span>
               <span
                 className="text-caption tabular-nums"
@@ -718,48 +711,63 @@ export function ModelSelectPopup({
             </div>
           )}
           <div className={configuredModels.length > 5 ? 'pb-1' : 'py-1'}>
-            {configuredModels.map((m) => (
+            {configuredModels.map((m) => {
+              const selected = m.id === value;
+              return (
               <button
                 key={m.id}
                 type="button"
                 data-configured-model
                 data-model-id={m.id}
                 data-configured-selectable="1"
+                aria-selected={selected}
                 onClick={() => selectModel(m.id)}
-                className="mx-1 flex w-[calc(100%_-_8px)] items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--tc-fill-hover)]"
-                style={{ color: 'var(--td-text-color-primary)', cursor: 'pointer' }}
+                title={`${m.label || m.id}（${m.source}）`}
+                className="mx-1 flex min-h-9 w-[calc(100%_-_8px)] items-center gap-2 rounded-lg px-2.5 text-left transition-colors hover:bg-[var(--tc-fill-hover)]"
+                style={{
+                  color: selected ? 'var(--td-brand-color)' : 'var(--td-text-color-primary)',
+                  backgroundColor: selected ? 'var(--tc-fill-selected)' : undefined,
+                  cursor: 'pointer',
+                }}
               >
                 <ModelAvatar id={m.id} name={m.label || m.id} />
-                <span className="min-w-0 flex-1">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate text-body leading-5">{m.label || m.id}</span>
-                    <span
-                      className="shrink-0 rounded px-1 text-caption"
-                      style={{
-                        color: 'var(--td-text-color-placeholder)',
-                        backgroundColor: 'var(--td-bg-color-component)',
-                      }}
-                      data-configured-unverified
-                    >
-                      未验证
-                    </span>
-                  </span>
+                <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="truncate text-body leading-5">{m.label || m.id}</span>
                   <span
-                    className="block truncate text-caption leading-4"
-                    style={{ color: 'var(--td-text-color-secondary)' }}
-                    title={m.source}
+                    className="shrink-0 rounded px-1 text-caption"
+                    style={{
+                      color: 'var(--td-text-color-placeholder)',
+                      backgroundColor: 'var(--td-bg-color-component)',
+                    }}
+                    data-configured-unverified
                   >
-                    {m.source}
+                    {t('chat.input.unverified')}
                   </span>
                 </span>
+                {selected && <Check size={14} className="shrink-0" style={{ color: 'var(--td-brand-color)' }} />}
               </button>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
 
-      {/* ── 底部通栏 ── */}
       </div>
+
+      {reasoning && reasoning.levels.length > 0 && (
+        <div className="shrink-0 border-t border-[var(--tc-divider)] py-1">
+          <button type="button" data-open-reasoning onClick={openReasoning}
+            className="mx-1 flex min-h-9 w-[calc(100%_-_8px)] items-center gap-2 rounded-lg px-2.5 text-left transition-colors hover:bg-[var(--tc-fill-hover)]"
+            style={{ color: 'var(--td-text-color-primary)' }}>
+            <Brain size={15} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true" />
+            <span className="min-w-0 flex-1 truncate text-body leading-5">{t('chat.input.reasoning')}</span>
+            <span className="shrink-0 text-caption text-[var(--td-text-color-secondary)]">{currentEffortLabel}</span>
+            <ChevronRight size={14} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* ── 底部通栏 ── */}
       <div className="shrink-0 p-2" style={{ borderTop: '1px solid var(--tc-divider)' }}>
         {verifyError && (
           /* 标定失败：把 CLI 的原话贴出来。改写过的「不可用」用户没法判断
@@ -772,34 +780,34 @@ export function ModelSelectPopup({
             {verifyError}
           </p>
         )}
-        {readonly || manual ? (
-          /* 只读时「添加模型」必须消失：那个按钮指向设置页的刷新枚举，
-             而这份清单根本不来自枚举 —— 摆着就是一个点了没用的控件。
-             手动模式同理：这类 Agent 永远枚举不出东西，刷新也是空。 */
-          <p
-            className="px-2 py-1 text-caption leading-4"
-            style={{ color: 'var(--td-text-color-secondary)' }}
-            data-model-popup-note
-          >
-            {note ||
-              (manual
-                ? '这个 Agent 没有列出模型的命令。名字填错时 CLI 可能会静默换成默认模型。'
-                : '这份清单来自该 Agent 自己的配置，本应用只能读取，不能切换。')}
+        {(readonly || manual || note) && (
+          <p className="px-2 py-1 text-caption leading-4 text-[var(--td-text-color-secondary)]"
+            data-model-popup-note>
+            {note || t(manual ? 'chat.input.manualModelNote' : 'chat.input.modelListReadonly')}
           </p>
-        ) : (
-          <button
-            type="button"
-            data-model-popup-add
-            onClick={onAddModel}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg py-2 text-body transition-colors hover:bg-[var(--tc-hover-chrome)]"
-            style={{ color: 'var(--td-text-color-primary)' }}
-          >
-            <Plus size={14} />
-            {/* M-3（审查报告）：去向写明 —— 这个按钮不是就地新建模型，
-                而是跳「设置 → 模型清单」刷新枚举。 */}
-            添加模型（去设置）
-          </button>
         )}
+        <div className="flex flex-wrap items-center gap-1">
+          {onRefresh && <button type="button" onClick={onRefresh} disabled={refreshing}
+            className="rounded-lg px-2 py-2 text-body hover:bg-[var(--tc-fill-hover)] disabled:opacity-50">
+            {t(refreshing ? 'chat.input.discoveringModels' : 'chat.input.refreshModels')}
+          </button>}
+          {onSetModelEnabled && !manual && !readonly && (
+            <button type="button" data-model-manage
+              onClick={() => {
+                setManageError(false);
+                setManagingModels(true);
+                panelRef.current?.focus({ preventScroll: true });
+              }}
+              className="rounded-lg px-2 py-2 text-body hover:bg-[var(--tc-fill-hover)]">
+              {t('chat.input.manageModels')}
+            </button>
+          )}
+          <button type="button" data-model-popup-add={!readonly && !manual ? '' : undefined} data-model-popup-configure
+            onClick={onAddModel} className="flex items-center gap-1.5 rounded-lg px-2 py-2 text-body hover:bg-[var(--tc-fill-hover)]">
+            <Plus size={14} aria-hidden="true" />
+            {t('chat.input.configureSharedModels')}
+          </button>
+        </div>
       </div>
       </>}
     </div>,

@@ -686,7 +686,7 @@ export function summarizeTrace(items: readonly TraceItem[]): TraceSummary {
   const outcomeText = hasRunning
     ? '进行中'
     : outcomeOkRetried
-      ? `成功${retries > 0 ? ` · 重试 ${retries} 次` : ''}`
+      ? `成功${retries > 0 ? `（重试 ${retries} 次）` : ''}`
       : // 收复之后又出现未回传步骤：结尾状态是「未回传」，不能拿更早的失败盖成「失败」，
         // 也不能谎称成功——这一档必须排在 hasError 之前
         unreturnedAfterRecovery
@@ -705,7 +705,7 @@ export function summarizeTrace(items: readonly TraceItem[]): TraceSummary {
       : verbsText;
 
   return {
-    text: head ? `${head} · ${outcomeText}` : outcomeText,
+    text: head ? `${head}，${outcomeText}` : outcomeText,
     verbs,
     files,
     editedFiles,

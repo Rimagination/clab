@@ -1,8 +1,7 @@
 /** 知识库 P1 界面用到的类型 —— 字段与 server/kb 的返回体一一对应。 */
 
-export type KbScope = 'session' | 'workspace' | 'project' | 'all';
+type NativeKbSource = 'materials' | 'papers';
 
-export type NativeKbSource = 'materials' | 'papers';
 export interface KnowledgeBinding {
   id: string;
   kind: string;
@@ -14,20 +13,6 @@ export interface KnowledgeBinding {
   warningCount?: number;
   warnings?: string[];
   group: NativeKbSource;
-}
-
-export interface NativeKbSearchResult {
-  hits: Array<{
-    source: NativeKbSource;
-    sourceId: string;
-    sourceLabel: string;
-    id: string;
-    pickToken?: string;
-    title: string;
-    snippet: string;
-    locator?: string;
-  }>;
-  warnings: string[];
 }
 
 export type KbDisabledReason = 'user' | 'auto_failure';
@@ -78,41 +63,6 @@ export interface KbStatus {
   disabledSessions: KbDisabledSession[];
 }
 
-/** `POST /api/kb/search` 的单条命中。 */
-export interface KbHit {
-  citationId: string;
-  pickToken?: string;
-  sessionId: string;
-  agentId: string | null;
-  authorAgentId: string | null;
-  workspaceKey: string | null;
-  projectId: string | null;
-  role: string;
-  sourceType: 'direct' | 'group';
-  visibility: 'normal' | 'source_only';
-  summary: string;
-  snippet: string;
-  content: string;
-  messageIds: string[];
-  tokenCount: number;
-  timeStart: string;
-  timeEnd: string;
-  score: number;
-  redactedCount: number;
-}
-
-export interface KbSearchResult {
-  query: string;
-  scope: KbScope;
-  mode: 'fts' | 'like';
-  scopeApplied: KbScope;
-  hits: KbHit[];
-  tokensUsed: number;
-  filteredOut: number;
-  topK: number;
-  maxTokens: number;
-}
-
 export interface KbSessionState {
   session_id: string;
   index_enabled: number;
@@ -143,7 +93,7 @@ export interface KbBackfillResult {
   since: string | null;
 }
 
-/** 会话摘要里的最小字段：来源卡需要「会话标题或时间」。 */
+/** 会话摘要里的最小字段：排除记录需要「会话标题」。 */
 export interface KbSessionSummary {
   id: string;
   title: string;

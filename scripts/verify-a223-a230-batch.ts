@@ -91,7 +91,7 @@ const MUTATIONS: Record<string, { file: string; apply: (src: string) => string; 
     apply: src => src.replace("await git(['merge', '--abort'], batch.baseDir);", '/* probe: abort removed */'),
     expect: 'A225 冲突中止契约',
   },
-  // 坏形态④：转交摘要读出不清空（每轮重复注入）
+  // 坏形态④：成功交接后不清空（每轮重复注入）
   'no-handoff-clear': {
     // F0-02③：摘要消费已迁 routes/chat.ts，变异体跟着改文件
     file: 'server/routes/chat.ts',
@@ -127,7 +127,8 @@ function contractChecks(mutate?: (src: string, file: string) => string): void {
   if (!probe || probe === 'no-handoff-clear') {
     check('A226 一次性摘要契约：交接摘要消费后必须清空', () => {
       // F0-02③：/api/chat 摘要消费已迁 routes/chat.ts
-      assert.match(S('server/routes/chat.ts'), /handoff_context: null/, '读出后必须置 null');
+      assert.match(S('server/routes/chat.ts'), /persistReply\(\);\s*db\.updateSession\(session\.id, \{ handoff_context: null \}\)/,
+        '成功保存回复后必须清空本次交接');
     });
   }
   if (!probe || probe === 'no-once-token') {
@@ -141,7 +142,13 @@ function contractChecks(mutate?: (src: string, file: string) => string): void {
   if (!probe) {
     check('A224 调度器：逐任务补跑策略与执行互斥', () => {
       const src = S('server/scheduler.ts');
-      assert.ok(src.includes("'missed'") && src.includes('if (task.catchUp)') && src.includes('running.has(id)'));
+      assert.ok(src.includes("'missed'") && src.includes('if (task.catchUp)'));
+      // 同一会话下不同的定时任务也须互斥，并避让正在运行的对话和项目任务。
+      assert.ok(src.includes('running.has(task.id)') && src.includes('running.has(id)') &&
+        src.includes('const destination = standalone ? standaloneSession(session, task, run.startedAt) : session;') &&
+        src.includes('running.set(id, destination.id)') && src.includes('running.delete(id)') &&
+        src.includes('[...running.values()].includes(session.id)') && src.includes('isSessionWorkActive(session.id)') &&
+        src.includes('isProjectTaskSessionReserved(session.id)'));
     });
     check('A225 群聊路由：待审查的工作树保留，兼容旧的汇合路径', () => {
       assert.match(S('server/routes/chat.ts'),
@@ -153,9 +160,10 @@ function contractChecks(mutate?: (src: string, file: string) => string): void {
     check('A228 卡片内容：输入摘要必须过敏感扫描', () => {
       assert.ok(S('server/agents/projector.ts').includes('scanSensitive'));
     });
-    check('A230 leader：解析失败退化广播，不瞎猜', () => {
-      assert.ok(S('server/orchestrator.ts').includes('parseLeaderPlan'));
-      assert.ok(S('server/orchestrator.ts').includes('已退化为广播'));
+    check('A230 leader：无效计划修正一次，仍无效则停止派发', () => {
+      assert.ok(S('server/orchestrator.ts').includes('await runTeam('));
+      const engine = S('server/team-run.ts');
+      assert.ok(engine.includes('readTeamPlan(') && engine.includes('attempt < 2') && engine.includes('if (!plan) return incomplete('));
     });
   }
 }

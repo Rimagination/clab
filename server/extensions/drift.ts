@@ -64,6 +64,8 @@ export interface DriftEntry {
   agentId: string | null;
   /** 源文件路径（`gone` 时为 null） */
   sourcePath: string | null;
+  /** 只有非主来源的副本变了，正文仍以主来源为准 */
+  copyOnly: boolean;
   /** 界面直接显示的一句话，不再让前端自己拼 */
   detail: string;
 }
@@ -133,6 +135,7 @@ export function scanDrift(): DriftReport {
         state: 'new',
         agentId: primary.agentId,
         sourcePath: primary.dirPath,
+        copyOnly: false,
         detail: `在 ${primary.agentId} 里新装的技能`,
       });
       continue;
@@ -157,6 +160,7 @@ export function scanDrift(): DriftReport {
       state: isPrimary && item.locallyModified ? 'conflict' : 'updated',
       agentId: changed.agentId,
       sourcePath: changed.dirPath,
+      copyOnly: !isPrimary,
       detail: !isPrimary
         ? `${changed.agentId} 里的副本变了（正文仍以 ${primary.agentId} 为准）`
         : item.locallyModified
@@ -187,6 +191,7 @@ export function scanDrift(): DriftReport {
         state: 'new',
         agentId: primary.agentId,
         sourcePath: primary.sourcePath,
+        copyOnly: false,
         detail: `在 ${primary.agentId} 的配置里新出现的服务`,
       });
       continue;
@@ -205,6 +210,7 @@ export function scanDrift(): DriftReport {
       state: isPrimary && item.locallyModified ? 'conflict' : 'updated',
       agentId: changed.agentId,
       sourcePath: changed.sourcePath,
+      copyOnly: !isPrimary,
       detail: !isPrimary
         ? `${changed.agentId} 的配置里这份副本变了（正文仍以 ${primary.agentId} 为准）`
         : item.locallyModified
@@ -223,6 +229,7 @@ export function scanDrift(): DriftReport {
       state: 'gone',
       agentId: null,
       sourcePath: null,
+      copyOnly: false,
       detail: `本机已经找不到这个${label(item.kind)}的源文件`,
     });
   }

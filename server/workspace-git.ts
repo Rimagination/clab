@@ -7,6 +7,9 @@ import { isSessionWorkActive } from './run-hub.js';
 import { changeWorkspaceIndex, commitStagedWorkspace, readWorkspaceFile, readWorkspaceIndex, reviewDigest } from './worktree-index.js';
 import { githubOrigin, registerPullRequestReview } from './worktree-pull-request.js';
 import { git } from './worktree.js';
+import { gitWriting, reserveGitWrite, sessionMoving, workspaceRunning } from './workspace-activity.js';
+import { registerWorkspaceTextEditor } from './workspace-files.js';
+import { managedWorkspace } from './worktree-review.js';
 
 async function overview(directory: string): Promise<GitWorkspaceOverview> {
   const [branch, head, branches, commits, index, patch, github] = await Promise.all([
@@ -30,8 +33,6 @@ async function overview(directory: string): Promise<GitWorkspaceOverview> {
   };
 }
 
-const writing = new Set<string>();
-
 export function registerWorkspaceGit(
   app: Express, base: string, rootOf: (res: Response) => string, sessionOf: (res: Response) => string,
 ) {
@@ -54,7 +55,10 @@ export function registerWorkspaceGit(
     return repository ? { repository, directory } : undefined;
   });
   app.get(base + '/status', async (_req, res) => {
-    try { res.json(await overview(rootOf(res))); }
+    try {
+      const root = rootOf(res);
+      res.json({ ...await overview(root), inUse: workspaceRunning(root), managed: !!managedWorkspace(root) });
+    }
     catch (error) { res.status(409).json({ error: (error as Error).message }); }
   });
   app.get(base + '/file', async (req, res) => {
@@ -75,11 +79,12 @@ export function registerWorkspaceGit(
     const { action } = req.params;
     if (!['stage', 'unstage', 'commit', 'switch'].includes(action)) return res.sendStatus(404);
     const root = rootOf(res);
-    if (writing.has(root) || isSessionWorkActive(sessionOf(res))) {
+    if (isSessionWorkActive(sessionOf(res)) || sessionMoving(sessionOf(res))) {
       return res.status(409).json({ error: '工作区正在执行任务，请等当前操作结束后重试。' });
     }
-    writing.add(root);
+    let release: (() => void) | undefined;
     try {
+      release = reserveGitWrite(root);
       const { path: filename, revision, hunkId, message, branch } = req.body ?? {};
       if (typeof revision !== 'string') throw new Error('请刷新 Git 状态后再试。');
       if (action === 'stage' || action === 'unstage') {
@@ -92,6 +97,7 @@ export function registerWorkspaceGit(
         if (current.revision !== revision) throw new Error('分支或暂存内容已更新，请刷新后重试。');
         if (action === 'commit') await commitStagedWorkspace(root, message);
         else {
+          if (managedWorkspace(root)) throw new Error('独立工作树已绑定任务分支，请在原目录切换分支。');
           if (typeof branch !== 'string' || branch.startsWith('-') || !current.branches.includes(branch)) throw new Error('请选择有效的本地分支。');
           const status = await git(['status', '--porcelain', '-z'], root);
           if (!status.ok || status.stdout) throw new Error('请先处理当前工作区的改动，再切换分支。');
@@ -101,11 +107,24 @@ export function registerWorkspaceGit(
       }
       res.json({ ok: true });
     } catch (error) { res.status(409).json({ error: (error as Error).message }); }
-    finally { writing.delete(root); }
+    finally { release?.(); }
   });
 }
 
 export function registerLocalWorkspaceGit(app: Express) {
+  const file = '/api/sessions/:sessionId/workspace-file';
+  app.use(file, (req, res, next) => {
+    const session = getSession(req.params.sessionId);
+    if (!session?.cwd || session.kind === 'group' || session.cwd !== req.query.cwd) {
+      return res.status(409).json({ error: '工作目录已变更，请重新打开文件。' });
+    }
+    if (req.method === 'PUT' && (gitWriting(session.cwd) || sessionMoving(session.id))) {
+      return res.status(409).json({ error: '工作区正在执行 Git 操作，请稍后再保存。' });
+    }
+    res.locals.editorRoot = session.cwd;
+    next();
+  });
+  registerWorkspaceTextEditor(app, file, res => res.locals.editorRoot);
   const base = '/api/sessions/:sessionId/workspace-git';
   app.use(base, (req, res, next) => {
     const session = getSession(req.params.sessionId);

@@ -191,10 +191,10 @@ export function GroupMemberPanel({ members, allAgents, onMembersChange }: GroupM
           }}
           title={searching ? '关闭搜索' : '搜索成员'}
           aria-label={searching ? '关闭成员搜索' : '搜索成员'}
-          className="ml-auto flex h-6 w-6 items-center justify-center rounded-md transition-colors"
+          className="tc-icon-btn ml-auto h-8 w-8 shrink-0"
           style={{ color: 'var(--td-text-color-secondary)' }}
         >
-          {searching ? <X size={13} /> : <Search size={13} />}
+          {searching ? <X size={14} /> : <Search size={14} />}
         </button>
         {/* 邀请成员：打开「还没进群」的列表。放在栏头而不是列表末尾 ——
             加人是群聊的高频动作，藏到滚动到底才看见不合适。 */}
@@ -204,7 +204,7 @@ export function GroupMemberPanel({ members, allAgents, onMembersChange }: GroupM
           title="邀请成员"
           aria-label="邀请成员"
           aria-expanded={inviting}
-          className="flex h-6 w-6 items-center justify-center rounded-md transition-colors"
+          className="tc-icon-btn h-8 w-8 shrink-0"
           /* A75：底色不写内联 —— 内联的 'transparent' 会压死 hover 反馈，
              三态（常态 / 悬停 / 展开）统一交给 index.css 的
              [data-invite-toggle] 那组规则。 */
@@ -213,7 +213,7 @@ export function GroupMemberPanel({ members, allAgents, onMembersChange }: GroupM
           }}
           data-invite-toggle
         >
-          <UserPlus size={13} />
+          <UserPlus size={14} />
         </button>
         <button
           type="button"
@@ -221,7 +221,7 @@ export function GroupMemberPanel({ members, allAgents, onMembersChange }: GroupM
           title="折叠成员栏"
           aria-label="折叠成员栏"
           aria-expanded
-          className="flex h-6 w-6 items-center justify-center rounded-md transition-colors"
+          className="tc-icon-btn h-8 w-8 shrink-0"
           style={{ color: 'var(--td-text-color-secondary)' }}
         >
           <ChevronRight size={13} />
@@ -326,7 +326,7 @@ export function GroupMemberPanel({ members, allAgents, onMembersChange }: GroupM
               <div
                 key={member.id}
                 className="tc-list-item group flex items-center gap-2 px-2 py-1.5"
-                title={`${member.name} · ${meta.label}`}
+                title={`${member.name}（${meta.label}）`}
                 data-member-row={member.id}
               >
                 <AgentHoverCard agent={member}>
@@ -367,11 +367,11 @@ export function GroupMemberPanel({ members, allAgents, onMembersChange }: GroupM
                   }
                   title={lastOne ? '至少保留一位成员' : `将 ${member.name} 移出群聊`}
                   aria-label={lastOne ? '至少保留一位成员' : `将 ${member.name} 移出群聊`}
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md opacity-45 transition-opacity hover:bg-[var(--tc-hover-chrome)] hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-0"
+                  className="tc-icon-btn h-8 w-8 shrink-0 opacity-45 transition-opacity hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-0"
                   style={{ color: 'var(--td-text-color-secondary)' }}
                   data-remove-member={member.id}
                 >
-                  <UserMinus size={13} />
+                  <UserMinus size={14} />
                 </button>
               </div>
             );

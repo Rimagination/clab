@@ -74,12 +74,18 @@ function sourceLink(label: string, url: string): string {
 
 export function renderResearchEvidence(evidence: ResearchEvidence): string {
   const lines = evidence.sources.map(source => [
-    `**${sourceLink(source.title, source.url)}**${source.locator ? ` · ${researchText(source.locator)}` : ''}`,
+    `**${sourceLink(source.title, source.url)}**${source.locator ? ` ${researchText(source.locator)}` : ''}`,
     researchText(source.finding),
     `> ${researchText(source.excerpt)}`,
   ].join('\n\n'));
   if (evidence.gaps) lines.push(`**证据缺口**　${researchText(evidence.gaps)}`);
   return ['## 检索记录', ...lines].join('\n\n');
+}
+
+export function researchSourceVersion(records: ResearchSource[]) {
+  // A new paraphrase of the same text and location does not change the source version.
+  const unique = new Set(records.map(record => JSON.stringify([record.url, record.excerpt, record.locator])));
+  return createHash('sha256').update(JSON.stringify([...unique].sort())).digest('hex');
 }
 
 export function researchRegister(lanes: Array<{ scope: string; evidence: ResearchEvidence }>, revisions: ResearchSourceRevision[] = [],
@@ -107,22 +113,19 @@ export function researchRegister(lanes: Array<{ scope: string; evidence: Researc
     Object.assign(source, replacements[0]);
     packets.push({ scope: `更新来源 ${source.id}`, gaps: '', records: replacements.map(record => ({ id: source.id, ...record })) });
   }
-  const recordsById = new Map<string, Set<string>>();
+  const recordsById = new Map<string, ResearchSource[]>();
   for (const packet of packets) for (const record of packet.records) {
-    const records = recordsById.get(record.id) ?? new Set<string>();
-    // 版本以可核对的原文为准，模型重新概括发现不产生新版本。
-    records.add(JSON.stringify([record.url, record.excerpt, record.locator]));
+    const records = recordsById.get(record.id) ?? [];
+    records.push(record);
     recordsById.set(record.id, records);
   }
-  const versions = Object.fromEntries([...recordsById].map(([id, records]) => [id,
-    createHash('sha256').update(JSON.stringify([...records].sort())).digest('hex'),
-  ]));
+  const versions = Object.fromEntries([...recordsById].map(([id, records]) => [id, researchSourceVersion(records)]));
   for (const step of experiment?.steps ?? []) {
     const records = step.outputs.map(output => {
       const id = artifactCitation(output.id);
       const record = { id, url: '', title: output.path, excerpt: output.excerpt ?? '',
         finding: output.kind === 'table' ? '本地脚本生成的结果表。' : `本地脚本生成的配图。步骤输入 ID：${Object.keys(step.inputs).join(', ') || '无'}。数值须由关联结果表核对。`,
-        locator: `${step.id} · SHA-256 ${output.version}`, artifact: true };
+        locator: `${step.id}  SHA-256 ${output.version}`, artifact: true };
       versions[id] = output.version;
       sources.set(id, record);
       return record;
@@ -148,7 +151,7 @@ export function renderResearchReport(text: string, sources: ReturnType<typeof re
     return source.artifact ? `**${researchText(id)}**` : sourceLink(id, source.url);
   });
   const links = sources.filter(s => !used.size || used.has(s.id)).map(s =>
-    s.artifact ? `- **${researchText(s.id)}** · ${researchText(s.title)} · ${researchText(s.locator)}` : `- ${sourceLink(`${s.id} · ${s.title}`, s.url)}`
+    s.artifact ? `- **${researchText(s.id)}**：${researchText(s.title)}，${researchText(s.locator)}` : `- ${sourceLink(`${s.id} ${s.title}`, s.url)}`
   );
   return [
     body || '本轮未生成综合报告。',

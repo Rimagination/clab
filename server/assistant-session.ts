@@ -35,14 +35,13 @@ export function ensureAssistantSession(): DbSession {
 }
 
 export function sessionAssistantModel(session: DbSession): AssistantModel {
-  const agentId = session.agent_id === 'antigravity' ? 'antigravity' : 'codex';
-  return { agentId, model: session.model || undefined };
+  return { agentId: session.agent_id || 'codex', model: session.model || undefined };
 }
 
 export function setAssistantSessionModel(session: DbSession, choice: AssistantModel): void {
   if (session.agent_id === choice.agentId && session.model === (choice.model ?? '')) return;
   updateSession(session.id, { agent_id: choice.agentId, model: choice.model ?? '',
-    sdk_session_id: null, sdk_thread_permission: null, reasoning_effort: null });
+    sdk_session_id: null, sdk_thread_permission: null, reasoning_effort: null, handoff_context: null });
 }
 
 type AssistantText = { role: 'user' | 'assistant'; text: string };

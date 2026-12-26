@@ -32,10 +32,10 @@ const TARGET = {
 }[probe];
 
 const GRANT_BLOCK = `    if (agentId && hasAgentGrant(agentId, toolName)) {
-      console.log(\`[SDK] 持久授权命中，自动放行: \${agentId} · \${toolName}\`);
+      console.log(\`[SDK] 持久授权命中，自动放行: \${agentId}：\${toolName}\`);
       queue.push({
         type: 'note',
-        text: \`权限：已授权范围自动放行（\${agentId} · \${toolName}）\`,
+        text: \`权限：已授权范围自动放行（\${agentId}：\${toolName}）\`,
         level: 'info',
       });
       return { behavior: 'allow', updatedInput: input };

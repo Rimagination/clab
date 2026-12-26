@@ -66,7 +66,7 @@ export async function searchBookImages(input: Record<string, unknown>, signal: A
 }
 
 export function renderBookImages({ query, images }: BookImageSources): string {
-  return ['# 图源候选', 'Wikimedia Commons · ' + researchText(query), ...(images.length ? images.map(image =>
+  return ['# 图源候选', 'Wikimedia Commons：' + researchText(query), ...(images.length ? images.map(image =>
     `## ${researchText(image.title)}\n\n图源页 <${image.page}>\n\n原图 <${image.file}>\n\n作者：${researchText(image.author)}　页面标注的许可：${researchText(image.license)}`
   ) : ['本次检索没有图源候选。'])].join('\n\n') + '\n';
 }

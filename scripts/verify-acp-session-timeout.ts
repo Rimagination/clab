@@ -37,6 +37,7 @@ import type { AgentDefinition } from '../server/agents/definitions.js';
 import type { AgentEvent, SendContext } from '../server/agents/types.js';
 import { classifyFailure, failureAdvice } from '../server/agents/recovery.js';
 import { createModelRoute, deleteModelRoute } from '../server/modelRoutes.js';
+import { loadAntigravityProxySettings, saveAntigravityProxySettings } from '../server/agents/antigravityNetwork.js';
 
 let pass = 0;
 let fail = 0;
@@ -60,6 +61,9 @@ import readline from 'node:readline';
 const dir = process.env.FAKE_ACP_DIR || '.';
 try {
   fs.appendFileSync(path.join(dir, 'launches.jsonl'), JSON.stringify({ pid: process.pid, t: Date.now() }) + '\\n');
+  if (process.env.HTTPS_PROXY === 'http://127.0.0.1:17321' && process.env.NO_PROXY?.includes('.proxy-test.example')) {
+    fs.writeFileSync(path.join(dir, 'agy-proxy-applied.txt'), String(process.pid));
+  }
 } catch {}
 
 let mode = 'ok';
@@ -891,6 +895,40 @@ console.log('[Antigravity] 登录服务器不可达与本机登录态区分');
     say('AG9', '网络恢复后可以用原登录建立会话', (await adapter.probe()).availability === 'ready');
   } finally {
     adapter.dispose();
+  }
+}
+
+console.log('[Antigravity] 运行中保存代理和空闲后重连');
+{
+  const previous = loadAntigravityProxySettings();
+  const def = buildDef();
+  const adapter = new AcpAdapter({ ...def, descriptor: { ...def.descriptor, id: 'antigravity' } }, {
+    requestTimeoutMs: INJECTED_TIMEOUT, initTimeoutMs: INJECTED_TIMEOUT,
+  });
+  const marker = path.join(tmpDir, 'agy-proxy-applied.txt');
+  resetLaunches();
+  setMode('agy-permission');
+  saveAntigravityProxySettings({ mode: 'direct', address: '', bypass: '' });
+  try {
+    const events: AgentEvent[] = [];
+    for await (const event of adapter.send({ ...makeCtx('agy-old-proxy'), allowedTools: ['shell'], permissionMode: 'default' })) {
+      events.push(event);
+      if (event.type !== 'permission_request') continue;
+      saveAntigravityProxySettings({ mode: 'custom', address: 'http://127.0.0.1:17321', bypass: '.proxy-test.example' });
+      const waiting = await collect(adapter, makeCtx('agy-proxy-pending'), WATCHDOG_MS);
+      say('AGP1', '已有请求继续，新请求等待代理切换', /新的网络代理/.test(errorMessage(waiting.events)) && readLaunches().length === 1);
+      adapter.resolvePermission(event.requestId, { behavior: 'allow', optionId: 'once' });
+    }
+    say('AGP2', '保存代理不会中断当前请求', events.some(event => event.type === 'text' && event.content === 'once') &&
+      events.some(event => event.type === 'done') && !events.some(event => event.type === 'error'));
+    setMode('ok');
+    const next = await collect(adapter, makeCtx('agy-new-proxy'), WATCHDOG_MS);
+    say('AGP3', '空闲后重启 ACP，子进程收到用户的代理和直连例外',
+      next.events.some(event => event.type === 'done') && readLaunches().length === 2 &&
+      fs.existsSync(marker) && Number(fs.readFileSync(marker, 'utf8')) === readLaunches().at(-1));
+  } finally {
+    adapter.dispose();
+    saveAntigravityProxySettings(previous);
   }
 }
 

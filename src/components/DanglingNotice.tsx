@@ -25,7 +25,7 @@
  */
 
 import { useState } from 'react';
-import { X } from 'lucide-react';
+import { TriangleAlert, X } from 'lucide-react';
 import { useTranslation } from '../i18n';
 
 export interface DanglingNoticeProps {
@@ -56,23 +56,11 @@ export function DanglingNotice({ at }: DanglingNoticeProps) {
         border: '1px solid color-mix(in srgb, var(--td-warning-color) 28%, transparent)',
       }}
     >
-      <svg
-        width="14"
-        height="14"
-        viewBox="0 0 16 16"
+      <TriangleAlert
+        size={14}
         aria-hidden="true"
-        style={{ flexShrink: 0, marginTop: 2 }}
-      >
-        <path
-          d="M8 1.8 15 14H1L8 1.8Z"
-          fill="none"
-          stroke="var(--td-warning-color)"
-          strokeWidth="1.3"
-          strokeLinejoin="round"
-        />
-        <path d="M8 6v3.6" stroke="var(--td-warning-color)" strokeWidth="1.3" strokeLinecap="round" />
-        <circle cx="8" cy="11.7" r="0.8" fill="var(--td-warning-color)" />
-      </svg>
+        style={{ flexShrink: 0, marginTop: 2, color: 'var(--td-warning-color)' }}
+      />
 
       <div className="min-w-0 flex-1 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
         <span style={{ color: 'var(--td-warning-color)' }}>{t('chat.dangling.title')}</span>
@@ -82,16 +70,13 @@ export function DanglingNotice({ at }: DanglingNoticeProps) {
 
       <button
         type="button"
+        className="tc-icon-btn -my-1 -mr-1 h-8 w-8 shrink-0"
         aria-label={t('chat.dangling.dismiss')}
+        title={t('chat.dangling.dismiss')}
         onClick={() => setHidden(true)}
-        style={{
-          flexShrink: 0,
-          color: 'var(--td-text-color-placeholder)',
-          lineHeight: 0,
-          marginTop: 1,
-        }}
+        style={{ color: 'var(--td-text-color-placeholder)' }}
       >
-        <X size={12} />
+        <X size={16} aria-hidden="true" />
       </button>
     </div>
   );

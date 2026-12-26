@@ -1,9 +1,9 @@
-import catAvatar from './assets/user-avatars/cat.svg';
-import crabAvatar from './assets/user-avatars/crab.svg';
-import foxAvatar from './assets/user-avatars/fox.svg';
-import pandaAvatar from './assets/user-avatars/panda.svg';
-import rabbitAvatar from './assets/user-avatars/rabbit.svg';
-import seaOtterAvatar from './assets/user-avatars/sea-otter.svg';
+import catAvatar from './assets/user-avatars/cat.webp';
+import crabAvatar from './assets/user-avatars/crab.webp';
+import foxAvatar from './assets/user-avatars/fox.webp';
+import pandaAvatar from './assets/user-avatars/panda.webp';
+import rabbitAvatar from './assets/user-avatars/rabbit.webp';
+import seaOtterAvatar from './assets/user-avatars/sea-otter.webp';
 
 export const PROFILE_AVATARS = [
   { id: '', src: crabAvatar, labelKey: 'settings.profile.avatarDefault' },

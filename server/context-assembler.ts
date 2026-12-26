@@ -29,6 +29,7 @@ interface RoleSpec {
 function roleOf(input: AgentContextInput): RoleSpec | null {
   const { mode, phase, round, memberCount } = input;
   if (phase === 'route' || mode === 'research' || mode === 'ai-cross') return null;
+  if (mode === 'discussion') return null;
   if (phase === 'summary') {
     return {
       role: '汇总者',

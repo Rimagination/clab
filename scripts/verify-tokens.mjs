@@ -62,7 +62,8 @@ const sample = () => page.evaluate(() => {
     return f;
   };
   const pre = find('md_pre');
-  const codeInPre = find('md_code');
+  const preCard = pre ? (pre.closest('[data-type="codeBlock"]') || pre) : null;
+  const codeInPre = pre ? pre.querySelector('code') : null;
   const userBubble = document.querySelector('.tc-bubble-user');
   // 导航条底部两个原生按钮：preflight 关闭后若不重置，会保留 Chrome 原生灰底
   const navBtns = Array.from(document.querySelectorAll('nav button'));
@@ -149,9 +150,10 @@ const sample = () => page.evaluate(() => {
     success: v('--td-success-color'),
     toolSearch: v('--tool-color-search'),
     logo: v('--agent-logo-tile'),
-    preBg: pre ? getComputedStyle(pre).backgroundColor : null,
-    preBorder: pre ? getComputedStyle(pre).borderTopColor : null,
-    preRadius: pre ? getComputedStyle(pre).borderRadius : null,
+    // Cherry 代码块卡片底色/圆角在外层 div[data-type=codeBlock] 上，内部 pre 故意透明
+    preBg: preCard ? getComputedStyle(preCard).backgroundColor : null,
+    preBorder: preCard ? getComputedStyle(preCard).borderTopColor : null,
+    preRadius: preCard ? getComputedStyle(preCard).borderRadius : null,
     codeBg: codeInPre ? getComputedStyle(codeInPre).backgroundColor : null,
     codeSize: codeInPre ? getComputedStyle(codeInPre).fontSize : null,
     bubbleImg: userBubble ? getComputedStyle(userBubble).backgroundImage : null,
@@ -159,7 +161,7 @@ const sample = () => page.evaluate(() => {
     themeBtnBg: themeBtn ? getComputedStyle(themeBtn).backgroundColor : null,
     // 原生搜索框：preflight 关闭后会带一圈原生黑边
     rawInputBorder: (() => {
-      const i = document.querySelector('input[placeholder="搜索会话"]');
+      const i = document.querySelector('.tc-sidebar-search input');
       return i ? getComputedStyle(i).borderTopWidth : null;
     })(),
     // A92：导航条单独一档（rail）之后，这里守两件事 ——
@@ -243,7 +245,7 @@ if (await clickIf('button[title="通讯录"]')) {
   // A23 之后那页的「详细资料」标题已被去掉，只剩返回键与资料本身。
   if (await clickIf('button[title^="查看 "]')) await sweepSurface('通讯录资料页', '基本信息');
 }
-await clickIf('button[title="聊天"]');
+await clickIf('nav button[aria-label="会话"]');
 if (await clickIf('button[title="设置"]')) await sweepSurface('设置页', '登录配置');
 
 const rgb = s => s && s.startsWith('#') ? s.toLowerCase() : s;

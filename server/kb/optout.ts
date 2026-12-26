@@ -122,7 +122,7 @@ export function setKbToolEnabled(agentId: string, enabled: boolean): KbOptOutSto
   });
 }
 
-/** 供面板一次性拿到全部已开启的 Agent。 */
+/** 供设置页一次性拿到全部已开启的 Agent。 */
 export function listKbToolEnabled(): Record<string, boolean> {
   return { ...readOptOutStore().toolAgents };
 }

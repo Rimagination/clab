@@ -14,7 +14,7 @@ export function buildAgentCard(): AgentCard {
     .map(def => `${def.descriptor.id} (${def.descriptor.name})`)
     .slice(0, 24);
   return {
-    name: `Clab · ${a2aNodeName()}`,
+    name: `Clab ${a2aNodeName()}`,
     description:
       'Clab local agent node. Delegates a task to a locally installed coding agent and returns the final text/artifacts. ' +
       'Read-only knowledge queries are also available.',

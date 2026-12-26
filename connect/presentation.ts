@@ -5,9 +5,14 @@ import { PROFILE_AVATARS, avatarPresetOf } from '../src/userAvatarPresets.js';
 import type { ConnectAttachment } from '../shared/connect-attachments.js';
 
 const iconPaths: Record<string, string> = {
+  tasks: 'M9 5h11M9 12h11M9 19h11M3 5l1 1 2-2M3 12l1 1 2-2M3 19l1 1 2-2',
+  user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z',
+  refresh: 'M3 12a9 9 0 0 1 15.4-6.4L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.4 6.4L3 16M3 21v-5h5',
+  attach: 'm21 11-9 9a6 6 0 0 1-8.5-8.5l9-9A4 4 0 0 1 18 8L9 17a2 2 0 0 1-3-3l8-8',
   plus: 'M12 5v14M5 12h14',
   search: 'M16 16l4 4M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0',
   back: 'm14 6-6 6 6 6M8 12h12',
+  'chevron-right': 'm9 18 6-6-6-6',
   'chevron-left': 'm14 6-6 6 6 6',
   more: 'M5 12h.01M12 12h.01M19 12h.01',
   pin: 'm15 3 6 6-3 1-2 5v2l-2 2-9-9 2-2h2l5-2 1-3ZM9 15l-5 5',

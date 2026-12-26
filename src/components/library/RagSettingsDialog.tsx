@@ -367,10 +367,10 @@ export function RagSettingsDialog({ open, onClose }: { open: boolean; onClose: (
               style={{ backgroundColor: 'var(--tc-surface-chrome)', color: 'var(--td-text-color-secondary)' }}
             >
               <div>
-                embedding：{test.embedding.ok ? `OK · ${test.embedding.dimensions} 维 · ${test.embedding.latencyMs}ms` : `失败 · ${test.embedding.error}`}
+                embedding：{test.embedding.ok ? `OK，${test.embedding.dimensions} 维，${test.embedding.latencyMs}ms` : `失败：${test.embedding.error}`}
               </div>
               <div>
-                rerank：{test.rerank.ok ? `OK · ${test.rerank.latencyMs}ms` : `失败 · ${test.rerank.error}`}
+                rerank：{test.rerank.ok ? `OK，${test.rerank.latencyMs}ms` : `失败：${test.rerank.error}`}
               </div>
               {test.rerank.scores && <div className="mt-1">scores: {test.rerank.scores.map(s => s.score.toFixed(3)).join(' / ')}</div>}
             </section>
@@ -388,7 +388,7 @@ export function RagSettingsDialog({ open, onClose }: { open: boolean; onClose: (
             type="button"
             onClick={() => void save()}
             disabled={busy !== null}
-            className="rounded-lg px-3 py-1.5 text-caption disabled:opacity-50"
+            className="inline-flex h-8 items-center rounded-lg px-3 text-secondary disabled:opacity-50"
             style={{ backgroundColor: 'var(--td-brand-color)', color: '#fff' }}
           >
             保存
@@ -397,17 +397,17 @@ export function RagSettingsDialog({ open, onClose }: { open: boolean; onClose: (
             type="button"
             onClick={() => void runTest()}
             disabled={busy !== null}
-            className="rounded-lg px-3 py-1.5 text-caption disabled:opacity-50"
+            className="inline-flex h-8 items-center rounded-lg px-3 text-secondary disabled:opacity-50"
             style={{ backgroundColor: 'var(--tc-surface-chrome)', color: 'var(--td-text-color-secondary)' }}
           >
-            <RefreshCw className={`mr-1 inline h-3 w-3 ${busy === 'test' ? 'animate-spin' : ''}`} />
+            <RefreshCw size={14} className={`mr-1 inline ${busy === 'test' ? 'animate-spin' : ''}`} />
             保存并测试
           </button>
           <button
             type="button"
             onClick={() => void startIndex(false)}
             disabled={busy !== null || !config.embedding.enabled}
-            className="rounded-lg px-3 py-1.5 text-caption disabled:opacity-50"
+            className="inline-flex h-8 items-center rounded-lg px-3 text-secondary disabled:opacity-50"
             style={{ backgroundColor: 'var(--tc-surface-chrome)', color: 'var(--td-text-color-secondary)' }}
           >
             建立 / 续建索引
@@ -416,7 +416,7 @@ export function RagSettingsDialog({ open, onClose }: { open: boolean; onClose: (
             type="button"
             onClick={() => void startIndex(true)}
             disabled={busy !== null || !config.embedding.enabled}
-            className="rounded-lg px-3 py-1.5 text-caption disabled:opacity-50"
+            className="inline-flex h-8 items-center rounded-lg px-3 text-secondary disabled:opacity-50"
             style={{ backgroundColor: 'transparent', color: 'var(--td-color-error)' }}
           >
             重建

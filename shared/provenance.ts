@@ -133,7 +133,7 @@ export function describeProvenance(
     `探测于 ${formatAge(p.probedAt, now)}`,
     p.verified ? '已校验' : '未校验',
   ];
-  const text = parts.join(' · ');
+  const text = parts.join('，');
   // 数据自带的阈值优先：调用方给的只是「没声明时的默认值」
   return isStale(p.probedAt, p.ttlMs ?? ttlMs, now) ? `${text}（已过期，仅供参考）` : text;
 }

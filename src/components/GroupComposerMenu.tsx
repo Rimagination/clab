@@ -1,23 +1,40 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Check, ChevronRight, Sparkles } from 'lucide-react';
-import type { GroupReplyTarget } from '../../shared/group-addressing';
+import { ArrowLeft, Check, ChevronRight } from 'lucide-react';
 import type { CliConfiguredModel, Model, RegisteredAgent } from '../types';
 import { useTranslation } from '../i18n';
 import { api } from '../api';
+import clabCollaborationLogo from '../assets/agent-logos/clab-collaboration.svg';
 import { AgentAvatar } from './AgentAvatar';
 import { ModelAvatar } from './ModelAvatar';
+
+type GroupComposerModel = Pick<Model, 'modelId' | 'name' | 'providerName'>;
+export type GroupModelSelection = { modelId?: string; displayModel?: GroupComposerModel };
 
 export function ComposerMemberAvatar({ member }: { member: RegisteredAgent }) {
   return <AgentAvatar id={member.id} name={member.name} icon={member.icon} src={member.logoUrl}
     color={member.color} tileSize={22} availability={member.status.availability} />;
 }
 
-export function GroupComposerMenu({ members, selection, onSelect }: {
+function CollaborationModeAvatar() {
+  return <span data-avatar-frame aria-hidden="true" className="relative inline-flex shrink-0 select-none"
+    style={{ width: 22, height: 22 }}>
+    <img src={clabCollaborationLogo} alt="" draggable={false}
+      style={{ display: 'block', width: '100%', height: '100%' }} />
+  </span>;
+}
+
+export function GroupComposerMenu({ members, defaultLabel, defaultReplyName, selected, selections, onToggle, onSelect, onDone }: {
   members: RegisteredAgent[];
-  selection?: GroupReplyTarget;
-  onSelect: (target?: GroupReplyTarget, modelLabel?: string) => void;
+  defaultLabel: string;
+  defaultReplyName?: string;
+  selected: RegisteredAgent[];
+  selections: ReadonlyMap<string, GroupModelSelection>;
+  onToggle: (member?: RegisteredAgent) => void;
+  onSelect: (member: RegisteredAgent, selection: GroupModelSelection) => void;
+  onDone: () => void;
 }) {
-  const en = useTranslation().locale === 'en';
+  const { locale, t } = useTranslation();
+  const en = locale === 'en';
   const [member, setMember] = useState<RegisteredAgent | undefined>();
   const [query, setQuery] = useState('');
   const [catalog, setCatalog] = useState<{
@@ -50,71 +67,106 @@ export function GroupComposerMenu({ members, selection, onSelect }: {
   }, [member]);
 
   if (!member) return <>
-    <div className="group-composer-menu-heading">{en ? 'Reply with' : '选择回复成员'}</div>
-    <div className="group-composer-menu-scroll">
-      <button type="button" className="group-composer-option" onClick={() => onSelect()}>
-        <Sparkles size={16} aria-hidden="true" /><span>{en ? 'Follow group rules' : '按群规则回复'}</span>
-        {!selection && <Check size={15} aria-hidden="true" />}
+    <div className="group-composer-menu-heading">
+      <span>{selected.length > 1
+        ? (en ? 'Separate replies this time' : '本轮由所选成员分别回复')
+        : (en ? 'For this message' : '本轮点名')}</span>
+      <button type="button" className="tc-icon-btn ml-auto shrink-0 px-2 text-secondary" onClick={onDone}>
+        {en ? 'Done' : '完成'}
       </button>
-      {members.map(agent => <button type="button" className="group-composer-option" key={agent.id} onClick={() => {
-        setCatalog(undefined);
-        setError(false);
-        setQuery('');
-        setMember(agent);
-      }}>
-        <ComposerMemberAvatar member={agent} />
-        <span>{agent.name}</span>
-        {selection?.agentId === agent.id && <Check size={15} aria-hidden="true" />}
-        <ChevronRight size={14} aria-hidden="true" />
-      </button>)}
+    </div>
+    <div className="group-composer-menu-scroll">
+      <button type="button" className="group-composer-option" aria-pressed={!selected.length} title={defaultLabel}
+        onClick={() => { onToggle(); onDone(); }}>
+        <CollaborationModeAvatar /><span>{en ? 'Group default' : '群默认'} {defaultLabel}</span>
+        {defaultReplyName && <small>{t('chat.groupReply.lead', { name: defaultReplyName })}</small>}
+        {!selected.length && <Check size={15} aria-hidden="true" />}
+      </button>
+      {members.map(agent => {
+        const checked = selected.some(item => item.id === agent.id);
+        const choice = checked ? selections.get(agent.id) : undefined;
+        const model = choice?.displayModel;
+        const label = choice?.modelId ? model?.name || choice.modelId
+          : checked ? (en ? 'Default' : '默认') : (en ? 'Model' : '模型');
+        const modelLabel = en ? `Choose model for ${agent.name}` : `选择 ${agent.name} 的模型`;
+        return <div key={agent.id} className="flex items-center">
+          <button type="button" className="group-composer-option min-w-0" aria-pressed={checked}
+            onClick={() => onToggle(agent)}>
+            <ComposerMemberAvatar member={agent} />
+            <span>{agent.name}</span>
+            {checked && <Check size={15} className="text-[var(--td-brand-color)]" aria-hidden="true" />}
+          </button>
+          {(!selected.length || checked) &&
+            <button type="button" className="tc-icon-btn group-composer-model-choice h-8 shrink-0 gap-1 px-2 text-secondary"
+              aria-label={modelLabel} title={model ? `${modelLabel} (${model.name})` : modelLabel} onClick={() => {
+                setCatalog(undefined);
+                setError(false);
+                setQuery('');
+                setMember(agent);
+              }}>
+              {model && <ModelAvatar id={model.modelId} name={model.name} provider={model.providerName} size={16} />}
+              <span className="truncate">{label}</span><ChevronRight className="shrink-0" size={14} aria-hidden="true" />
+            </button>}
+        </div>;
+      })}
     </div>
   </>;
 
-  const models = new Map<string, string>();
-  if (catalog?.selectable !== false) {
-    for (const model of catalog?.models ?? []) {
-      if (model.enabled !== false) models.set(model.modelId, model.name || model.modelId);
-    }
-    for (const model of catalog?.configured ?? []) models.set(model.id, model.label || model.id);
+  const selection = selections.get(member.id);
+  const models = new Map<string, GroupComposerModel>();
+  for (const { modelId, name, providerName, enabled } of catalog?.models ?? []) {
+    if (enabled !== false) models.set(modelId, { modelId, name: name || modelId, providerName });
   }
+  for (const { id, label } of catalog?.configured ?? []) {
+    models.set(id, { modelId: id, name: label || id });
+  }
+  const defaultId = catalog?.defaultModel;
+  const defaultModel = defaultId ? models.get(defaultId) ?? { modelId: defaultId, name: defaultId } : undefined;
   const filter = query.trim().toLowerCase();
-  const choices = [...models].filter(([id, name]) => `${name} ${id}`.toLowerCase().includes(filter));
-  function pick(id?: string, label?: string) {
-    if (member) onSelect({ agentId: member.id, modelId: id }, label);
+  const choices = catalog?.selectable === false ? [] : [...models.values()].filter(({ modelId, name }) =>
+    `${name} ${modelId}`.toLowerCase().includes(filter));
+  function pick(model?: GroupComposerModel) {
+    // 选「默认模型」时只保留展示信息，实际请求继续由成员决定模型。
+    if (!member) return;
+    onSelect(member, { modelId: model?.modelId, displayModel: model ?? defaultModel });
+    if (selected.length > 1) setMember(undefined);
+    else onDone();
   }
+  const manualModel = { modelId: query.trim(), name: query.trim() };
 
   return <>
     <div className="group-composer-menu-heading">
-      <button type="button" className="tc-icon-btn h-6 w-6" onClick={() => setMember(undefined)}
-        aria-label={en ? 'Back to members' : '返回成员列表'}><ArrowLeft size={15} /></button>
+      <button type="button" className="tc-icon-btn h-8 w-8" onClick={() => setMember(undefined)}
+        aria-label={en ? 'Back to members' : '返回成员列表'}><ArrowLeft size={16} /></button>
       <span className="truncate">{member.name}</span>
     </div>
     <button type="button" className="group-composer-option" onClick={() => pick()}
       disabled={member.id === 'qoder' && catalog?.models?.some(model => model.modelId.toLowerCase() === 'auto' && model.enabled === false)}>
-      {catalog?.defaultModel && <ModelAvatar id={catalog.defaultModel} size={18} />}
+      {defaultModel && <ModelAvatar id={defaultModel.modelId} name={defaultModel.name} provider={defaultModel.providerName} size={18} />}
       <span>{en ? 'Default model' : '默认模型'}</span>
-      {catalog?.defaultModel && <small title={catalog.defaultModel}>{models.get(catalog.defaultModel) ?? catalog.defaultModel}</small>}
-      {selection?.agentId === member.id && !selection.modelId && <Check size={15} aria-hidden="true" />}
+      {defaultModel && <small title={defaultModel.modelId}>{defaultModel.name}</small>}
+      {selected.some(agent => agent.id === member.id) && !selection?.modelId && <Check size={15} aria-hidden="true" />}
     </button>
     {error ? <p className="group-composer-menu-heading" role="status">{en ? 'Model list unavailable' : '暂时无法读取模型清单'}</p>
       : !catalog ? <p className="group-composer-menu-heading" role="status">{en ? 'Loading models…' : '正在读取模型…'}</p>
       : <>
-        {models.size > 7 || catalog.manual ? <input type="search" className="tc-input group-composer-search"
+        {(catalog.selectable !== false && models.size > 7) || catalog.manual ? <input type="search" className="tc-input group-composer-search"
           aria-label={catalog.manual ? (en ? 'Model ID' : '模型名称或 ID') : (en ? 'Search models' : '搜索模型')}
           placeholder={catalog.manual ? (en ? 'Enter model ID' : '输入模型名称或 ID') : (en ? 'Search models' : '搜索模型')}
           value={query} onChange={event => setQuery(event.target.value)}
           onKeyDown={event => {
-            if (event.key === 'Enter' && catalog.manual && query.trim()) { event.preventDefault(); pick(query.trim(), query.trim()); }
+            if (event.key === 'Enter' && catalog.manual && query.trim()) { event.preventDefault(); pick(models.get(query.trim()) ?? manualModel); }
           }} /> : null}
         <div className="group-composer-menu-scroll">
-          {choices.map(([id, label]) => <button type="button" key={id} className="group-composer-option" title={id}
-            onClick={() => pick(id, label)}>
-            <ModelAvatar id={id} name={label} size={18} />
-            <span>{label}</span>
-            {selection?.agentId === member.id && selection.modelId === id && <Check size={15} aria-hidden="true" />}
+          {choices.map(model => <button type="button" key={model.modelId} className="group-composer-option" title={model.modelId}
+            onClick={() => pick(model)}>
+            <ModelAvatar id={model.modelId} name={model.name} provider={model.providerName} size={18} />
+            <span>{model.name}</span>
+            {selection?.modelId === model.modelId && <Check size={15} aria-hidden="true" />}
           </button>)}
           {catalog.manual && query.trim() && !models.has(query.trim()) && <button type="button" className="group-composer-option"
-            onClick={() => pick(query.trim(), query.trim())}>
+            onClick={() => pick(manualModel)}>
+            <ModelAvatar id={manualModel.modelId} size={18} />
             <span>{en ? 'Use' : '使用'} {query.trim()}</span>
           </button>}
           {!choices.length && !catalog.manual && <p className="group-composer-menu-heading" role="status">

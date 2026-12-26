@@ -3,7 +3,7 @@
  *
  * 逐条断言，不是截图对比。要守住的几件事：
  *
- *  1. 导航条与列表相接，导航条有独立底色，列表与标题栏同色。
+ *  1. 导航条与列表相接，导航条、列表与标题栏同用框架面。
  *  2. **窄屏单栏** —— 列表与内容同一时刻只能有一个在 DOM 里。
  *     用 hidden 只藏不删的话，藏起来的那半截仍在跑副作用、仍能 Tab 到。
  *  3. **返回键只在窄屏出现**。
@@ -89,7 +89,7 @@ const read = () => page.evaluate(() => {
 // ── 宽屏 ──
 let r = await read();
 record('宽屏 导航条与列表相接', r.navAndListJoined, true);
-record('宽屏 导航条有独立底色', !!r.navBg && r.navBg !== r.columnBg, true);
+record('宽屏 导航条与列表共用框架面', !!r.navBg && r.navBg === r.columnBg, true);
 record('宽屏 列表栏与标题栏同为框架面（不是另一档）', r.columnBg !== r.titlebarBg ? '另一档' : '同框架面', '同框架面');
 record('宽屏 会话头部与消息区同色', !!r.chatHeaderBg && r.chatHeaderBg === r.chatBg, true);
 record('宽屏 会话头部与列表栏底色分开', !!r.chatHeaderBg && r.chatHeaderBg !== r.columnBg, true);
@@ -122,45 +122,51 @@ record('窄屏 导航条与列表相接', r.navAndListJoined, true);
 // ── 深色下再量一次底色。先切回宽屏并打开会话，
 //    否则 main 不在 DOM 里，拿不到内容面的颜色。──
 await page.setViewportSize({ width: 1280, height: 800 });
-await page.locator('button[title="通讯录"]').first().click().catch(() => {});
+await page.locator('nav button[aria-label="通讯录"]').first().click().catch(() => {});
 await page.waitForTimeout(500);
-await page.locator('button[title="聊天"]').first().click();
+await page.locator('nav button[aria-label="会话"]').first().click();
 await page.waitForTimeout(500);
 await page.locator('div[role="button"]').filter({ hasText: 'WorkBuddy' }).first().click();
 await page.waitForTimeout(800);
 await page.emulateMedia({ colorScheme: 'dark' });
 await page.waitForTimeout(600);
 r = await read();
-record('深色 导航条有独立底色', !!r.navBg && r.navBg !== r.columnBg, true);
+record('深色 导航条与列表共用框架面', !!r.navBg && r.navBg === r.columnBg, true);
 record('深色 列表栏与标题栏同为框架面（不是另一档）', r.columnBg !== r.titlebarBg ? '另一档' : '同框架面', '同框架面');
 record('深色 框架面与内容面有色差', diffLum(r.columnBg, r.chatBg) > 0, true);
 
 // ── 设置页有外观分区 ──
 await page.setViewportSize({ width: 1280, height: 800 });
 await page.waitForTimeout(500);
-await page.locator('button[title="设置"]').first().click();
+await page.locator('nav button[aria-label="设置"]').first().click();
 await page.waitForTimeout(900);
 const hasAppearance = await page.evaluate(() => document.body.innerText.includes('外观'));
 record('设置页 有外观分区', hasAppearance, true);
-// A28 之后设置默认落在「我的资料」，外观选项要切到「外观」分区才渲染。
+// 设置默认落在「常规」，切到「外观」后再检查选项。
 await page.locator('[data-settings-section="appearance"]').first().click();
 await page.waitForTimeout(400);
 const hasSystem = await page.evaluate(() => document.body.innerText.includes('跟随系统'));
 record('设置页 有「跟随系统」选项', hasSystem, true);
 
-// 分屏宽度下，横向分区导航在正文上方，不能把正文挤掉。
+// 分屏宽度下，用单行下拉切换分区，给设置正文保留可用空间。
 await page.setViewportSize({ width: 478, height: 604 });
 const settings = page.locator('[data-settings-modal]');
-const sectionNav = settings.getByRole('navigation', { name: '设置分区' });
-await sectionNav.getByRole('button', { name: '我的资料', exact: true }).click();
+const sectionNav = settings.locator('[data-settings-jump]');
+async function jumpToSection(name) {
+  await sectionNav.click();
+  await settings.getByRole('option', { name, exact: true }).click();
+}
+await jumpToSection('常规');
 const tabBounds = await sectionNav.boundingBox();
 const inputBounds = await settings.locator('[data-user-nickname-input]').boundingBox();
 record('分屏设置 导航在正文上方且保持一行', !!tabBounds && !!inputBounds &&
   tabBounds.height < 64 && tabBounds.y + tabBounds.height <= inputBounds.y, true);
-record('分屏设置 我的资料使用可用宽度', !!inputBounds &&
-  inputBounds.width > 300 && inputBounds.x + inputBounds.width <= 478, true);
-record('分屏设置 分区导航可横向滚动', await sectionNav.evaluate(nav => nav.scrollWidth > nav.clientWidth), true);
-await sectionNav.getByRole('button', { name: '外观', exact: true }).click();
+record('分屏设置 昵称可编辑且完整显示', !!inputBounds && inputBounds.width >= 120 &&
+  inputBounds.x >= 0 && inputBounds.x + inputBounds.width <= 478 &&
+  await settings.locator('[data-user-nickname-input]').isEditable(), true);
+record('分屏设置 分区选择器占用整行且无横向溢出', !!tabBounds && tabBounds.width > 300 &&
+  await settings.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+await jumpToSection('外观');
 record('分屏设置 切换分区后正文可见', await settings.getByText('跟随系统', { exact: true }).first().isVisible(), true);
 
 /** 两块表面的亮度差。 */

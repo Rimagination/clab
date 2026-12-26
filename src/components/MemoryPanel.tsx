@@ -334,7 +334,7 @@ export function MemoryPanel() {
                 style={{ backgroundColor: 'var(--td-bg-color-container)', color: 'var(--td-text-color-secondary)' }}
               >
                 <div className="mb-0.5 font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-                  {h.title} <span className="font-normal opacity-60">· {h.kind}</span>
+                  {h.title} <span className="ml-1 font-normal opacity-60">{h.kind}</span>
                 </div>
                 <div className="whitespace-pre-wrap break-words">{h.snippet}</div>
               </li>

@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Express } from 'express';
 import type { AssistantModel, AssistantModelSettings, WechatConnection, WechatLogin } from '../shared/wechat.js';
 import { deliverConversationTurn, type TurnServer } from './conversation-turn.js';
-import db, { getMessage, getSession } from './db.js';
+import db, { createSessionSwitch, getMessage, getSession, withTransaction } from './db.js';
 import { requireLocalImManagement } from './im-bridge.js';
 import { dataDirPath } from './paths.js';
 import { isProjectTaskSessionReserved } from './project-task-runs.js';
@@ -16,6 +16,7 @@ import { chapterWatchUpdate, converseWithAssistant, type AssistantChapterRun, ty
 import { assistantModelLabel, assistantModelOptions, loadAssistantDefault, matchAssistantModel, resolveAssistantModel, saveAssistantDefault } from './assistant-model.js';
 import { assistantHistory, ensureAssistantSession, importAssistantHistory, saveAssistantExchange, sessionAssistantModel, setAssistantSessionModel } from './assistant-session.js';
 import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
+import { registry } from './agents/registry.js';
 import { assistantMemoryCommand, rememberAssistantMemory } from './assistant-memory.js';
 import { recordAssistantAnswer } from './assistant-attention.js';
 import type { DbSession } from './db.js';
@@ -377,6 +378,43 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
         .get(session.id) as { id: string } | undefined;
       res.set('Cache-Control', 'no-store').json({ revision: JSON.stringify([newest?.id, session.agent_id, session.model,
         session.permission_mode, session.cwd, session.archived_at]) });
+    });
+    app.put('/api/assistant/session/model', requireLocalImManagement, (req, res) => {
+      const session = ensureAssistantSession();
+      if (session.archived_at || pendingMessages || isSessionWorkActive(session.id, true)) {
+        return res.status(409).json({ error: '等助理当前回合结束后再切换。' });
+      }
+      const { agentId, model, expectedAgentId, expectedModel } = req.body ?? {};
+      if (expectedAgentId !== session.agent_id || expectedModel !== session.model) {
+        return res.status(409).json({ error: '助理的配置已变更，请刷新后再试。' });
+      }
+      if (typeof agentId !== 'string' || typeof model !== 'string' || model.length > 1024 || /[\u0000-\u001f\u007f]/.test(model)) {
+        return res.status(400).json({ error: '请选择有效的 Agent 和模型。' });
+      }
+      const target = registry.get(agentId);
+      if (!target || (agentId !== session.agent_id && target.status.availability !== 'ready')) {
+        return res.status(400).json({ error: '请选择已就绪的 Agent。' });
+      }
+      let switchEvent = null;
+      if (agentId !== session.agent_id || model !== session.model) {
+        const previousAgentId = session.agent_id ?? null;
+        const previousModel = session.model ?? '';
+        const agentChanged = agentId !== previousAgentId;
+        switchEvent = withTransaction(() => {
+          setAssistantSessionModel(session, { agentId, model });
+          return createSessionSwitch({
+            sessionId: session.id,
+            kind: agentChanged ? 'agent' : 'model',
+            fromAgentId: previousAgentId,
+            fromModel: previousModel,
+            toAgentId: agentId,
+            toModel: model,
+          });
+        });
+        registry.getProvider(session.agent_id || '')?.resetSession?.(session.id);
+        if (agentChanged) registry.getProvider(agentId)?.resetSession?.(session.id);
+      }
+      return res.json({ agentId, model, switchEvent });
     });
     app.post('/api/assistant/attention/:id/answer', requireLocalImManagement, (req, res) => {
       const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';

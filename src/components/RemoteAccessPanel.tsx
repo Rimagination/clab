@@ -6,6 +6,7 @@ import { EnumSelect } from './EnumSelect';
 import { SettingDisclosure } from './SettingDisclosure';
 import { api } from '../api';
 import { copyText } from '../clipboard';
+import { t, useTranslation } from '../i18n';
 import { REMOTE_CHAT_LOCAL_ORIGIN, type HostedConnectStatus, type RemoteChatStatus, type RemotePairingLink } from '../../shared/remote-chat';
 
 const json = (body: object) => ({
@@ -14,7 +15,7 @@ const json = (body: object) => ({
 
 async function read<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => null);
-  if (!response.ok || !body) throw new Error(body?.error || '无法连接 Clab，请重试。');
+  if (!response.ok || !body) throw new Error(body?.error || t('remoteAccess.unreachable'));
   return body;
 }
 
@@ -25,17 +26,18 @@ async function waitForRelay(status: RemoteChatStatus, signal: AbortSignal) {
     while (!status.relay?.online) {
       await new Promise(resolve => setTimeout(resolve, 450));
       const next = await read<RemoteChatStatus>(await api.get('/api/remote-access', { signal: bounded }));
-      if (!next.enabled || next.origin !== status.origin) throw new Error('连接设置已变更，请重新生成配对码。');
+      if (!next.enabled || next.origin !== status.origin) throw new Error(t('remoteAccess.connectionChanged'));
       status = next;
     }
     return status;
   } catch (error) {
-    if (deadline.aborted) throw new Error('原主机暂时连不上远程服务，请稍后重试。');
+    if (deadline.aborted) throw new Error(t('remoteAccess.relayUnavailable'));
     throw error;
   }
 }
 
 export function RemoteAccessPanel({ sessionId }: { sessionId?: string }) {
+  const { t } = useTranslation();
   const [hosted, setHosted] = useState<HostedConnectStatus>();
   useEffect(() => {
     const abort = new AbortController();
@@ -46,7 +48,7 @@ export function RemoteAccessPanel({ sessionId }: { sessionId?: string }) {
   return <div className="space-y-4">
     {hosted?.configured ? <>
       <HostedConnectPanel initial={hosted} />
-      <SettingDisclosure className="clab-setting-surface" label="其他连接方式">
+      <SettingDisclosure className="clab-setting-surface" label={t('remoteAccess.otherMethods')}>
         <LocalRemoteAccessPanel sessionId={sessionId} />
       </SettingDisclosure>
     </> : <LocalRemoteAccessPanel sessionId={sessionId} />}
@@ -55,6 +57,7 @@ export function RemoteAccessPanel({ sessionId }: { sessionId?: string }) {
 }
 
 function HostedConnectPanel({ initial }: { initial: HostedConnectStatus }) {
+  const { t, locale } = useTranslation();
   const [status, setStatus] = useState(initial);
   const [invitation, setInvitation] = useState<RemotePairingLink>();
   const [busy, setBusy] = useState(false);
@@ -81,29 +84,29 @@ function HostedConnectPanel({ initial }: { initial: HostedConnectStatus }) {
     setBusy(true);
     setOutcome('');
     try { await action(); }
-    catch (error) { setOutcome(error instanceof Error ? error.message : '连接失败，请重试。'); }
+    catch (error) { setOutcome(error instanceof Error ? error.message : t('remoteAccess.failed')); }
     finally { setBusy(false); }
   }
 
   return <section data-hosted-connect-settings className="space-y-3">
-    <h2 className="flex items-center gap-2 text-title font-semibold"><MonitorSmartphone size={17} />跨设备</h2>
+    <h2 className="flex items-center gap-2 text-title font-semibold"><MonitorSmartphone size={17} />{t('remoteAccess.title')}</h2>
     {invitation && !expired && !paired ? (
       <div className="flex flex-wrap items-center gap-4 rounded-xl border border-[var(--tc-edge)] p-3">
         <PairingQr url={invitation.url} />
         <div className="min-w-0 flex-1 basis-44 space-y-2">
-          <h3 className="font-medium">用手机相机扫码</h3>
-          <p className="text-caption text-[var(--td-text-color-secondary)]">扫码后即可打开会话和任务。配对码有效 10 分钟。</p>
+          <h3 className="font-medium">{t('remoteAccess.scanCamera')}</h3>
+          <p className="text-caption text-[var(--td-text-color-secondary)]">{t('remoteAccess.scanHelp')}</p>
           <div className="flex flex-wrap gap-2">
             <button type="button" className="tc-btn-secondary" disabled={busy} onClick={async () => {
-              if (await copyText(invitation.url)) setOutcome('链接已复制。');
+              if (await copyText(invitation.url)) setOutcome(t('remoteAccess.copied'));
               else setShowLink(true);
-            }}><Copy size={14} />复制链接</button>
+            }}><Copy size={14} />{t('remoteAccess.copyLink')}</button>
             <button type="button" className="tc-btn-secondary" disabled={busy} onClick={() => void run(async () => {
               await read(await api.delete(endpoint + '/pair/' + invitation.id));
               setInvitation(undefined);
-            })}>取消邀请</button>
+            })}>{t('remoteAccess.cancelInvitation')}</button>
           </div>
-          {showLink && <input readOnly aria-label="配对链接" className="tc-input w-full px-2 py-1"
+          {showLink && <input readOnly aria-label={t('remoteAccess.pairingLink')} className="tc-input w-full px-2 py-1"
             value={invitation.url} onFocus={event => event.target.select()} />}
         </div>
       </div>
@@ -112,19 +115,19 @@ function HostedConnectPanel({ initial }: { initial: HostedConnectStatus }) {
         setInvitation(await read<RemotePairingLink>(await api.post(endpoint + '/pair')));
         setShowLink(false);
         setExpired(false);
-      })}>{paired ? '连接新设备' : '连接手机'}</button>
-      {paired && <p role="status" className="text-caption">手机已配对</p>}
-      {!status.online && <p role="status" className="text-caption">正在连接 Clab 公网入口…</p>}
-      {expired && !paired && <p role="status" className="text-caption">二维码已过期</p>}
+      })}>{paired ? t('remoteAccess.connectNew') : t('remoteAccess.connectPhone')}</button>
+      {paired && <p role="status" className="text-caption">{t('remoteAccess.phonePaired')}</p>}
+      {!status.online && <p role="status" className="text-caption">{t('remoteAccess.connectingHosted')}</p>}
+      {expired && !paired && <p role="status" className="text-caption">{t('remoteAccess.qrExpired')}</p>}
     </>}
     {outcome && <p role="status" className="text-caption">{outcome}</p>}
-    {status.devices.length > 0 && <SettingDisclosure className="clab-setting-surface" label={`已配对的设备（${status.devices.length}）`}>
+    {status.devices.length > 0 && <SettingDisclosure className="clab-setting-surface" label={t('remoteAccess.pairedDevicesCount', { count: status.devices.length })}>
       <ul className="space-y-1">
         {status.devices.map(device => <li key={device.id} className="flex items-center justify-between gap-2 text-body">
-          <span>{device.name} · {new Date(device.pairedAt).toLocaleString()}</span>
+          <span>{device.name} {new Date(device.pairedAt).toLocaleString(locale)}</span>
           <button type="button" className="tc-btn-secondary" disabled={busy} onClick={() => void run(async () => {
             setStatus(await read<HostedConnectStatus>(await api.delete(endpoint + '/devices/' + device.id)));
-          })}>移除</button>
+          })}>{t('remoteAccess.remove')}</button>
         </li>)}
       </ul>
     </SettingDisclosure>}
@@ -132,6 +135,7 @@ function HostedConnectPanel({ initial }: { initial: HostedConnectStatus }) {
 }
 
 function LocalRemoteAccessPanel({ sessionId }: { sessionId?: string }) {
+  const { t, locale } = useTranslation();
   const [status, setStatus] = useState<RemoteChatStatus | null>(null);
   const [origin, setOrigin] = useState('');
   const [invitation, setInvitation] = useState<RemotePairingLink | null>(null);
@@ -140,8 +144,9 @@ function LocalRemoteAccessPanel({ sessionId }: { sessionId?: string }) {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [workspace, setWorkspace] = useState(false);
+  const [previewOnly, setPreviewOnly] = useState(false);
   const [workspaceSession, setWorkspaceSession] = useState(sessionId ?? '');
-  const [workspaces, setWorkspaces] = useState<{ id: string; title: string; cwd: string }[]>([]);
+  const [workspaces, setWorkspaces] = useState<{ id: string; title: string; cwd: string }[] | null>();
   const [previewPort, setPreviewPort] = useState('');
   const [chosenLan, setChosenLan] = useState('');
   const pairingRequest = useRef<AbortController | null>(null);
@@ -154,13 +159,14 @@ function LocalRemoteAccessPanel({ sessionId }: { sessionId?: string }) {
   const sshOnly = pairingOrigin === REMOTE_CHAT_LOCAL_ORIGIN;
   const tailnetOnly = !!pairingOrigin && /\.ts\.net(?::\d+)?$/.test(pairingOrigin);
   const lanOnly = !!status?.lan?.address || (!pairingOrigin && !!lanAddress);
-  const connectionHint = sshOnly ? '链接可在已建立 SSH 转发的电脑上打开。'
-    : tailnetOnly ? '要打开链接，设备需要加入原主机的 Tailscale 网络。'
-    : lanOnly ? '扫码设备需要和原主机处在可以互相访问的同一网络。'
+  const connectionHint = sshOnly ? t('remoteAccess.hintSsh')
+    : tailnetOnly ? t('remoteAccess.hintTailnet')
+    : lanOnly ? t('remoteAccess.hintLan')
     : undefined;
   const paired = invitation && status?.lastPairing?.id === invitation.id ? status.lastPairing : null;
   const waiting = (!!invitation && !expired && !paired) || (usingRelay && !!status?.enabled && !status.relay?.online);
-  const disabled = busy || (workspace && !workspaceSession);
+  const selectedWorkspace = workspaces?.find(item => item.id === workspaceSession);
+  const disabled = busy || (workspace && !selectedWorkspace) || (previewOnly && !previewPort.trim());
 
   useEffect(() => {
     const abort = new AbortController();
@@ -194,22 +200,32 @@ function LocalRemoteAccessPanel({ sessionId }: { sessionId?: string }) {
   useEffect(() => {
     if (!workspace) return;
     const abort = new AbortController();
+    setWorkspaces(undefined);
     void api.get('/api/sessions', { signal: abort.signal })
       .then(read<{ sessions?: { id: string; title: string; cwd?: string }[] }>)
       .then(({ sessions }) => {
         if (abort.signal.aborted) return;
         const choices = (sessions ?? []).filter((session): session is { id: string; title: string; cwd: string } => !!session.cwd);
         setWorkspaces(choices);
-        setWorkspaceSession(previous => choices.some(session => session.id === previous) ? previous : choices[0]?.id ?? '');
-      }).catch(error => { if (!abort.signal.aborted) setFeedback(error.message); });
+        setWorkspaceSession(previous => {
+          if (choices.some(session => session.id === previous)) return previous;
+          if (sessionId && choices.some(session => session.id === sessionId)) return sessionId;
+          return choices.length === 1 ? choices[0].id : '';
+        });
+      }).catch(error => {
+        if (abort.signal.aborted) return;
+        setWorkspaces(null);
+        setWorkspaceSession('');
+        setFeedback(error.message);
+      });
     return () => abort.abort();
-  }, [workspace]);
+  }, [workspace, sessionId]);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
     setFeedback('');
     try { await action(); }
-    catch (error) { setFeedback(error instanceof Error ? error.message : '连接失败，请重试。'); }
+    catch (error) { setFeedback(error instanceof Error ? error.message : t('remoteAccess.failed')); }
     finally { setBusy(false); }
   }
 
@@ -239,7 +255,7 @@ function LocalRemoteAccessPanel({ sessionId }: { sessionId?: string }) {
           if (useSavedConnection) ready = await saveConnection({ enabled: true });
           else if (status.relay) ready = await saveConnection({ enabled: true, origin: status.relay.origin });
           else if (lanAddress) ready = await saveConnection({ enabled: true, lanAddress });
-          else throw new Error('原主机当前没有可用的连接，请接入网络后重试。');
+          else throw new Error(t('remoteAccess.noConnection'));
         }
         if (!ready.lan?.address && ready.relay?.origin === ready.origin && !ready.relay?.online) {
           ready = await waitForRelay(ready, request.signal);
@@ -247,9 +263,9 @@ function LocalRemoteAccessPanel({ sessionId }: { sessionId?: string }) {
         }
         const next = await read<RemotePairingLink>(await api.post('/api/remote-access/pair', {
           ...json({
-            sessionId: workspace ? workspaceSession : sessionId,
-            workspace,
-            previewPort: workspace && previewPort.trim() ? Number(previewPort) : undefined,
+            sessionId: previewOnly ? undefined : workspace ? workspaceSession : sessionId,
+            workspace, previewOnly,
+            previewPort: (workspace || previewOnly) && previewPort.trim() ? Number(previewPort) : undefined,
           }),
           signal: request.signal,
         }));
@@ -265,28 +281,74 @@ function LocalRemoteAccessPanel({ sessionId }: { sessionId?: string }) {
   return (
     <section data-remote-access-settings className="space-y-3">
       <div>
-        <h2 className="flex items-center gap-2 text-title font-semibold"><MonitorSmartphone size={17} />跨设备</h2>
-        <p className="mt-1 text-body text-[var(--td-text-color-secondary)]">在手机或另一台电脑上查看任务、继续聊天。</p>
+        <h2 className="flex items-center gap-2 text-title font-semibold"><MonitorSmartphone size={17} />{t('remoteAccess.title')}</h2>
+        <p className="mt-1 text-body text-[var(--td-text-color-secondary)]">{t('remoteAccess.description')}</p>
+        <p className="tc-hint mt-1">{locale === 'en'
+          ? 'For the iOS and Android apps, use an HTTPS link from this section. For a private LAN, verify the certificate fingerprint on both devices. Guest links are created from the chat menu.'
+          : 'iOS 和 Android 客户端使用本节生成的 HTTPS 配对链接。使用私有局域网时，请在两端核对证书指纹。访客链接从会话菜单生成。'}</p>
       </div>
 
-      {paired ? <p role="status" className="rounded-lg bg-[var(--tc-surface-chrome)] px-3 py-2 text-body">{paired.deviceName} 已配对</p>
+      <div className="space-y-2 text-body">
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={workspace} disabled={busy} onChange={event => {
+            const next = event.target.checked;
+            void run(async () => { await withdrawInvitation(); setWorkspace(next); setPreviewOnly(false); setPreviewPort(''); });
+          }} />
+          {t('remoteAccess.allowWorkspace')}
+        </label>
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={previewOnly} disabled={busy} onChange={event => {
+            const next = event.target.checked;
+            void run(async () => { await withdrawInvitation(); setPreviewOnly(next); setWorkspace(false); setPreviewPort(''); });
+          }} />
+          {locale === 'en' ? 'Browser streaming only (1 hour)' : '仅浏览器串流（1 小时）'}
+        </label>
+        {(workspace || previewOnly) && <div className="space-y-1">
+          <label className="block">{previewOnly ? (locale === 'en' ? 'Development server port' : '开发服务端口') : t('remoteAccess.previewPort')}
+            <input value={previewPort} disabled={busy} required={previewOnly} onChange={event => {
+              const next = event.target.value;
+              void run(async () => { await withdrawInvitation(); setPreviewPort(next); });
+            }}
+              type="number" min={1024} max={65535} placeholder={t('remoteAccess.portExample')} className="tc-input mt-1 block w-32 px-3 py-1.5" />
+          </label>
+          <p className="tc-hint">{locale === 'en'
+            ? 'The device can view, control and record this local site. Only share trusted development servers. Avoid admin panels and tunnels.'
+            : '对方可查看、操作和录制该端口的网页。仅填写可信开发服务，避开管理后台和转发端口。'}</p>
+        </div>}
+        {workspace && <>
+          <p className="text-caption text-[var(--td-text-color-secondary)]">{t('remoteAccess.workspaceInfo')}</p>
+          {workspaces === undefined && <p role="status" className="text-caption">{t('remoteAccess.loadingWorkspaces')}</p>}
+          {workspaces?.length === 0 && <p role="status" className="text-caption">{t('remoteAccess.noWorkspace')}</p>}
+          {!!workspaces?.length && <div className="space-y-1">
+            {t('groupWorkspace.title')}
+            <EnumSelect label={t('groupWorkspace.title')} size="field" value={workspaceSession} disabled={busy} onChange={next => {
+              void run(async () => { await withdrawInvitation(); setWorkspaceSession(next); });
+            }} options={[{ value: '', label: t('remoteAccess.selectWorkspace') },
+              ...workspaces.map(item => ({ value: item.id, label: item.title || item.cwd, hint: item.cwd }))]} />
+            {selectedWorkspace && <p className="break-all text-caption text-[var(--td-text-color-secondary)]">{selectedWorkspace.cwd}</p>}
+          </div>}
+        </>}
+      </div>
+
+      {paired ? <p role="status" className="rounded-lg bg-[var(--tc-surface-chrome)] px-3 py-2 text-body">{paired.deviceName} {t('remoteAccess.paired')}</p>
         : invitation && !expired ? (
           <div className="flex flex-wrap items-center gap-x-5 gap-y-3 rounded-xl border border-[var(--tc-edge)] p-3">
             {!sshOnly && <PairingQr url={invitation.url} />}
             <div className="min-w-0 flex-1 basis-44 space-y-2">
-              <h3 className="font-medium">{sshOnly ? '复制到另一台电脑' : '用手机扫码'}</h3>
-              <p className="text-caption text-[var(--td-text-color-secondary)]">{connectionHint} 配对链接在 10 分钟内有效。</p>
+              <h3 className="font-medium">{sshOnly ? t('remoteAccess.copyToComputer') : t('remoteAccess.openOnOtherDevice')}</h3>
+              {!sshOnly && <p className="text-caption text-[var(--td-text-color-secondary)]">{t('remoteAccess.openOnOtherDeviceHelp')}</p>}
+              <p className="text-caption text-[var(--td-text-color-secondary)]">{connectionHint} {t('remoteAccess.linkLifetime')}</p>
               <div className="flex flex-wrap items-center gap-2">
                 <button type="button" className="tc-btn-secondary" disabled={busy} onClick={async () => {
-                  if (await copyText(invitation.url)) setFeedback('链接已复制。');
+                  if (await copyText(invitation.url)) setFeedback(t('remoteAccess.copied'));
                   else setShowLink(true);
-                }}><Copy size={14} />复制链接</button>
-                <button type="button" disabled={busy} className="tc-btn-secondary" onClick={() => void run(withdrawInvitation)}>取消邀请</button>
+                }}><Copy size={14} />{t('remoteAccess.copyLink')}</button>
+                <button type="button" disabled={busy} className="tc-btn-secondary" onClick={() => void run(withdrawInvitation)}>{t('remoteAccess.cancelInvitation')}</button>
               </div>
-              {showLink && <input aria-label="配对链接" readOnly value={invitation.url}
+              {showLink && <input aria-label={t('remoteAccess.pairingLink')} readOnly value={invitation.url}
                 onFocus={event => event.target.select()} className="tc-input block w-full px-2 py-1" />}
-              {status?.lan?.fingerprint && <SettingDisclosure className="text-caption text-[var(--td-text-color-secondary)]" label="第一次打开提示证书？">
-                <p className="mt-1">核对浏览器里的 SHA-256 指纹与下面一致后继续。</p>
+              {status?.lan?.fingerprint && <SettingDisclosure className="text-caption text-[var(--td-text-color-secondary)]" label={t('remoteAccess.certificateTitle')}>
+                <p className="mt-1">{t('remoteAccess.certificateGuide')}</p>
                 <code className="mt-1 block select-all break-all">{status.lan.fingerprint}</code>
               </SettingDisclosure>}
             </div>
@@ -294,99 +356,72 @@ function LocalRemoteAccessPanel({ sessionId }: { sessionId?: string }) {
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" className="tc-btn-brand" disabled={!status || disabled} onClick={connectDevice}>
-              {busy ? '正在准备…' : expired ? '重新生成链接' : '连接设备'}
+              {busy ? t('remoteAccess.preparing') : expired ? t('remoteAccess.newLink') : t('remoteAccess.connectDevice')}
             </button>
-            {expired && <span className="text-caption text-[var(--td-text-color-secondary)]">配对链接已过期</span>}
+            {expired && <span className="text-caption text-[var(--td-text-color-secondary)]">{t('remoteAccess.linkExpired')}</span>}
           </div>
         )}
 
-      {paired && <button type="button" className="tc-btn-secondary" disabled={disabled} onClick={connectDevice}>连接新设备</button>}
+      {paired && <button type="button" className="tc-btn-secondary" disabled={disabled} onClick={connectDevice}>{t('remoteAccess.connectNew')}</button>}
       {(!invitation || expired) && connectionHint && <p className="text-caption text-[var(--td-text-color-secondary)]">{connectionHint}</p>}
 
       {feedback && <p role="status" className="text-caption text-[var(--td-text-color-secondary)]">{feedback}</p>}
 
-      <SettingDisclosure className="clab-setting-surface text-body" label="项目权限">
-        <div className="space-y-2 pt-1">
-          <label className="flex items-center gap-2">
-            <input type="checkbox" checked={workspace} disabled={busy} onChange={event => {
-              const next = event.target.checked;
-              void run(async () => { await withdrawInvitation(); setWorkspace(next); });
-            }} />
-            允许新设备查看和操作项目
-          </label>
-          {workspace && <>
-            <p className="text-caption text-[var(--td-text-color-secondary)]">设备可在所选工作目录读写文件，并以原主机账号运行终端。</p>
-            <div>
-              工作目录
-              <EnumSelect label="工作目录" size="field" value={workspaceSession} disabled={busy} onChange={next => {
-                void run(async () => { await withdrawInvitation(); setWorkspaceSession(next); });
-              }} options={[{ value: '', label: '选择绑定了目录的会话' },
-                ...workspaces.map(item => ({ value: item.id, label: `${item.title} · ${item.cwd}`, hint: item.cwd }))]} />
-            </div>
-          </>}
-        </div>
-      </SettingDisclosure>
-
-      {!!status?.devices.length && <SettingDisclosure className="clab-setting-surface text-body" label={`已配对的设备（${status.devices.length}）`} onToggle={event => {
+      {!!status?.devices.length && <SettingDisclosure className="clab-setting-surface text-body" label={t('remoteAccess.pairedDevicesCount', { count: status.devices.length })} onToggle={event => {
         if (event.currentTarget.open && !busy) void api.get('/api/remote-access').then(read<RemoteChatStatus>).then(setStatus).catch(() => {});
       }}>
-        <ul aria-label="已配对的设备" className="mt-1 space-y-1">
+        <ul aria-label={t('remoteAccess.pairedDevices')} className="mt-1 space-y-1">
           {status.devices.map(device => <li key={device.id} className="flex items-center justify-between gap-2 px-2 py-1">
-            <span className="truncate" title={device.workspace?.root}>{device.name}{device.workspace ? ' · 可操作项目' : ''}</span>
-            <button type="button" className="tc-btn-secondary shrink-0" disabled={busy} aria-label={'移除 ' + device.name}
+            <span className="truncate" title={device.workspace?.root}>{device.name}{device.previewPort
+              ? (locale === 'en' ? ' (Browser ' + device.previewPort + ')' : '（仅浏览器 ' + device.previewPort + '）')
+              : device.workspace ? t('remoteAccess.workspaceAllowed') : ''}</span>
+            <button type="button" className="tc-btn-secondary shrink-0" disabled={busy} aria-label={t('remoteAccess.remove') + device.name}
               onClick={() => void run(async () => {
                 setStatus(await read<RemoteChatStatus>(await api.delete('/api/remote-access/devices/' + device.id)));
                 if (paired?.deviceName === device.name) setInvitation(null);
-              })}>移除</button>
+              })}>{t('remoteAccess.remove')}</button>
           </li>)}
         </ul>
       </SettingDisclosure>}
 
-      {status && <SettingDisclosure className="clab-setting-surface text-body" label="连接设置" onToggle={event => {
+      {status && <SettingDisclosure className="clab-setting-surface text-body" label={t('remoteAccess.connectionSettings')} onToggle={event => {
         if (event.currentTarget.open && !busy) void api.get('/api/remote-access').then(read<RemoteChatStatus>).then(setStatus).catch(() => {});
       }}>
         <div className="space-y-3 pt-2">
-          <div>本机网络
-            <EnumSelect label="本机网络" size="field" value={lanAddress ?? ''} disabled={busy || !interfaces.length}
+          <div>{t('remoteAccess.localNetwork')}
+            <EnumSelect label={t('remoteAccess.localNetwork')} size="field" value={lanAddress ?? ''} disabled={busy || !interfaces.length}
               onChange={setChosenLan} options={interfaces.length
-                ? interfaces.map(item => ({ value: item.address, label: `${item.name} · ${item.address}` }))
-                : [{ value: '', label: '当前没有可用网络' }]} />
+                ? interfaces.map(item => ({ value: item.address, label: `${item.name} ${item.address}` }))
+                : [{ value: '', label: t('remoteAccess.noNetwork') }]} />
           </div>
           {lanAddress && <button type="button" className="tc-btn-secondary" disabled={busy || (status.running && status.lan?.address === lanAddress)}
             onClick={() => {
               if (status.devices.length && status.lan?.address !== lanAddress &&
-                !window.confirm('更改连接后，已有设备需要重新配对。')) return;
+                !window.confirm(t('remoteAccess.repairConnection'))) return;
               void run(async () => { await saveConnection({ enabled: true, lanAddress }); });
-            }}>使用此网络</button>}
-          {workspace && <label className="block">开发预览端口（选填）
-            <input value={previewPort} disabled={busy} onChange={event => {
-              const next = event.target.value;
-              void run(async () => { await withdrawInvitation(); setPreviewPort(next); });
-            }}
-              type="number" min={1024} max={65535} placeholder="例如 5173" className="tc-input mt-1 block w-32 px-3 py-1.5" />
-          </label>}
+            }}>{t('remoteAccess.useNetwork')}</button>}
           <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
             event.preventDefault();
             const target = origin.trim() || REMOTE_CHAT_LOCAL_ORIGIN;
             if (target !== status.origin && status.devices.length &&
-              !window.confirm('更改地址后，已有设备需要重新配对。')) return;
+              !window.confirm(t('remoteAccess.repairAddress'))) return;
             void run(async () => { await saveConnection({ enabled: true, origin: target }); });
           }}>
-            <label className="min-w-0 flex-1 basis-52">已有 HTTPS 地址
+            <label className="min-w-0 flex-1 basis-52">{t('remoteAccess.httpsAddress')}
               <input value={origin} onChange={event => setOrigin(event.target.value)}
-                placeholder="留空使用 SSH 转发" className="tc-input mt-1 w-full px-3 py-1.5" />
+                placeholder={t('remoteAccess.sshPlaceholder')} className="tc-input mt-1 w-full px-3 py-1.5" />
             </label>
-            <button type="submit" disabled={busy} className="tc-btn-secondary">{origin.trim() ? '使用此地址' : '使用 SSH 转发'}</button>
+            <button type="submit" disabled={busy} className="tc-btn-secondary">{origin.trim() ? t('remoteAccess.useAddress') : t('remoteAccess.useSsh')}</button>
           </form>
           <div className="flex flex-wrap items-center gap-2">
             {status.relay && <button type="button" className="tc-btn-secondary" disabled={busy || usingRelay}
               onClick={() => {
-                if (status.devices.length && !window.confirm('切换后，已有设备需要重新配对。')) return;
+                if (status.devices.length && !window.confirm(t('remoteAccess.repairRelay'))) return;
                 void run(async () => { await saveConnection({ enabled: true, origin: status.relay?.origin }); });
-              }}>启用 Clab 中继</button>}
-            {usingRelay && <span role="status" className="text-caption">{status.relay?.online ? '已连接中继' : '正在连接中继…'}</span>}
+              }}>{t('remoteAccess.enableRelay')}</button>}
+            {usingRelay && <span role="status" className="text-caption">{status.relay?.online ? t('remoteAccess.relayConnected') : t('remoteAccess.relayConnecting')}</span>}
             {status.enabled && <button type="button" className="tc-btn-secondary" disabled={busy}
-              onClick={() => void run(async () => { await saveConnection({ enabled: false }); })}>关闭远程连接</button>}
+              onClick={() => void run(async () => { await saveConnection({ enabled: false }); })}>{t('remoteAccess.disable')}</button>}
           </div>
         </div>
       </SettingDisclosure>}

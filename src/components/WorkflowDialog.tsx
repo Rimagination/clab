@@ -2,6 +2,9 @@ import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronRight, Play, Workflow, X } from 'lucide-react';
 import { api } from '../api';
+import { useTranslation } from '../i18n';
+import type { WorkflowRecovery } from '../../shared/workflow-runs';
+import { WorkflowRuns } from './WorkflowRuns';
 import './workflow-dialog.css';
 
 interface WorkflowDialogProps {
@@ -12,7 +15,7 @@ interface WorkflowDialogProps {
   memberNames: string[];
   running: boolean;
   draft: { source?: string };
-  onRun: (source: string) => void;
+  onRun: (source: string, recovery?: WorkflowRecovery) => void;
 }
 
 const STARTER = `export default async function run(ctx) {
@@ -24,19 +27,22 @@ const STARTER = `export default async function run(ctx) {
 
 export function GroupWorkflowSetting(props: Omit<WorkflowDialogProps, 'open' | 'onClose'>) {
   const [open, setOpen] = useState(false);
+  const en = useTranslation().locale === 'en';
   return <>
     <button type="button" className="group-setting-row" aria-haspopup="dialog" data-chat-workflow
       onClick={() => setOpen(true)}>
-      <Workflow size={16} aria-hidden="true" /><span>用脚本编排 Agent</span><ChevronRight size={14} aria-hidden="true" />
+      <Workflow size={16} aria-hidden="true" /><span>{en ? 'Agent workflows' : '用脚本编排 Agent'}</span><ChevronRight size={14} aria-hidden="true" />
     </button>
-    <WorkflowDialog {...props} open={open} onClose={() => setOpen(false)} onRun={source => {
+    <WorkflowDialog key={props.sessionId} {...props} open={open} onClose={() => setOpen(false)} onRun={(source, recovery) => {
       setOpen(false);
-      props.onRun(source);
+      props.onRun(source, recovery);
     }} />
   </>;
 }
 
 function WorkflowDialog({ open, onClose, sessionId, memberIds, memberNames, running, draft, onRun }: WorkflowDialogProps) {
+  const en = useTranslation().locale === 'en';
+  const [history, setHistory] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const [source, setSource] = useState(() => draft.source ?? STARTER);
@@ -76,9 +82,9 @@ function WorkflowDialog({ open, onClose, sessionId, memberIds, memberNames, runn
       if (!response.ok || typeof data.template !== 'string') throw new Error();
       if (controller.signal.aborted) return;
       if (version === revision.current) edit(data.template);
-      else setFeedback('已保留你刚才的编辑。');
+      else setFeedback(en ? 'Your recent edits were kept.' : '已保留你刚才的编辑。');
     } catch {
-      if (!controller.signal.aborted) setFeedback('完整示例未加载，可继续编辑。');
+      if (!controller.signal.aborted) setFeedback(en ? 'Example unavailable. You can keep editing.' : '完整示例未加载，可继续编辑。');
     } finally {
       if (request.current === controller) setLoadingExample(false);
     }
@@ -92,37 +98,46 @@ function WorkflowDialog({ open, onClose, sessionId, memberIds, memberNames, runn
       onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
       <form className="workflow-form" onSubmit={event => {
         event.preventDefault();
-        if (source.trim() && sessionId && memberIds.length && !running) onRun(source);
+        if (!history && source.trim() && sessionId && memberIds.length && !running) onRun(source);
       }}>
         <header className="workflow-header">
-          <h2 id={titleId}>用脚本编排 Agent</h2>
-          <button autoFocus aria-label="关闭脚本编排" type="button" className="tc-icon-btn" onClick={onClose}>
-            <X size={17} aria-hidden="true" />
+          <h2 id={titleId}>{en ? 'Agent workflows' : '用脚本编排 Agent'}</h2>
+          {sessionId && <button type="button" className="workflow-link" onClick={() => setHistory(h => !h)}>
+            {history ? (en ? 'Script editor' : '返回编辑') : en ? 'Run history' : '运行记录'}
+          </button>}
+          <button autoFocus aria-label={en ? 'Close workflows' : '关闭脚本编排'} title={en ? 'Close' : '关闭'} type="button" className="tc-icon-btn" onClick={onClose}>
+            <X size={16} aria-hidden="true" />
           </button>
         </header>
         <div className="workflow-body">
+          {history && sessionId ? <WorkflowRuns sessionId={sessionId} running={running} onRun={onRun} /> : <>
           <div className="workflow-editor-tools">
-            <label htmlFor={titleId + '-script'}>TypeScript 脚本</label>
+            <label htmlFor={titleId + '-script'}>{en ? 'TypeScript script' : 'TypeScript 脚本'}</label>
             <button type="button" className="workflow-link" disabled={loadingExample} onClick={() => void loadExample()}>
-              {loadingExample ? '正在加载…' : '载入完整示例'}
+              {loadingExample ? (en ? 'Loading…' : '正在加载…') : en ? 'Load example' : '载入完整示例'}
             </button>
           </div>
           <textarea id={titleId + '-script'} className="workflow-editor" value={source} spellCheck={false}
             onChange={event => edit(event.currentTarget.value)} />
           {feedback && <p className="workflow-note" role="status">{feedback}</p>}
           <details className="workflow-reference">
-            <summary><ChevronRight size={14} aria-hidden="true" />脚本参考</summary>
+            <summary><ChevronRight size={14} aria-hidden="true" />{en ? 'Script reference' : '脚本参考'}</summary>
+            {en ? <p>Use ctx.assign, ctx.broadcast, ctx.relay or ctx.debate to send tasks to members. Results appear in the group chat.</p> : <>
             <p><code>ctx.assign(id, 任务)</code> 分派给某位成员，<code>ctx.broadcast(任务)</code> 全员并行，
               <code>ctx.relay(任务)</code> 依次传递，<code>ctx.debate(议题)</code> 发起辩论。</p>
             <p>可用 <code>ctx.memorySearch()</code>、<code>ctx.log()</code> 和 <code>ctx.note()</code>。结果显示在群聊里。</p>
+            </>}
           </details>
+          <p className="workflow-note">{en ? 'Only run trusted scripts. Scripts and step results are saved locally with this group.' :
+            '只运行可信脚本。脚本和步骤结果随本群保存在本机。'}</p>
+          </>}
         </div>
         <footer className="workflow-footer">
-          <span className="workflow-note">成员 {memberNames.length ? memberNames.join('、') : '暂无'}</span>
-          <button type="button" className="tc-btn-secondary" onClick={onClose}>关闭</button>
-          <button type="submit" className="tc-btn-brand" disabled={!sessionId || !memberIds.length || !source.trim() || running}>
-            <Play size={15} aria-hidden="true" />{running ? '正在运行…' : '运行'}
-          </button>
+          <span className="workflow-note">{en ? 'Members' : '成员'} {memberNames.length ? memberNames.join(en ? ', ' : '、') : en ? 'None' : '暂无'}</span>
+          <button type="button" className="tc-btn-secondary" onClick={onClose}>{en ? 'Close' : '关闭'}</button>
+          {!history && <button type="submit" className="tc-btn-brand" disabled={!sessionId || !memberIds.length || !source.trim() || running}>
+            <Play size={16} aria-hidden="true" />{running ? (en ? 'Running…' : '正在运行…') : en ? 'Run' : '运行'}
+          </button>}
         </footer>
       </form>
     </dialog>,

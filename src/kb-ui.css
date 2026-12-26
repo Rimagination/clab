@@ -1,7 +1,10 @@
-/* ===== 跨 Agent 知识库 P1 界面 =====
+/* ===== 跨 Agent 知识库界面 =====
  *
  * 只允许通过 src/index.css 顶部的一行 @import 引入，避免与并行工作线
  * 在 index.css 正文段落里产生冲突。
+ *
+ * 这里保留「设置 → 知识库」与引用核对共用的基础样式；设置面板的布局在
+ * kb-settings.css，引用清单的样式在 knowledge-dock.css。
  *
  * 约定：
  *   - 颜色全部走既有主题令牌，浅/深主题自动适配；
@@ -9,101 +12,7 @@
  *   - 正文 14px / 行高 1.75，说明文字 12px。
  */
 
-.kb-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: var(--tc-scrim);
-}
-
-.kb-panel {
-  display: flex;
-  flex-direction: column;
-  width: min(680px, 100%);
-  max-height: calc(100vh - 48px);
-  border-radius: var(--tc-radius-panel);
-  border: 1px solid color-mix(in srgb, var(--tc-ink) 10%, transparent);
-  background: var(--tc-surface-raised);
-  box-shadow: var(--td-shadow-3);
-  overflow: hidden;
-  color: var(--td-text-color-primary);
-  font-size: var(--text-body-lg);
-  line-height: 1.75;
-}
-
-.kb-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 18px 20px 14px;
-  border-bottom: 1px solid color-mix(in srgb, var(--tc-ink) 8%, transparent);
-}
-
-.kb-head-main {
-  min-width: 0;
-}
-
-.kb-kicker {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-caption);
-  line-height: 1.4;
-  color: var(--td-text-color-secondary);
-  letter-spacing: 0.02em;
-}
-
-.kb-title {
-  margin: 2px 0 0;
-  font-size: var(--tc-type-title-size);
-  line-height: 1.4;
-  font-weight: 600;
-}
-
-.kb-sub {
-  margin: 2px 0 0;
-  font-size: var(--text-caption);
-  line-height: 1.5;
-  color: var(--td-text-color-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.kb-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  flex-shrink: 0;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--td-text-color-secondary);
-  cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.kb-icon-btn:hover {
-  background: var(--tc-fill-hover);
-  color: var(--td-text-color-primary);
-}
-
-.kb-body {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  padding: 16px 20px 20px;
-  overflow-y: auto;
-}
-
-/* 会话索引状态加载中；上方的资料检索保持可用。 */
+/* 加载中的索引状态骨架。 */
 .kb-skel-fill {
   display: block;
   background-color: var(--tc-fill-hover);
@@ -188,25 +97,12 @@
 
 /* ---------- 分区 ---------- */
 
-.kb-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
 .kb-section-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-}
-
-.kb-section-title {
-  margin: 0;
-  font-size: var(--text-body-lg);
-  line-height: 1.5;
-  font-weight: 600;
 }
 
 .kb-section-desc {
@@ -216,60 +112,6 @@
   font-size: 13px;
   line-height: 1.5;
   color: var(--tc-text-caption);
-}
-
-/* A1：设置折叠行。检索置顶后，范围 / 本会话 / 主动检索 / 回填与重建
-   收进一条可展开的分组行，首屏只保留检索与索引概览。 */
-.kb-settings {
-  gap: 0;
-}
-
-.kb-settings-toggle {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  width: 100%;
-  padding: 0;
-  border: 0;
-  background: none;
-  text-align: left;
-  color: inherit;
-  cursor: pointer;
-}
-
-.kb-settings-toggle:focus-visible {
-  outline: 2px solid var(--td-brand-color);
-  outline-offset: 2px;
-  border-radius: var(--tc-radius-chip);
-}
-
-.kb-settings-toggle .kb-section-title {
-  font-size: var(--text-body-lg);
-}
-
-.kb-settings-toggle-desc {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--tc-text-caption);
-}
-
-.kb-settings-chev {
-  margin-left: auto;
-  align-self: center;
-  color: var(--td-text-color-secondary);
-  transition: transform 0.18s ease-out;
-}
-
-.kb-settings[data-open="true"] .kb-settings-chev {
-  transform: rotate(180deg);
-}
-
-.kb-settings-body {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  padding-top: 14px;
 }
 
 .kb-row-actions {
@@ -284,73 +126,17 @@
   margin-top: 8px;
 }
 
-/* ---------- 按钮 ---------- */
-
-.kb-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 0 12px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--tc-ink) 12%, transparent);
-  background: transparent;
-  color: var(--td-text-color-primary);
-  font-size: var(--text-body);
-  line-height: 1.4;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.kb-btn:hover:not(:disabled) {
-  background: var(--tc-fill-hover);
-}
-
-.kb-btn:disabled {
-  color: var(--td-text-color-disabled);
-  cursor: not-allowed;
-  border-color: color-mix(in srgb, var(--tc-ink) 6%, transparent);
-}
-
-.kb-btn-primary {
-  /* 品牌底 + 专用反白文字，--tc-on-brand 就是为「品牌底上的字」准备的 */
-  border-color: var(--td-brand-color);
-  background: var(--td-brand-color);
-  color: var(--tc-on-brand);
-}
-
-.kb-btn-primary:hover:not(:disabled) {
-  border-color: var(--td-brand-color-hover);
-  background: var(--td-brand-color-hover);
-}
-
-.kb-btn-primary:disabled {
-  border-color: color-mix(in srgb, var(--tc-ink) 8%, transparent);
-  background: var(--tc-fill-hover);
-  color: var(--td-text-color-disabled);
-}
-
-.kb-btn-danger {
-  border-color: color-mix(in srgb, var(--td-error-color) 45%, transparent);
-  color: var(--td-error-color);
-}
-
-.kb-btn-danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--td-error-color) 10%, transparent);
-}
-
-.kb-btn-danger:disabled {
-  border-color: color-mix(in srgb, var(--tc-ink) 6%, transparent);
-  color: var(--td-text-color-disabled);
-}
+/* ---------- 链接 ---------- */
 
 .kb-link {
+  display: inline-flex;
+  min-height: 32px;
+  align-items: center;
   padding: 0;
   border: none;
   background: transparent;
   color: var(--td-text-color-secondary);
-  font-size: var(--text-caption);
+  font-size: var(--text-secondary);
   line-height: 1.5;
   cursor: pointer;
   text-decoration: underline;
@@ -368,12 +154,7 @@
   text-decoration: none;
 }
 
-.kb-btn:focus-visible,
-.kb-link:focus-visible,
-.kb-icon-btn:focus-visible,
-.kb-scope-row:focus-visible,
-.kb-chip:focus-visible,
-.kb-input:focus-visible {
+.kb-link:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--td-brand-color) 55%, transparent);
   outline-offset: 2px;
 }
@@ -405,101 +186,6 @@
   color: var(--td-text-color-secondary);
 }
 
-/* ---------- 范围选择 ---------- */
-
-.kb-scope-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.kb-scope-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 9px 12px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--tc-ink) 10%, transparent);
-  background: transparent;
-  color: var(--td-text-color-primary);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-
-.kb-scope-row:hover {
-  background: var(--tc-fill-hover);
-}
-
-.kb-scope-row.is-active {
-  border-color: color-mix(in srgb, var(--tc-ink) 26%, transparent);
-  background: var(--tc-fill-selected);
-}
-
-.kb-scope-row.is-locked {
-  border-style: dashed;
-}
-
-.kb-radio {
-  width: 13px;
-  height: 13px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  border: 1px solid color-mix(in srgb, var(--tc-ink) 32%, transparent);
-  background: transparent;
-}
-
-.kb-scope-row.is-active .kb-radio {
-  border-color: var(--tc-ink);
-  box-shadow: inset 0 0 0 3px var(--tc-surface-raised);
-  background: var(--tc-ink);
-}
-
-.kb-scope-text {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-  flex: 1;
-}
-
-.kb-scope-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-body);
-  line-height: 1.5;
-  font-weight: 600;
-}
-
-.kb-scope-hint {
-  font-size: var(--text-caption);
-  line-height: 1.5;
-  color: var(--td-text-color-secondary);
-}
-
-.kb-tag {
-  padding: 0 5px;
-  border-radius: 4px;
-  background: var(--tc-fill-selected);
-  color: var(--td-text-color-secondary);
-  font-size: var(--text-caption);
-  line-height: 1.5;
-  font-weight: 400;
-}
-
-.kb-lock {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-  font-size: var(--text-caption);
-  line-height: 1.4;
-  color: var(--td-text-color-secondary);
-  white-space: nowrap;
-}
-
 /* ---------- 提示 / 确认 ---------- */
 
 .kb-notice {
@@ -524,33 +210,7 @@
   padding-left: 10px;
 }
 
-/* ---------- 会话级开关 ---------- */
-
-.kb-session-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--tc-ink) 10%, transparent);
-  background: var(--tc-layer-1);
-}
-
-.kb-session-main {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.kb-session-text {
-  margin: 0;
-  font-size: var(--text-body-lg);
-  line-height: 1.75;
-  color: var(--td-text-color-secondary);
-}
+/* ---------- 排除记录 / 标签 ---------- */
 
 .kb-session-error {
   flex-basis: 100%;
@@ -588,47 +248,6 @@
 
 /* ---------- 逐 Agent 工具开关 ---------- */
 
-.kb-agent-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 264px;
-  overflow-y: auto;
-}
-
-.kb-agent-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--tc-ink) 10%, transparent);
-  background: var(--tc-layer-1);
-}
-
-.kb-agent-main {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.kb-agent-name {
-  font-size: var(--text-body);
-  line-height: 1.5;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.kb-agent-hint {
-  font-size: var(--text-caption);
-  line-height: 1.5;
-  color: var(--td-text-color-secondary);
-}
-
 .kb-agent-unsupported {
   flex-shrink: 0;
   font-size: var(--text-caption);
@@ -641,11 +260,12 @@
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+  min-height: 32px;
   padding: 0;
   border: none;
   background: transparent;
   color: var(--td-text-color-secondary);
-  font-size: var(--text-caption);
+  font-size: var(--text-secondary);
   line-height: 1.5;
   cursor: pointer;
 }
@@ -697,82 +317,7 @@
   border-radius: 6px;
 }
 
-/* ---------- 检索 ---------- */
-
-.kb-source-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 18px;
-}
-
-.kb-source-list label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 0;
-  font-size: var(--text-body);
-}
-
-.kb-source-list input {
-  accent-color: var(--td-brand-color);
-}
-
-.kb-bindings {
-  border-top: 1px solid var(--td-component-border);
-  padding-top: 8px;
-}
-
-.kb-binding-body,
-.kb-binding,
-.kb-binding-form,
-.kb-binding-form label {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-}
-
-.kb-binding-body {
-  margin-top: 12px;
-  gap: 14px;
-}
-
-.kb-binding {
-  border-inline-start: 2px solid var(--td-component-border);
-  padding-inline-start: 12px;
-}
-
-.kb-binding-path {
-  overflow-wrap: anywhere;
-}
-
-.kb-binding-form {
-  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
-}
-
-.kb-binding-form h4,
-.kb-binding-form label:last-of-type,
-.kb-binding-form .kb-inline-actions {
-  grid-column: 1 / -1;
-}
-
-.kb-binding-form label {
-  font-size: var(--text-caption);
-  gap: 4px;
-}
-
-.kb-native-hit {
-  overflow-wrap: anywhere;
-}
-
-.kb-native-hit .kb-hit-snippet {
-  display: block;
-  white-space: pre-wrap;
-}
-
-.kb-search {
-  display: flex;
-  gap: 8px;
-}
+/* ---------- 资料源元信息与输入 ---------- */
 
 .kb-input {
   flex: 1;
@@ -796,95 +341,12 @@
   cursor: not-allowed;
 }
 
-.kb-results {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 2px;
-}
-
 .kb-results-meta {
   margin: 0;
   font-size: var(--text-caption);
   line-height: 1.5;
   color: var(--td-text-color-secondary);
   font-variant-numeric: tabular-nums;
-}
-
-.kb-empty-hits {
-  margin: 0;
-  padding: 12px;
-  border-radius: 8px;
-  border: 1px dashed color-mix(in srgb, var(--tc-ink) 16%, transparent);
-  font-size: var(--text-body);
-  line-height: 1.75;
-  color: var(--td-text-color-secondary);
-}
-
-/* ---------- 来源卡 ---------- */
-
-.kb-hit {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 12px;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--tc-ink) 9%, transparent);
-  background: var(--tc-layer-1);
-}
-
-.kb-hit-sum {
-  margin: 0;
-  font-size: var(--text-body);
-  line-height: 1.6;
-  font-weight: 600;
-  color: var(--td-text-color-primary);
-}
-
-.kb-hit-snippet {
-  margin: 0;
-  font-size: var(--text-body-lg);
-  line-height: 1.75;
-  color: var(--td-text-color-secondary);
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
-}
-
-.kb-hit-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-caption);
-  line-height: 1.5;
-  color: var(--td-text-color-secondary);
-}
-
-.kb-hit-sep {
-  width: 1px;
-  height: 10px;
-  background: color-mix(in srgb, var(--tc-ink) 16%, transparent);
-}
-
-.kb-hit-actions {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-
-.kb-hit-orig {
-  max-height: 220px;
-  overflow-y: auto;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--tc-layer-2);
-  font-size: var(--text-body-lg);
-  line-height: 1.75;
-  color: var(--td-text-color-primary);
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 /* ---------- 反馈 ---------- */
@@ -903,65 +365,18 @@
   color: var(--td-error-color);
 }
 
-/* ---------- 头部入口 ---------- */
-
-/* 头部入口：与相邻的展开工作区 / 更多按钮同一种「裸图标」形态 ——
- * 没有外框，只有悬停时的淡底。
- *
- * 为什么 padding 是 9px：原先这枚带 1px 边框，去掉后左右各少了 1px，
- * 点击热区会随之缩一圈、和旁边 32×32 的图标按钮不成比例。
- * 把省下的 1px 挪进 padding（8 → 9），盒宽不变，视觉权重也不靠描边补偿。
- * 聚焦走 .kb-chip:focus-visible 的 2px 品牌色 outline（见本文件上方），
- * 不受这里影响。 */
-.kb-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--td-text-color-secondary);
-  font-size: var(--text-caption);
-  line-height: 1;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.kb-chip:hover {
-  background: var(--tc-fill-hover);
-  color: var(--td-text-color-primary);
-}
-
 @media (max-width: 720px) {
-  .kb-overlay {
-    padding: 12px;
-  }
-
   .kb-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .kb-panel {
-    max-height: calc(100vh - 24px);
-  }
-
-  .kb-chip span {
-    display: none;
-  }
-
-  .kb-chip {
-    padding: 0 8px;
   }
 }
 
 /* ---------- 会话头部：按「这一行」的宽度降级 ----------
  *
- * 这一行是「左边名字 + 右边一摞 chip/按钮」的固定结构。宽度不够时只能按
+ * 这一行是「左边名字 + 右边一摞按钮」的固定结构。宽度不够时只能按
  * 优先级取舍，**不整体缩小字号**：
  *
- *   名字（≥6 个汉字） > 在线徽标（横排） > 工作区目录 > 知识库入口 > 装饰
+ *   名字（≥6 个汉字） > 在线徽标（横排） > 工作区目录 > 装饰
  *
  * 断点量的是 `.chat-row` 自身的宽度（ChatHeader 通过 PanelHeader 的
  * rowClassName 挂上去），不是窗口：右侧工作区面板一展开，窗口宽度没变、
@@ -973,7 +388,7 @@
 }
 
 /* 名字的地板：约 6 个汉字。再窄就只剩「Qo…」这种没有信息量的前缀，
-   与其挤名字，不如让右边的 chip 先降级。h1 自带 truncate，悬停可看全名。 */
+   与其挤名字，不如让右边的按钮先降级。h1 自带 truncate，悬停可看全名。 */
 .chat-row h1 {
   min-width: 6em;
 }
@@ -1055,28 +470,6 @@
 }
 
 @container chat-row (max-width: 1024px) {
-  /* 知识库入口退化为单色图标按钮：文字藏起来，按钮宽度随之收紧，
-     aria-label / title 保留（见 KbScopeChip）。 */
-  .kb-chip > .kb-chip-label {
-    display: none;
-  }
-
-  .kb-chip {
-    padding: 0 8px;
-  }
-
-  /* S1-1 的反向配套：工作区开关在宽行下带「工作区」文字标签（见
-     ChatHeader），行宽不足 1024 时同样退化为纯图标（title / aria-label
-     保留）—— 与知识库入口同一条降级规则，两颗按钮的节奏一致。 */
-  .chat-row [data-workspace-toggle-label] {
-    display: none;
-  }
-
-  .chat-row [data-workspace-toggle='expand'] {
-    width: 32px;
-    padding: 0;
-  }
-
   /* 工作区 chip 退化为「目录名 + 图标」：先让掉右侧的展开箭头。
      目录名本身已经交代这是什么，箭头只是「能换目录」的装饰提示，
      点 summary 依然能展开。 */
@@ -1095,4 +488,8 @@
   .chat-row [data-workspace-badge] summary > span {
     max-width: 5em;
   }
+}
+
+@media (pointer: coarse) {
+  .kb-link, .kb-switch { min-height: 44px; }
 }

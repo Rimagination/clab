@@ -72,6 +72,16 @@ function colorAlpha(color) {
   return Number.isFinite(a) ? a : null;
 }
 
+/** 提取 box-shadow 中所有颜色的 alpha，用来拒绝实心品牌色描边。 */
+function shadowAlphas(shadow) {
+  if (!shadow || shadow === 'none') return [];
+  return [...shadow.matchAll(/rgba?\(([^)]+)\)/g)].map(m => {
+    const parts = m[1].split(',').map(s => s.trim());
+    const a = parts.length === 4 ? parseFloat(parts[3]) : 1;
+    return Number.isFinite(a) ? a : null;
+  });
+}
+
 /**
  * 记忆面板塞 6 条技能。
  *
@@ -216,6 +226,29 @@ async function newPage(viewport, opts = {}) {
       });
     }
     if (/\/api\/permission-rules/.test(url)) return json({ rules: [] });
+    if (/\/api\/kb\/status/.test(url)) return json({
+      initialized: true, chunkCount: 12, sessionCount: 2, sizeBytes: 2048,
+      lastBackfillAt: '2026-12-24T00:00:00.000Z',
+      scopePolicy: { allowProject: false, allowAll: false },
+      policy: { allowProject: false, allowAll: false },
+      optedOut: 0, disabledSessionCount: 0,
+      disabledByReason: { user: 0, autoFailure: 0 }, disabledSessions: [],
+    });
+    if (/\/api\/kb\/tool-policy/.test(url)) return json({
+      maxPerTurn: 2,
+      agents: [{ id: 'workbuddy', name: 'WorkBuddy', supported: true, enabled: false }],
+    });
+    if (/\/api\/knowledge\/sources/.test(url)) return json({ sources: [] });
+    if (/\/api\/permission-grants/.test(url)) {
+      return json({ grants: [{ id: 'g1', agent_id: 'workbuddy', tool_name: 'Bash', created_at: '2026-12-24T08:00:00Z' }] });
+    }
+    if (/\/api\/a2a\/status/.test(url)) {
+      return json({
+        config: { enabled: false, host: '127.0.0.1', port: 3100, publicUrl: '', token: 'clab_abcdef1234567890', allowAgents: ['workbuddy'] },
+        status: { enabled: false, running: false, host: '127.0.0.1', port: 3100, node: '', endpoint: '', cardUrl: '', startedAt: null, error: null },
+      });
+    }
+    if (/\/api\/a2a\/(peers|tasks|outgoing)/.test(url)) return json({ peers: [], tasks: [] });
     if (/\/api\/sessions/.test(url)) return json({ sessions: [] });
     if (/\/api\/models/.test(url)) return json({ models: [] });
     if (/\/api\/check-login/.test(url)) {
@@ -624,6 +657,30 @@ console.log('\n[4] 关于页三段式：版本条单行、说明进弹层、隐�
 
   await page.screenshot({ path: join(OUT, 'about-three-zones.png') });
 
+  /* ── 390px 窄屏：展开第三方许可清单不许横向溢出（单列 + 名称省略） ── */
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(350);
+  await page.evaluate(() => {
+    const d = document.querySelector('[data-about-licenses]');
+    if (d) d.open = true;
+  });
+  await page.waitForTimeout(200);
+  const narrowLic = await page.evaluate(() => {
+    const inner = document.querySelector('[data-settings-modal] [data-settings-panel]');
+    const scroller = inner && inner.parentElement;
+    const grid = document.querySelector('.tc-about-lic-grid');
+    return {
+      scroller: scroller ? { sw: scroller.scrollWidth, cw: scroller.clientWidth } : null,
+      columns: grid ? getComputedStyle(grid).gridTemplateColumns.split(' ').filter(Boolean).length : null,
+      doc: { sw: document.documentElement.scrollWidth, iw: window.innerWidth },
+    };
+  });
+  ok(narrowLic.scroller && narrowLic.scroller.sw <= narrowLic.scroller.cw + 1,
+    '390px 窄屏展开许可清单无横向溢出',
+    `${narrowLic.scroller?.sw}/${narrowLic.scroller?.cw}`);
+  ok(narrowLic.columns === 1, '390px 窄屏许可清单退回单列', `列数 ${narrowLic.columns}`);
+  ok(narrowLic.doc.sw <= narrowLic.doc.iw, '390px 页面无横向滚动条', `${narrowLic.doc.sw}/${narrowLic.doc.iw}`);
+
   /* ── 浅/深主题：配色必须跟着令牌变化 ── */
   const dark = await newPage(viewport, { theme: 'dark' });
   await openSettings(dark.page);
@@ -674,8 +731,247 @@ console.log('\n[4] 关于页三段式：版本条单行、说明进弹层、隐�
   await ctx.close();
 }
 
-// ============= [5] 控制台 =============
-console.log('\n[5] 控制台');
+// ============= [5] 设置控件基线：选中态、输入焦点、命中区 =============
+console.log('\n[5] 设置控件基线：选中态、输入焦点、命中区');
+{
+  const { ctx, page } = await newPage({ width: 1440, height: 900 }, { theme: 'light' });
+  await openSettings(page);
+
+  const closeBtn = await page.evaluate(() => {
+    const el = document.querySelector('[data-settings-close]');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return {
+      w: Math.round(r.width),
+      h: Math.round(r.height),
+      aria: el.getAttribute('aria-label') ?? '',
+      title: el.getAttribute('title') ?? '',
+    };
+  });
+  ok(
+    closeBtn !== null && closeBtn.w >= 32 && closeBtn.h >= 32 && closeBtn.aria && closeBtn.aria === closeBtn.title,
+    '设置关闭按钮有本地化名称/tooltip 且命中区 ≥32px',
+    closeBtn ? `${closeBtn.w}×${closeBtn.h} / ${closeBtn.aria}` : '未找到'
+  );
+
+  const nav = await page.evaluate(() => {
+    const el = document.querySelector('[data-settings-section][aria-current="page"]');
+    const cs = el ? getComputedStyle(el) : null;
+    return cs ? { shadow: cs.boxShadow, bg: cs.backgroundColor } : null;
+  });
+  ok(nav !== null, '桌面导航有选中分区');
+  const ringAlphas = shadowAlphas(nav?.shadow).filter(a => a !== null);
+  ok(
+    nav !== null && ringAlphas.every(a => a <= 0.21),
+    '选中导航只用淡描边或留白，不画实心品牌色描边',
+    nav?.shadow
+  );
+  ok(nav !== null && colorAlpha(nav.bg) > 0, '选中导航仍保留淡底', nav?.bg);
+
+  await page.locator('[data-settings-section="permission"]').first().click();
+  await page.waitForTimeout(450);
+  await page.waitForSelector('[data-remote-approval]');
+  const remote = await page.evaluate(() => {
+    const section = document.querySelector('[data-remote-approval]');
+    const controls = [...section.querySelectorAll('[data-remote-kind] button')];
+    const url = section.querySelector('[data-remote-url]');
+    const ext = section.querySelector('[data-remote-external]');
+    const check = section.querySelector('input[type="checkbox"]');
+    const labelFor = id => (document.querySelector(`label[for="${id}"]`)?.textContent ?? '').trim();
+    return {
+      kinds: controls.length,
+      kindMinH: Math.round(Math.min(...controls.map(c => c.getBoundingClientRect().height))),
+      kindMinFont: Math.min(...controls.map(c => parseFloat(getComputedStyle(c).fontSize))),
+      urlClass: url?.className ?? '',
+      urlH: url ? Math.round(url.getBoundingClientRect().height) : 0,
+      urlLabel: labelFor('remote-webhook-url'),
+      extClass: ext?.className ?? '',
+      extH: ext ? Math.round(ext.getBoundingClientRect().height) : 0,
+      extLabel: labelFor('remote-external-base'),
+      checkLabelH: check?.closest('label')?.getBoundingClientRect().height ?? 0,
+      emptyPs: [...section.querySelectorAll('p')].filter(p => !p.textContent.trim()).length,
+      mgrHint: document.querySelectorAll('[data-permission-mgr-hint]').length,
+    };
+  });
+  ok(
+    remote.kinds === 4 && remote.kindMinH >= 32 && remote.kindMinFont >= 12,
+    '渠道选项命中区 ≥32px、文字 ≥12px',
+    `${remote.kinds} 个 / h ${remote.kindMinH}px / ${remote.kindMinFont}px`
+  );
+  ok(
+    remote.urlClass.includes('tc-input') && remote.urlH >= 32 && remote.urlLabel.length > 0,
+    'Webhook 输入绑定标签且使用统一样式',
+    `${remote.urlH}px / ${remote.urlLabel}`
+  );
+  ok(
+    remote.extClass.includes('tc-input') && remote.extH >= 32 && remote.extLabel.length > 0,
+    '外部访问地址输入绑定标签且使用统一样式',
+    `${remote.extH}px / ${remote.extLabel}`
+  );
+  ok(remote.checkLabelH >= 32, '发送任务进度的复选行命中区 ≥32px', `实测 ${Math.round(remote.checkLabelH)}px`);
+  ok(remote.emptyPs === 0, '远程审批区没有留空提示段落', `空段落 ${remote.emptyPs}`);
+  ok(remote.mgrHint === 0, '持久授权区不再留下空提示锚点', `${remote.mgrHint} 个`);
+
+  const hints = await page.evaluate(() =>
+    [...document.querySelectorAll('[data-settings-modal] [data-info-hint]')].map(el => {
+      const r = el.getBoundingClientRect();
+      return {
+        visible: r.width > 0 && r.height > 0,
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        aria: el.getAttribute('aria-label') ?? '',
+        title: el.getAttribute('title') ?? '',
+      };
+    }).filter(h => h.visible)
+  );
+  ok(
+    hints.length > 0 && hints.every(h => h.w >= 32 && h.h >= 32 && h.aria && h.aria === h.title),
+    '设置内信息提示按钮有名称/tooltip 且命中区 ≥32px',
+    hints.length ? `${hints.length} 个 / 最小 ${Math.min(...hints.map(h => Math.min(h.w, h.h)))}px` : '未找到'
+  );
+
+  await page.locator('[data-remote-url]').focus();
+  await page.waitForTimeout(100);
+  const focus = await page.evaluate(() => {
+    const el = document.querySelector('[data-remote-url]');
+    const cs = el ? getComputedStyle(el) : null;
+    return { focused: document.activeElement === el, shadow: cs?.boxShadow ?? 'none' };
+  });
+  ok(focus.focused && focus.shadow !== 'none', '输入框聚焦时有可见焦点环', `shadow=${focus.shadow}`);
+
+  const revoke = await page.evaluate(() => {
+    const el = document.querySelector('[data-permission-revoke]');
+    return el ? {
+      aria: el.getAttribute('aria-label'),
+      title: el.getAttribute('title'),
+      h: Math.round(el.getBoundingClientRect().height),
+    } : null;
+  });
+  ok(
+    revoke && revoke.aria && revoke.aria === revoke.title && revoke.h >= 32,
+    '持久授权撤销按钮有本地化名称且命中区 ≥32px',
+    `${revoke?.aria} / ${revoke?.h}px`
+  );
+
+  await page.locator('[data-permission-rules-panel] button', { hasText: '添加规则' }).click();
+  await page.waitForTimeout(150);
+  const ruleRow = await page.evaluate(() => {
+    const panel = document.querySelector('[data-permission-rules-panel]');
+    const hint = panel?.querySelector('.tc-hint');
+    const del = panel?.querySelector('button:has(.lucide-trash-2)');
+    const inputs = [...(panel?.querySelectorAll('.t-input') ?? [])].map(el => el.getBoundingClientRect().height);
+    return {
+      hintPos: hint ? getComputedStyle(hint).position : null,
+      hintFont: hint ? parseFloat(getComputedStyle(hint).fontSize) : 0,
+      tipCount: panel?.querySelectorAll('.t-input__tips').length ?? -1,
+      delAria: del?.getAttribute('aria-label') ?? '',
+      delTitle: del?.getAttribute('title') ?? '',
+      delH: del ? Math.round(del.getBoundingClientRect().height) : 0,
+      minInputH: inputs.length ? Math.round(Math.min(...inputs)) : 0,
+    };
+  });
+  ok(
+    ruleRow.hintPos === 'static' && ruleRow.hintFont >= 12 && ruleRow.tipCount === 0,
+    '规则通配提示为静态排版（不再用绝对定位 tips 漂浮盖住下方控件）',
+    `position=${ruleRow.hintPos} / ${ruleRow.hintFont}px / tips=${ruleRow.tipCount}`
+  );
+  ok(
+    ruleRow.delAria && ruleRow.delAria === ruleRow.delTitle && ruleRow.delH >= 32,
+    '删除规则按钮有本地化名称且命中区 ≥32px',
+    `${ruleRow.delAria} / ${ruleRow.delH}px`
+  );
+  ok(ruleRow.minInputH >= 32, '规则输入行命中区 ≥32px', `最小 ${ruleRow.minInputH}px`);
+
+  await page.locator('[data-settings-section="channels"]').first().click();
+  await page.waitForTimeout(350);
+  await page.locator('details.clab-setting-surface', { hasText: 'Agent 节点互联' }).locator('summary').first().click();
+  await page.waitForSelector('[data-a2a-panel]', { timeout: 6000 });
+  await page.waitForTimeout(250);
+  const collab = await page.evaluate(() => {
+    const panel = document.querySelector('[data-a2a-panel]');
+    const names = new Set(['不限制', 'WorkBuddy']);
+    const btns = [...(panel?.querySelectorAll('button') ?? [])].filter(b => names.has(b.innerText.trim()));
+    const active = btns.find(b => b.getAttribute('aria-pressed') === 'true');
+    const copies = [...(panel?.querySelectorAll('button[aria-label]') ?? [])]
+      .filter(b => (b.getAttribute('aria-label') ?? '').includes('复制'))
+      .map(b => {
+        const r = b.getBoundingClientRect();
+        return {
+          w: Math.round(r.width),
+          h: Math.round(r.height),
+          aria: b.getAttribute('aria-label') ?? '',
+          title: b.getAttribute('title') ?? '',
+        };
+      });
+    return {
+      count: btns.length,
+      minH: btns.length ? Math.round(Math.min(...btns.map(b => b.getBoundingClientRect().height))) : 0,
+      minFont: btns.length ? Math.min(...btns.map(b => parseFloat(getComputedStyle(b).fontSize))) : 0,
+      allPressed: btns.length > 0 && btns.every(b => b.hasAttribute('aria-pressed')),
+      activeBg: active ? getComputedStyle(active).backgroundColor : null,
+      copies,
+    };
+  });
+  ok(
+    collab.count >= 2 && collab.minH >= 32 && collab.minFont >= 12,
+    '协作授权选项命中区 ≥32px、文字 ≥12px',
+    `${collab.count} 个 / ${collab.minH}px / ${collab.minFont}px`
+  );
+  ok(collab.allPressed, '协作授权选项暴露 aria-pressed 状态');
+  ok(colorAlpha(collab.activeBg) > 0, '协作授权选中态有淡底反馈', collab.activeBg);
+  ok(
+    collab.copies.length >= 2 &&
+      collab.copies.every(c => c.w >= 32 && c.h >= 32 && c.aria && c.aria === c.title),
+    '协作面板复制按钮有本地化名称/tooltip 且命中区 ≥32px',
+    collab.copies.length
+      ? `${collab.copies.length} 个 / 最小 ${Math.min(...collab.copies.map(c => Math.min(c.w, c.h)))}px`
+      : '未找到'
+  );
+  await page.locator('[data-settings-section="collab"]').click();
+  const ssh = await page.locator('[data-ssh-hosts-summary]').evaluate(el => ({
+    height: el.getBoundingClientRect().height,
+    font: parseFloat(getComputedStyle(el).fontSize),
+  }));
+  ok(
+    ssh.height >= 32 && ssh.font >= 12,
+    'SSH 远程工作区折叠入口命中区 ≥32px、文字 ≥12px',
+    `${ssh.height}px / ${ssh.font}px`
+  );
+
+  await page.locator('[data-settings-section="about"]').first().click();
+  await page.waitForTimeout(450);
+  const summaries = await page.evaluate(() => {
+    const h = sel => {
+      const el = document.querySelector(sel);
+      return el ? Math.round(el.getBoundingClientRect().height) : 0;
+    };
+    return {
+      build: h('[data-about-build-details] > summary'),
+      lic: h('[data-about-licenses] > summary'),
+    };
+  });
+  ok(
+    summaries.build >= 32 && summaries.lic >= 32,
+    '关于页折叠入口命中区 ≥32px',
+    `构建 ${summaries.build}px / 许可 ${summaries.lic}px`
+  );
+  await ctx.close();
+
+  const dark = await newPage({ width: 1440, height: 900 }, { theme: 'dark' });
+  await openSettings(dark.page);
+  const darkNav = await dark.page.evaluate(() => {
+    const el = document.querySelector('[data-settings-section][aria-current="page"]');
+    const cs = el ? getComputedStyle(el) : null;
+    return cs ? { shadow: cs.boxShadow, bg: cs.backgroundColor } : null;
+  });
+  const darkRing = shadowAlphas(darkNav?.shadow).filter(a => a !== null);
+  ok(darkNav !== null && darkRing.every(a => a <= 0.21), '深色选中导航不出现亮白实心描边', darkNav?.shadow);
+  ok(darkNav !== null && colorAlpha(darkNav.bg) > 0, '深色选中导航保留淡底', darkNav?.bg);
+  await dark.ctx.close();
+}
+
+// ============= [6] 控制台 =============
+console.log('\n[6] 控制台');
 ok(errors.length === 0, '全程零控制台错误', errors.slice(0, 2).join(' | ') || '干净');
 
 await browser.close();

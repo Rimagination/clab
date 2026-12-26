@@ -17,6 +17,9 @@ import { runCanary, scheduleAutoCanaries } from '../agents/canary.js';
 import { getLoginState, startLogin, stopLogin, writeLogin } from '../agents/loginRunner.js';
 import { hideBuiltinAgent, loadHiddenAgentIds, showBuiltinAgent } from '../agents/hiddenAgents.js';
 import type { CapabilityProfile } from '../../shared/capabilities.js';
+import { ANTIGRAVITY_PROXY_API } from '../../shared/antigravity-proxy.js';
+import { loadAntigravityProxySettings, parseAntigravityProxyAddress, parseAntigravityProxySettings,
+  saveAntigravityProxySettings, testAntigravityProxy } from '../agents/antigravityNetwork.js';
 
 /**
  * 给名册条目挂上「最近一次观测到的过程能力」（P2）。
@@ -89,6 +92,27 @@ function rosterPayload(all: Array<{ id: string }>) {
 }
 
 export function registerAgentRosterRoutes(app: Express): void {
+  app.get(ANTIGRAVITY_PROXY_API, (_req, res) => {
+    res.set('Cache-Control', 'no-store').json(loadAntigravityProxySettings());
+  });
+
+  app.put(ANTIGRAVITY_PROXY_API, (req, res) => {
+    const result = parseAntigravityProxySettings(req.body);
+    if ('error' in result) return res.status(400).json(result);
+    try {
+      saveAntigravityProxySettings(result.settings);
+      res.json(result.settings);
+    } catch {
+      res.status(500).json({ error: 'save-failed' });
+    }
+  });
+
+  app.post(`${ANTIGRAVITY_PROXY_API}/test`, async (req, res) => {
+    const address = parseAntigravityProxyAddress(req.body?.address);
+    if (!address) return res.status(400).json({ error: 'invalid-address' });
+    res.json({ result: await testAntigravityProxy(address) });
+  });
+
   // ════════ P2：登录代管（可见终端 + 退出自动 canary 复检）════════
   // 路由必须注册在 /api/agents/:agentId 之前（既有规矩）。
 

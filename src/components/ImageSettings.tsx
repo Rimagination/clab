@@ -3,6 +3,7 @@ import { Button } from 'tdesign-react';
 import { api } from '../api';
 import { IMAGE_MODELS, IMAGE_SIZES, type ImageSizeOption } from '../imageOptions';
 import { useTranslation, type MessageKey } from '../i18n';
+import { SettingDisclosure } from './SettingDisclosure';
 import { EnumSelect } from './EnumSelect';
 
 interface ImageSettingsState {
@@ -26,7 +27,17 @@ const MODEL_HINTS: Record<string, MessageKey> = {
   'cogview-3-plus': 'chat.imageModel.quota',
 };
 
-export function ImageSettings() {
+export function ImageSettings({ initiallyOpen }: { initiallyOpen: boolean }) {
+  const { t } = useTranslation();
+  const [visited, setVisited] = useState(initiallyOpen);
+  return <SettingDisclosure className="clab-setting-surface" data-image-service
+    label={t('settings.section.image')} open={initiallyOpen || undefined}
+    onToggle={event => { if (event.currentTarget.open) setVisited(true); }}>
+    {visited && <ImageServiceForm />}
+  </SettingDisclosure>;
+}
+
+function ImageServiceForm() {
   const { t } = useTranslation();
   const [saved, setSaved] = useState<ImageSettingsState | null>(null);
   const [model, setModel] = useState('');
@@ -61,7 +72,10 @@ export function ImageSettings() {
         body: JSON.stringify(removeKey ? { apiKey: null } : { apiKey: apiKey.trim() || undefined, model, size }),
       });
       if (!response.ok) throw new Error();
-      setSaved(await response.json());
+      const next: ImageSettingsState = await response.json();
+      setSaved(next);
+      setModel(next.model);
+      setSize(next.size);
       setApiKey('');
       setSavedNotice(true);
     } catch {
@@ -74,11 +88,10 @@ export function ImageSettings() {
   return (
     <section className="space-y-4">
       <div>
-        <h2 className="text-title font-semibold">{t('settings.section.image')}</h2>
-        <p className="mt-1 text-caption text-[var(--td-text-color-secondary)]">{t('settings.image.usage')}</p>
+        <p className="text-secondary text-[var(--td-text-color-secondary)]">{t('settings.image.usage')}</p>
       </div>
       {saved ? (
-        <form className="max-w-xl space-y-4" onSubmit={event => {
+        <form className="space-y-4" onSubmit={event => {
           event.preventDefault();
           void save();
         }}>

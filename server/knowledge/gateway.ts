@@ -80,7 +80,7 @@ function paperHits(result: EvidenceSearchResult, limit: number): KnowledgeHit[] 
     text: clip(hit.text, 1200),
     snippet: hit.snippet,
     citation: `${hit.paper_title ?? hit.paper_id}${hit.year ? ` (${hit.year})` : ''}${
-      hit.section ? ` · ${hit.section}` : ''
+      hit.section ? `：${hit.section}` : ''
     }`,
     score: Number(hit.score.toFixed(4)),
     metadata: {
@@ -185,7 +185,7 @@ export async function queryKnowledge(opts: {
           title,
           text: clip(hit.snippet || hit.summary, 800),
           snippet: clip(hit.snippet || hit.summary, 400),
-          citation: `${title}${hit.timeEnd ? ` · ${new Date(hit.timeEnd).toLocaleDateString()}` : ''}`,
+          citation: `${title}${hit.timeEnd ? ` ${new Date(hit.timeEnd).toLocaleDateString()}` : ''}`,
           score: null,
           metadata: {
             session_id: hit.sessionId,
@@ -237,7 +237,7 @@ export async function queryKnowledge(opts: {
         title: memory.subject || memory.type,
         text: clip(memory.claim, 800),
         snippet: clip(memory.claim, 400),
-        citation: `记忆 · ${memory.scope}${memory.scope_key ? ` · ${memory.scope_key}` : ''}`,
+        citation: `记忆：${memory.scope}${memory.scope_key ? `（${memory.scope_key}）` : ''}`,
         score: Number(score.toFixed(4)),
         metadata: {
           type: memory.type,

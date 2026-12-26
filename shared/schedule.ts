@@ -5,6 +5,13 @@ export type ScheduleTiming =
 
 export const MAX_SCHEDULE_STEPS = 10;
 
+export type ScheduleMode = 'thread' | 'standalone';
+export interface ScheduleOptions {
+  name?: string;
+  mode?: ScheduleMode;
+  notifyOnFailureOnly?: boolean;
+}
+
 export interface ScheduleStepRun {
   status: 'pending' | 'running' | 'ok' | 'error';
   startedAt?: number;
@@ -15,6 +22,8 @@ export interface ScheduleStepRun {
 
 export interface ScheduleRun {
   id: string;
+  /** The actual conversation, independent of later edits to the schedule. */
+  sessionId?: string;
   trigger: 'timer' | 'manual' | 'catchup' | 'resume';
   status: 'running' | 'ok' | 'error' | 'skipped' | 'missed';
   startedAt: number;

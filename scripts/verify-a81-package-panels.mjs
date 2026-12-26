@@ -312,7 +312,7 @@ async function run() {
 
     /* ── [5] 终端 ── */
     console.log('  · 切终端标签 / 跑命令…');
-    await appPage.getByRole('tab', { name: '终端' }).click();
+    await appPage.locator('[data-titlebar] [data-terminal-toggle]').click();
     const termInput = appPage.getByPlaceholder('输入命令，回车执行');
     await termInput.waitFor({ timeout: 20_000 });
     ok(true, '终端：输入行就绪（shell 自己起来了）');
@@ -429,7 +429,7 @@ async function run() {
       if (await toggle.count()) await toggle.first().click();
       await page2.waitForSelector('[role="tablist"]', { timeout: 25_000 });
     }
-    await page2.getByRole('tab', { name: '终端' }).click();
+    await page2.locator('[data-titlebar] [data-terminal-toggle]').click();
 
     /* [7] 通道身份 —— 这一条就是 asarUnpack 配没配对的判据 */
     await page2.waitForSelector('[data-terminal-host] .xterm', { timeout: 25_000 });

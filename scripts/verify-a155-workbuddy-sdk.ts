@@ -138,7 +138,8 @@ console.log('\n[2] 源码契约：适配器与 HTTP 路由都走同一份 runtim
     hardcoded.length ? hardcoded.slice(0, 2).join(' | ') : '0 处');
 
   // 适配器三处调用都要带 runtime：probe / createEntry / runOneShotTurn
-  const runtimeSpreads = sdk.filter(l => l.includes('...this.runtime')).length;
+  // 只数整行 `...this.runtime` 展开，别把 `{ ...this.runtime.env }` 单独合并 env 算成第 4、5 处。
+  const runtimeSpreads = sdk.filter(l => /^\s*\.\.\.this\.runtime\s*,?\s*$/.test(l)).length;
   ok(runtimeSpreads === 3, '★ 适配器三处（探测 / 池会话 / 回退 query）都注入 runtime',
     `n=${runtimeSpreads}`);
   /* A211：构造器的 spec 不再直接吃定义表，而是先过

@@ -76,7 +76,7 @@ function AssignmentList({ sessionId, revision }: GroupAssignmentScope) {
       return <section key={scope} aria-label={isDefault ? '本群默认' : '待用的一次分工'}>
         <h3 className="mb-1 font-semibold text-[var(--td-text-color-primary)]">{isDefault ? '本群默认' : '待用的一次分工'}</h3>
         {rows.length ? <ul className="space-y-1">{rows.map(binding => <li key={binding.key} className="flex items-center gap-2">
-          <span className="min-w-0 flex-1">{binding.label} · {binding.name}</span>
+          <span className="min-w-0 flex-1">{binding.label} {binding.name}</span>
           <button className="tc-btn-secondary shrink-0" type="button" disabled={busy} onClick={() => void remove(binding)}
             aria-label={(isDefault ? '恢复工作流规则：' : '撤销一次分工：') + binding.label}>
             {isDefault ? '恢复规则' : '撤销'}

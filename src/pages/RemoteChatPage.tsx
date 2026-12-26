@@ -11,7 +11,8 @@ import { SessionHistoryError } from '../components/SessionHistoryError';
 import { ResearchQueueBar } from '../components/ResearchQueueBar';
 import { ResearchAssignmentPreview } from '../components/ResearchAssignmentPreview';
 import { GroupCollaborationPanel } from '../components/GroupCollaborationPanel';
-import { RemoteDevelopmentPanel } from '../components/RemoteDevelopmentPanel';
+import { RemoteDevelopmentPanel, RemotePreview } from '../components/RemoteDevelopmentPanel';
+import { RemoteInbox } from '../components/RemoteInbox';
 import { GroupAvatar, groupAvatarMembersOf } from '../components/UserAvatar';
 import { useAgentRegistry } from '../hooks/useAgentRegistry';
 import { notifyRunsChanged, useBackgroundActivity } from '../hooks/useBackgroundTasks';
@@ -27,10 +28,20 @@ import type { RemoteWorkspaceGrant } from '../../shared/remote-chat';
 import appLogo from '../assets/app-logo.png';
 import './remote-chat.css';
 
+function enterPhone(data: { paired?: boolean; phone?: boolean }) {
+  const link = new URL(location.href);
+  if (!data.paired || !data.phone || link.hash || link.searchParams.has('phone') || !matchMedia('(max-width: 699px), (pointer: coarse)').matches) return false;
+  link.searchParams.set('phone', '1');
+  location.replace(link.href);
+  return true;
+}
+
 export default function RemoteChatPage() {
   useTheme();
   const [paired, setPaired] = useState<boolean | null>(null);
   const [workspace, setWorkspace] = useState<RemoteWorkspaceGrant>();
+  const [previewPort, setPreviewPort] = useState<number>();
+  const browserLink = new URLSearchParams(window.location.hash.slice(1)).get('browser') === '1';
   const [code, setCode] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('pair') ?? '');
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
@@ -41,8 +52,10 @@ export default function RemoteChatPage() {
       const response = await api.get('/api/remote/session', { signal });
       if (!response.ok) throw new Error('无法连接原主机，请检查主机与网络连接。');
       const data = await response.json();
+      if (enterPhone(data)) return;
       setPaired(data.paired === true);
       setWorkspace(data.workspace);
+      setPreviewPort(data.previewPort);
     } catch (err) {
       if (!signal?.aborted) setError(err instanceof Error ? err.message : String(err));
     }
@@ -69,9 +82,11 @@ export default function RemoteChatPage() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || '配对失败。');
       window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+      if (enterPhone(data)) return;
       setCode('');
       setPaired(true);
       setWorkspace(data.workspace);
+      setPreviewPort(data.previewPort);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -80,10 +95,18 @@ export default function RemoteChatPage() {
   }
 
   if (paired && !code) {
-    return <RemoteWorkspace workspace={workspace} onLogout={async () => {
+    const logout = async () => {
       const response = await api.post('/api/remote/logout');
       if (response.ok || response.status === 401) setPaired(false);
-    }} />;
+    };
+    if (previewPort) return <main className="flex h-dvh flex-col bg-[var(--tc-surface-chrome)] text-[var(--td-text-color-primary)]">
+      <header className="flex items-center justify-between border-b border-[var(--tc-edge)] px-4 py-2">
+        <h1 className="text-title font-semibold">Clab 浏览器串流</h1>
+        <button type="button" className="tc-btn-secondary" onClick={()=>void logout()}>解除配对</button>
+      </header>
+      <RemotePreview port={previewPort} />
+    </main>;
+    return <RemoteWorkspace workspace={workspace} onLogout={logout} />;
   }
 
   return (
@@ -93,10 +116,10 @@ export default function RemoteChatPage() {
         <img src={appLogo} width={40} height={40} alt="Clab" />
         <h1 className="text-title-lg font-semibold">连接这台设备</h1>
         <p className="text-body text-[var(--td-text-color-secondary)]">
-          {code ? '打开原主机的会话和任务。' : '在原主机的「设置 → 多机协作」点「连接设备」，然后扫码或打开配对链接。'}
+          {code ? browserLink ? '仅访问原主机指定的开发网页，配对 1 小时后失效。' : '打开原主机的会话和任务。' : '在运行任务的电脑打开「设置 → 远程访问」，点「生成配对链接」，再在这台设备打开。'}
         </p>
         {code && <>
-          <button type="submit" disabled={busy} className="tc-btn-brand min-h-11 w-full"><Link2 size={15} />{busy ? '正在配对…' : '配对并打开会话'}</button>
+          <button type="submit" disabled={busy} className="tc-btn-brand min-h-11 w-full"><Link2 size={15} />{busy ? '正在配对…' : browserLink ? '配对并打开浏览器' : '配对并打开会话'}</button>
           <details className="text-body text-[var(--td-text-color-secondary)]">
             <summary className="cursor-pointer py-1">为设备起名（选填）</summary>
             <label className="sr-only" htmlFor="remote-device-name">设备名称</label>
@@ -247,6 +270,7 @@ function RemoteWorkspace({ onLogout, workspace }: { onLogout: () => Promise<void
         <img src={appLogo} width={24} height={24} alt="" />
         <span className="remote-workspace-name">Clab</span>
         <span className="remote-host-mark"><span aria-hidden="true" />原主机</span>
+        <RemoteInbox onOpen={id => { setDevelopmentOpen(false); navigate('/remote/chat/' + encodeURIComponent(id)); }} />
         {workspace && <button type="button" className="tc-btn-secondary" aria-pressed={showDevelopment}
           onClick={() => setDevelopmentOpen(value => !value)}>
           {showDevelopment ? <MessageCircle size={14} /> : <Monitor size={14} />}
@@ -303,7 +327,7 @@ function RemoteWorkspace({ onLogout, workspace }: { onLogout: () => Promise<void
           </div>
         </aside>}
         {workspace && <section hidden={!showDevelopment} className={showDevelopment ? 'flex min-h-0 min-w-0 flex-1 flex-col' : ''}>
-          <RemoteDevelopmentPanel key={workspace.sessionId} workspace={workspace} />
+          <RemoteDevelopmentPanel key={workspace.sessionId} workspace={workspace} visible={showDevelopment} />
         </section>}
         {!showDevelopment && (!narrow || routeId) && <section className="flex min-h-0 min-w-0 flex-1 flex-col">
           {currentSession?.id === routeId && currentSession ? <>
@@ -320,7 +344,7 @@ function RemoteWorkspace({ onLogout, workspace }: { onLogout: () => Promise<void
             </div>
             {historyFailed && <SessionHistoryError key={routeId} onRetry={refresh} />}
             <details key={currentSession.id} className="remote-thread-location">
-              <summary><Monitor size={13} aria-hidden="true" />会话位置 · 原主机<ChevronRight size={13} aria-hidden="true" /></summary>
+              <summary><Monitor size={13} aria-hidden="true" />会话位置：原主机<ChevronRight size={13} aria-hidden="true" /></summary>
               <p className="mt-2">聊天记录保存在原主机的 Clab「{currentSession.title || '未命名会话'}」。</p>
               <p className="mt-1 break-all">工作文件夹　{currentSession.cwd || (groupMode ? '未绑定，可在电脑的群聊设置中选择。' : '未绑定')}</p>
             </details>

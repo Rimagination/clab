@@ -352,11 +352,12 @@ function removeLibraryMessages(d: DatabaseSync, key: string): void {
   d.prepare('DELETE FROM msg WHERE conv_key = ?').run(key);
 }
 
-export function deleteLibraryConversation(key: string): boolean {
+export function deleteLibraryConversation(key: string, preventImport = false): boolean {
   const d = open();
   d.exec('BEGIN IMMEDIATE');
   try {
     if (!d.prepare('SELECT 1 FROM conv WHERE conv_key = ?').get(key)) {
+      if (preventImport) d.prepare('INSERT OR IGNORE INTO deleted_conversation(conv_key) VALUES (?)').run(key);
       d.exec('COMMIT');
       return false;
     }

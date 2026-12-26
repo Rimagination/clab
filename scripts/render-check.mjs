@@ -637,11 +637,10 @@ try {
     console.log('  [调试] 结构:\n' + (typo.dump ?? []).map(d => '      ' + d).join('\n'));
     const expectColor = typo.primary;
     const checks = [
-      // 14px：原来 15px 在 12–13px 的界面里独占一层
-      [typo.p && typo.p.fontSize === 14, '正文 14px', typo.p && `${typo.p.fontSize}px`],
-      // 全文统一：段落与列表不能一个 14 一个 15
-      [typo.pAll.every(s => s === 14), '段落字号全文统一', typo.pAll.join('/')],
-      [typo.li && typo.li.fontSize === 14, '列表项 14px', typo.li && `${typo.li.fontSize}px`],
+      // reading.css 将所有回答正文与列表统一到 --tc-type-reading-size。
+      [typo.p && typo.p.fontSize === 15, '正文 15px', typo.p && `${typo.p.fontSize}px`],
+      [typo.pAll.every(s => s === 15), '段落字号全文统一', typo.pAll.join('/')],
+      [typo.li && typo.li.fontSize === 15, '列表项 15px', typo.li && `${typo.li.fontSize}px`],
       // 颜色走 primary：浅色 #171717 / 深色 #fafafa。
       // A113 曾降到 secondary（长文不压抑），A116 按用户要求「亮白色，不要灰色」
       // 提回来 —— 层级交给字号与留白，不靠把正文压灰。
@@ -653,7 +652,7 @@ try {
       [typo.p && typo.p.marginTop === 0, '正文无顶部外边距（与头部行对齐）', `${typo.p?.marginTop}px`],
       [typo.p && typo.p.first, '量到的确实是首块', typo.p?.first ? '是' : '否'],
       [typo.li && typo.li.marginTop === 0, '列表项无顶部外边距', typo.li && `${typo.li.marginTop}px`],
-      [typo.code && typo.code.fontSize === 13, '行内 code 13px', typo.code && `${typo.code.fontSize}px`],
+      [typo.code && typo.p && Math.abs(typo.code.fontSize - typo.p.fontSize * 0.87) < 0.01, '行内 code 0.87em', typo.code && `${typo.code.fontSize}px`],
     ];
     for (const [ok, label, detail] of checks) {
       if (!ok) failures.push(`${label}（实际 ${detail}）`);

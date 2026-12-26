@@ -1,8 +1,8 @@
 import { getRawCredential, listProfiles } from '../agent-credentials.js';
-import { boundProvider } from '../shared-providers.js';
+import { providerForTurn } from '../shared-providers.js';
 
-export function effectiveClaudeCredential() {
-  const shared = boundProvider('claude');
+export function effectiveClaudeCredential(fallbackId?: string) {
+  const shared = providerForTurn('claude', fallbackId);
   if (!shared) {
     const p = getRawCredential('claude');
     return { ...p, shared: false, profileName: (p.key || p.baseUrl) ? listProfiles('claude').active : undefined };

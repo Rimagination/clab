@@ -5,9 +5,7 @@ import {
 } from '../shared/connect-attachments.js';
 import { splitChatAttachments } from '../shared/pasted-image.js';
 import type { AssignmentDecision, ResearchAssignmentProposal } from '../shared/research-assignment-proposal.js';
-import type { ResearchAttentionItem } from '../shared/research-queue.js';
-import type { PermissionOption } from '../shared/permissions.js';
-import type { ConnectProjectTask } from '../shared/project-task.js';
+import { mobileChangeLabel, mobileWorkLabel, mobileTaskLabel, type MobileInbox, type MobileTask } from '../shared/mobile-review.js';
 import {
   connectContext, connectId, connectKey, connectRandom, connectSecret, connectSessionKey, openConnect, sealConnect,
   type ConnectDeviceKey, type ConnectFrame, type ConnectUserProfile,
@@ -15,22 +13,43 @@ import {
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const url = new URL(location.href);
+const direct = document.documentElement.dataset.direct === 'true';
+const directPath = location.pathname.match(/^\/remote\/chat\/([\w-]+)$/)?.[1];
+let initialThread = direct ? directPath : undefined;
+if (direct && url.hash.includes('pair=')) {
+  url.searchParams.delete('phone');
+  location.replace(url);
+}
 const taskFromLink = url.searchParams.get('task');
-const host = url.searchParams.get('host') ?? localStorage.getItem('clab-connect-host') ?? '';
-const fragment = new URLSearchParams(url.hash.slice(1));
-const pairId = fragment.get('pair') ?? '';
-const pairSecret = fragment.get('key') ?? '';
-let invitation = connectId.test(pairId) && connectSecret.test(pairSecret) ? { id: pairId, secret: pairSecret } : undefined;
-const storageKey = 'clab-connect-device-' + host;
-if (url.hash) {
+function takeInvitation() {
+  if (!url.hash) return;
+  const fragment = new URLSearchParams(url.hash.slice(1));
   url.hash = '';
   history.replaceState(null, '', url);
+  const id = fragment.get('pair') ?? '';
+  const secret = fragment.get('key') ?? '';
+  if (connectId.test(id) && connectSecret.test(secret)) return { id, secret };
+}
+let invitation = direct ? undefined : takeInvitation();
+function readSetting(key: string) {
+  try { return localStorage.getItem(key); } catch { return null; }
 }
 
-function savedDevice() {
+const host = url.searchParams.get('host') ?? (invitation ? '' : readSetting('clab-connect-host')) ?? '';
+const storageKey = 'clab-connect-device-' + host;
+type PhoneDevice = ConnectDeviceKey & { expiresAt?: number };
+let temporaryDevice: PhoneDevice | undefined;
+
+function savedDevice(key = storageKey) {
   try {
-    const device = JSON.parse(localStorage.getItem(storageKey) ?? 'null') as ConnectDeviceKey | null;
-    if (device && connectId.test(device.id) && connectSecret.test(device.secret)) return device;
+    const device = (key === storageKey && temporaryDevice) || JSON.parse(readSetting(key) ?? 'null') as PhoneDevice | null;
+    if (!device || !connectId.test(device.id) || !connectSecret.test(device.secret)) return;
+    if (device.expiresAt !== undefined && (!Number.isSafeInteger(device.expiresAt) || device.expiresAt <= Date.now())) {
+      if (temporaryDevice === device) temporaryDevice = undefined;
+      else localStorage.removeItem(key);
+      return;
+    }
+    return device;
   } catch { /* A new scan is needed. */ }
 }
 
@@ -51,7 +70,12 @@ class Channel {
     this.socket = new WebSocket(socketUrl);
   }
 
-  private nextFrame() {
+  private checkOpen() {
+    if (channel !== this || this.socket.readyState !== WebSocket.OPEN) throw new Error('连接已断开，请重试。');
+  }
+
+  private exchange(frame: ConnectFrame) {
+    this.checkOpen();
     return new Promise<ConnectFrame>((resolve, reject) => {
       const controller = new AbortController();
       const options = { signal: controller.signal, once: true };
@@ -59,13 +83,16 @@ class Channel {
       const fail = () => { clean(); reject(new Error('原主机暂时不可达，请确认电脑上的 Clab 仍在运行。')); };
       const timeout = setTimeout(() => {
         clean();
+        this.socket.close();
         reject(new ConnectTimeout('等待原主机回复超时。'));
       }, 12_000);
       this.socket.addEventListener('close', fail, options);
+      this.socket.addEventListener('error', fail, options);
       this.socket.addEventListener('message', event => {
         clean();
-        try { resolve(JSON.parse(event.data)); } catch { reject(new Error('连接已中断，请重试。')); }
+        try { resolve(JSON.parse(event.data)); } catch { this.socket.close(); reject(new Error('连接已中断，请重试。')); }
       }, options);
+      try { this.socket.send(JSON.stringify(frame)); } catch { fail(); this.socket.close(); }
     });
   }
 
@@ -86,25 +113,27 @@ class Channel {
     const key = await connectKey(this.device.secret);
     const nonce = connectRandom();
     const box = await sealConnect(key, this.context + ':hello', { nonce });
-    const next = this.nextFrame();
-    this.socket.send(JSON.stringify({ type: 'hello', identity: this.device.id, box }));
-    const frame = await next;
+    const frame = await this.exchange({ type: 'hello', identity: this.device.id, box });
     if (frame.type !== 'challenge') throw new Error('连接握手失败。');
     const challenge = await openConnect(key, this.context + ':challenge', frame.box) as { nonce: string; challenge: string };
     if (challenge.nonce !== nonce || !connectId.test(challenge.challenge)) throw new Error('连接握手失败。');
     this.key = await connectSessionKey(this.device.secret, nonce, challenge.challenge);
+    this.checkOpen();
   }
 
   call<T>(input: object): Promise<T> {
     const result = this.pending.then(async () => {
-      if (!this.key || this.socket.readyState !== WebSocket.OPEN) throw new Error('连接已断开，请重试。');
+      this.checkOpen();
+      if (!this.key) throw new Error('连接尚未完成，请重试。');
       const sequence = ++this.sequence;
       const box = await sealConnect(this.key, this.context + ':call:' + sequence, input);
-      const next = this.nextFrame();
-      this.socket.send(JSON.stringify({ type: 'call', sequence, box }));
-      const frame = await next;
-      if (frame.type !== 'result' || frame.sequence !== sequence) throw new Error('会话已断开，请重试。');
+      const frame = await this.exchange({ type: 'call', sequence, box });
+      if (frame.type !== 'result' || frame.sequence !== sequence) {
+        this.socket.close();
+        throw new Error('会话已断开，请重试。');
+      }
       const response = await openConnect(this.key, this.context + ':result:' + sequence, frame.box) as T & { error?: string };
+      this.checkOpen();
       if (response.error) throw new Error(response.error);
       return response;
     });
@@ -113,6 +142,27 @@ class Channel {
   }
 }
 
+
+class DirectChannel {
+  readonly socket = { close: () => {
+    if (channel !== this) return;
+    channel = undefined;
+    connectionState(false, '连接断开，正在重连…');
+    reconnectLater();
+  } };
+  async call<T>(input: object): Promise<T> {
+    const r = await fetch('/api/remote/phone', { method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input), signal: AbortSignal.timeout(18000) });
+    if (r.status === 401 || r.status === 403) {
+      if (channel === this) location.replace('/remote');
+      throw new Error('请重新配对。');
+    }
+    if (!r.ok) throw new Error('连接中断，请检查原主机。');
+    const data = await r.json();
+    if (channel !== this || data.error) throw new Error(data.error || '连接已断开。');
+    return data;
+  }
+}
 
 type Session = {
   id: string; title: string; running?: boolean; pinned?: boolean; research: boolean; kind?: string;
@@ -123,7 +173,9 @@ type Message = {
   durationMs?: number | null; tokens?: number | null;
   attachments?: ConnectAttachment[];
 };
+type Overview = { sessions: Session[]; attentionCount?: number; canStartChat?: boolean; phoneVersion?: number; total?: number };
 type Thread = {
+  runId?: string; phoneVersion?: number; model?: string; paused?: boolean;
   session: Session & { cwd?: string | null }; messages: Message[]; hasEarlier: boolean;
   attentionCount?: number;
   userProfile?: ConnectUserProfile;
@@ -131,16 +183,21 @@ type Thread = {
   research?: { goal?: string; active: boolean; steering: boolean; status?: string; pending: number;
     automaticSend?: boolean; paused?: boolean; waitingForDecision?: boolean; proposal?: ResearchAssignmentProposal | null };
 };
-type Attention = {
-  count: number;
-  notificationsEnabled?: boolean;
-  research: ResearchAttentionItem[];
-  permissions: Array<{ sessionId: string; sessionTitle: string; requestId: string; agentId: string;
-    toolName: string; inputSummary?: string; options: PermissionOption[] }>;
-  projectTasks?: Array<{ id: string; title: string; projectName: string; status: ConnectProjectTask['run']['status'] }>;
-};
+type NoticeRecord = { key:string; title:string; at:number; ignored:boolean };
+type Attention = MobileInbox & { notificationsEnabled?: boolean; history?: NoticeRecord[] };
 type Grouping = 'project' | 'date' | 'status';
-type NewChatDraft = { sessionId: string; agentId: string; text: string };
+type NewChatDraft = { sessionId: string; agentId: string; text: string; workspace?: string; directoryId?: string; model?: string };
+type Hub = 'conversations' | 'attention' | 'tasks' | 'profile';
+let tab: Hub = 'conversations';
+let hubRequest = 0;
+let phoneVersion = 1;
+let searchTimer: ReturnType<typeof setTimeout>;
+let totalSessions = 0;
+let lastLoadedQuery = '';
+const drafts = new Map<string, string>();
+const files = new Map<string, File[]>();
+let member = '', chosenModel = '';
+type Transport = Channel | DirectChannel;
 
 const scroller = $('scroll');
 const composer = $<HTMLFormElement>('composer');
@@ -149,9 +206,9 @@ const send = $<HTMLButtonElement>('send');
 const search = $<HTMLInputElement>('search');
 const sheet = $<HTMLDialogElement>('sheet');
 const groupNames = { project: '按项目', date: '按日期', status: '按状态' };
-const groupSetting = localStorage.getItem('clab-connect-grouping');
+const groupSetting = readSetting('clab-connect-grouping');
 let grouping: Grouping = groupSetting === 'date' || groupSetting === 'status' ? groupSetting : 'project';
-let channel: Channel | undefined;
+let channel: Transport | undefined;
 let selected: Session | undefined;
 let current: Thread | undefined;
 let sessions: Session[] = [];
@@ -167,12 +224,13 @@ let previousScroll = 0;
 let activeOnly = false;
 let connected = false;
 let reconnecting = false;
-let refreshing = false;
+let refreshing: Transport | undefined;
 let submitting = false;
 let managingSession = false;
 let newChatDraft: NewChatDraft | undefined;
 let retry: ReturnType<typeof setTimeout> | undefined;
 let backoff = 1500;
+let expires: ReturnType<typeof setTimeout> | undefined;
 let openAttentionOnConnect = url.searchParams.get('attention') === '1';
 let openTaskFromLink = !!taskFromLink;
 let taskRequest = 0;
@@ -195,6 +253,7 @@ const expandedGroups = new Set<string>();
 
 document.querySelectorAll<HTMLElement>('[data-icon]').forEach(node => node.append(icon(node.dataset.icon ?? '')));
 
+document.querySelectorAll<HTMLElement>('button[aria-label]').forEach(button => { button.title = button.getAttribute('aria-label')!; });
 const errorText = (error: unknown) => error instanceof Error ? error.message : '暂时无法连接，请重试。';
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, value: string, className?: string) {
   const element = document.createElement(tag);
@@ -245,7 +304,7 @@ function sessionRow(session: Session) {
   const main = el('span', '', 'row-main');
   main.append(el('span', session.title || '未命名会话', 'row-title'));
   const names = session.research ? '研究群' : session.kind === 'group' ? '群聊' : agentName(session.agentId);
-  const context = session.project?.name ? [names, session.project.name].join(' · ') : names;
+  const context = session.project?.name ? [names, session.project.name].join('　') : names;
   main.append(el('span', context, 'row-context'));
   const right = el('span', '', 'row-side');
   if (session.running) right.append(el('span', '运行中', 'running'));
@@ -263,7 +322,7 @@ function renderList() {
   $('active-sessions').setAttribute('aria-pressed', String(activeOnly));
   $('all-sessions').setAttribute('aria-pressed', String(!activeOnly));
   $('filter-label').textContent = groupNames[grouping];
-  const stamp = JSON.stringify([sessions, query, grouping, activeOnly, [...expandedGroups]]);
+  const stamp = JSON.stringify([sessions, totalSessions, query, grouping, activeOnly, [...expandedGroups]]);
   if (stamp === listStamp) return;
   listStamp = stamp;
   const group = new Map<string, { label: string; icon: string; sessions: Session[] }>();
@@ -307,6 +366,23 @@ function renderList() {
     }
     return section;
   }));
+  if (!activeOnly && sessions.length < totalSessions) {
+    const more = el('button', '加载更多会话');
+    more.id = 'load-more';
+    more.onclick = async () => {
+      more.disabled = true;
+      try {
+        const result = await channel!.call<Overview>({ action: 'overview', query, offset: sessions.length });
+        if (search.value.trim().toLowerCase() !== query) return;
+        const seen = new Set(sessions.map(row => row.id));
+        sessions.push(...result.sessions.filter(row => !seen.has(row.id)));
+        totalSessions = result.total ?? sessions.length;
+        renderList();
+      } catch { more.textContent = '加载失败，点击重试'; }
+      finally { more.disabled = false; }
+    };
+    list.append(more);
+  }
   if (!groups.length) list.append(el('p', query ? '没有找到匹配的会话。' :
     activeOnly ? '当前没有正在执行的任务。' : '原主机上暂无会话。', 'empty'));
 }
@@ -314,10 +390,12 @@ function renderList() {
 function showView(view: 'home' | 'thread' | 'welcome') {
   if (view !== 'thread') setThreadMenu(false);
   $('home-bar').hidden = view === 'thread';
-  $('home-actions').hidden = view !== 'home';
+  $('dock').hidden = view !== 'home';
+  $('desk').hidden = view !== 'home' || tab === 'conversations';
+  $('home-actions').hidden = view !== 'home' || tab !== 'conversations';
   $('thread-bar').hidden = view !== 'thread';
   $('composer-dock').hidden = view !== 'thread';
-  $('home').hidden = view !== 'home';
+  $('home').hidden = view !== 'home' || tab !== 'conversations';
   $('thread').hidden = view !== 'thread';
   $('welcome').hidden = view !== 'welcome';
   document.querySelector('.app')?.classList.toggle('in-thread', view === 'thread');
@@ -333,7 +411,10 @@ function openThread(session: Session) {
   messages = [];
   hasEarlier = loadedEarlier = false;
   messageStamp = '';
-  text.value = '';
+  member = chosenModel = '';
+  text.value = drafts.get(session.id) ?? '';
+  renderFiles();
+  if (direct) history.replaceState(null, '', '/remote/chat/' + encodeURIComponent(session.id) + '?phone=1');
   resizeInput();
   setFeedback('');
   $('title').textContent = session.title || '未命名会话';
@@ -350,6 +431,8 @@ function openThread(session: Session) {
 function backToList() {
   clearInlineMedia();
   selected = current = undefined;
+  if (direct) history.replaceState(null, '', '/remote?phone=1');
+  if (tab !== 'conversations') void switchTab(tab);
   showView('home');
   renderList();
   scroller.scrollTop = listScroll;
@@ -475,7 +558,7 @@ async function openChatAttachment(sessionId: string, messageId: string, file: Co
   try {
     const inline = await inlineImages.get(file.id)?.catch(() => undefined);
     const blob = inline ? undefined : await loadAttachment({ action: 'attachment', sessionId, messageId }, file, signal, done => {
-      status.textContent = '正在从原主机读取 · ' + Math.floor(done / file.bytes * 100) + '%';
+      status.textContent = '正在从原主机读取　' + Math.floor(done / file.bytes * 100) + '%';
     });
     signal.throwIfAborted();
     const source = inline ?? URL.createObjectURL(blob!);
@@ -570,7 +653,7 @@ function chatMessage(message: Message) {
   if (typeof message.durationMs === 'number') metrics.push((message.durationMs / 1000).toFixed(1) + ' 秒');
   if (typeof message.tokens === 'number') metrics.push(message.tokens.toLocaleString() + ' Token');
   footer.append(copy);
-  if (metrics.length) footer.append(el('span', metrics.join(' · ')));
+  if (metrics.length) footer.append(el('span', metrics.join('，')));
   if (message.truncated) footer.append(el('span', '部分内容已省略，可在原主机查看全文。'));
   article.append(heading, rich);
   if (files) article.append(files);
@@ -623,13 +706,138 @@ function researchWillQueue(thread: Thread | undefined): boolean {
     research.pending || thread?.session.running));
 }
 
+type ModelItem = { modelId: string; name: string };
+type Space = { sessionId: string; directoryId: string; project?: string; cwd: string };
+function models(agentId: string) {
+  if (!channel || !connected) throw new Error('请先连接原主机。');
+  return channel.call<{models: ModelItem[]}>({action:'models', agentId});
+}
+function selectField(name: string, select: HTMLSelectElement) {
+  const label = el('label', name);
+  select.setAttribute('aria-label', name);
+  label.append(select);
+  return label;
+}
+function composeOptions() {
+  const supported = current?.phoneVersion === 2 && !!selected;
+  const group = current?.session.kind === 'group';
+  const busy = !!current?.session.running;
+  $('phone-options').hidden = !supported || !!current?.research;
+  $('select-member').hidden = !group || !current?.session.members?.length || busy;
+  $('select-member').replaceChildren(member ? '@' + agentName(member) : '本轮点名', icon('chevron'));
+  $('select-model').hidden = group || !current?.session.agentId || busy || !!current?.paused;
+  $('select-model').replaceChildren(chosenModel || current?.model || '默认模型', icon('chevron'));
+  $('select-model').title = chosenModel || current?.model || '选择模型';
+  $('pause-run').hidden = !current?.runId || group;
+  $('stop-run').hidden = !current?.runId;
+  $('attach').hidden = !supported || !!current?.research || busy;
+  text.placeholder = current?.paused ? '输入继续或补充要求' : busy && !current?.research ?
+    current?.runId && !group ? '追加本轮结束后发送的要求' : '原主机正在执行' : '输入消息';
+}
+$('select-member').onclick = () => {
+  if (!current || !selected) return;
+  const id = selected.id;
+  const choose = (value: string) => { if (selected?.id === id) { member = value; composeOptions(); } };
+  showSheet('本轮点名',option('按群聊设置协作', !member, () => choose('')),
+    ...(current.session.members ?? []).map(item => option(agentName(item), item === member, () => choose(item))));
+};
+$('select-model').onclick = async () => {
+  const agent = current?.session.agentId;
+  if (!agent || !selected) return;
+  const id = selected.id;
+  showSheet('本轮模型',el('p','正在读取模型…','caption'));
+  const valid = () => sheet.open && selected?.id === id && $('sheet-title').textContent === '本轮模型';
+  try {
+    const result = await models(agent);
+    if (!valid()) return;
+    const choose = (value: string) => { if (selected?.id === id) { chosenModel = value; composeOptions(); } };
+    showSheet('本轮模型',option('沿用会话模型', !chosenModel, () => choose('')),
+      ...result.models.map(m => option(m.name || m.modelId, chosenModel === m.modelId, () => choose(m.modelId))));
+  } catch(e) { if (valid()) showSheet('本轮模型', el('p',errorText(e),'caption')); }
+};
+function control(operation:'stop'|'pause') {
+  if (!current?.runId || !channel) return;
+  const {runId,session} = current;
+  const label = operation === 'stop' ? '停止' : '暂停';
+  const hint = el('p','仅影响「' + session.title + '」的当前轮次。','sheet-note');
+  const apply = option('确认' + label, false, async () => {
+    if (current?.runId !== runId || !channel) { hint.textContent = '本轮已变化，请返回会话核对。'; return; }
+    apply.disabled = true;
+    try {
+      await channel.call({action:'control',operation,runId,sessionId:session.id});
+      if (sheet.contains(apply)) sheet.close();
+      void refresh();
+    } catch(e) { hint.textContent = errorText(e); apply.disabled = false; }
+  }, false, false);
+  showSheet(label + '当前任务',hint,apply,option('取消',false,()=>{}));
+}
+$('stop-run').onclick=()=>control('stop');
+$('pause-run').onclick=()=>control('pause');
+
+const upload = $<HTMLInputElement>('upload');
+$('attach').onclick = () => upload.click();
+upload.onchange = () => {
+  if (!selected) return;
+  const picked = [...(files.get(selected.id) ?? []), ...Array.from(upload.files ?? [])];
+  upload.value = '';
+  const plain = picked.filter(item => !/\.(png|gif|jpe?g|webp)$/i.test(item.name));
+  if (picked.length > 4 || picked.reduce((n,f)=>n+f.size,0)>10*1024*1024 ||
+      plain.reduce((n,f)=>n+f.size,0)>65536 || plain.some(f=>!/[.](txt|md|csv|log|json)$/i.test(f.name)) ||
+      picked.some(f=>!f.size)) {
+    setFeedback('最多 4 个非空附件，图片合计不超过 10 MB，文本不超过 64 KB。');
+    return;
+  }
+  files.set(selected.id,picked);
+  setFeedback('');renderFiles();updateComposer();
+};
+function renderFiles() {
+  const id = selected?.id;
+  const holder = $('queued-files');
+  const batch = id ? files.get(id) : undefined;
+  holder.hidden = !batch?.length;
+  holder.replaceChildren();
+  if (!batch || !id) return;
+  for (const file of batch) {
+    const btn = el('button', file.name + ' ×');
+    btn.type = 'button';btn.title = '移除 ' + file.name;
+    btn.onclick = () => {
+      if (submitting || selected?.id !== id) return;
+      files.set(id,batch.filter(f=>f!==file)); renderFiles();updateComposer();
+    };
+    holder.append(btn);
+  }
+}
+async function uploadBatch(transport:Transport, id:string, list: File[]) {
+  if (!list.length) return;
+  const batch = connectRandom();
+  const data = JSON.stringify(await Promise.all(list.map(async f => ({
+    name: f.name.replace(/[^\p{L}\p{N}._ ()-]/gu, '_').slice(-96),
+    data: await new Promise<string>((resolve,reject)=>{
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(',')[1]);
+      reader.onerror = () => reject(new Error('无法读取附件。'));
+      reader.readAsDataURL(f);
+    }),
+  }))));
+  for(let offset=0;offset<data.length;offset+=90000){
+    if (selected?.id !== id || channel !== transport) throw new Error('会话已切换，附件未发送。');
+    setFeedback('正在上传 ' + Math.floor(100*offset/data.length) + '%');
+    await transport.call({action:'upload',batch,offset,data:data.slice(offset,offset+90000)});
+  }
+  if (selected?.id !== id || channel !== transport) throw new Error('附件未发送。');
+  return batch;
+}
+
 function updateComposer() {
+  composeOptions();
   const pending = current?.research?.pending ?? 0;
   const queueStatus = $('queue-status');
   queueStatus.hidden = !researchWillQueue(current);
-  queueStatus.textContent = pending ? `${pending} 项排队 · 新消息将排队` : '新消息将排队';
-  send.disabled = !connected || !current || submitting || !text.value.trim() ||
-    (!current.session.research && !!current.session.running);
+  queueStatus.textContent = pending ? `${pending} 项排队　新消息将排队` : '新消息将排队';
+  const attached = !!selected && !!files.get(selected.id)?.length;
+  send.disabled = !connected || !current || submitting || (!text.value.trim() && !attached) ||
+    (!current.session.research && !!current.session.running && (!current.runId || current.session.kind === 'group' || attached));
+  $<HTMLButtonElement>('attach').disabled = submitting;
   const proposal = current?.research?.proposal;
   $('assignment-preview').hidden = !proposal;
   if (displayedProposal !== proposal?.id) {
@@ -650,7 +858,7 @@ function showThread(result: Thread) {
   updateUserProfile(result.userProfile);
   updateThreadMenu();
   $('title').textContent = result.session.title || '未命名会话';
-  $('context').textContent = '原主机 · ' + (result.session.project?.name ||
+  $('context').textContent = '原主机　' + (result.session.project?.name ||
     (result.session.cwd === null ? '未绑定工作文件夹' : result.session.research ? '研究群' : agentName(result.session.agentId)));
   ($('thread-location') as HTMLButtonElement).disabled = false;
   const running = result.research?.active || result.session.running;
@@ -687,36 +895,92 @@ async function loadEarlier() {
 }
 
 async function refresh() {
-  if (!channel || !connected || refreshing) return;
-  refreshing = true;
+  const active = channel;
+  if (!active || !connected || refreshing === active) return;
+  refreshing = active;
   const id = selected?.id;
   try {
     if (id) {
-      const result = await channel.call<Thread>({ action: 'session', sessionId: id });
+      const result = await active.call<Thread>({ action: 'session', sessionId: id });
       renderAttentionCount(result.attentionCount);
       if (selected?.id === id) showThread(result);
     } else {
-      const result = await channel.call<{ sessions: Session[]; attentionCount?: number; canStartChat?: boolean }>({ action: 'overview' });
+      const query = search.value.trim();
+      const result = await active.call<Overview>({ action: 'overview', query });
+      if (query !== search.value.trim() || channel !== active) return;
+      phoneVersion = result.phoneVersion ?? 1;
+      totalSessions = result.total ?? result.sessions.length;
       renderAttentionCount(result.attentionCount);
       $('new-chat').hidden = result.canStartChat !== true;
       if (!selected) {
-        sessions = result.sessions;
+        if (sessions.length > 100 && result.sessions.length >= 100 && lastLoadedQuery === query) {
+          const first = new Set(result.sessions.map(row => row.id));
+          sessions = [...result.sessions, ...sessions.slice(100).filter(row => !first.has(row.id))];
+        } else sessions = result.sessions;
+        lastLoadedQuery = query;
         showView('home');
         renderList();
       }
     }
+    backoff = 1500;
   } catch (error) {
+    if (channel !== active) return;
+    if (id && selected?.id === id && errorText(error) === '找不到这条会话。') {
+      backToList();
+      showSheet('会话已不可用', el('p','请从当前主机的会话列表重新选择。','sheet-note'));
+      return;
+    }
     connectionState(false, errorText(error));
-    channel?.socket.close();
+    active.socket.close();
   } finally {
-    refreshing = false;
-    if (selected?.id !== id) void refresh();
+    if (refreshing === active) refreshing = undefined;
+    if (active === channel && selected?.id !== id) void refresh();
   }
+}
+
+function reconnectLater() {
+  clearTimeout(retry);
+  if (document.hidden || !navigator.onLine) return;
+  retry = setTimeout(() => void connect(), backoff);
+  backoff = Math.min(30_000, backoff * 2);
+}
+
+function watchExpiry(device: PhoneDevice) {
+  clearTimeout(expires);
+  if (!device.expiresAt) return;
+  const remaining = device.expiresAt - Date.now();
+  if (remaining > 0) {
+    expires = setTimeout(() => watchExpiry(device), Math.min(remaining, 2_147_483_647));
+    return;
+  }
+  // Only remove this host's expired credential. Another tab may already have re-paired.
+  savedDevice();
+  const previous = channel;
+  channel = undefined;
+  previous?.socket.close();
+  clearTimeout(retry);
+  clearInlineMedia();
+  if (sheet.open) sheet.close();
+  connectionState(false);
+  showView('welcome');
+  $('welcome-copy').textContent = '配对已过期，请在原主机重新扫码。';
+  $('retry').hidden = false;
 }
 
 async function connect() {
   if (reconnecting || connected) return;
   clearTimeout(retry);
+  if (direct) {
+    const connection = new DirectChannel();
+    channel = connection;
+    connectionState(true);
+    if (initialThread) {
+      const id = initialThread;
+      initialThread = undefined;
+      openThread({ id, title: '正在打开会话…', research: false });
+    } else void refresh();
+    return;
+  }
   const pairing = invitation;
   const device = pairing ?? savedDevice();
   if (!connectId.test(host) || !device) {
@@ -735,26 +999,31 @@ async function connect() {
     const next = connection = new Channel(device);
     channel = next;
     const result = await Promise.race([
-      next.open().then(() => pairing ? next.call<{ device: ConnectDeviceKey }>({ action: 'pair' }) : undefined),
+      next.open().then(() => pairing ? next.call<{ device: PhoneDevice }>({ action: 'pair' }) : undefined),
       new Promise<never>((_resolve, reject) => {
         deadline = setTimeout(() => reject(new ConnectTimeout('连接原主机超时。')), 18_000);
       }),
     ]);
+    if (channel !== next || next.socket.readyState !== WebSocket.OPEN) throw new Error('连接已断开，请重试。');
     if (result) {
-      localStorage.setItem(storageKey, JSON.stringify(result.device));
-      localStorage.setItem('clab-connect-host', host);
+      try { localStorage.setItem(storageKey, JSON.stringify(result.device)); }
+      catch { temporaryDevice = result.device; }
       invitation = undefined;
     }
+    const authenticated: PhoneDevice = result?.device ?? device;
+    watchExpiry(authenticated);
+    if (channel !== next) return;
+    try { localStorage.setItem('clab-connect-host', host); } catch { /* Session-only pairing. */ }
     $('welcome-copy').textContent = '正在加载会话…';
-    backoff = 1500;
     connectionState(true);
     next.socket.addEventListener('close', () => {
       if (next !== channel) return;
+      channel = undefined;
       const detail = '连接断开，正在重连…';
       connectionState(false, detail);
       $('welcome-copy').textContent = detail;
       $('retry').hidden = false;
-      if (!document.hidden) retry = setTimeout(() => void connect(), backoff);
+      reconnectLater();
     }, { once: true });
     void refresh();
     if (taskFromLink && openTaskFromLink) {
@@ -767,23 +1036,21 @@ async function connect() {
       void showAttention();
     }
   } catch (error) {
+    if (connection === channel) channel = undefined;
     connection?.socket.close();
     const needsFreshPairing = pairing && (error instanceof ConnectTimeout || errorText(error) === '配对码已失效。');
     const detail = needsFreshPairing
       ? '配对未完成。请在电脑上的 Clab 生成新二维码后再扫码。'
       : error instanceof DOMException && error.name === 'SecurityError'
         ? '当前浏览器阻止了配对连接，请用系统浏览器打开配对链接。'
-        : errorText(error);
+        : !pairing && error instanceof ConnectTimeout ? '连接超时。如果设备已被移除，请重新扫码。' : errorText(error);
     connectionState(false, detail);
     $('welcome-copy').textContent = detail;
     $('retry').hidden = false;
     if (needsFreshPairing && savedDevice()) {
       invitation = undefined;
       retry = setTimeout(() => void connect(), 0);
-    } else if (!invitation && !document.hidden) {
-      retry = setTimeout(() => void connect(), backoff);
-      backoff = Math.min(30_000, backoff * 2);
-    }
+    } else if (!invitation) reconnectLater();
   } finally { clearTimeout(deadline); reconnecting = false; }
 }
 
@@ -798,7 +1065,7 @@ function showSheet(title: string, ...content: Node[]) {
 
 async function showNewChat() {
   if (!channel || !connected) return;
-  const draft = newChatDraft ??= { sessionId: uuidv4(), agentId: '', text: '' };
+  const draft:NewChatDraft = newChatDraft ??= { sessionId: uuidv4(), agentId: '', text: '' };
   const form = document.createElement('form');
   form.className = 'new-chat-form';
   const agent = document.createElement('select');
@@ -821,7 +1088,29 @@ async function showNewChat() {
   const feedback = el('p', '正在读取原主机的 Agent…', 'caption');
   feedback.setAttribute('role', 'status');
   const updateButton = () => { button.disabled = agent.disabled || !agent.value || !message.value.trim(); };
-  form.append(agentLabel, messageLabel, button, feedback);
+  const model = el('select','');
+  const space = el('select','');
+  const modelField = selectField('模型',model);
+  const spaceField = selectField('项目与工作目录',space);
+  modelField.hidden = spaceField.hidden = true;
+  space.append(new Option('不指定工作目录',''));
+  async function loadModels() {
+    modelField.hidden = true;
+    const id = agent.value;
+    if (!id || phoneVersion < 2) return;
+    const result = await models(id).catch(() => null);
+    if (id !== agent.value || !result?.models.length) return;
+    model.replaceChildren(new Option('助手默认模型',''), ...result.models.map(item => new Option(item.name || item.modelId,item.modelId)));
+    model.value = draft.model || '';
+    modelField.hidden = false;
+  }
+  agent.onchange = () => { draft.model = ''; void loadModels(); };
+  model.onchange = () => { draft.model = model.value; };
+  space.onchange = () => {
+    draft.workspace = space.value;
+    draft.directoryId = space.selectedOptions[0]?.dataset.directoryId;
+  };
+  form.append(agentLabel, modelField, spaceField, messageLabel, button, feedback);
   form.addEventListener('input', () => {
     draft.agentId = agent.value;
     draft.text = message.value;
@@ -832,7 +1121,7 @@ async function showNewChat() {
     if (button.disabled || !channel || !connected) return;
     draft.agentId = agent.value;
     draft.text = message.value;
-    agent.disabled = message.disabled = true;
+    space.disabled = model.disabled = agent.disabled = message.disabled = true;
     updateButton();
     feedback.textContent = '正在发送…';
     try {
@@ -845,19 +1134,31 @@ async function showNewChat() {
     } catch (error) {
       feedback.textContent = errorText(error);
     } finally {
-      agent.disabled = message.disabled = false;
+      space.disabled = model.disabled = agent.disabled = message.disabled = false;
       updateButton();
     }
   });
   updateButton();
   showSheet('新建会话', form);
   try {
-    const { agents } = await channel.call<{ agents: { id: string; name: string }[] }>({ action: 'chat-agents' });
+    const { agents, spaces = [] } = await channel.call<{ agents: { id: string; name: string }[]; spaces?: Space[] }>({ action: 'chat-agents' });
+    for (const item of spaces) {
+      const choice = new Option([item.project,item.cwd].filter(Boolean).join('　'), item.sessionId);
+      choice.dataset.directoryId = item.directoryId;
+      space.append(choice);
+    }
+    spaceField.hidden = !spaces.length;
+    if (draft.workspace && !spaces.some(s => s.sessionId === draft.workspace && s.directoryId === draft.directoryId)) {
+      draft.workspace = draft.directoryId = undefined;
+      feedback.textContent = '原工作目录已改变，请重新选择。';
+    }
+    space.value = draft.workspace || '';
     for (const item of agents) agent.append(new Option(item.name, item.id));
     const defaultAgent = agents.length === 1 ? agents[0].id : '';
     agent.value = agents.some(item => item.id === draft.agentId) ? draft.agentId : defaultAgent;
     draft.agentId = agent.value;
     agent.disabled = !agents.length;
+    void loadModels();
     feedback.textContent = agents.length ? '' : '原主机暂时没有可用的 Agent。';
     updateButton();
   } catch (error) {
@@ -881,7 +1182,8 @@ async function submitAttention(input: object, card: HTMLElement) {
   try {
     if (!channel || !connected) throw new Error('请先连接原主机。');
     await channel.call(input);
-    await showAttention();
+    if (sheet.open && sheet.contains(card)) await showAttention();
+    else if ($('desk-list').contains(card)) await showAttention(true);
     void refresh();
   } catch (error) {
     feedback.textContent = errorText(error);
@@ -898,12 +1200,132 @@ function attentionCard(title: string, question: string, details?: string) {
   return card;
 }
 
-async function showAttention() {
-  showSheet('待处理', el('p', '正在检查原主机…', 'sheet-note'));
+const hubNames = { conversations: '会话', attention: '需要我', tasks: '任务', profile: '我的' };
+function groupBox(...content: Node[]) {
+  const group = el('div', '', 'desk-group');
+  group.append(...content);
+  return group;
+}
+
+function reportLink(title: string, detail: string, action: () => void) {
+  const button = option(title, false, action, false, false);
+  button.firstElementChild?.append(el('span', detail, 'caption'));
+  button.append(icon('chevron-right'));
+  return button;
+}
+
+async function switchTab(next: Hub) {
+  const ticket = ++hubRequest;
+  tab = next;
+  for (const node of document.querySelectorAll<HTMLButtonElement>('#dock button')) {
+    if (node.id === tab) node.setAttribute('aria-current', 'page');
+    else node.removeAttribute('aria-current');
+  }
+  showView('home');
+  scroller.scrollTop = 0;
+  $('desk-title').textContent = hubNames[tab];
+  const out = $('desk-list');
+  out.replaceChildren();
+  if (tab === 'conversations') { renderList(); void refresh(); return; }
+  if (tab === 'attention') { await showAttention(true); return; }
+  const valid = () => ticket === hubRequest && !selected;
+  if (tab === 'profile') {
+    const info = el('div', '', 'attention-card');
+    info.append(el('h3', connectedProfile?.nickname || '我的 Clab'), el('p',
+      (connected ? '原主机在线' : '正在重新连接') + (direct ? '　浏览器直连' : '　Clab Connect'), 'caption'));
+    out.append(info, el('h2', '连接与设备'));
+    if (direct) {
+      const group = groupBox(option('重新连接', false, () => location.reload()));
+      out.append(group);
+      try {
+        const r = await fetch('/api/remote/session', {cache:'no-store'});
+        const state = await r.json();
+        if (state.workspace && valid()) group.append(option('打开已授权的开发工作区', false, () => location.assign('/remote?phone=0')));
+      } catch { /* The current page still has its own status. */ }
+      group.append(option('解除这台设备的配对', false, () => {
+        showSheet('解除配对', el('p', '断开后需用原主机重新配对。'),
+          option('确认解除配对', false, async () => {
+            const r = await fetch('/api/remote/logout',{method:'POST'});
+            if (r.ok || r.status === 401) location.replace('/remote');
+            else showSheet('解除配对失败', el('p','请检查连接后重试。'));
+          }), option('取消', false, () => {}));
+      }));
+    } else {
+      out.append(groupBox(option('查看或切换主机', false, () => $('connection').click())));
+      if ('serviceWorker' in navigator && 'PushManager' in window && connected && channel) {
+        const settings = await channel.call<{enabled:boolean}>({action:'push-settings'}).catch(() => null);
+        if (!valid() || !settings) return;
+        const feedback = el('p', '', 'caption');
+        const notify = option(settings.enabled ? '关闭手机通知' : '开启手机通知', false, () => {
+          void configureNotifications(notify, feedback, notify.textContent === '开启手机通知');
+        }, false, false);
+        out.append(el('h2','通知'), groupBox(notify), feedback);
+      }
+    }
+    return;
+  }
+  out.append(el('p', '正在读取任务…', 'caption'));
+  try {
+    if (!channel || !connected) throw new Error('请先连接原主机。');
+    const overview = await channel.call<Overview>({ action: 'overview' });
+    if (!valid()) return;
+    const running = overview.sessions.filter(s => s.running);
+    const reports = overview.phoneVersion === 2
+      ? await channel.call<{items:NonNullable<MobileInbox['projectTasks']>}>({action:'reports'}) : undefined;
+    if (!valid()) return;
+    out.replaceChildren(el('h2', '正在执行'));
+    out.append(running.length ? groupBox(...running.map(item => sessionRow(item))) : el('p','暂无运行中的会话。','caption'));
+    out.append(el('h2', '报告与交付物'));
+    if (!reports) out.append(el('p','更新原主机上的 Clab 后可查看历史交付。','caption'));
+    else if (!reports.items.length) out.append(el('p','暂无项目交付。','caption'));
+    else out.append(groupBox(...reports.items.map(item => reportLink(item.title,
+      [item.projectName, mobileTaskLabel[item.status]].filter(Boolean).join('　'), () => void showProjectTask(item.id)))));
+  } catch (e) {
+    if (valid()) out.replaceChildren(el('p',errorText(e),'sheet-note'));
+  }
+}
+for (const entry of Object.keys(hubNames) as Hub[]) $(entry).onclick = () => void switchTab(entry);
+$('refresh-desk').onclick = () => void switchTab(tab);
+
+function historyPanel(rows: NoticeRecord[]) {
+  const panel = el('details', '', 'notice-log');
+  panel.append(el('summary', '会话提醒历史 · ' + rows.length));
+  const feedback = el('p', '', 'caption');
+  async function change(action:string, keys:string[]) {
+    try {
+      if (!channel || !connected) throw new Error('请先连接原主机。');
+      await channel.call({ action, keys });
+      if (panel.isConnected) await showAttention(true);
+    } catch (error) { feedback.textContent = errorText(error); }
+  }
+  function remove(keys:string[]) {
+    showSheet('删除提醒记录', el('p','将同步删除这 ' + keys.length + ' 条历史提醒，保留原会话和消息。'),
+      option('确认删除',false,() => void change('delete-notices',keys)), option('取消',false,() => {}));
+  }
+  panel.append(feedback, option('清空当前列表', false, () => remove(rows.map(item => item.key)), false, false));
+  for (const item of rows) {
+    const row = el('div', '', 'notice-item');
+    const label = el('span', item.title);
+    label.append(el('small', (item.ignored ? '已忽略' : '已处理') + '　' +
+      (item.at ? new Date(item.at).toLocaleString('zh-CN') : ''), 'caption'));
+    row.append(label);
+    if (item.ignored) row.append(option('恢复',false,() => void change('restore-notice',[item.key]),false,false));
+    row.append(option('删除',false,() => remove([item.key]),false,false));
+    panel.append(row);
+  }
+  return panel;
+}
+
+async function showAttention(inline = false) {
+  const ticket = hubRequest;
+  const present = (...nodes: Node[]) => inline ? $('desk-list').replaceChildren(...nodes) : showSheet('待处理', ...nodes);
+  const valid = () => inline ? tab === 'attention' && ticket === hubRequest && !selected :
+    sheet.open && $('sheet-title').textContent === '待处理';
+  present(el('p', '正在检查原主机…', 'sheet-note'));
   try {
     if (!channel || !connected) throw new Error('请先连接原主机。');
     const result = await channel.call<Attention>({ action: 'attention' });
-    if (!sheet.open || $('sheet-title').textContent !== '待处理') return;
+    if (!valid()) return;
     renderAttentionCount(result.count);
     const cards: Node[] = [];
     for (const task of result.projectTasks ?? []) {
@@ -924,7 +1346,31 @@ async function showAttention() {
       card.append(actions);
       cards.push(card);
     }
-    for (const { sessionId, sessionTitle, decision } of result.research) {
+    for (const { sessionId, id, kind, title, detail, retry } of result.work ?? []) {
+      if (kind === 'question') continue;
+      const card = attentionCard(mobileWorkLabel[kind], title, detail);
+      const actions = el('div', '', 'assignment-actions');
+      actions.append(option('打开会话', false, async () => {
+        try {
+          if (!channel || !connected) throw new Error('请先连接原主机。');
+          const session = sessions.find(s => s.id === sessionId) ?? (await channel.call<Thread>({ action: 'session', sessionId })).session;
+          sheet.close();
+          openThread(session);
+        } catch (error) { card.querySelector<HTMLElement>('[role="status"]')!.textContent = errorText(error); }
+      }, false, false));
+      if (result.history) actions.append(option('忽略', false,
+        () => void submitAttention({ action: 'ignore-notice', id, sessionId }, card), false, false));
+      if (retry) actions.append(option('重试本轮', false, () => void submitAttention({ action: 'retry-failure', id, sessionId }, card), false, false));
+      if (kind !== 'queue') actions.append(option('标记已处理', false,
+        () => void submitAttention({ action: 'review-failure', id, sessionId }, card), false, false));
+      card.append(actions);
+      cards.push(card);
+    }
+    const questions = (result.work ?? []).filter(item => item.kind === 'question').map(item => ({
+      sessionId: item.sessionId, sessionTitle: item.title, member: true,
+      decision: { question: item.detail ?? '', reason: '成员提问', options: [] as string[], id: item.id },
+    }));
+    for (const { sessionId, sessionTitle, decision, member } of [...questions, ...result.research.map(item => ({ ...item, member: false }))]) {
       const card = attentionCard(sessionTitle, decision.question, decision.reason);
       const form = document.createElement('form');
       const answer = document.createElement('textarea');
@@ -943,25 +1389,25 @@ async function showAttention() {
       }
       const submit = document.createElement('button');
       submit.className = 'primary';
-      submit.textContent = '答复并继续';
+      submit.textContent = member ? '答复成员' : '答复并继续';
       form.append(answer, submit);
       form.addEventListener('submit', event => {
         event.preventDefault();
         if (answer.value.trim()) void submitAttention({
-          action: 'answer-attention', sessionId, decisionId: decision.id, text: answer.value.trim(),
+          ...(member ? { action: 'answer-question', id: decision.id } : { action: 'answer-attention', decisionId: decision.id }),
+          sessionId, text: answer.value.trim(),
         }, card);
       });
       card.append(form);
+      if (member && result.history) card.append(option('忽略提醒', false, () =>
+        void submitAttention({action:'ignore-notice', id:decision.id, sessionId}, card), false, false));
       cards.push(card);
     }
     if (!cards.length) cards.push(el('p', '没有待处理事项。', 'sheet-note'));
-    const notificationFeedback = el('p', '', 'caption');
-    notificationFeedback.setAttribute('role', 'status');
-    const notify = option(result.notificationsEnabled ? '关闭手机通知' : '开启手机通知', false,
-      () => void configureNotifications(notify, notificationFeedback, !result.notificationsEnabled), false, false);
-    showSheet('待处理', ...cards, notify, notificationFeedback);
+    if (inline && result.history?.length) cards.push(historyPanel(result.history));
+    present(...cards);
   } catch (error) {
-    if ($('sheet-title').textContent === '待处理' && sheet.open) showSheet('待处理', el('p', errorText(error), 'sheet-note'));
+    if (valid()) present(el('p', errorText(error), 'sheet-note'));
   }
 }
 
@@ -970,7 +1416,7 @@ async function showProjectTask(taskId: string) {
   showSheet('项目任务', el('p', '正在读取原任务…', 'sheet-note'));
   try {
     if (!channel || !connected) throw new Error('请先连接原主机。');
-    const task = await channel.call<ConnectProjectTask>({ action: 'project-task', taskId });
+    const task = await channel.call<MobileTask>({ action: 'project-task', taskId });
     if (request === taskRequest && sheet.open && $('sheet-title').textContent === '项目任务') renderProjectTask(task);
   } catch (error) {
     if (request === taskRequest && sheet.open && $('sheet-title').textContent === '项目任务') {
@@ -979,10 +1425,10 @@ async function showProjectTask(taskId: string) {
   }
 }
 
-function renderProjectTask(task: ConnectProjectTask) {
+function renderProjectTask(task: MobileTask) {
   const { run } = task;
-  const status = { running: '正在执行', review: '待验收', failed: '执行失败', accepted: '已验收' }[run.status];
-  const card = attentionCard(task.projectName, task.title, `${status} · ${agentName(run.agentId)}`);
+  const status = mobileTaskLabel[run.status];
+  const card = attentionCard(task.projectName, task.title, `${status}　${agentName(run.agentId)}`);
   for (const content of [run.progress, run.error, run.result === run.error ? null : run.result]) {
     if (!content) continue;
     const line = el('p', content, 'sheet-note');
@@ -990,7 +1436,16 @@ function renderProjectTask(task: ConnectProjectTask) {
     line.style.overflowWrap = 'anywhere';
     card.append(line);
   }
-  if (run.fileCount) card.append(el('p', `${run.fileCount} 个文件有改动`, 'caption'));
+  if (task.resultTruncated) card.append(el('p', '其余内容请查看执行会话。', 'caption'));
+  if (run.fileCount) {
+    card.append(el('p', `${run.fileCount} 个文件有改动`, 'caption'));
+    for (const change of task.changes ?? []) {
+      const line = el('p', (change.reverted ? '已撤销' : mobileChangeLabel[change.kind]) + '　' + change.path, 'sheet-note');
+      line.style.overflowWrap = 'anywhere';
+      card.append(line);
+    }
+    card.append(el('p', '仅显示本轮记录的前 40 项，完整差异请在原主机核对。', 'caption'));
+  }
   const feedback = el('p', '', 'caption');
   feedback.setAttribute('role', 'status');
   const actions = el('div', '', 'assignment-actions');
@@ -1012,7 +1467,7 @@ function renderProjectTask(task: ConnectProjectTask) {
     for (const actionButton of card.querySelectorAll('button')) actionButton.disabled = true;
     try {
       if (!channel || !connected) throw new Error('请先连接原主机。');
-      const next = await channel.call<ConnectProjectTask>({ action, taskId: task.id, runId: run.id, note: note.value.trim() });
+      const next = await channel.call<MobileTask>({ action, taskId: task.id, runId: run.id, note: note.value.trim() });
       if (sheet.open && sheet.contains(card)) renderProjectTask(next);
       void refresh();
     } catch (error) { feedback.textContent = errorText(error); }
@@ -1210,13 +1665,27 @@ $('filter').addEventListener('click', () => {
   showSheet('分组方式', ...(['project', 'date', 'status'] as const).map(value =>
     option(groupNames[value], grouping === value, () => {
       grouping = value;
-      localStorage.setItem('clab-connect-grouping', value);
+      try { localStorage.setItem('clab-connect-grouping', value); } catch { /* Session only. */ }
       renderList();
     })));
 });
 $('connection').addEventListener('click', () => {
-  showSheet('连接与设备', el('p', connected ? '原主机在线' : '原主机尚未连接', 'sheet-note'),
-    option(connected ? '刷新会话' : '重新连接', false, () => void (connected ? refresh() : connect())));
+  if (direct) { void switchTab('profile'); return; }
+  const prefix = 'clab-connect-device-';
+  let hosts: string[] = [];
+  try { hosts = Object.keys(localStorage).filter(key => key.startsWith(prefix) && connectId.test(key.slice(prefix.length)) && savedDevice(key)); }
+  catch { /* Some browsers only permit session-only pairing. */ }
+  const devices = hosts.map(key => {
+    const id = key.slice(prefix.length);
+    return option('主机 ' + id.slice(-8), id === host, () => {
+      // Use a clean page and this host's own saved credential. Never transfer the
+      // current host's task, conversation, invitation or draft to another host.
+      location.assign('/?host=' + id);
+    }, id === host || submitting);
+  });
+  showSheet('连接与设备', el('p', connected ? temporaryDevice ? '原主机在线，关闭网页后需重新扫码。' : '原主机在线' : '原主机尚未连接', 'sheet-note'),
+    option(connected ? '刷新会话' : '重新连接', false, () => void (connected ? refresh() : connect())),
+    el('p', '切换已配对主机。添加主机请扫描该主机的配对码。', 'sheet-note'), ...devices);
 });
 $('new-chat').addEventListener('click', () => void showNewChat());
 $('research-detail').addEventListener('click', () => {
@@ -1299,6 +1768,9 @@ async function decideAssignment(decision: AssignmentDecision) {
 }
 $('assignment-accept').addEventListener('click', () => void decideAssignment('accept'));
 $('assignment-dismiss').addEventListener('click', () => void decideAssignment('dismiss'));
+sheet.addEventListener('close', () => {
+  if (!selected && $('sheet-title').textContent === '项目任务' && (tab === 'tasks' || tab === 'attention')) void switchTab(tab);
+});
 $('close-sheet').addEventListener('click', () => sheet.close());
 sheet.addEventListener('close', () => {
   attachmentPreview?.abort();
@@ -1315,14 +1787,19 @@ $('toggle-search').addEventListener('click', () => {
   $('search-box').hidden = !opening;
   $('toggle-search').setAttribute('aria-expanded', String(opening));
   if (opening) search.focus();
-  else { search.value = ''; renderList(); }
+  else { search.value = ''; renderList(); void refresh(); }
 });
-search.addEventListener('input', renderList);
+search.addEventListener('input', () => {
+  renderList();
+  clearTimeout(searchTimer);
+  const sync = () => { if (refreshing) searchTimer = setTimeout(sync, 150); else void refresh(); };
+  searchTimer = setTimeout(sync, 250);
+});
 $('all-sessions').addEventListener('click', () => { activeOnly = false; renderList(); });
 $('active-sessions').addEventListener('click', () => { activeOnly = true; renderList(); });
 $('back').addEventListener('click', backToList);
 $('retry').addEventListener('click', () => void connect());
-$('attention').addEventListener('click', () => void showAttention());
+
 $('thread-attention').addEventListener('click', () => void showAttention());
 $('earlier').addEventListener('click', () => void loadEarlier());
 $('latest').addEventListener('click', jumpToLatest);
@@ -1333,7 +1810,10 @@ scroller.addEventListener('scroll', () => {
   previousScroll = at;
   $('latest').hidden = nearBottom();
 }, { passive: true });
-text.addEventListener('input', () => { resizeInput(); updateComposer(); });
+text.addEventListener('input', () => {
+  if (selected) drafts.set(selected.id,text.value);
+  resizeInput(); updateComposer();
+});
 composer.addEventListener('submit', async event => {
   event.preventDefault();
   if (send.disabled || !selected || !channel) return;
@@ -1341,16 +1821,24 @@ composer.addEventListener('submit', async event => {
   const value = text.value;
   const queueOnOlderHost = !current?.research?.automaticSend && researchWillQueue(current);
   const action = queueOnOlderHost ? 'follow-up' : 'send';
-  const mode = queueOnOlderHost ? 'queue' : 'auto';
+  const mode = queueOnOlderHost ? 'queue' : current?.runId && current.session.running && !current.research ? 'queue-direct' : 'auto';
   submitting = true;
   updateComposer();
   setFeedback('正在提交…');
   try {
-    const result = await channel.call<{ queued?: boolean }>({ action, sessionId: id, text: value, mode });
+    const target = channel;
+    const options = { model: chosenModel, member, runId: current?.runId, messageId: uuidv4() };
+    const attached = files.get(id) ?? [];
+    const batch = attached.length ? await uploadBatch(target, id, attached) : undefined;
+    const result = await target.call<{ queued?: boolean }>({ action, sessionId: id, text: value.trim() || '请查看以下附件', mode, ...options, batch });
+    if (drafts.get(id) === value) drafts.delete(id);
+    if (files.get(id) === attached) files.delete(id);
     if (selected?.id === id) {
       if (text.value === value) text.value = '';
+      chosenModel = member = '';
+      renderFiles();
       resizeInput();
-      setFeedback((result?.queued ?? queueOnOlderHost) ? '已加入研究队列。' : '原主机已接收。');
+      setFeedback(mode === 'queue-direct' ? '已排队，本轮结束后发送。' : (result?.queued ?? queueOnOlderHost) ? '已加入研究队列。' : '原主机已接收。');
       jumpToLatest();
       void refresh();
     }
@@ -1364,6 +1852,11 @@ composer.addEventListener('submit', async event => {
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) void (connected ? refresh() : connect());
+});
+window.addEventListener('online', () => { if (!document.hidden) void (connected ? refresh() : connect()); });
+window.addEventListener('offline', () => {
+  clearTimeout(retry);
+  channel?.socket.close();
 });
 window.visualViewport?.addEventListener('resize', () => {
   const viewport = window.visualViewport;

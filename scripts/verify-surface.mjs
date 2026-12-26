@@ -260,7 +260,7 @@ const WHITELIST = [
   // A115 续：模态弹窗（.tc-dialog）与 tc-glass 同一族 —— 玻璃底 + 遮罩，
   // 压在内容之上而不是桌面上。A115 起设置弹窗本体也走这一类（原来是
   // 实色底 + --shadow-float），于是设置页扫描里第一次出现它。
-  // 下限并非无人守：verify:overlay 的「退出群聊确认框」量的就是
+  // 下限并非无人守：verify:overlay 的「删除聊天记录确认框」量的就是
   // [data-confirm-dialog]，它自带 tc-dialog 类。
   { test: e => e.cls.includes('tc-dialog'), reason: '模态弹窗：与 tc-glass 同族，玻璃底 + 遮罩（下限由 verify:overlay 的确认框一条守）' },
   {
@@ -400,8 +400,8 @@ for (const dark of [false, true]) {
   await ctx.close();
 }
 
-// ============= [3] 栏目分隔：缝 + 圆角（A103）=============
-console.log('\n[3] 栏目分隔：6px 缝 + 8px 圆角');
+// ============= [3] 栏目分隔：侧栏融合卡 + 6px 栏间缝 + 8px 圆角 =============
+console.log('\n[3] 栏目分隔：侧栏融合卡 + 6px 栏间缝 + 8px 圆角');
 {
   const read = async t => {
     const ctx = await newContext(t, false);
@@ -419,8 +419,9 @@ console.log('\n[3] 栏目分隔：6px 缝 + 8px 圆角');
     watch(page);
     await open(page, '/chat/s1');
     const r = await page.evaluate(() => {
+      const sidebar = document.querySelector('[data-workspace-sidebar]');
       const nav = document.querySelector('nav');
-      const list = document.querySelector('.tc-split-hairline, [style*="--tc-sidebar-width"]');
+      const list = document.querySelector('[data-conversation-panel]');
       const main = document.querySelector('main');
       // A103 起 main 只是透明定位容器（圆角移到子列上）—— 所以「内容面的
       // 圆角」要量聊天列而不是 main。A105 给聊天列 / 工作区加了
@@ -431,15 +432,16 @@ console.log('\n[3] 栏目分隔：6px 缝 + 8px 圆角');
       const box = el => { if (!el) return null; const b = el.getBoundingClientRect(); return { left: Math.round(b.left), right: Math.round(b.right), top: Math.round(b.top), bottom: Math.round(b.bottom) }; };
       const cs = el => (el ? getComputedStyle(el) : null);
       return {
-        nav: box(nav), list: box(list), main: box(main),
+        sidebar: box(sidebar), nav: box(nav), list: box(list), main: box(main),
+        sidebarRadius: cs(sidebar)?.borderRadius,
         navRadius: cs(nav)?.borderRadius,
         listRadius: cs(list)?.borderRadius,
         chatRadius: cs(chat)?.borderRadius,
         wsRadius: ws ? cs(ws).borderRadius : null,
         hasWorkspace: ws !== null,
-        // 缝 = 导航条右缘到列表左缘的距离（两者之间只会有容器 padding/gap）
+        // 导航条与列表栏融合在 [data-workspace-sidebar] 一张卡里：内部紧贴，卡外留缝
         gapNavToList: list && nav ? Math.round(box(list).left - box(nav).right) : null,
-        gapListToMain: list && main ? Math.round(box(main).left - box(list).right) : null,
+        gapListToMain: sidebar && main ? Math.round(box(main).left - box(sidebar).right) : null,
       };
     });
     await ctx.close();
@@ -447,15 +449,19 @@ console.log('\n[3] 栏目分隔：6px 缝 + 8px 圆角');
   };
 
   const a = await read(0);
-  ok(a.nav !== null && a.list !== null && a.main !== null, '三栏都在场');
-  ok(a.gapNavToList === 6, '导航条与列表栏之间有 6px 缝', String(a.gapNavToList));
-  ok(a.gapListToMain === 6, '列表栏与内容区之间有 6px 缝', String(a.gapListToMain));
-  // 圆角现在量「真正承载内容面的三块」：导航条、列表栏、聊天列。
-  // main 是透明定位容器，它自己没有圆角（也不该有）。
+  ok(a.sidebar !== null && a.nav !== null && a.list !== null && a.main !== null, '侧栏卡、导航、列表与内容区都在场');
+  ok(a.gapNavToList === 0, '导航条与列表栏融合为同一张侧栏卡（内部紧贴无外露缝）', String(a.gapNavToList));
+  ok(a.gapListToMain === 6, '侧栏卡与内容区之间有 6px 缝', String(a.gapListToMain));
+  // 圆角看融合后的侧栏外框和聊天列；main 是透明定位容器，不画圆角。
   ok(
-    a.navRadius === '8px' && a.listRadius === '8px' && a.chatRadius === '8px',
-    '三栏圆角均为 8px（--td-radius-medium）',
-    `${a.navRadius} / ${a.listRadius} / ${a.chatRadius}`
+    a.sidebarRadius === '8px' && a.chatRadius === '8px',
+    '侧栏卡与聊天列圆角均为 8px（--td-radius-medium）',
+    `${a.sidebarRadius} / ${a.chatRadius}`
+  );
+  ok(
+    a.navRadius === '8px 0px 0px 8px' && a.listRadius === '0px 8px 8px 0px',
+    '导航与列表贴合侧内角为 0、外角保持 8px',
+    `${a.navRadius} / ${a.listRadius}`
   );
   // 工作区面板开着时也必须同圆角（它与聊天列并排，圆角不一致会很难看）
   ok(

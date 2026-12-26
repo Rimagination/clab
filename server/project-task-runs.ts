@@ -18,6 +18,7 @@ import { CLAB_LOCAL_TOKEN_ENV, CLAB_TOKEN_HEADER } from '../shared/harness-proto
 import type { ConnectProjectTask, ProjectTaskRun, ProjectTaskRunState } from '../shared/project-task.js';
 import type { RunEvent } from '../shared/blocks.js';
 import { readSseStream } from '../shared/sse-parse.js';
+import { registerWorkspaceTextEditor } from './workspace-files.js';
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS project_task_runs (
@@ -118,14 +119,16 @@ export function admitProjectTaskChat(sessionId: unknown, key: string | undefined
   return true;
 }
 
-async function taskWorkspace(source: string, taskId: string, agentId: string) {
+async function taskWorkspace(source: string, taskId: string, agentId: string, baseRef?: string) {
   source = await fs.realpath(source);
   const head = await git(['rev-parse', '--verify', 'HEAD'], source);
-  if (head.ok) {
+  const base = baseRef ? await git(['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`], source) : head;
+  if (baseRef && !base.ok) throw new Error('所选基准分支已不可用，请重新选择');
+  if (head.ok || baseRef) {
     const root = await git(['rev-parse', '--show-toplevel'], source);
     if (!root.ok) throw new Error('无法找到 Git 工作区');
     const repository = root.stdout.trim();
-    const batch = await createWorktrees(repository, [agentId], taskId);
+    const batch = await createWorktrees(repository, [agentId], taskId, undefined, base.stdout.trim());
     const slot = batch.slots.get(agentId);
     if (!slot) throw new Error(batch.failures[0]?.reason || '无法创建独立 Git 工作树');
     rememberWorktree('task', taskId, batch, slot);
@@ -176,13 +179,13 @@ function stop(state: ActiveRun) {
 }
 
 async function execute(row: StoredRun, task: DbProjectTask, source: string, history: StoredRun[],
-  session: DbSession | undefined, address: string, state: ActiveRun, note: string) {
+  session: DbSession | undefined, address: string, state: ActiveRun, note: string, baseRef?: string) {
   let status: ProjectTaskRunState = 'failed';
   let result: string | null = null;
   let error: string | null = null;
   let releaseWorkspace: (() => void) | undefined;
   try {
-    const workspace = history[0]?.workspace ?? await taskWorkspace(source, task.id, row.agent_id);
+    const workspace = history[0]?.workspace ?? await taskWorkspace(source, task.id, row.agent_id, baseRef);
     const root = await git(['rev-parse', '--show-toplevel'], workspace);
     const reviewRoot = root.ok ? path.normalize(root.stdout.trim()) : undefined;
     if (reviewRoot) {
@@ -264,6 +267,34 @@ async function execute(row: StoredRun, task: DbProjectTask, source: string, hist
 }
 
 export function registerProjectTaskRunRoutes(app: Express, executionServer?: () => { host?: string; port: number }) {
+  const fileRoute = '/api/tasks/:taskId/workspace-file';
+  app.use(fileRoute, (req, res, next) => {
+    const run = runsOf(req.params.taskId)[0];
+    const sessionId = req.query.sessionId;
+    const session = typeof sessionId === 'string' && run?.session_id === sessionId ? getSession(sessionId) : undefined;
+    if (!run?.workspace || !session || session.cwd !== run.workspace) {
+      return res.status(404).json({ error: '此会话没有对应的任务工作区。' });
+    }
+    res.locals.taskWorkspace = run.workspace;
+    next();
+  });
+  registerWorkspaceTextEditor(app, fileRoute, res => res.locals.taskWorkspace);
+
+  app.get('/api/projects/:projectId/task-workspaces', (req, res) => {
+    const rows = db.prepare(`SELECT t.id, t.title, r.session_id AS sessionId, r.status FROM project_tasks t
+      JOIN project_task_runs r ON r.rowid = (SELECT MAX(latest.rowid) FROM project_task_runs latest WHERE latest.task_id=t.id)
+      JOIN sessions s ON s.id=r.session_id AND s.cwd=r.workspace
+      WHERE t.project_id=? AND s.archived_at IS NULL ORDER BY r.started_at DESC`).all(req.params.projectId);
+    res.set('Cache-Control', 'no-store').json({ tasks: rows });
+  });
+
+  app.get('/api/projects/:projectId/task-branches', async (req, res) => {
+    const project = getProject(req.params.projectId);
+    if (!project) return res.status(404).json({ error: '项目不存在' });
+    const branches = await git(['for-each-ref', '--format=%(refname)', 'refs/heads'], project.path);
+    res.set('Cache-Control', 'no-store').json({ branches: branches.ok ? branches.stdout.trim().split(/\r?\n/).filter(Boolean) : [] });
+  });
+
   app.post('/api/tasks/:taskId/run', (req, res) => {
     const task = getProjectTask(req.params.taskId);
     const project = task && getProject(task.project_id);
@@ -280,6 +311,11 @@ export function registerProjectTaskRunRoutes(app: Express, executionServer?: () 
     }
     const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
     if (note.length > 8000) return res.status(400).json({ error: '补充要求不能超过 8000 字' });
+    const baseRef: unknown = req.body?.baseRef;
+    if (baseRef !== undefined && (previous?.workspace || typeof baseRef !== 'string' ||
+      baseRef.length > 512 || !/^refs\/heads\/[^\s\u0000-\u001f~^:?*\[\\]+$/u.test(baseRef))) {
+      return res.status(400).json({ error: '请选择有效的本地基准分支' });
+    }
     const session = previous?.session_id ? getSession(previous.session_id) : undefined;
     if (session && isSessionWorkActive(session.id)) return res.status(409).json({ error: '关联会话正在执行' });
     const execution = executionServer?.();
@@ -304,7 +340,7 @@ export function registerProjectTaskRunRoutes(app: Express, executionServer?: () 
     if (session) reservedSessions.set(session.id, state);
     const updated = projectTaskWithRuns(getProjectTask(task.id)!);
     res.status(202).json({ task: updated });
-    void execute(runsOf(task.id)[0], task, project.path, history, session, `http://${host}:${port}`, state, note)
+    void execute(runsOf(task.id)[0], task, project.path, history, session, `http://${host}:${port}`, state, note, baseRef as string | undefined)
       .catch(error => console.error('[ProjectTask] 无法保存执行结果:', error));
   });
 

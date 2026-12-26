@@ -32,8 +32,9 @@ export function ConversationForwardLinks({ sessionId, refreshMessages, openSessi
       try {
         const res = await api.get(`/api/sessions/${encodeURIComponent(sessionId)}/forwards`, { signal: controller.signal });
         if (!res.ok) return;
-        const { forwards } = await res.json() as { forwards: ForwardLink[] };
+        const data = await res.json() as { forwards?: ForwardLink[] };
         if (controller.signal.aborted) return;
+        const forwards = Array.isArray(data.forwards) ? data.forwards : [];
         setLinks(forwards);
         const incomingRunning = forwards.some(link => link.targetId === sessionId && link.status === 'running');
         if (wasRunning && !incomingRunning) refreshMessages(sessionId, true);

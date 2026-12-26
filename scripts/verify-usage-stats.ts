@@ -60,7 +60,7 @@ async function main() {
   // 2026-11-20：耗时段收口到 formatHandledDurationText —— <1 分按秒、≥1 分分+秒
   eq(formatUsage({ durationMs: 2340 }), '2 秒', '≥1s 走统一口径（zh：N 秒）');
   eq(formatUsage({ durationMs: 96_000 }), '1 分 36 秒', '≥1 分钟 → 分+秒（zh）');
-  eq(formatUsage({ durationMs: 2340, cost: 0.05 }, 'en'), '2s · $0.05', 'en 走 formatHandledDuration（不带小数）');
+  eq(formatUsage({ durationMs: 2340, cost: 0.05 }, 'en'), '2s $0.05', 'en 走 formatHandledDuration（不带小数）');
   eq(formatUsage({ cost: 0.0123 }), '$0.01', '费用按分显示');
   eq(formatUsage({ cost: 5 }), '$5.00', '整数费用补两位小数');
   eq(formatUsage({ cost: 0.004 }), '<$0.01', '极小费用显示 <$0.01（不与「没花钱」混淆）');
@@ -68,13 +68,13 @@ async function main() {
   eq(formatUsage({ tokens: 12345 }), '12.3k tokens', 'token ≥ 1000 显示 k');
   eq(
     formatUsage({ durationMs: 2340, cost: 0.05, tokens: 12345 }),
-    '2 秒 · $0.05 · 12.3k tokens',
-    '三项齐全时按 耗时 · 费用 · token 顺序、以 · 连接'
+    '2 秒 $0.05 12.3k tokens',
+    '三项齐全时按 耗时、费用、token 顺序排列'
   );
   // 顺序必须固定：三项随机排列会让用户对不上哪个数是哪个
   eq(
     formatUsage({ tokens: 500, cost: 0.02, durationMs: 1200 }),
-    '1 秒 · $0.02 · 500 tokens',
+    '1 秒 $0.02 500 tokens',
     '字段传入顺序不影响输出顺序（固定为 耗时→费用→token）'
   );
   eq(formatUsage({ tokens: 300 }), '300 tokens', '只有 token（ACP 场景）也能渲染');
@@ -136,9 +136,9 @@ async function main() {
     ],
     resolve
   );
-  ok(/^## 🧑 我 · 2026-10-17 \d{2}:\d{2}$/m.test(bodyMd), '导出：用户消息带头部', bodyMd);
+  ok(/^## 🧑 我 2026-10-17 \d{2}:\d{2}$/m.test(bodyMd), '导出：用户消息带头部', bodyMd);
   ok(
-    /^## 🤖 Hermes · 2026-10-17 \d{2}:\d{2}（2\.3s · \$0\.05 · 12\.3k tokens）$/m.test(bodyMd),
+    /^## 🤖 Hermes 2026-10-17 \d{2}:\d{2}（2\.3s \$0\.05 12\.3k tokens）$/m.test(bodyMd),
     '导出：助手消息带作者与用量',
     bodyMd
   );
@@ -324,8 +324,8 @@ async function main() {
   // D2. 落库 glue：一对一与群聊两条路径都要带三列
   // （F0-02② 把路由从 server/index.ts 搬到了 server/routes/chat.ts，
   // 断言跟着实现走 —— 判据本身不放宽。）
-  has('server/routes/chat.ts', 'donePayload = { durationMs: ev.durationMs, cost: ev.cost, tokens: ev.tokens };',
-    '一对一 SSE 处理器捕获 tokens');
+  has('server/routes/chat.ts', 'donePayload = ev;',
+    '一对一 SSE 处理器分别捕获总 tokens 和输出 tokens');
   has('server/routes/chat.ts', 'donePayload?.durationMs ?? null', '一对一 createMessage 落 duration_ms');
   has('server/routes/chat.ts', 'donePayload?.cost ?? null', '一对一 createMessage 落 cost');
   has('server/routes/chat.ts', 'donePayload?.tokens ?? null', '一对一 createMessage 落 tokens');
@@ -335,8 +335,8 @@ async function main() {
   // 这几条守的是「turn_done 的 duration/tokens 真的从 done 事件一路带到落库与下发」，
   // 删了就再也没人看着这条链。所以改成钉新文件，并额外钉一条「index 真的在用它」，
   // 防止出现「代码在 turn-runner 里，但没人调用」。
-  has('server/turn-runner.ts', 'turnDone = { durationMs: ev.durationMs, cost: ev.cost, tokens: ev.tokens };',
-    '群聊 turn 循环捕获 tokens');
+  has('server/turn-runner.ts', 'turnDone = ev;',
+    '群聊 turn 循环分别捕获总 tokens 和输出 tokens');
   has('server/turn-runner.ts', 'duration_ms: turnDone?.durationMs ?? null', '群聊 createMessage 落 duration_ms');
   has('server/turn-runner.ts', 'cost: turnDone?.cost ?? null', '群聊 createMessage 落 cost');
   has('server/turn-runner.ts', 'tokens: turnDone?.tokens ?? null', '群聊 createMessage 落 tokens');

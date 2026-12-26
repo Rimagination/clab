@@ -123,7 +123,8 @@ try {
   await page.reload();
   await navBadge.click();
   const inbox = page.locator('[data-attention-inbox]');
-  await inbox.getByRole('heading', { name: question }).waitFor();
+  await inbox.locator('[data-inbox-toggle]').filter({ hasText: question }).click();
+  await inbox.locator('[data-inbox-toggle][aria-expanded="true"]').filter({ hasText: question }).waitFor();
   assert.equal(await navBadge.getAttribute('aria-current'), 'page');
   if (process.env.CLAB_ATTENTION_SCREENSHOT) {
     await page.screenshot({ path: process.env.CLAB_ATTENTION_SCREENSHOT, animations: 'disabled' });
@@ -140,8 +141,15 @@ try {
   assert.deepEqual(resumed.task.sources, task.sources);
   assert.equal((await request(`${pendingRoute}/decision/${task.decision.id}`, 'POST', { text: '重复答复' })).status, 409);
   await page.getByRole('button', { name: '需要我', exact: true }).click();
-  await inbox.getByText('没有需要你判断的事项').waitFor();
-  await inbox.getByRole('button', { name: '已答复' }).click();
+  await inbox.getByText('暂时没有需要关注的事项').waitFor();
+  const activity = inbox.locator('[data-work-activity]');
+  await activity.getByRole('heading', { name: '活动地图' }).waitFor();
+  assert.equal(await activity.evaluate(node => node.closest('details') === null), true);
+  await activity.locator('[data-activity-date]').first().waitFor();
+  assert.equal(await activity.locator('[data-activity-date]').count(), 84);
+  await inbox.getByRole('button', { name: '历史', exact: true }).click();
+  await activity.waitFor({ state: 'hidden' });
+  await inbox.locator('[data-inbox-toggle]').filter({ hasText: question }).click();
   await inbox.getByText(options[0], { exact: false }).waitFor();
 
   const quickRun = await begin(shortId);

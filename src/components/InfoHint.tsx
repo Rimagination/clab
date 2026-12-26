@@ -147,7 +147,7 @@ export function InfoHint({ items, text, label, title, note, className, warn }: I
         aria-expanded={open}
         aria-describedby={open ? panelId : undefined}
         title={label}
-        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)] ${className ?? ''}`}
+        className={`-m-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)] ${className ?? ''}`}
         style={{
           color: warn ? 'var(--td-warning-color)' : 'var(--td-text-color-placeholder)',
         }}

@@ -1,8 +1,8 @@
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Loading, MessagePlugin } from 'tdesign-react';
-import { Brain, ChevronRight, CircleAlert, Copy, FileText, Forward, GitBranch, LogIn, PencilLine, Quote, Repeat2, Share2, TextSelect, Image as ImageIcon } from 'lucide-react';
-import { Message, Model, RegisteredAgent, Block, ThinkingBlock, ToolBlock } from '../types';
+import { ArrowLeftRight, ArrowRight, Brain, ChevronRight, CircleAlert, ClipboardCheck, Copy, FileText, Forward, GitBranch, LogIn, PencilLine, Quote, RefreshCw, Repeat2, Share2, TextSelect, Image as ImageIcon } from 'lucide-react';
+import { Message, Model, RegisteredAgent, Block, ThinkingBlock, ToolBlock, SessionSwitch } from '../types';
 import { legacyToBlocks, runActivity, textOfBlocks } from '../../shared/blocks';
 import { AgentTrace } from './AgentTrace';
 import { ProcessFlow } from './ProcessFlow';
@@ -12,13 +12,14 @@ import { formatHandledDurationText, hasFileEdits } from '../../shared/trace';
 import { RoundAudit } from './RoundAudit';
 import { TurnReviewButton } from './TurnReview';
 import { ReviewChatMessages } from './ReviewFollowUp';
-import { GroupTurnUsage, useGroupTurnUsage } from './GroupTurnUsage';
+import { GroupAgentCheck } from './GroupAgentCheck';
 import { ProviderReceipt } from './ProviderReceipt';
 import { hideFormulaEvidence } from '../../shared/formula-review';
 import { useVerifications } from '../hooks/useVerifications';
 import { installCherryCodeIconFix } from './cherryCodeIcon';
 import { installAnswerLinkDecor } from '../answer/linkDecor';
 import { AgentAvatar } from './AgentAvatar';
+import { ModelAvatar } from './ModelAvatar';
 import { ClabAvatar } from './ClabAvatar';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
 import { AVATAR_SIZE } from '../avatarStyle';
@@ -29,11 +30,15 @@ import { UserMessageAttachments } from './UserMessageAttachments';
 import { splitChatAttachments } from '../../shared/pasted-image';
 import { AnswerFigure, AnswerMarkdown } from './AnswerMarkdown';
 import { ChatImageGallery } from './ChatImageGallery';
-import { readAnswerDocument } from '../answer/renderPlan';
+import { hostOf, readAnswerDocument, sanitizeHttpUrl } from '../answer/renderPlan';
+import { chatAudioFile, chatDocumentFile } from '../../shared/chat-media';
+import { AnswerAudio } from './AnswerAudio';
+import { AnswerLinkCards } from './AnswerResources';
 import { chatVideoFile } from '../../shared/chat-video';
 import { chatImageFile } from '../../shared/markdown-image';
 import { AnswerVideo } from './AnswerVideo';
 import { SMOOTH_SETTLE_MS } from '../hooks/useSmoothText';
+import { historyHeight, useMessageWindow, type HistoryListeners } from '../hooks/useMessageWindow';
 import { TypingText } from './TypingText';
 import { formatUsage } from '../utils/formatUsage';
 import { stripEmoji } from '../utils/plainText';
@@ -44,6 +49,7 @@ import { LoginTerminalDialog } from './LoginTerminalDialog';
 import { PermissionDock } from './PermissionDock';
 import { ParticleStatusOrb } from './ParticleStatusOrb';
 import { chatFailureOf, hasContentOutsideFailure, withoutFailureEcho } from '../utils/chatFailure';
+import { parseZcodeModelId, ZCODE_NATIVE_MODEL } from '../../shared/zcode-model';
 
 /* ── 消息呈现（A33）─────────────────────────────────────────────────────
  *
@@ -188,6 +194,7 @@ function StreamStatus({
   ended,
   endedAt,
   durationMs,
+  groupAgentName,
 }: {
   startedAt?: number;
   blocks?: readonly Block[];
@@ -199,9 +206,11 @@ function StreamStatus({
   /** 散开那一瞬的时钟：停止的回合没有服务端 durationMs，用它兜底计总时长 */
   endedAt?: number;
   durationMs?: number;
+  groupAgentName?: string;
 }) {
   const { t, locale } = useTranslation();
   const elapsed = useElapsed(startedAt, !ended);
+  const elapsedText = formatHandledDurationText((elapsed ?? 0) * 1000, locale) || t('chat.turnUsage.zeroTime');
   const activity = imageMode ? 'image' : runActivity(blocks ?? []);
   /** 2026-11-21 对齐 ZCode：状态行改**计时器语义**（「工作中 · 累计时长」
       固定不变），「正在思考/调用什么」由上方活跃步骤行表达 —— 动作信息
@@ -247,7 +256,12 @@ function StreamStatus({
            不包 TypingText —— 与「用时 N」同一理由，避免整行每秒重打。
            2026-11-20：耗时统一走 formatHandledDurationText（<1 分按秒、
            ≥1 分分+秒），状态行不再独走「N 秒」裸口径。 */
-        <span>{t('chat.status.silentWait', { n: formatHandledDurationText((elapsed ?? 0) * 1000, locale) ?? '' })}</span>
+        <span>{t('chat.status.silentWait', { n: elapsedText })}</span>
+      ) : groupAgentName ? (
+        <span className="flex flex-wrap items-baseline gap-x-2">
+          <span>{t('chat.status.groupReplying', { name: groupAgentName })}</span>
+          <span className="tabular-nums">{elapsedText}</span>
+        </span>
       ) : (
         <span>
           {/* A83：阶段文案走打字机（模糊渐显 + 逐字错开）。
@@ -287,10 +301,12 @@ const ORB_SETTLE_MS = 800;
 function TurnStatusSlot({
   message,
   imageMode,
+  groupAgentName,
   onSettleChange,
 }: {
   message: Message;
   imageMode: boolean;
+  groupAgentName?: string;
   /**
    * 向父层（MessageRow）同步「散开定格是否在播」。父层用它把操作行 /
    * 核对行 / 用量行**等到定格播完再挂载** —— 否则回合结束那一帧这三行
@@ -318,20 +334,20 @@ function TurnStatusSlot({
       setEndedAt(undefined);
       return;
     }
-    if (!was) return; // 挂载时就已结束（历史消息）：不播散开动画
+    if (!was || groupAgentName) return;
     if (message.error) return; // 失败回合：错误卡当帧接管，不散开
     setEndedAt(Date.now());
     setSettle(true);
     const timer = setTimeout(() => setSettle(false), ORB_SETTLE_MS);
     return () => clearTimeout(timer);
-  }, [active, message.error]);
+  }, [active, groupAgentName, message.error]);
 
   if (!active && !settle) return null;
   // 2026-11-22 改版：单聊过程回合（块 ∈ raw/tool/thinking/text 且含过程块）
   // 由 ProcessFlow 的整轮时钟接管（「处理中/已处理 X 秒」），粒子状态行退场——
   // 「已工作 X 秒 + 工作中 X 秒」两套计时器并存正是被推翻的旧形态。
   // 群聊叙述（note）/ 生图 / 含图消息不走流程，状态行照旧。
-  if (!imageMode && hasInlineProcess(message.blocks)) return null;
+  if (!groupAgentName && !imageMode && hasInlineProcess(message.blocks)) return null;
   return (
     <StreamStatus
       startedAt={message.timestamp?.getTime()}
@@ -341,6 +357,7 @@ function TurnStatusSlot({
       ended={!active}
       endedAt={endedAt}
       durationMs={message.durationMs}
+      groupAgentName={groupAgentName}
     />
   );
 }
@@ -504,6 +521,12 @@ interface MessageActionsProps {
   onForward?: () => void;
 }
 
+function formatMessageTimestamp(ts: Date | undefined): string | undefined {
+  if (!(ts instanceof Date) || Number.isNaN(ts.getTime())) return undefined;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${ts.getFullYear()}-${pad(ts.getMonth() + 1)}-${pad(ts.getDate())} ${pad(ts.getHours())}:${pad(ts.getMinutes())}`;
+}
+
 /**
  * 消息操作行：复制 / 重新生成 / 分享 / 分支。
  *
@@ -535,13 +558,10 @@ function MessageActions({
   };
 
   return (
-    <div className="tc-actions mt-0.5 flex items-center gap-0.5">
+    <>
       <button
         type="button"
         className="tc-act-btn"
-        /* S1-3（审查报告）：默认色从 placeholder 档提到 secondary 档 ——
-           原来 4 个浅灰图标不悬停几乎看不见。悬停加深由 .tc-act-btn:hover
-           的底色承担（index.css），这里只提默认一档。 */
         style={{ color: 'var(--td-text-color-secondary)' }}
         title={t('chat.action.copyAnswer')}
         aria-label={t('chat.action.copyAnswer')}
@@ -585,7 +605,7 @@ function MessageActions({
       )}
       {onForward && <button type="button" className="tc-act-btn" title={t('handoff.forward')}
         aria-label={t('handoff.forward')} onClick={onForward}><Forward size={15} aria-hidden="true" /></button>}
-    </div>
+    </>
   );
 }
 
@@ -621,14 +641,17 @@ function MessageActions({
  */
 function UserMessageActions({
   text,
+  timestamp,
   onEdit,
   onForward,
 }: {
   text: string;
+  timestamp?: Date;
   onEdit?: () => void;
   onForward?: () => void;
 }) {
   const { t } = useTranslation();
+  const timeText = formatMessageTimestamp(timestamp);
   const copy = async (content: string, tip: string) => {
     if (!content.trim()) return;
     try {
@@ -650,6 +673,7 @@ function UserMessageActions({
 
   return (
     <div className="tc-actions tc-actions-user flex items-center gap-0.5" data-user-actions>
+      {timeText && <span className="tc-msg-time mr-1.5" data-msg-time>{timeText}</span>}
       <button
         type="button"
         className="tc-act-btn"
@@ -1241,10 +1265,10 @@ function renderNoteRow(message: Message): React.ReactNode {
   return (
     <div key={message.id} className="flex justify-center py-1" data-note>
       <span
-        className="text-caption"
+        className="text-center text-caption"
         style={{ color: 'var(--td-text-color-placeholder)' }}
       >
-        · {message.content}
+        {message.content}
       </span>
     </div>
   );
@@ -1348,11 +1372,11 @@ interface MessageRowProps {
    * （思考块默认展开）。如果只靠闭包读最新值，被 memo 跳过的旧行会一直
    * 保持「我是最后一条」的渲染结果。
    */
-  groupUsageCovered?: boolean;
+  groupMode?: boolean;
   renderContent: (message: Message, isLastAssistant: boolean) => React.ReactNode;
   onShowAgentDetail?: (agentId: string) => void;
   onEditMessage?: (message: Message) => void;
-  onRegenerate?: (message: Message) => void;
+  onRegenerate?: (message: Message, action?: { freshNative?: boolean }) => void;
   onBranch?: (message: Message) => void;
   onForward?: (message: Message) => void;
 }
@@ -1385,7 +1409,7 @@ const MessageRow = memo(function MessageRow({
   messageToMarkdown,
   formatModelName,
   renderContent,
-  groupUsageCovered,
+  groupMode = false,
   onShowAgentDetail,
   onEditMessage,
   onRegenerate,
@@ -1399,7 +1423,18 @@ const MessageRow = memo(function MessageRow({
    * 定格行卸载时同一位置又跳一次（见 TurnStatusSlot.onSettleChange）。
    * hooks 必须在 note 早退之前调用（条件早退不能跳过 hook）。
    */
+  const [auditOpen, setAuditOpen] = useState(false);
   const [statusSettling, setStatusSettling] = useState(false);
+  const diagnosticNote = message.blocks?.find(block => block.type === 'note' && block.diagnosticAgentId);
+  if (diagnosticNote?.type === 'note' && diagnosticNote.diagnosticAgentId) {
+    return <div id={`msg-${message.id}`} data-message-id={message.id} data-clab-connection-check
+      className="tc-msg-enter grid min-w-0 gap-2">
+      <div className="text-secondary font-medium text-[var(--td-text-color-secondary)]" data-msg-agent="clab">
+        {t('chat.groupCheck.system')}
+      </div>
+      <GroupAgentCheck agentId={diagnosticNote.diagnosticAgentId} agent={resolveAgent(diagnosticNote.diagnosticAgentId)} />
+    </div>;
+  }
   if (message.note && message.role === 'assistant' && !message.agentId && (
     message.blocks?.some(block => block.type === 'note' && block.speaker === 'clab') ||
     /^(?:research-greeting-|group-assignment-)/.test(message.id)
@@ -1426,14 +1461,13 @@ const MessageRow = memo(function MessageRow({
     message.contentBlocks?.some(b => b.type === 'image')
   );
   // 有内联过程时，耗时已显示在活动行。用量只补充费用和 token。
-  const usageText =
-    message.role === 'assistant' && (message.cost || (!groupUsageCovered && message.tokens))
-      ? formatUsage({
-          cost: message.cost,
-          tokens: groupUsageCovered ? undefined : message.tokens,
-          durationMs: groupUsageCovered || (!msgIsImage && hasInlineProcess(blocks)) ? undefined : message.durationMs,
-        }, locale)
-      : null;
+  const footerUsage = message.role === 'assistant'
+    ? formatUsage({
+        cost: message.cost,
+        tokens: message.tokens,
+        durationMs: !msgIsImage && hasInlineProcess(blocks) ? undefined : message.durationMs,
+      }, locale)
+    : null;
 
   /**
    * A206：空助手消息不再画成「一行 Agent 名字 + 什么都没有」的空泡。
@@ -1459,6 +1493,9 @@ const MessageRow = memo(function MessageRow({
 
   const attachments = message.role === 'user' ? splitChatAttachments(message.content) : undefined;
   const userText = attachments?.text ?? message.content;
+  const showFooter = message.role === 'assistant' && !message.isStreaming && !statusSettling;
+  const canAudit = showFooter && !message.error && !!currentSessionId && !!message.id && hasFileEdits(blocks);
+  const footerTime = showFooter && !message.error ? formatMessageTimestamp(message.timestamp) : undefined;
 
   return (
     <div
@@ -1471,7 +1508,7 @@ const MessageRow = memo(function MessageRow({
       className={
         message.role === 'user'
           ? 'tc-msg-enter flex flex-row-reverse gap-3'
-          : 'tc-msg-enter flex min-w-0 max-w-full flex-col gap-2'
+          : 'tc-msg-enter tc-msg-assistant flex min-w-0 max-w-full flex-col gap-2'
       }
     >
       {researchReport && <div className="research-report-label"><FileText size={15} aria-hidden="true" />{t('chat.research.reportLabel')}</div>}
@@ -1563,12 +1600,12 @@ const MessageRow = memo(function MessageRow({
           >
             {msgIsImage ? t('chat.msg.imageGeneration') : assistantName || msgAgent?.name || 'Agent'}
           </span>
-          {!msgIsImage && message.model && !message.providerReceipt && (
+          {!groupMode && !msgIsImage && message.model && !message.providerReceipt && (
             <span
               className="shrink-0 text-secondary"
               style={{ color: 'var(--td-text-color-placeholder)' }}
             >
-              · {formatModelName(message.model)}
+              {formatModelName(message.model)}
             </span>
           )}
           {/* 2026-11-20 用户拍板：头部右上角的总耗时移除（A36 引入）。
@@ -1578,7 +1615,7 @@ const MessageRow = memo(function MessageRow({
         </div>
       )}
 
-      {message.role === 'assistant' && message.providerReceipt && <ProviderReceipt receipt={message.providerReceipt} />}
+      {message.role === 'assistant' && !groupMode && message.providerReceipt && <ProviderReceipt receipt={message.providerReceipt} />}
       <div
         className={`flex flex-col gap-1 ${message.role === 'user' ? 'items-end max-w-[80%] ml-auto tc-user-msg' : 'min-w-0 max-w-full'}`}
       >
@@ -1603,6 +1640,7 @@ const MessageRow = memo(function MessageRow({
         {message.role === 'user' && (
           <UserMessageActions
             text={message.content}
+            timestamp={message.timestamp}
             onEdit={onEditMessage ? () => onEditMessage(message) : undefined}
             onForward={onForward ? () => onForward(message) : undefined}
           />
@@ -1619,6 +1657,7 @@ const MessageRow = memo(function MessageRow({
           <TurnStatusSlot
             message={message}
             imageMode={imageMode}
+            groupAgentName={groupMode && !imageMode ? assistantName || msgAgent?.name || message.agentId || 'Agent' : undefined}
             onSettleChange={setStatusSettling}
           />
         )}
@@ -1630,24 +1669,9 @@ const MessageRow = memo(function MessageRow({
             onUpdated={refreshVerifications} onAsk={onReviewAsk} />
         )}
 
-        {/* D1：核对行。只在这条回答**真的改过文件**时出现 ——
-            纯问答不需要「跑测试」入口。什么都不做也照样显示（它是显式状态），
-            不能因为没数据就整块消失，否则用户会默认「应该没问题」，
-            而这正是「Agent 说完成就算完成」那个洞。
-            内容已并成一行「本轮核对」，展开才是原来的验证 / 文件核对面板。 */}
-        {message.role === 'assistant' &&
-          !message.isStreaming &&
-          !message.error &&
-          !statusSettling && /* 散开定格播完再挂载（粒子状态行，2026-11-18） */
-          !!message.id &&
-          !!currentSessionId &&
-          hasFileEdits(toBlocks(message)) && (
-            /* D1：验证 + 文件核对并成一条「本轮核对」。
-               原先是两条并列的状态行（A97 验证 / A99 文件核对），
-               每条都带标题与说明；一轮改过文件的回答下面因此常驻
-               三行（过程摘要 + 验证 + 核对），而九成时间内容是
-               「0 验证 / 未核对」。展开后仍是原来那两个面板本身。 */
+        {canAudit && (!groupMode || auditOpen) && (
             <RoundAudit
+              embedded={groupMode}
               sessionId={currentSessionId}
               messageId={message.id}
               cwd={sessionCwd ?? undefined}
@@ -1657,44 +1681,53 @@ const MessageRow = memo(function MessageRow({
             />
           )}
 
-        {/* P6 成本统计：耗时 / 费用 / token 一行小字，跟在气泡下面。
-            没有用量数据时 formatUsage 返回 null，整行不渲染 ——
-            不显示「0 秒 · $0.00」冒充「这次没花钱」。
-            已知取舍：数据显示与 run_end 同帧到达，预占一行会让流式期常驻空白，
-            故不预占，收尾帧净增 24.5px 保持现状（不是待修 bug）。 */}
-        {message.role === 'assistant' && usageText && !statusSettling && (
-          <span
-            className="text-secondary"
-            style={{ color: 'var(--td-text-color-placeholder)' }}
-            data-usage={usageText}
-          >
-            {usageText}
-          </span>
-        )}
-
-        {/* 消息操作行：复制 / 重新生成 / 分享 / 分支（A55 删了赞踩与代码两个）。
-            只在「流式已结束、且没有报错」时出现 —— 正在生成或报错时不给
-            用户提供对半成品的操作。 */}
-        {message.role === 'assistant' && !message.isStreaming && !message.error && !statusSettling && (
-          <MessageActions
-            /* A149：复制出去的内容必须与屏幕上看到的一致 —— 正文在渲染层
-               去了 emoji，这里不跟着去，用户复制回来会发现「屏幕上没有的
-               表情又冒出来了」。分享文本（完整 Markdown）刻意不过滤：
-               它是导出给别的工具的原料，改动越少越安全。 */
-            text={stripEmoji(readAnswerDocument(hideFormulaEvidence(textOfBlocks(toBlocks(message)))).text)}
-            shareText={messageToMarkdown(message)}
-            onRegenerate={onRegenerate ? () => onRegenerate(message) : undefined}
-            onBranch={onBranch ? () => onBranch(message) : undefined}
-            onForward={onForward ? () => onForward(message) : undefined}
-          />
+        {showFooter && (!message.error || footerUsage) && (
+          <div className="tc-actions tc-actions-assistant mt-0.5 flex items-center gap-0.5">
+            {!message.error && <MessageActions
+              /* 复制与屏幕正文一致，分享保留完整 Markdown。 */
+              text={stripEmoji(readAnswerDocument(hideFormulaEvidence(textOfBlocks(toBlocks(message)))).text)}
+              shareText={messageToMarkdown(message)}
+              onRegenerate={onRegenerate ? () => onRegenerate(message) : undefined}
+              onBranch={onBranch ? () => onBranch(message) : undefined}
+              onForward={onForward ? () => onForward(message) : undefined}
+            />}
+            {groupMode && canAudit && (
+              <button type="button" className="tc-act-btn" title={t('chat.audit.title')}
+                aria-label={t('chat.audit.title')} aria-expanded={auditOpen}
+                onClick={() => setAuditOpen(open => !open)}>
+                <ClipboardCheck size={16} aria-hidden="true" />
+              </button>
+            )}
+            {footerUsage && <span className="tc-msg-usage" data-usage={footerUsage} title={footerUsage}>{footerUsage}</span>}
+            {footerTime && <span className="tc-msg-time" data-msg-time title={footerTime}>
+              <span className="tc-msg-date">{footerTime.slice(0, -5)}</span>{footerTime.slice(-5)}
+            </span>}
+          </div>
         )}
       </div>
     </div>
   );
 });
 
+// Scrolling mounts just the rows crossing the window, without reconciling the full timeline.
+function HistoryRow({ message, index, pinned, listeners, children }: {
+  message: Message; index: number; pinned: boolean; listeners: HistoryListeners; children: React.ReactNode;
+}) {
+  const [visible, setVisible] = useState(false);
+  useLayoutEffect(() => {
+    listeners.set(message.id, setVisible);
+    return () => { listeners.delete(message.id); };
+  }, [listeners, message.id]);
+  return <div data-history-slot={message.id} data-history-index={index} className="min-w-0">
+    {pinned || message.isStreaming || visible ? children :
+      <div id={'msg-' + message.id} data-message-id={message.id} style={{ height: historyHeight(message) }} aria-hidden="true" />}
+  </div>;
+}
+
 interface ChatMessagesProps {
+  historyOrigin?: 'latest' | 'start';
   messages: Message[];
+  switches?: SessionSwitch[];
   models: Model[];
   messagesEndRef: React.RefObject<HTMLDivElement>;
   /**
@@ -1722,7 +1755,7 @@ interface ChatMessagesProps {
    * 重新生成：用这条 assistant 消息之前的最后一条 user 消息重跑一轮。
    * 不传时消息底部不显示「重新生成」按钮（群聊等暂不支持的场景）。
    */
-  onRegenerate?: (message: Message) => void;
+  onRegenerate?: (message: Message, action?: { freshNative?: boolean }) => void;
   /**
    * 分支：把「截至这条消息」的会话复制成一个新会话并跳过去。
    * 不传时不显示「分支」按钮。
@@ -1757,7 +1790,9 @@ interface ChatMessagesProps {
 }
 
 export function ChatMessages({
+  historyOrigin,
   messages,
+  switches,
   models,
   messagesEndRef,
   getAgent,
@@ -1784,6 +1819,7 @@ export function ChatMessages({
   const { t } = useTranslation();
   /** 消息区根节点：选区工具条用它判断「选区是不是在这片消息里」 */
   const rootRef = useRef<HTMLDivElement>(null);
+  const history = useMessageWindow(rootRef, messages, researchMode ? undefined : historyOrigin);
   /** A115：用户自己的资料（昵称 + 头像）—— 用户消息那颗头像用它渲染 */
   const userProfile = useUserProfile();
   /** A97：验证结果（按会话取一次，前端按 message_id 分组） */
@@ -1989,10 +2025,26 @@ export function ChatMessages({
     }
 
     if (block.type === 'artifact') {
-      if (!isStreaming && messageId && block.mediaType.startsWith('video/') && block.uri && chatVideoFile(block.uri)) {
+      if (!isStreaming && messageId && block.uri && chatAudioFile(block.uri)) {
+        return <AnswerAudio key={block.id} messageId={messageId} source={block.uri} label={block.name} note={block.description} />;
+      }
+      if (!isStreaming && messageId && block.uri && chatVideoFile(block.uri)) {
         return <AnswerVideo key={block.id} messageId={messageId} source={block.uri} label={block.name} />;
       }
       const isFileChanges = block.mediaType === 'application/vnd.clab.file-changes+json';
+      if (!isFileChanges && !block.mediaType.startsWith('image/') && block.uri && block.data === undefined) {
+        const remote = sanitizeHttpUrl(block.uri);
+        const localFile = !isStreaming && messageId ? chatDocumentFile(block.uri) : undefined;
+        if (remote || localFile) {
+          return <div key={block.id} data-artifact={block.id}>
+            <AnswerLinkCards messageId={messageId} items={[{
+              label: block.name, mediaType: block.mediaType, url: remote ?? block.uri,
+              host: remote ? hostOf(remote) : '', localFile,
+            }]} />
+            {block.description && <div className="text-caption text-[var(--td-text-color-secondary)]">{block.description}</div>}
+          </div>;
+        }
+      }
       const changedFiles = isFileChanges && Array.isArray(block.data)
         ? block.data.filter((item): item is { path: string; kind: string } =>
             !!item && typeof item === 'object' &&
@@ -2036,7 +2088,7 @@ export function ChatMessages({
           </div>
           {safeArtifactHref && (
             <a
-              className="mt-2 inline-flex text-caption underline"
+              className="mt-2 inline-flex min-h-8 items-center text-secondary underline"
               href={safeArtifactHref}
               target="_blank"
               rel="noreferrer"
@@ -2156,25 +2208,44 @@ export function ChatMessages({
     const failedAgent = failure ? resolveAgent(message.agentId) : undefined;
     const upstreamFailure = message.providerReceipt?.failure;
     const auth = failure?.kind === 'auth' && (!upstreamFailure || upstreamFailure.kind === 'unknown') && !message.providerReceipt?.notCalled;
+    const sessionMissing = failure?.kind === 'session-missing';
     const usesKey = failedAgent?.kind === 'http' || failedAgent?.apiKeyOnly;
     const networkHint = (failedAgent?.id ?? message.agentId) === 'antigravity'
       ? 'agentDetail.environmentNetwork' : 'chat.error.networkHint';
-    const FailureIcon = auth ? LogIn : CircleAlert;
+    const FailureIcon = auth ? LogIn : sessionMissing ? RefreshCw : CircleAlert;
     const errorBlock = failure ? (
       <section className="tc-chat-failure" data-chat-failure={failure.kind}>
         <span className="tc-chat-failure-icon"><FailureIcon size={17} aria-hidden="true" /></span>
         <div className="tc-chat-failure-content">
           <div className="tc-chat-failure-copy" role="status">
             <strong>{auth ? t(usesKey ? 'chat.error.credentialTitle' : 'chat.error.loginTitle', { name: failedAgent?.name ?? 'Agent' })
-              : t('chat.error.replyUnavailable')}</strong>
-            {(!upstreamFailure || upstreamFailure.kind === 'unknown') && <p>{message.providerReceipt?.notCalled ? failure.reason
+              : sessionMissing ? t('chat.error.sessionMissingTitle')
+              : t(failure.kind === 'balance' ? 'chat.error.balanceTitle' : 'chat.error.replyUnavailable')}</strong>
+            {failure.kind === 'balance' ? <p>{t('chat.error.balanceHint')}</p>
+              : sessionMissing ? <p>{t('chat.error.sessionMissingHint')}</p>
+              : (!upstreamFailure || upstreamFailure.kind === 'unknown') && <p>{message.providerReceipt?.notCalled ? failure.reason
               : auth ? t(usesKey ? 'chat.error.credentialHint' : 'chat.error.loginHint')
               : t(failure.kind === 'quota' ? 'chat.error.quotaHint' : failure.kind === 'network' ? networkHint : 'chat.error.retryHint')}</p>}
           </div>
           {auth && <AuthErrorActions agentId={message.agentId ?? failedAgent?.id} agent={failedAgent}
             onOpenCredential={onOpenCredential} onAuthRecovered={onAuthRecovered} />}
+          {sessionMissing && onRegenerate && (
+            <div className="tc-chat-failure-actions">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className="tc-btn-brand"
+                  data-chat-failure-new-session
+                  onClick={() => onRegenerate(message, { freshNative: true })}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                  {t('chat.error.sessionMissingAction')}
+                </button>
+              </div>
+            </div>
+          )}
           <details className="tc-chat-failure-details">
-            <summary><ChevronRight size={13} aria-hidden="true" />{t('chat.error.details')}</summary>
+            <summary><ChevronRight size={14} aria-hidden="true" />{t('chat.error.details')}</summary>
             <pre>{failure.message}</pre>
           </details>
         </div>
@@ -2197,6 +2268,7 @@ export function ChatMessages({
           <ProcessFlow
             blocks={blocks}
             isStreaming={!!message.isStreaming}
+            groupMode={groupMode}
             durationMs={message.durationMs}
             cwd={sessionCwd}
             at={messageClock}
@@ -2407,32 +2479,10 @@ export function ChatMessages({
   // 最新一条助手消息的 id —— 只有它的思考块默认展开。
   // 反向找第一条，而不是比索引：中途插入的编排叙述行（note）不该让「最后一条」
   // 错位，且最后一条可能是用户消息，此时没有消息需要默认展开。
-  const lastAssistantId = [...messages].reverse().find(m => m.role === 'assistant')?.id;
-  const roundUsage = useGroupTurnUsage(groupMode ? currentSessionId : undefined, messages.length, reviewPending);
-  const { usageAfter, coveredMessages } = useMemo(() => {
-    const positions = new Map(messages.map((message, index) => [message.id, index]));
-    const usageAfter = new Map<string, typeof roundUsage>();
-    const coveredMessages = new Set<string>();
-    for (const round of roundUsage) {
-      let anchor = round.promptId;
-      let last = positions.get(anchor ?? '') ?? -1;
-      for (const id of round.messageIds) {
-        coveredMessages.add(id);
-        const position = positions.get(id);
-        if (position !== undefined && position > last) {
-          anchor = id;
-          last = position;
-        }
-      }
-      if (anchor && last >= 0) {
-        const list = usageAfter.get(anchor) ?? [];
-        list.push(round);
-        usageAfter.set(anchor, list);
-      }
-    }
-    return { usageAfter, coveredMessages };
-  }, [messages, roundUsage]);
-
+  let lastAssistantId: string | undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant') { lastAssistantId = messages[i].id; break; }
+  }
   const { rows, lastQuestionIndex } = useMemo(() => {
     const grouped: (Message | Message[])[] = [];
     let lastQuestionIndex = -1;
@@ -2447,12 +2497,73 @@ export function ChatMessages({
         grouped.push(message);
       } else {
         const previous = grouped.at(-1);
-        if (Array.isArray(previous) && !usageAfter.has(previous[previous.length - 1].id)) previous.push(message);
+        if (Array.isArray(previous)) previous.push(message);
         else grouped.push([message]);
       }
     }
     return { rows: grouped, lastQuestionIndex };
-  }, [messages, researchMode, usageAfter]);
+  }, [messages, researchMode]);
+
+  const switchModelLabel = useCallback((modelId: string) => {
+    const id = (modelId ?? '').trim();
+    if (!id) return t('chat.switch.defaultModel');
+    const known = models.find(model => model.modelId === id);
+    if (known?.name) return known.name;
+    if (id === ZCODE_NATIVE_MODEL) return t('chat.switch.zcodeNative');
+    return parseZcodeModelId(id)?.modelId ?? id;
+  }, [models, t]);
+  const switchAgentLabel = useCallback((agentId: string | null) => {
+    if (!agentId) return t('chat.switch.unknownAgent');
+    return getAgent?.(agentId)?.name ?? agentId;
+  }, [getAgent, t]);
+  const renderSwitchRow = (event: SessionSwitch) => {
+    const modelSwitch = event.kind === 'model';
+    const kindLabel = t(modelSwitch ? 'chat.switch.model' : 'chat.switch.agent');
+    const fromLabel = modelSwitch ? switchModelLabel(event.fromModel) : switchAgentLabel(event.fromAgentId);
+    const toLabel = modelSwitch ? switchModelLabel(event.toModel) : switchAgentLabel(event.toAgentId);
+    const fromModel = modelSwitch ? models.find(model => model.modelId === event.fromModel) : undefined;
+    const toModel = modelSwitch ? models.find(model => model.modelId === event.toModel) : undefined;
+    const renderEndpoint = (side: 'from' | 'to', label: string) => {
+      const isFrom = side === 'from';
+      const modelId = isFrom ? event.fromModel : event.toModel;
+      const catalog = isFrom ? fromModel : toModel;
+      const agentId = isFrom ? event.fromAgentId : event.toAgentId;
+      return (
+        <span
+          data-switch-from={isFrom ? '' : undefined}
+          data-switch-to={isFrom ? undefined : ''}
+          className="inline-flex min-w-0 max-w-full items-center gap-1.5"
+          title={label}
+        >
+          {modelSwitch
+            ? <ModelAvatar id={modelId} name={catalog?.name ?? label} provider={catalog?.providerName} size={18} />
+            : <AgentAvatar id={agentId ?? undefined} name={label} tileSize={18} showTooltip={false} />}
+          <span className="min-w-0 truncate text-body text-[var(--td-text-color-primary)]">{label}</span>
+        </span>
+      );
+    };
+    return (
+      <section
+        key={`switch-${event.id}`}
+        data-session-switch-row
+        data-switch-kind={event.kind}
+        data-switch-id={event.id}
+        role="group"
+        aria-label={t('chat.switch.aria', { kind: kindLabel, from: fromLabel, to: toLabel })}
+        className="flex min-h-[38px] min-w-0 flex-wrap items-center gap-x-2 gap-y-1 py-1.5 text-secondary"
+      >
+        <ArrowLeftRight size={14} strokeWidth={1.75} aria-hidden="true"
+          className="shrink-0 text-[var(--td-text-color-secondary)]" />
+        <span className="shrink-0 font-medium text-[var(--td-text-color-secondary)]">{kindLabel}</span>
+        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+          {renderEndpoint('from', fromLabel)}
+          <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true"
+            className="shrink-0 text-[var(--td-text-color-secondary)]" />
+          {renderEndpoint('to', toLabel)}
+        </span>
+      </section>
+    );
+  };
 
   const renderRow = (message: Message) => (
     <MessageRow
@@ -2465,7 +2576,7 @@ export function ChatMessages({
       hasReviewSnapshot={reviewIds.has(message.id)}
       refreshVerifications={refreshVerifications}
       currentSessionId={currentSessionId}
-      assistantName={currentSessionId === ASSISTANT_SESSION_ID ? sessionTitle || ASSISTANT_SESSION_TITLE : undefined}
+      assistantName={message.assistantName ?? (currentSessionId === ASSISTANT_SESSION_ID ? sessionTitle || ASSISTANT_SESSION_TITLE : undefined)}
       sessionCwd={sessionCwd}
       reviewPending={reviewPending}
       onReviewAsk={onReviewAsk}
@@ -2473,7 +2584,7 @@ export function ChatMessages({
       toBlocks={toBlocks}
       messageToMarkdown={messageToMarkdown}
       formatModelName={formatModelName}
-      groupUsageCovered={coveredMessages.has(message.id)}
+      groupMode={groupMode}
       renderContent={renderContent}
       onShowAgentDetail={onShowAgentDetail}
       onEditMessage={onEditMessage}
@@ -2484,6 +2595,60 @@ export function ChatMessages({
   );
   const recentSteps = renderResearchActivity
     ? rows.slice(lastQuestionIndex + 1).filter(Array.isArray).flat() : [];
+  const renderHistoryRow = (message: Message, index: number) => {
+    if (!history.enabled || message.note) return renderRow(message);
+    return <HistoryRow message={message} index={index} pinned={history.pinned(index)} listeners={history.listeners}>
+      {renderRow(message)}
+    </HistoryRow>;
+  };
+  const timeline = useMemo(() => {
+    const visibleSwitches = groupMode ? [] : switches ?? [];
+    if (visibleSwitches.length === 0) {
+      return rows.map((row, index) => ({ kind: 'row' as const, row, index }));
+    }
+    const orderedSwitches = visibleSwitches
+      .map((event, seq) => {
+        const at = Date.parse(event.createdAt);
+        return { event, at: Number.isFinite(at) ? at : 0, seq };
+      })
+      .sort((a, b) => a.at - b.at || a.seq - b.seq);
+    const rowTime = (row: Message | Message[]) => {
+      const last = Array.isArray(row) ? row[row.length - 1] : row;
+      const at = last?.timestamp instanceof Date ? last.timestamp.getTime() : 0;
+      return Number.isFinite(at) ? at : 0;
+    };
+    const items: Array<
+      | { kind: 'row'; row: Message | Message[]; index: number }
+      | { kind: 'switch'; event: SessionSwitch }
+    > = [];
+    let rowIndex = 0;
+    let switchIndex = 0;
+    while (rowIndex < rows.length || switchIndex < orderedSwitches.length) {
+      const nextRow = rows[rowIndex];
+      const nextSwitch = orderedSwitches[switchIndex];
+      if (nextRow !== undefined && (!nextSwitch || rowTime(nextRow) <= nextSwitch.at)) {
+        items.push({ kind: 'row', row: nextRow, index: rowIndex });
+        rowIndex++;
+      } else if (nextSwitch) {
+        items.push({ kind: 'switch', event: nextSwitch.event });
+        switchIndex++;
+      }
+    }
+    // 同一位置连续切换只留最新状态，避免堆叠多条记录。
+    const visible: typeof items = [];
+    for (const item of items) {
+      const last = visible.length - 1;
+      const previous = visible[last];
+      if (item.kind === 'switch' && previous?.kind === 'switch') {
+        // 换人后可能紧接着手选模型。状态行仍只展示最后一次切换，另保留对应的交接快照。
+        visible[last] = item.event.kind === 'model' && previous.event.handoffSummary
+          ? { ...item, event: { ...item.event, handoffSummary: previous.event.handoffSummary } }
+          : item;
+      } else visible.push(item);
+    }
+    return visible;
+  }, [rows, switches, groupMode]);
+
   const renderResearchProcess = (steps: Message[], inline = false) => {
     const title = steps.some(message => message.error || message.blocks?.some(block => block.type === 'error'))
       ? t('chat.research.processIncomplete') : t('chat.research.process');
@@ -2507,14 +2672,26 @@ export function ChatMessages({
       data-msg-list
       onCopy={handleCopy}
     >
-      {rows.map((row, index) => (
-        <Fragment key={Array.isArray(row) ? row[0].id : row.id}>
-          {Array.isArray(row)
-            ? (!renderResearchActivity || index <= lastQuestionIndex) && renderResearchProcess(row)
-            : renderRow(row)}
-          {usageAfter.get(Array.isArray(row) ? row[row.length - 1].id : row.id)?.map(round => (
-            <GroupTurnUsage key={round.id} round={round} getAgent={getAgent} />
-          ))}
+      {timeline.map(item => item.kind === 'switch' ? (
+        <Fragment key={item.event.id}>
+          {renderSwitchRow(item.event)}
+          {item.event.handoffSummary && (
+            <details data-handoff-summary className="group -mt-6 min-w-0 pl-5 text-caption text-[var(--td-text-color-secondary)]">
+              <summary className="flex min-h-8 w-fit cursor-pointer items-center gap-1 rounded focus-visible:shadow-[var(--tc-focus-shadow)]">
+                <ChevronRight size={14} className="group-open:rotate-90" aria-hidden="true" />
+                {t('chat.switch.handoff')}
+              </summary>
+              <div className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-body [overflow-wrap:anywhere]">
+                {item.event.handoffSummary}
+              </div>
+            </details>
+          )}
+        </Fragment>
+      ) : (
+        <Fragment key={Array.isArray(item.row) ? item.row[0].id : item.row.id}>
+          {Array.isArray(item.row)
+            ? (!renderResearchActivity || item.index <= lastQuestionIndex) && renderResearchProcess(item.row)
+            : renderHistoryRow(item.row, item.index)}
         </Fragment>
       ))}
       {renderResearchActivity?.(recentSteps.length ? renderResearchProcess(recentSteps, true) : undefined)}

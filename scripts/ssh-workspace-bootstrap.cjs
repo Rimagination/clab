@@ -2,7 +2,7 @@
 const fs = require('node:fs/promises');
 const { openSync, closeSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
-const { createHash, randomBytes } = require('node:crypto');
+const { createHash, createHmac, randomBytes } = require('node:crypto');
 const { homedir } = require('node:os');
 const { join } = require('node:path');
 const { gunzipSync } = require('node:zlib');
@@ -14,15 +14,35 @@ const lockFile = join(root, 'install.lock');
 const reply = result => console.log('CLAB_SSH_WORKSPACE ' + JSON.stringify(result));
 
 async function readState() {
-  try { return JSON.parse(await fs.readFile(stateFile, 'utf8')); } catch { return null; }
+  try {
+    const info = await fs.lstat(stateFile);
+    if (!info.isFile() || info.size > 4096 || (process.getuid && info.uid !== process.getuid())) throw new Error();
+    if (process.getuid && (info.mode & 0o077)) await fs.chmod(stateFile, 0o600);
+    const state = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+    if (!Number.isInteger(state.port) || state.port < 1 || state.port > 65535 ||
+        typeof state.token !== 'string' || !/^[a-f0-9]{64}$/.test(state.token)) throw new Error();
+    return { port: state.port, token: state.token };
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error('workspace-unverified');
+  }
 }
 
 async function healthy(state) {
-  if (!state || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535 || !/^[a-f0-9]{64}$/.test(state.token)) return false;
-  const response = await fetch(`http://127.0.0.1:${state.port}/api/ssh-workspace/health`, {
-    headers: { 'x-clab-token': state.token }, redirect: 'error', signal: AbortSignal.timeout(900),
-  }).catch(() => null);
-  return response?.ok && (await response.json().catch(() => null))?.managed === true;
+  if (!state) return false;
+  // The previous port may now belong to a different process. Never send its bearer token.
+  const nonce = randomBytes(24).toString('hex');
+  const expected = createHmac('sha256', state.token).update('clab-workspace-v1:' + nonce).digest('hex');
+  try {
+    const response = await fetch(`http://127.0.0.1:${state.port}/api/ssh-workspace/proof/${nonce}`, {
+      redirect: 'error', signal: AbortSignal.timeout(1500),
+    });
+    if (response.ok && Number(response.headers.get('content-length') ?? Infinity) <= 256 &&
+        (await response.json())?.proof === expected) return true;
+  } catch (error) {
+    if (error.cause?.code === 'ECONNREFUSED') return false;
+  }
+  throw new Error('workspace-unverified');
 }
 
 async function payload() {
@@ -81,23 +101,30 @@ async function start(directory) {
   let exited = false;
   child.once('error', () => { exited = true; });
   child.once('exit', () => { exited = true; });
-  for (let i = 0; i < 100 && !exited; i++) {
-    const text = await fs.readFile(log, 'utf8');
-    const ready = text.split(/\r?\n/).find(line => line.startsWith('@@OPC-HARNESS@@'));
-    if (ready) {
-      const { port } = JSON.parse(ready.slice('@@OPC-HARNESS@@'.length).trim());
-      const state = { port, token };
-      if (await healthy(state)) {
-        const next = stateFile + '.tmp';
-        await fs.writeFile(next, JSON.stringify(state), { mode: 0o600 });
-        await fs.rename(next, stateFile);
-        child.unref();
-        return state;
+  let saved = false;
+  try {
+    for (let i = 0; i < 100 && !exited; i++) {
+      const text = await fs.readFile(log, 'utf8');
+      const ready = text.split(/\r?\n/).find(line => line.startsWith('@@OPC-HARNESS@@'));
+      if (ready) {
+        const { port } = JSON.parse(ready.slice('@@OPC-HARNESS@@'.length).trim());
+        if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('workspace-unverified');
+        const state = { port, token };
+        if (await healthy(state)) {
+          const next = stateFile + '.' + randomBytes(12).toString('hex') + '.tmp';
+          await fs.writeFile(next, JSON.stringify(state), { mode: 0o600, flag: 'wx', flush: true });
+          try { await fs.rename(next, stateFile); }
+          finally { await fs.unlink(next).catch(() => {}); }
+          saved = true;
+          child.unref();
+          return state;
+        }
       }
+      await wait(180);
     }
-    await wait(180);
+  } finally {
+    if (!saved && !exited) child.kill();
   }
-  if (!exited) child.kill();
   throw new Error('远程 Clab 服务未启动。请检查目标主机的 ~/.clab-ssh/host-*.log。');
 }
 
@@ -107,7 +134,11 @@ async function main() {
   if (spawnSync('git', ['--version'], { windowsHide: true, stdio: 'ignore' }).status !== 0) throw new Error('远程主机的 SSH 环境中找不到 Git。');
   const buffer = await payload();
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
-  for (let i = 0; i < 900; i++) {
+  const info = await fs.lstat(root);
+  if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) throw new Error('workspace-unverified');
+  if (process.getuid) await fs.chmod(root, 0o700);
+  const deadline = Date.now() + 220_000;
+  while (Date.now() < deadline) {
     const state = await readState();
     if (await healthy(state)) return state;
     let lock;
@@ -130,4 +161,4 @@ async function main() {
   throw new Error('远程 Clab 正在初始化，请稍后重试。');
 }
 
-main().then(reply).catch(error => { reply({ error: error.message }); process.exitCode = 1; });
+main().then(reply).catch(error => { reply({ error: error.message === 'workspace-unverified' ? error.message : 'workspace-startup' }); process.exitCode = 1; });

@@ -29,8 +29,8 @@ export function ImageBubble({ image }: ImageBubbleProps) {
               {caption}
             </span>
           )}
-          {image.size && <span>· {image.size}</span>}
-          {image.model && <span>· {image.model}</span>}
+          {image.size && <span>{image.size}</span>}
+          {image.model && <span>{image.model}</span>}
         </div>
       )}
 

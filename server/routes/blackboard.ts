@@ -6,15 +6,15 @@
  */
 
 import type { Express } from 'express';
-import { getLatestGroupState, getSession, listGroupStateVersions } from '../db.js';
-import { archiveBlackboardToMemory, pinToBlackboard } from '../blackboard.js';
+import { getSession, listGroupStateVersions } from '../db.js';
+import { archiveBlackboardToMemory, getTaskBlackboard, pinToBlackboard, resolveTaskBlackboard } from '../blackboard.js';
 
 export function registerBlackboardRoutes(app: Express): void {
   app.get('/api/blackboard', (req, res) => {
     try {
       const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
       if (!sessionId) return res.status(400).json({ error: '缺少 sessionId' });
-      const state = getLatestGroupState(sessionId);
+      const state = getTaskBlackboard(sessionId);
       const withHistory = req.query.history === '1' || req.query.history === 'true';
       res.json({
         state,
@@ -23,6 +23,15 @@ export function registerBlackboardRoutes(app: Express): void {
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
+  });
+
+  app.post('/api/blackboard/resolve', (req, res) => {
+    const { sessionId, version } = req.body ?? {};
+    if (typeof sessionId !== 'string' || !Number.isSafeInteger(version) || version < 1) return res.sendStatus(400);
+    if (getSession(sessionId)?.kind !== 'group') return res.sendStatus(404);
+    const state = resolveTaskBlackboard(sessionId, version);
+    if (!state) return res.sendStatus(409);
+    res.json({ state });
   });
 
   app.post('/api/blackboard/archive', (req, res) => {

@@ -50,6 +50,7 @@ interface EnumSelectProps<T extends string> {
   onChange: (next: T) => void;
   disabled?: boolean;
   size?: 'default' | 'compact' | 'field';
+  align?: 'start' | 'end';
   showHints?: boolean;
   /**
    * 选项节点上的 data 锚点。
@@ -80,6 +81,7 @@ export function EnumSelect<T extends string>({
   onChange,
   disabled = false,
   size = 'default',
+  align = 'end',
   showHints = false,
   optionAttrs,
   triggerAttrs,
@@ -118,12 +120,13 @@ export function EnumSelect<T extends string>({
       return;
     }
     const width = Math.min(Math.max(rect.width, showHints ? 324 : 152), window.innerWidth - 16);
+    const left = align === 'start' ? rect.left : rect.right - width;
     setGeometry({
       width, maxHeight,
-      left: Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8)),
+      left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
       ...(up ? { bottom: window.innerHeight - rect.top + 4 } : { top: rect.bottom + 4 }),
     });
-  }, [options.length, showHints]);
+  }, [align, options.length, showHints]);
 
   const close = useCallback((refocus: boolean) => {
     setOpen(false);

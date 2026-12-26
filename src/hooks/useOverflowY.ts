@@ -42,6 +42,8 @@ export function useOverflowY<T extends HTMLElement>() {
     if (!el) return;
     // +2 是给亚像素留的余量：小数高度下 scrollHeight 可能比 clientHeight
     // 大 1px 却没有任何可滚内容，那时弹遮罩只会闪一下。
+    // `.tc-scroll-fade` 的 padding-bottom 恒为 --tc-fade-h、不随 data-fade 变，
+    // 所以这里的 scrollHeight 与回写结果无关，判定只有一个稳定解。
     const check = () => setOverflowing(el.scrollHeight > el.clientHeight + 2);
     check();
 

@@ -235,7 +235,7 @@ ok(nullTiming.timing?.t2 === null, '本轮无正文时 t2=null 原样下发，�
 // ── 4. comingSoon 数据隔离 ───────────────────────────────────────────────
 group('4. 「即将接入」占位清单隔离');
 const list = soon.COMING_SOON_AGENTS;
-eq(list.length, 9, '精选 9 家（DSH 2026-11-24 转正后；肯定式：清单不是空的）');
+eq(list.length, 3, '精选剩余 3 家（7 条已于 2026-12 转正后移除；肯定式：清单不是空的）');
 eq(new Set(list.map(a => a.id)).size, list.length, 'id 无重复');
 ok(list.every(a => a.id && a.name && a.vendor && a.reason && a.color), '每家字段完整');
 ok(list.every(a => ['acp', 'stream-json', 'evaluating'].includes(a.tier)), 'tier 取值合法');
@@ -243,7 +243,7 @@ ok(list.every(a => ['soon', 'planned'].includes(a.status)), 'status 取值合法
 ok(list.every(a => !/20\d\d|v\d+\.\d+|Q[1-4]/i.test(a.reason)), 'reason 不给日期 / 版本 / 季度承诺');
 eq(soon.COMING_SOON_STATUS_LABEL.soon, '即将接入', '状态文案口径');
 eq(soon.COMING_SOON_STATUS_LABEL.planned, '规划中', '规划中文案口径');
-eq(soon.comingSoonIds().length, 9, 'comingSoonIds() 可用于闸门比对');
+eq(soon.comingSoonIds().length, 3, 'comingSoonIds() 可用于闸门比对');
 
 // 否定式：占位 id 绝不能出现在真 Agent 定义里
 const defsSrc = code('server/agents/definitions.ts');
@@ -313,9 +313,9 @@ ok(
   'configured 归属二次过滤（CLI 按 agentIds、用户路由按 agentId）'
 );
 ok((customRoutes.match(/^\s+configured,$/gm) ?? []).length >= 3, 'models 路由三个返回分支都带平级 configured');
-/* 2026-11-15：可切换性改由配置读取层声明（ZCode 不声明 ⇒ 缺省只读；
-   Kimi Code 声明 true 是因为它的 --model 真生效）。钉住「缺省 = false」，
-   别哪天把缺省改成 true 把只读清单放成假控件。 */
+/* 2026-11-15：可切换性改由配置读取层声明（缺省 false；
+   ZCode 按轮临时 overlay、Kimi Code 的 --model 显式声明 true）。
+   钉住「缺省 = false」，别哪天把缺省改成 true 把不可选清单放成假控件。 */
 ok(hasLine(customRoutes, /selectable:\s*fromConfig\.selectable\s*\?\?\s*false,/),
   '否定式：agent-config 缺省只读（selectable 缺省 false）');
 ok(hasLine(routing, /configuredLookup\?\.\(agentId, requested\)/), '白名单分支放行本机配置模型');

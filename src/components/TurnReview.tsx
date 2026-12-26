@@ -240,7 +240,7 @@ function VerificationSummary({ checks, versions, onDetails, detailsOpen }: {
     <h3>{t('chat.review.verification')}</h3>
     <strong role="status">{state === 'pass' ? <Check size={15} aria-hidden="true" /> : null} {t(`chat.review.result.${state}`)}</strong>
     {matching.length > 0 && <p>{t('chat.review.checkedCount', { passed: matching.length - failed.length, total: matching.length })}
-      {matching.length < checks.length && <> · {t('chat.review.otherChecks', { count: checks.length - matching.length })}</>}
+      {matching.length < checks.length && <>，{t('chat.review.otherChecks', { count: checks.length - matching.length })}</>}
     </p>}
     {selected && <button type="button" className="turn-review-detail-trigger turn-review-verify-trigger" aria-expanded={detailsOpen}
       data-review-failed-cases={failedCases || undefined}
@@ -707,10 +707,10 @@ export function TurnReviewButton({ sessionId, messageId, pending, hasSnapshot, r
               label: [item.path, t(item.revertedAt ? 'chat.review.reverted' : `chat.review.kind.${item.kind}`),
                 item.reviewed.length && t('chat.review.reviewedCount', { count: item.reviewed.length }),
                 !item.revertedAt && item.revertedHunks?.length && t('chat.review.revertedCount', { count: item.revertedHunks.length }),
-              ].filter(Boolean).join(' · '),
+              ].filter(Boolean).join('，'),
             }))} />
           <div className="turn-review-file-actions">
-            <span data-review-progress>{t('chat.review.fileCount', { count: files.length })} · {t('chat.review.reviewedCount', { count: files.reduce((sum, item) => sum + item.reviewed.length, 0) })}</span>
+            <span data-review-progress>{t('chat.review.fileCount', { count: files.length })}，{t('chat.review.reviewedCount', { count: files.reduce((sum, item) => sum + item.reviewed.length, 0) })}</span>
             <button type="button" className="tc-btn-secondary" onClick={() => setExpandedPreference(!expanded)}>
               {expanded ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
               {t(expanded ? 'chat.review.exitExpanded' : 'chat.review.expand')}

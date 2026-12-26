@@ -47,7 +47,7 @@ export function agentStatusCopy(agent: {
 
   const primary =
     label && summary && !summary.includes(label)
-      ? `${label} · ${summary}`
+      ? `${label}，${summary}`
       : summary || label;
 
   return { primary, detail: detail ? detail.trim() : undefined };

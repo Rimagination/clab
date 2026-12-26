@@ -29,11 +29,15 @@ import {
   type ProviderDialect,
 } from '../../shared/providerUrl.js';
 
+export type ProviderTestDialect = ProviderDialect | 'openai-responses';
+
 export interface ProviderTestInput {
   baseUrl: string;
-  dialect: ProviderDialect;
+  dialect: ProviderTestDialect;
   /** 明文 Key。调用方负责从凭据存储取，绝不回传前端 */
   apiKey: string;
+  /** 鉴权头：anthropic 默认 x-api-key，bearer 时改用 Authorization */
+  authType?: 'api-key' | 'bearer';
   /** 要实测的模型。为空则只测地址与 Key，不发对话 */
   model?: string;
   timeoutMs?: number;
@@ -67,8 +71,19 @@ export interface ModelListResult {
 /** 对话测试最多等多久。给足上游冷启动时间，但别让界面转一分钟 */
 const DEFAULT_TIMEOUT_MS = 20000;
 
-function authHeaders(dialect: ProviderDialect, key: string): Record<string, string> {
+export function authHeaders(
+  dialect: ProviderTestDialect,
+  key: string,
+  authType: 'api-key' | 'bearer' = 'api-key'
+): Record<string, string> {
   if (dialect === 'anthropic') {
+    if (authType === 'bearer') {
+      return {
+        authorization: `Bearer ${key}`,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+      };
+    }
     return {
       'x-api-key': key,
       'anthropic-version': '2023-06-01',
@@ -82,14 +97,22 @@ function authHeaders(dialect: ProviderDialect, key: string): Record<string, stri
 }
 
 /** 最小对话请求体。max_tokens 压到最小，问一句「ping」即可确认链路 */
-function chatBody(dialect: ProviderDialect, model: string): Record<string, unknown> {
+function chatBody(dialect: ProviderTestDialect, model: string): Record<string, unknown> {
   if (dialect === 'anthropic') {
     return { model, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] };
   }
   if (dialect === 'gemini') {
     return { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] };
   }
+  if (dialect === 'openai-responses') {
+    return { model, input: 'ping', max_output_tokens: 16 };
+  }
   return { model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16, stream: false };
+}
+
+export function testChatUrl(baseUrl: string, dialect: ProviderTestDialect, model: string): string {
+  if (dialect === 'openai-responses') return `${normalizeBaseUrl(baseUrl)}/responses`;
+  return chatUrlOf(baseUrl, dialect, model, false);
 }
 
 interface RawResponse {
@@ -104,12 +127,13 @@ interface RawResponse {
  * 测试场景不需要流式：整段读完更好判断，也避免「SSE 里其实混着错误」
  * 这种半对半错的状态。
  */
-function rawRequest(
+export function rawRequest(
   method: 'GET' | 'POST',
   url: string,
   headers: Record<string, string>,
   body: Record<string, unknown> | undefined,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
     let parsed: URL;
@@ -134,6 +158,7 @@ function rawRequest(
       hostname: parsed.hostname,
       port,
       path: `${parsed.pathname}${parsed.search}`,
+      signal,
       method,
       headers: h,
     };
@@ -158,7 +183,10 @@ function rawRequest(
     const req = transport.request(opts, res => {
       let raw = '';
       res.setEncoding('utf8');
-      res.on('data', c => (raw += c));
+      res.on('data', c => {
+        raw += c;
+        if (signal && raw.length > 128 * 1024) res.destroy(new Error('模型响应过长'));
+      });
       res.on('end', () => {
         clearTimeout(timer);
         resolve({
@@ -217,7 +245,7 @@ function explainNetworkError(err: Error): string {
 }
 
 /** 状态码 → 人话。404 单独给「检查地址」的提示，这是最高频的坑 */
-function explainStatus(status: number, raw: string, dialect: ProviderDialect): string {
+function explainStatus(status: number, raw: string, dialect: ProviderTestDialect): string {
   const detail = upstreamMessage(raw);
   const suffix = detail ? `：${detail}` : '';
   if (status === 401) return `API Key 无效或已过期（401）${suffix}`;
@@ -235,7 +263,7 @@ function explainStatus(status: number, raw: string, dialect: ProviderDialect): s
   return `请求失败（${status}）${suffix}`;
 }
 
-function parseModelIds(raw: string, dialect: ProviderDialect): string[] {
+function parseModelIds(raw: string, dialect: ProviderTestDialect): string[] {
   try {
     const o = JSON.parse(raw) as {
       data?: Array<{ id?: string; name?: string }>;
@@ -273,7 +301,7 @@ export async function listProviderModels(
     res = await rawRequest(
       'GET',
       modelsUrlOf(baseUrl),
-      authHeaders(input.dialect, input.apiKey),
+      authHeaders(input.dialect, input.apiKey, input.authType),
       undefined,
       timeoutMs
     );
@@ -300,7 +328,7 @@ export async function listProviderModels(
 export async function testProvider(input: ProviderTestInput): Promise<ProviderTestResult> {
   const baseUrl = normalizeBaseUrl(input.baseUrl);
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const chatUrl = chatUrlOf(baseUrl, input.dialect, input.model || '{model}', false);
+  const chatUrl = testChatUrl(baseUrl, input.dialect, input.model || '{model}');
   const steps: ProviderTestStep[] = [];
   const models: string[] = [];
 
@@ -330,7 +358,7 @@ export async function testProvider(input: ProviderTestInput): Promise<ProviderTe
     const res = await rawRequest(
       'GET',
       modelsUrlOf(baseUrl),
-      authHeaders(input.dialect, input.apiKey),
+      authHeaders(input.dialect, input.apiKey, input.authType),
       undefined,
       timeoutMs
     );
@@ -380,8 +408,8 @@ export async function testProvider(input: ProviderTestInput): Promise<ProviderTe
   try {
     const res = await rawRequest(
       'POST',
-      chatUrlOf(baseUrl, input.dialect, input.model, false),
-      authHeaders(input.dialect, input.apiKey),
+      testChatUrl(baseUrl, input.dialect, input.model),
+      authHeaders(input.dialect, input.apiKey, input.authType),
       chatBody(input.dialect, input.model),
       timeoutMs
     );

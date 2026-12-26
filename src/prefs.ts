@@ -31,6 +31,7 @@ import type { CloseBehavior } from '../shared/close-behavior';
 import type { LinkOpenMode } from './answer/linkRouter';
 import type { AnswerLanguage } from '../shared/answer-language';
 import type { InterfaceLanguage } from '../shared/interface-language';
+import type { AccentPreset } from '../shared/accent-preset';
 import { api } from './api';
 
 /** 与 `server/preferences.ts` 的 `Prefs` 一一对应（那边是事实来源） */
@@ -45,6 +46,7 @@ export interface Prefs {
   sidebarCollapsed?: boolean;
   glow?: GlowPrefs;
   defaultModel?: string;
+  sendWithModifier?: boolean;
   /** 关闭窗口的行为（A154），三档见 `shared/close-behavior.ts` */
   closeBehavior?: CloseBehavior;
   /** 正文外链的默认打开方式（A174）：系统浏览器 / 应用内浏览 */
@@ -56,6 +58,12 @@ export interface Prefs {
    * 解析与回落规则见 `shared/interface-language.ts`。
    */
   interfaceLanguage?: InterfaceLanguage;
+  /** 主题色预设：graphite（默认）/ tsinghua / wechat / claude / ocean */
+  accentPreset?: AccentPreset;
+  /** 纯净模式逐 Agent 开关（Pi 缺省开，其余缺省关） */
+  pureModeAgents?: Record<string, boolean>;
+  /** 名片设置的逐 Agent 新会话默认模型 */
+  agentDefaultModels?: Record<string, string>;
 }
 
 export type PrefsPatch = { [K in keyof Prefs]?: Prefs[K] | null };
@@ -94,6 +102,18 @@ export function bootPref<K extends keyof Prefs>(key: K): Prefs[K] | undefined {
   return v === undefined || v === null ? undefined : v;
 }
 
+// ChatInput may remain mounted while settings are open. Read the current choice at keydown.
+let sendWithModifier: boolean | undefined;
+export function modifierRequiredForSend(): boolean {
+  return sendWithModifier ?? bootPref('sendWithModifier') ?? (localStorage.getItem('clab.sendWithModifier') === 'true');
+}
+
+export function saveSendWithModifier(value: boolean) {
+  sendWithModifier = value;
+  localStorage.setItem('clab.sendWithModifier', String(value));
+  pushPrefs({ sendWithModifier: value });
+}
+
 let warned = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let pending: PrefsPatch = {};
@@ -128,8 +148,24 @@ function flush(): void {
  */
 export function pushPrefs(patch: PrefsPatch): void {
   pending = { ...pending, ...patch };
+  const cur: Partial<Prefs> = { ...boot() };
+  for (const [key, value] of Object.entries(patch) as Array<[keyof Prefs, unknown]>) {
+    if (value === undefined || value === null) delete cur[key];
+    else (cur as Record<string, unknown>)[key] = value;
+  }
+  booted = cur;
+  if (typeof window !== 'undefined') window.__CLAB_PREFS__ = { ...cur };
   if (timer) clearTimeout(timer);
   timer = setTimeout(flush, 250);
+}
+
+export function getAgentDefaultModels(): Record<string, string> {
+  return bootPref('agentDefaultModels') ?? {};
+}
+
+export function setAgentDefaultModel(agentId: string, modelId: string): void {
+  if (!agentId || !modelId) return;
+  pushPrefs({ agentDefaultModels: { ...getAgentDefaultModels(), [agentId]: modelId } });
 }
 
 // 关窗口/切后台时把还没发出去的补丁发掉。`pagehide` 比 `beforeunload`

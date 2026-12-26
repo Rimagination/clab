@@ -87,6 +87,13 @@ const WHITELIST = new Map([
   ['AgentAvatar.tsx', new Set(['D'])],
   ['UserAvatar.tsx', new Set(['D'])],
   ['WorkspaceTerminal.tsx', new Set(['D'])],
+  // 裸 SVG 白名单：窗口按钮 / 品牌标志 / 扩展图标块 / 回答内联标记 / Shadow DOM 装饰
+  ['TitleBar.tsx', new Set(['H'])],
+  ['ClabCrabOutline.tsx', new Set(['H'])],
+  ['ExtensionLogoTile.tsx', new Set(['H'])],
+  ['AnswerMarkdown.tsx', new Set(['H'])],
+  ['cherryCodeIcon.ts', new Set(['H'])],
+  ['linkDecor.ts', new Set(['H'])],
 ]);
 
 const RULES = [
@@ -122,6 +129,12 @@ const RULES = [
     label: '桌面界面使用原生下拉',
     hint: '改用 EnumSelect，统一菜单样式、键盘操作和弹窗内定位。',
   },
+  {
+    id: 'H',
+    re: /<svg\b/g,
+    label: '业务组件手写裸 SVG',
+    hint: '改用 lucide-react 图标；窗口按钮/品牌/扩展图标块/回答内联/Shadow DOM 装饰见白名单',
+  },
 ];
 
 // ── 源码扫描 ───────────────────────────────────────────────────────
@@ -156,6 +169,7 @@ const FIXTURES = [
   ['C', 'className="bg-[#3a3a3a] p-2"'],
   ['D', 'style={{ fontSize: 12 }}'],
   ['G', '<select aria-label="协作模式">'],
+  ['H', '<svg viewBox="0 0 24 24"><path d="M0 0" /></svg>'],
 ];
 for (const [id, sample] of FIXTURES) {
   const rule = RULES.find(r => r.id === id);
@@ -176,6 +190,72 @@ for (const sample of CLEAN) {
 const violations = hits.filter(h => !(WHITELIST.get(path.basename(h.rel)) ?? new Set()).has(h.rule.id));
 ok(violations.length === 0, `源码里没有绕过令牌的写法（扫了 ${files.length} 个文件）`,
   violations.length ? `共 ${violations.length} 处` : undefined);
+
+// ── I：交互标签上的 11px 文字（ui-craft 硬规则）───────────────────────
+// <button>/<a>/<summary> 开标签自身挂 text-caption 时，交互文字只有 11px。
+// 只查开标签，不查子节点，避免把按钮旁边的被动元信息误判进交互文字。
+const INTERACTIVE_CAPTION = /<(button|a|summary)\b[^>]*\bclassName="[^"]*\btext-caption\b[^"]*"[^>]*>/gs;
+const interactiveCaptionHits = [];
+for (const file of files) {
+  if (!/\.tsx$/.test(file)) continue;
+  const rel = path.relative(SRC, file).split(path.sep).join('/');
+  const src = blankComments(fs.readFileSync(file, 'utf8'));
+  for (const m of src.matchAll(INTERACTIVE_CAPTION)) {
+    const line = src.slice(0, m.index).split(/\r?\n/).length;
+    interactiveCaptionHits.push(`${rel}:${line}  <${m[1]}> 使用 text-caption`);
+  }
+}
+ok(
+  INTERACTIVE_CAPTION.test('<button type="button" className="text-caption">好</button>'),
+  '[自检] 规则 I 能命中交互标签上的 text-caption',
+  '正则写错了'
+);
+INTERACTIVE_CAPTION.lastIndex = 0;
+ok(
+  !INTERACTIVE_CAPTION.test('<button type="button" className="text-secondary">好</button>'),
+  '[自检] 规则 I 不误伤 12px 交互文字'
+);
+INTERACTIVE_CAPTION.lastIndex = 0;
+ok(
+  interactiveCaptionHits.length === 0,
+  '按钮/链接/summary 的交互文字不小于 12px（无 text-caption）',
+  interactiveCaptionHits.slice(0, 6).join(' | ')
+);
+
+// ── M：装饰性中点 / 圆点（PRODUCT.md「界面与文案」）────────────────────
+// 只查字符串字面量、JSX 文本圆点和 CSS content；正则里的 locator 分隔符
+// （如 `(?=$| · )`）与 `••••` 掩码不会命中。
+const M_STRING_DOT = /(?:'(?:\\.|[^'\\\n])*·(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*·(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\\n])*·(?:\\.|[^`\\\n])*`|<span[^>]*>\s*·\s*<\/span>|(?:^|>)\s*·\s*\{)/;
+const M_CSS_DOT = /content\s*:\s*['"]·['"]/;
+ok(M_STRING_DOT.test("title: 'A · B'"), '[自检] 规则 M 命中字符串里的中点', '正则写错了');
+ok(M_STRING_DOT.test('`${a} · ${b}`'), '[自检] 规则 M 命中模板串里的中点');
+ok(M_STRING_DOT.test('<span aria-hidden="true">·</span>'), '[自检] 规则 M 命中 JSX 圆点 span');
+ok(M_STRING_DOT.test('  · {agent.vendor}'), '[自检] 规则 M 命中 JSX 文本圆点');
+ok(!M_STRING_DOT.test("title: 'A：B'"), '[自检] 规则 M 不误伤正常文案');
+ok(!M_STRING_DOT.test('const notion = /(?=$| · )/i.exec(locator);'), '[自检] 规则 M 不误伤 locator 正则');
+ok(!M_STRING_DOT.test("placeholder: '••••••••'"), '[自检] 规则 M 不误伤密码掩码');
+ok(M_CSS_DOT.test(".x::before { content: '·'; }") && !M_CSS_DOT.test('.x { display: flex; }'), '[自检] 规则 M CSS 判定正确');
+
+const mHits = [];
+function walkCss(dir, out = []) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) walkCss(p, out);
+    else if (e.name.endsWith('.css')) out.push(p);
+  }
+  return out;
+}
+for (const file of [...files, ...walkCss(SRC)]) {
+  const rel = path.relative(SRC, file).split(path.sep).join('/');
+  const src = blankComments(fs.readFileSync(file, 'utf8'));
+  src.split(/\r?\n/).forEach((line, i) => {
+    if (M_STRING_DOT.test(line) || M_CSS_DOT.test(line)) {
+      mHits.push(`${rel}:${i + 1} ${line.trim().slice(0, 120)}`);
+    }
+  });
+}
+ok(mHits.length === 0, `界面源码无装饰性中点 A·B 拼接（规则 M，${files.length} 个 TS/TSX + CSS）`,
+  mHits.length ? `${mHits.length} 处：${mHits.slice(0, 8).join(' | ')}` : undefined);
 
 // ── E：令牌接线 ─────────────────────────────────────────────────────
 const css = fs.readFileSync(path.join(SRC, 'index.css'), 'utf8');
@@ -383,13 +463,18 @@ ok(
  * 三条不许退化的点：
  *   ① 渐隐只在真的溢出时挂（`[data-fade='1']`）—— 装得下时把最后一行淡掉，
  *      等于在没有更多的地方说「还有更多」，是另一种假话；
- *   ② `padding-bottom` 与渐隐同高，且**引用同一个变量** —— 分开写死两处，
- *      改一处就会留下「滚到底时最后一张卡永远半虚」；
+ *   ② `padding-bottom` 与渐隐同高、**引用同一个变量**，且挂在基础类上恒定
+ *      不变 —— 若只在 `[data-fade='1']` 里改 padding-bottom，切换渐隐会改变
+ *      `scrollHeight`，`useOverflowY` 在临界高度下振荡或留下错配；
  *   ③ 用 mask 而不是盖一层渐变 div —— 弹窗是半透明玻璃面，渐变层要跟它
  *      配平颜色（浅色/深色/玻璃态各一套），mask 只需要把自己淡成透明。
  */
+const fadeBaseStart = css.indexOf('.tc-scroll-fade {');
+const fadeBaseBlock = fadeBaseStart >= 0 ? css.slice(fadeBaseStart, css.indexOf('}', fadeBaseStart)) : '';
 const fadeRule = css.slice(css.indexOf(".tc-scroll-fade[data-fade='1']"));
 const fadeBlock = fadeRule.slice(0, fadeRule.indexOf('}'));
+const fadeHasConstantPadding = (baseBlock, stateBlock) =>
+  /padding-bottom:\s*var\(--tc-fade-h\)/.test(baseBlock) && !/padding-bottom\s*:/.test(stateBlock);
 /**
  * 按 `;` 切成一条条声明再逐条看。
  *
@@ -407,9 +492,16 @@ const maskDecls = fadeDecls.filter(d => /(^|-)mask-image\s*:/.test(d));
 ok(fadeRule.startsWith(".tc-scroll-fade[data-fade='1']"), '存在 .tc-scroll-fade 的溢出态规则', '没找到选择器');
 ok(/--tc-fade-h:\s*\d+px/.test(fadeBlock), '渐隐高度是一个变量（--tc-fade-h）', '写死了数字就没人能同步改');
 ok(
-  /padding-bottom:\s*var\(--tc-fade-h\)/.test(fadeBlock),
-  'padding-bottom 引用同一个变量（滚到底时淡掉的是留白，不是内容）',
-  '写死成别的值 = 列表末尾永远半虚'
+  fadeBaseStart >= 0 && fadeBaseStart < css.indexOf(".tc-scroll-fade[data-fade='1']") &&
+    fadeHasConstantPadding(fadeBaseBlock, fadeBlock),
+  'padding-bottom 在基础类上引用 --tc-fade-h 且恒定，溢出态不改它',
+  `base=${fadeBaseStart >= 0} / 溢出态仍改 padding-bottom 会让 scrollHeight 随渐隐回写变化`
+);
+ok(
+  !fadeHasConstantPadding(fadeBaseBlock, fadeBlock + '\n  padding-bottom: var(--tc-fade-h);') &&
+    !fadeHasConstantPadding(fadeBaseBlock.replace(/padding-bottom:[^;]+;/, ''), fadeBlock),
+  '反向探针：溢出态改 padding 或基础类缺 padding 都必须判红',
+  '探针仍然绿 = 上一条断言没钉住恒定底留白'
 );
 ok(maskDecls.length === 2, '两条 mask 声明都在（-webkit- 前缀 + 标准）', `实际 ${maskDecls.length} 条：${maskDecls.join(' | ')}`);
 ok(

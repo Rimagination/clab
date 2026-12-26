@@ -22,9 +22,10 @@ async function read<T>(response: Response): Promise<T> {
   return body;
 }
 
-export function WorktreeReview({ owner, id, agentName, running = false, latestMessageId, onPullRequestFeedback }: {
-  owner: 'group' | 'task'; id: string; agentName?: (id: string) => string; running?: boolean; latestMessageId?: string;
-  onPullRequestFeedback?: (note: string) => void;
+export function WorktreeReview({ owner, id, agentName, running = false, latestMessageId, onPullRequestFeedback, requestedReview }: {
+  owner: 'group' | 'task' | 'session'; id: string; agentName?: (id: string) => string; running?: boolean; latestMessageId?: string;
+  onPullRequestFeedback?: (id: string, note: string) => Promise<void>;
+  requestedReview?: { workspaceId?: string; number: number; repository: string };
 }) {
   const navigate = useNavigate();
   const [workspaces, setWorkspaces] = useState<ReviewWorkspace[]>();
@@ -58,11 +59,16 @@ export function WorktreeReview({ owner, id, agentName, running = false, latestMe
   }, [id, owner]);
 
   useEffect(() => {
-    if (owner !== 'group' || running) return;
+    if ((owner === 'task' && !requestedReview) || running) return;
     const request = new AbortController();
     void load(request.signal);
     return () => request.abort();
-  }, [load, owner, running, latestMessageId]);
+  }, [load, owner, running, latestMessageId, requestedReview]);
+
+  useEffect(() => {
+    const target = workspaces?.find(item => item.id === requestedReview?.workspaceId);
+    if (target) { setOpen(true); void select(target); }
+  }, [requestedReview, workspaces]);
 
   async function select(workspace: ReviewWorkspace) {
     setSelected(workspace);
@@ -140,7 +146,7 @@ export function WorktreeReview({ owner, id, agentName, running = false, latestMe
   }
 
   const group = owner === 'group';
-  if (group && !workspaces?.length && !open) return null;
+  if (owner !== 'task' && !workspaces?.length && !open) return null;
   const ready = workspaces?.filter(workspace => workspace.status === 'ready').length ?? 0;
   const summary = group && ready ? `${ready} 个可审查` : workspaces?.length ? `${workspaces.length} 个工作区` : workspaces ? '暂无' : undefined;
 
@@ -164,7 +170,7 @@ export function WorktreeReview({ owner, id, agentName, running = false, latestMe
       <p className="break-all text-caption">{selected.directory}</p>
       <div className="flex flex-wrap gap-2">
         {hasNativeDialogs() && <button type="button" className={button} onClick={() => revealInFolder(selected.directory)}>打开目录</button>}
-        {selected.status === 'ready' && <button type="button" className={button} disabled={busy}
+        {owner !== 'session' && selected.status === 'ready' && <button type="button" className={button} disabled={busy}
           onClick={() => void act('continue')}>在工作树中继续</button>}
         <button type="button" className={button} disabled={busy} onClick={() => void select(selected)}>重新查看改动</button>
       </div>
@@ -197,7 +203,11 @@ export function WorktreeReview({ owner, id, agentName, running = false, latestMe
       {result && <p role="status">{result}</p>}
       {changes?.github && <PullRequestReview key={selected.id} base={`/api/review-workspaces/${selected.id}/pull-requests`}
         repository={changes.github.repository} currentUrl={pr || changes.github.url} taskBranch={selected.branch}
-        onFeedback={onPullRequestFeedback} />}
+        requestedReview={requestedReview?.workspaceId === selected.id ? requestedReview : undefined}
+        onFeedback={onPullRequestFeedback && selected.status === 'ready' ? async note => {
+          const target = await read<{ sessionId: string }>(await api.post(`/api/review-workspaces/${selected.id}/continue`));
+          await onPullRequestFeedback(target.sessionId, note);
+        } : undefined} />}
       {(pr || changes?.github?.url) && <a href={pr || changes?.github?.url} className="underline" target="_blank" rel="noreferrer">打开 GitHub PR</a>}
     </div>}
     {error && !pullRequest && <p role="alert" className="text-[var(--td-error-color)]">{error}</p>}

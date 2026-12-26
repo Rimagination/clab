@@ -36,8 +36,14 @@
 import { BrowserWindow, WebContentsView, app, session, shell } from 'electron';
 import type { Rectangle } from 'electron';
 import { createServer } from 'node:http';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { clampCaptureRect, type DesignElementPick } from '../shared/design-mode.js';
+import { LEGACY_PASTED_IMAGE_DIRECTORY } from '../shared/pasted-image.js';
 import { refreshCdpDescriptor } from './cdp.js';
+import { randomUUID } from 'node:crypto';
+import { PREVIEW_TAB_LIMIT, type PreviewFrame, type PreviewTab } from '../shared/browser-tabs.js';
 
 /** 预览视图的 session 分区名。改名字等于丢掉用户已存的站点登录态。 */
 export const BROWSER_PARTITION = 'persist:browser';
@@ -46,11 +52,14 @@ export const BROWSER_PARTITION = 'persist:browser';
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 
 export interface BrowserNavState {
+  tabs?: PreviewTab[];
+  activeTab?: string;
   url: string;
   title: string;
   canGoBack: boolean;
   canGoForward: boolean;
   loading: boolean;
+  designMode: boolean;
 }
 
 const EMPTY_STATE: BrowserNavState = {
@@ -59,7 +68,237 @@ const EMPTY_STATE: BrowserNavState = {
   canGoBack: false,
   canGoForward: false,
   loading: false,
+  designMode: false,
 };
+
+/**
+ * 注入预览页的元素拾取脚本（纯页面内 DOM 覆层，不接触任何 Node / IPC）。
+ * 鼠标移动时高亮目标元素并显示标签与尺寸；点击时移除覆层并等待重绘后返回结构、计算样式与坐标；按 Esc 取消。
+ */
+const DESIGN_PICKER_SCRIPT = `(() => {
+  if (typeof window.__CLAB_DESIGN_CLEANUP__ === 'function') {
+    try { window.__CLAB_DESIGN_CLEANUP__(); } catch {}
+  }
+  return new Promise(resolve => {
+    const ROOT_ID = '__clab_design_overlay_root__';
+    const root = document.createElement('div');
+    root.id = ROOT_ID;
+    root.setAttribute('data-clab-design-overlay', '1');
+    Object.assign(root.style, {
+      position: 'fixed',
+      inset: '0',
+      zIndex: '2147483647',
+      pointerEvents: 'none',
+    });
+
+    const box = document.createElement('div');
+    Object.assign(box.style, {
+      position: 'fixed',
+      left: '0px',
+      top: '0px',
+      width: '0px',
+      height: '0px',
+      border: '2px solid #1f1f1f',
+      background: 'rgba(31, 31, 31, 0.12)',
+      boxShadow: '0 0 0 1px rgba(255, 255, 255, 0.85)',
+      borderRadius: '3px',
+      boxSizing: 'border-box',
+      display: 'none',
+    });
+
+    const tip = document.createElement('div');
+    Object.assign(tip.style, {
+      position: 'fixed',
+      left: '0px',
+      top: '0px',
+      padding: '2px 7px',
+      borderRadius: '4px',
+      background: '#1f1f1f',
+      color: '#ffffff',
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      fontSize: '11px',
+      lineHeight: '16px',
+      whiteSpace: 'nowrap',
+      maxWidth: '320px',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      boxShadow: '0 2px 8px rgba(0, 0, 0, 0.28)',
+      display: 'none',
+    });
+
+    root.appendChild(box);
+    root.appendChild(tip);
+    (document.documentElement || document.body).appendChild(root);
+
+    const prevCursor = document.documentElement ? document.documentElement.style.cursor : '';
+    if (document.documentElement) document.documentElement.style.cursor = 'crosshair';
+
+    let current = null;
+    let settled = false;
+
+    const cssEscape = value => {
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(value);
+      return String(value).replace(/[^a-zA-Z0-9_-]/g, '\\\\$&');
+    };
+
+    const buildSelector = el => {
+      if (!el || el.nodeType !== 1) return '';
+      if (el.id) return '#' + cssEscape(el.id);
+      const testId = el.getAttribute('data-testid');
+      if (testId) return '[data-testid="' + testId.replace(/"/g, '\\\\"') + '"]';
+
+      const parts = [];
+      let cur = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && cur !== document.documentElement && depth < 4) {
+        let part = cur.tagName.toLowerCase();
+        if (cur.id) {
+          parts.unshift('#' + cssEscape(cur.id));
+          break;
+        }
+        const clsList = typeof cur.className === 'string'
+          ? cur.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2)
+          : [];
+        if (clsList.length) {
+          part += clsList.map(c => '.' + cssEscape(c)).join('');
+        }
+        const parent = cur.parentElement;
+        if (parent) {
+          const sameTag = Array.from(parent.children).filter(child => child.tagName === cur.tagName);
+          if (sameTag.length > 1) {
+            part += ':nth-of-type(' + (sameTag.indexOf(cur) + 1) + ')';
+          }
+        }
+        parts.unshift(part);
+        cur = parent;
+        depth += 1;
+      }
+      return parts.join(' > ');
+    };
+
+    const pickStyles = el => {
+      const cs = window.getComputedStyle(el);
+      const keys = [
+        'display', 'position', 'width', 'height',
+        'padding', 'margin', 'gap',
+        'flex-direction', 'justify-content', 'align-items', 'grid-template-columns',
+        'font-family', 'font-size', 'font-weight', 'line-height',
+        'color', 'background-color', 'border', 'border-radius', 'box-shadow', 'opacity', 'z-index',
+      ];
+      const out = {};
+      for (const k of keys) {
+        const val = cs.getPropertyValue(k).trim();
+        if (!val) continue;
+        if (
+          val === 'none' || val === 'auto' || val === 'normal' ||
+          val === 'static' || val === '0px' || val === 'rgba(0, 0, 0, 0)' ||
+          val === 'transparent' || (k === 'opacity' && val === '1') ||
+          (k === 'border' && /^0px\\b/.test(val))
+        ) continue;
+        out[k] = val;
+      }
+      return out;
+    };
+
+    const renderHighlight = el => {
+      if (!el || el === document.documentElement || el === document.body || root.contains(el)) {
+        box.style.display = 'none';
+        tip.style.display = 'none';
+        current = null;
+        return;
+      }
+      current = el;
+      const r = el.getBoundingClientRect();
+      box.style.display = 'block';
+      box.style.left = r.left + 'px';
+      box.style.top = r.top + 'px';
+      box.style.width = Math.max(0, r.width) + 'px';
+      box.style.height = Math.max(0, r.height) + 'px';
+
+      const tag = el.tagName.toLowerCase();
+      const idPart = el.id ? '#' + el.id : '';
+      const clsPart = typeof el.className === 'string' && el.className.trim()
+        ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+        : '';
+      tip.textContent = tag + idPart + clsPart + '  ' + Math.round(r.width) + ' × ' + Math.round(r.height);
+      tip.style.display = 'block';
+      const tipTop = r.top >= 26 ? r.top - 24 : Math.min(window.innerHeight - 24, r.bottom + 4);
+      const tipLeft = Math.max(4, Math.min(window.innerWidth - 200, r.left));
+      tip.style.top = Math.max(4, tipTop) + 'px';
+      tip.style.left = tipLeft + 'px';
+    };
+
+    const cleanup = (result) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('click', onClick, true);
+      window.removeEventListener('mousedown', onBlock, true);
+      window.removeEventListener('pointerdown', onBlock, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (document.documentElement) document.documentElement.style.cursor = prevCursor;
+      root.remove();
+      delete window.__CLAB_DESIGN_CLEANUP__;
+      if (result.cancelled) {
+        resolve(result);
+        return;
+      }
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(result)));
+    };
+
+    const onMove = event => {
+      const target = document.elementFromPoint(event.clientX, event.clientY);
+      renderHighlight(target);
+    };
+
+    const onBlock = event => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+
+    const onClick = event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const el = current || document.elementFromPoint(event.clientX, event.clientY);
+      if (!el || el.nodeType !== 1 || root.contains(el)) {
+        cleanup({ cancelled: true });
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      const rawHtml = (el.outerHTML || '').replace(/\\s+/g, ' ').trim();
+      const rawText = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      cleanup({
+        cancelled: false,
+        element: {
+          url: window.location.href,
+          title: document.title || '',
+          tag: el.tagName.toLowerCase(),
+          selector: buildSelector(el),
+          text: rawText.slice(0, 300),
+          outerHTML: rawHtml.slice(0, 2400),
+          rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+          viewport: { width: window.innerWidth, height: window.innerHeight },
+          styles: pickStyles(el),
+        },
+      });
+    };
+
+    const onKeyDown = event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        cleanup({ cancelled: true });
+      }
+    };
+
+    window.__CLAB_DESIGN_CLEANUP__ = () => cleanup({ cancelled: true });
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('mousedown', onBlock, true);
+    window.addEventListener('pointerdown', onBlock, true);
+    window.addEventListener('click', onClick, true);
+    window.addEventListener('keydown', onKeyDown, true);
+  });
+})()`;
 
 /** 把用户输入 / 后端返回的字符串收敛成一个可加载的 URL。不合法返回 null。 */
 export function normalizeBrowserUrl(input: string): string | null {
@@ -73,8 +312,11 @@ export function normalizeBrowserUrl(input: string): string | null {
   } catch {
     return null;
   }
-  return ALLOWED_PROTOCOLS.has(parsed.protocol) ? parsed.toString() : null;
+  return ALLOWED_PROTOCOLS.has(parsed.protocol) && !parsed.username && !parsed.password ? parsed.toString() : null;
 }
+
+type DesktopTab = PreviewTab & { view?: WebContentsView };
+const blank = (): DesktopTab => ({ id: randomUUID(), title: '', url: '' });
 
 export class BrowserPanel {
   private view: WebContentsView | null = null;
@@ -84,6 +326,100 @@ export class BrowserPanel {
   /** 渲染进程可见性意图：视图还没建出来时也要记住，建好那一刻就要对上 */
   private wantVisible = false;
   private lastState: BrowserNavState = { ...EMPTY_STATE };
+  private workspace?: string;
+  private tabs: DesktopTab[] = [blank()];
+  private active = this.tabs[0];
+  private saved = new Map<string | undefined, { tabs: PreviewTab[]; active: string }>();
+  private recording?: { id: string; click?: PreviewFrame['click']; shortcut?: string; capturing?: boolean };
+  private designMode = false;
+  private designGen = 0;
+
+  switchWorkspace(id?: string): void {
+    if (this.workspace === id) return;
+    // Keep live documents within one conversation. Suspend other conversations without saving URLs to disk.
+    this.saved.delete(this.workspace);
+    this.saved.set(this.workspace, { tabs: this.snapshot(), active: this.active.id });
+    if (this.saved.size > 65) this.saved.delete(this.saved.keys().next().value);
+    const restored = this.saved.get(id);
+    this.destroy();
+    this.workspace = id;
+    this.tabs = restored?.tabs ?? [blank()];
+    this.active = this.tabs.find(t => t.id === restored?.active) ?? this.tabs[0];
+    if (this.active.url) this.ensureView();
+    this.pushState();
+    if (this.wantVisible) this.setVisible(true);
+  }
+
+  private snapshot(): PreviewTab[] {
+    return this.tabs.map(({ id, url, title }) => ({ id, url, title }));
+  }
+
+  private activate(tab: DesktopTab) {
+    if (this.active === tab) return;
+    this.recording = undefined;
+    if (this.designMode) void this.setDesignMode(false);
+    this.designGen++;
+    this.view?.setVisible(false);
+    this.visible = false;
+    this.active = tab;
+    this.view = tab.view ?? null;
+    this.ensureView();
+    if (this.wantVisible) this.setVisible(true);
+    this.pushState();
+    void refreshCdpDescriptor(tab.url);
+  }
+
+  tab(action: unknown, id: unknown, input?: unknown): boolean {
+    if (action === 'link' && typeof input === 'string') {
+      const url = normalizeBrowserUrl(input);
+      if (!url) return false;
+      const old = this.tabs.find(t => t.url === url);
+      if (old) { this.activate(old); return true; }
+      if (!this.active.url && !this.view?.webContents.isLoading()) return this.load(url);
+      if (!this.tab('new', this.active.id)) return false;
+      return this.load(url);
+    }
+    const index = this.tabs.findIndex(t => t.id === id);
+    if (index < 0) return false;
+    if (action === 'new' && this.tabs.length < PREVIEW_TAB_LIMIT) {
+      const tab = blank();
+      this.tabs.push(tab);
+      this.activate(tab);
+    } else if (action === 'select') this.activate(this.tabs[index]);
+    else if (action === 'close') {
+      const [old] = this.tabs.splice(index, 1);
+      if (!this.tabs.length) this.tabs.push(blank());
+      if (old === this.active) this.activate(this.tabs[Math.min(index, this.tabs.length - 1)]);
+      this.disposeView(old.view);
+      this.pushState();
+    } else return false;
+    return true;
+  }
+
+  record(id: unknown, enabled: unknown) {
+    if (id !== this.active.id || typeof enabled !== 'boolean') return false;
+    if (enabled && !this.active.url) return false;
+    this.recording = enabled ? { id: this.active.id } : undefined;
+    return true;
+  }
+
+  async capture(id: unknown): Promise<PreviewFrame | null> {
+    const job = this.recording;
+    const wc = this.view?.webContents;
+    if (!job || job.id !== id || job.capturing || !wc || wc.isDestroyed() || !this.visible) return null;
+    job.capturing = true;
+    try {
+      const image = await wc.capturePage();
+      if (this.recording !== job || this.view?.webContents !== wc || image.isEmpty()) return null;
+      const size = image.getSize();
+      const scale = Math.min(1, 1600 / size.width, 1000 / size.height);
+      const frame = scale < 1 ? image.resize({ width: Math.round(size.width * scale) }) : image;
+      const result = { jpeg: frame.toJPEG(80), click: job.click, shortcut: job.shortcut };
+      job.click = undefined;
+      job.shortcut = undefined;
+      return result;
+    } finally { job.capturing = false; }
+  }
 
   /** 绑定宿主窗口。窗口重建（macOS Dock 重新打开）时也要重新绑一次。 */
   attach(win: BrowserWindow): void {
@@ -92,7 +428,7 @@ export class BrowserPanel {
     this.win = win;
     // 窗口关闭时视图必须跟着销毁：它是一个持有登录态与网络能力的活对象，
     // 留着就是「应用关了还在跑」。
-    win.on('closed', () => this.destroy());
+    win.on('closed', () => { if (this.win === win) { this.saved.clear(); this.destroy(); } });
   }
 
   detach(): void {
@@ -117,11 +453,37 @@ export class BrowserPanel {
     });
 
     const wc = view.webContents;
+    const tab = this.active;
+    tab.view = view;
+    wc.on('before-mouse-event', (_e, mouse) => {
+      if (this.recording?.id !== tab.id || mouse.type !== 'mouseDown') return;
+      const { width, height } = view.getBounds();
+      if (width && height) this.recording.click = {x:mouse.x/width, y:mouse.y/height};
+    });
+    wc.on('before-input-event', (event, input) => {
+      if (this.active !== tab || input.type !== 'keyDown') return;
+      const key = input.key;
+      // Never store printable input, clipboard contents or typed characters.
+      if (this.recording?.id === tab.id && ['Enter','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(key)) {
+        this.recording.shortcut = key;
+      }
+      if (!(input.control || input.meta) || input.alt || input.isAutoRepeat) return;
+      if (key.toLowerCase() === 't' || key.toLowerCase() === 'w') {
+        event.preventDefault();
+        this.tab(key.toLowerCase() === 't' ? 'new' : 'close',tab.id);
+      } else if (key === 'Tab') {
+        event.preventDefault();
+        const n = this.tabs.length;
+        this.activate(this.tabs[(this.tabs.indexOf(tab)+n+(input.shift?-1:1))%n]);
+      }
+    });
 
-    // 新窗口一律 deny，http(s) 转交系统浏览器。
-    // 不转交的话，站点里点一个 target=_blank 的链接会**完全没有反应**。
-    wc.setWindowOpenHandler(({ url }) => {
-      if (normalizeBrowserUrl(url)) void shell.openExternal(url);
+    // 原网站不能创建窗口。仅在当前可见页面接收新标签链接。
+    wc.setWindowOpenHandler(({ url, disposition }) => {
+      if (tab === this.active && this.visible && normalizeBrowserUrl(url)) {
+        if (disposition === 'foreground-tab' || disposition === 'background-tab') this.tab('link',tab.id,url);
+        else if (disposition === 'new-window') void shell.openExternal(url);
+      }
       return { action: 'deny' };
     });
 
@@ -135,16 +497,27 @@ export class BrowserPanel {
     wc.on('will-navigate', (event, url) => {
       if (!normalizeBrowserUrl(url)) event.preventDefault();
     });
+    wc.on('will-redirect', (event, url) => {
+      if (!normalizeBrowserUrl(url)) event.preventDefault();
+    });
 
-    const push = () => this.pushState();
+    const push = () => {
+      if (tab.view !== view || wc.isDestroyed()) return;
+      tab.url = normalizeBrowserUrl(wc.getURL()) || tab.url;
+      tab.title = wc.getTitle().slice(0,200);
+      this.pushState();
+    };
     wc.on('did-navigate', () => {
+      if (this.active !== tab) { push(); return; }
+      this.designGen += 1;
+      this.designMode = false;
       push();
       // P3：导航换了 target 的 URL，Agent 手里的 ws 端点要跟着更新
       void refreshCdpDescriptor(wc.getURL());
     });
     wc.on('did-navigate-in-page', () => {
       push();
-      void refreshCdpDescriptor(wc.getURL());
+      if (this.active === tab) void refreshCdpDescriptor(wc.getURL());
     });
     wc.on('did-start-loading', push);
     wc.on('did-stop-loading', push);
@@ -161,6 +534,7 @@ export class BrowserPanel {
     // P3：视图一建出来就把它的 target 解析给 Agent —— 这时还是 about:blank，
     // 靠「排除应用自己的窗口」认；导航之后 did-navigate 会再刷一次。
     void refreshCdpDescriptor(view.webContents.getURL());
+    if (tab.url) void wc.loadURL(tab.url).catch(() => {});
     return view;
   }
 
@@ -218,7 +592,8 @@ export class BrowserPanel {
     if (!url) return false;
     const view = this.ensureView();
     if (!view) return false;
-    void view.webContents.loadURL(url);
+    this.active.url = url;
+    void view.webContents.loadURL(url).catch(() => {});
     return true;
   }
 
@@ -238,20 +613,103 @@ export class BrowserPanel {
     this.view?.webContents.reload();
   }
 
+  closePage(): void {
+    this.wantVisible = false;
+    this.tab('close', this.active.id);
+    void refreshCdpDescriptor(this.active.url);
+  }
+
   /** DevTools 用分离窗口：right 模式会和右侧面板抢同一块位置。 */
   openDevTools(): void {
     this.view?.webContents.openDevTools({ mode: 'detach' });
   }
 
+  /**
+   * Design Mode 元素拾取开关。
+   * 仅作用于已加载 http/https 页面的预览视图，通过 executeJavaScript 注入纯 DOM 覆层，
+   * 不修改 webPreferences，也不向远程页面暴露任何 Node / IPC 能力。
+   */
+  async setDesignMode(enabled: boolean): Promise<boolean> {
+    const wc = this.view && !this.view.webContents.isDestroyed() ? this.view.webContents : null;
+    if (!enabled) {
+      this.designGen += 1;
+      this.designMode = false;
+      if (wc) {
+        void wc.executeJavaScript('window.__CLAB_DESIGN_CLEANUP__?.()', true).catch(() => {});
+      }
+      this.pushState();
+      return false;
+    }
+
+    if (!wc || !normalizeBrowserUrl(wc.getURL())) {
+      this.designMode = false;
+      this.pushState();
+      return false;
+    }
+
+    const gen = ++this.designGen;
+    this.designMode = true;
+    this.pushState();
+
+    void wc
+      .executeJavaScript(DESIGN_PICKER_SCRIPT, true)
+      .then(async (result: unknown) => {
+        if (gen !== this.designGen) return;
+        this.designMode = false;
+        this.pushState();
+
+        if (!result || typeof result !== 'object') return;
+        const payload = result as { cancelled?: boolean; element?: DesignElementPick };
+        if (payload.cancelled || !payload.element) return;
+        if (!this.view || this.view.webContents !== wc || wc.isDestroyed()) return;
+
+        const pick: DesignElementPick = { ...payload.element };
+        const captureRect = clampCaptureRect(pick.rect, pick.viewport);
+        if (captureRect) {
+          try {
+            const image = await wc.capturePage(captureRect);
+            const png = image.toPNG();
+            if (png.length > 0) {
+              const dir = path.join(tmpdir(), LEGACY_PASTED_IMAGE_DIRECTORY);
+              mkdirSync(dir, { recursive: true });
+              const fileName = `paste-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`;
+              const filePath = path.join(dir, fileName);
+              writeFileSync(filePath, png);
+              pick.screenshotPath = filePath;
+              pick.screenshotDataUrl = `data:image/png;base64,${png.toString('base64')}`;
+              pick.screenshotSize = png.length;
+            }
+          } catch {
+            /* 截图失败时保留 DOM 与样式信息，不阻断拾取结果 */
+          }
+        }
+
+        if (gen !== this.designGen) return;
+        if (this.win && !this.win.isDestroyed()) {
+          this.win.webContents.send('clab:browser-design-pick', pick);
+        }
+      })
+      .catch(() => {
+        if (gen !== this.designGen) return;
+        this.designMode = false;
+        this.pushState();
+      });
+
+    return true;
+  }
+
   getState(): BrowserNavState {
-    if (!this.view || this.view.webContents.isDestroyed()) return { ...EMPTY_STATE };
+    const tabs = { tabs:this.snapshot(), activeTab:this.active.id };
+    if (!this.view || this.view.webContents.isDestroyed()) return { ...EMPTY_STATE, ...tabs };
     const wc = this.view.webContents;
     const next: BrowserNavState = {
+      ...tabs,
       url: wc.getURL(),
       title: wc.getTitle(),
       canGoBack: wc.navigationHistory.canGoBack(),
       canGoForward: wc.navigationHistory.canGoForward(),
       loading: wc.isLoading(),
+      designMode: this.designMode,
     };
     this.lastState = next;
     return next;
@@ -265,10 +723,18 @@ export class BrowserPanel {
 
   /** 彻底销毁：从窗口摘下 + 关掉 webContents。 */
   destroy(): void {
-    const view = this.view;
+    this.recording = undefined;
+    this.designGen += 1;
+    this.designMode = false;
+    for (const tab of this.tabs) this.disposeView(tab.view);
+    this.tabs = [blank()];
+    this.active = this.tabs[0];
     this.view = null;
     this.visible = false;
-    if (!view) return;
+  }
+
+  private disposeView(view?: WebContentsView): void {
+    if (!view || view.webContents.isDestroyed()) return;
     try {
       if (this.win && !this.win.isDestroyed()) {
         this.win.contentView.removeChildView(view);

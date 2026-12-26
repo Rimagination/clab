@@ -25,7 +25,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { useTranslation } from '../i18n';
+import { useTranslation, type MessageKey } from '../i18n';
 import { api } from '../api';
 
 interface A2APeerSkill {
@@ -124,25 +124,30 @@ interface OutgoingTask {
   updatedAt: number;
 }
 
-const TASK_STATE_LABEL: Record<string, string> = {
-  submitted: '已提交',
-  working: '执行中',
-  completed: '已完成',
-  failed: '失败',
-  canceled: '已取消',
-  rejected: '已拒绝',
-  'input-required': '等待补充输入',
-  'auth-required': '需要认证',
-  interrupted: '已中断',
-  unknown: '未知',
+const TASK_STATE_LABEL: Partial<Record<string, MessageKey>> = {
+  submitted: 'settings.collab.taskSubmitted',
+  working: 'settings.collab.taskWorking',
+  completed: 'settings.collab.taskCompleted',
+  failed: 'settings.collab.taskFailed',
+  canceled: 'settings.collab.taskCanceled',
+  rejected: 'settings.collab.taskRejected',
+  'input-required': 'settings.collab.taskInputRequired',
+  'auth-required': 'settings.collab.taskAuthRequired',
+  interrupted: 'settings.collab.taskInterrupted',
+  unknown: 'settings.collab.taskUnknown',
+};
+
+const INCOMING_TASK_STATE: Partial<Record<number, string>> = {
+  1: 'submitted', 2: 'working', 3: 'completed', 4: 'failed',
+  5: 'canceled', 6: 'input-required', 7: 'rejected', 8: 'auth-required',
 };
 
 const PERMISSION_MODES = [
-  { value: 'default', label: '默认（每次询问）' },
-  { value: 'acceptEdits', label: '接受编辑' },
-  { value: 'plan', label: '只读计划' },
-  { value: 'bypassPermissions', label: '跳过确认' },
-];
+  { value: 'default', labelKey: 'settings.collab.permissionAsk' },
+  { value: 'acceptEdits', labelKey: 'settings.collab.permissionEdit' },
+  { value: 'plan', labelKey: 'settings.collab.permissionPlan' },
+  { value: 'bypassPermissions', labelKey: 'settings.collab.permissionBypass' },
+] as const;
 
 function Field({
   label,
@@ -154,7 +159,7 @@ function Field({
   children: ReactNode;
 }) {
   return (
-    <div className="block text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
+    <div className="block text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
       <span className="mb-1 block font-medium">{label}</span>
       {children}
       {hint && (
@@ -190,6 +195,7 @@ function StatusPill({
   running: boolean;
   error: string | null;
 }) {
+  const { t } = useTranslation();
   const ok = running && !error;
   return (
     <span
@@ -213,13 +219,17 @@ function StatusPill({
               : 'var(--td-text-color-placeholder)',
         }}
       />
-      {ok ? '运行中' : error ? '启动失败' : '未启动'}
+      {ok ? t('settings.collab.nodeRunning') : error ? t('settings.collab.nodeFailed') : t('settings.collab.nodeStopped')}
     </span>
   );
 }
 
 export function CollaborationPanel() {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
+  const taskStateLabel = (state: string) => {
+    const key = TASK_STATE_LABEL[state];
+    return key ? t(key) : state;
+  };
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [config, setConfig] = useState<A2AConfig | null>(null);
@@ -282,8 +292,8 @@ export function CollaborationPanel() {
         api.get('/api/a2a/peers'),
         api.get('/api/agents'),
       ]);
-      if (!statusRes.ok) throw new Error(`状态接口 HTTP ${statusRes.status}`);
-      if (!peersRes.ok) throw new Error(`对端接口 HTTP ${peersRes.status}`);
+      if (!statusRes.ok) throw new Error(t('settings.collab.statusHttp', { status: statusRes.status }));
+      if (!peersRes.ok) throw new Error(t('settings.collab.peersHttp', { status: peersRes.status }));
       const statusData = (await statusRes.json()) as {
         config: A2AConfig;
         status: A2AStatus;
@@ -308,7 +318,7 @@ export function CollaborationPanel() {
         );
       }
     } catch (err) {
-      setLoadError((err as Error).message || '加载 A2A 配置失败');
+      setLoadError((err as Error).message || t('settings.collab.loadFailed'));
     } finally {
       setLoading(false);
     }
@@ -370,7 +380,7 @@ export function CollaborationPanel() {
       if (data.status?.error) MessagePlugin.warning(data.status.error);
       else MessagePlugin.success(t('settings.collab.saved'));
     } catch (err) {
-      MessagePlugin.error((err as Error).message || '保存失败');
+      MessagePlugin.error((err as Error).message || t('settings.collab.saveFailed'));
     } finally {
       setSavingNode(false);
     }
@@ -390,7 +400,7 @@ export function CollaborationPanel() {
       if (data.status) setStatus(data.status);
       MessagePlugin.success(t('settings.collab.tokenRotated'));
     } catch (err) {
-      MessagePlugin.error((err as Error).message || '轮换失败');
+      MessagePlugin.error((err as Error).message || t('settings.collab.rotateFailed'));
     } finally {
       setRotating(false);
     }
@@ -442,7 +452,7 @@ export function CollaborationPanel() {
       setPeerDraft(null);
       MessagePlugin.success(t('settings.collab.peerSaved'));
     } catch (err) {
-      MessagePlugin.error((err as Error).message || '保存对端失败');
+      MessagePlugin.error((err as Error).message || t('settings.collab.peerSaveFailed'));
     } finally {
       setSavingPeer(false);
     }
@@ -463,7 +473,7 @@ export function CollaborationPanel() {
       if (data.ok) MessagePlugin.success(t('settings.collab.probeOk'));
       else MessagePlugin.warning(data.error || t('settings.collab.probeFailed'));
     } catch (err) {
-      MessagePlugin.error((err as Error).message || '探测失败');
+      MessagePlugin.error((err as Error).message || t('settings.collab.probeFailed'));
     } finally {
       setProbingId(null);
     }
@@ -481,7 +491,7 @@ export function CollaborationPanel() {
       if (selectedPeerId === id) setSelectedPeerId('');
       MessagePlugin.success(t('settings.collab.peerDeleted'));
     } catch (err) {
-      MessagePlugin.error((err as Error).message || '删除失败');
+      MessagePlugin.error((err as Error).message || t('settings.collab.peerDeleteFailed'));
     } finally {
       setDeletingId(null);
     }
@@ -492,10 +502,10 @@ export function CollaborationPanel() {
       const res = await api.post(`/api/a2a/tasks/${id}/cancel`);
       const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      MessagePlugin.success('已请求中止本机任务');
+      MessagePlugin.success(t('settings.collab.cancelRequested'));
       void loadHistory();
     } catch (err) {
-      MessagePlugin.warning((err as Error).message || '中止失败');
+      MessagePlugin.warning((err as Error).message || t('settings.collab.cancelFailed'));
     }
   };
 
@@ -503,7 +513,7 @@ export function CollaborationPanel() {
     taskAbortRef.current?.abort();
     setTaskRunning(false);
     setTaskState('canceled');
-    setTaskStatusText('已停止等待远程任务');
+    setTaskStatusText(t('settings.collab.stoppedWaiting'));
   };
 
   const sendTask = async () => {
@@ -539,7 +549,7 @@ export function CollaborationPanel() {
         if (event.text) setTaskArtifact(event.text);
         setTaskRunning(false);
       } else if (event.type === 'error') {
-        setTaskError(event.message || '远程任务失败');
+        setTaskError(event.message || t('settings.collab.remoteTaskFailed'));
         setTaskState('failed');
         setTaskRunning(false);
       }
@@ -563,7 +573,7 @@ export function CollaborationPanel() {
         const data = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      if (!res.body) throw new Error('响应没有可读流');
+      if (!res.body) throw new Error(t('settings.collab.unreadableResponse'));
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -591,9 +601,9 @@ export function CollaborationPanel() {
     } catch (err) {
       if (controller.signal.aborted) {
         setTaskState('canceled');
-        setTaskStatusText('已停止等待远程任务');
+        setTaskStatusText(t('settings.collab.stoppedWaiting'));
       } else {
-        setTaskError((err as Error).message || '远程任务失败');
+        setTaskError((err as Error).message || t('settings.collab.remoteTaskFailed'));
         setTaskState('failed');
       }
     } finally {
@@ -619,7 +629,7 @@ export function CollaborationPanel() {
           <CircleAlert className="h-4 w-4" />
           {loadError}
         </div>
-        <Button variant="outline" icon={<RefreshCw />} onClick={() => void load()}>
+        <Button variant="outline" icon={<RefreshCw size={14} />} onClick={() => void load()}>
           {t('settings.collab.retry')}
         </Button>
       </div>
@@ -651,6 +661,7 @@ export function CollaborationPanel() {
               </p>
             </div>
             <Switch
+              className="tc-switch-hit"
               value={!!config?.enabled}
               onChange={v => patchConfig({ enabled: !!v })}
               aria-label={t('settings.collab.enabled')}
@@ -688,7 +699,7 @@ export function CollaborationPanel() {
           </div>
 
           <div className="mt-4">
-            <div className="text-caption font-medium" style={{ color: 'var(--td-text-color-secondary)' }}>
+            <div className="text-secondary font-medium" style={{ color: 'var(--td-text-color-secondary)' }}>
               {t('settings.collab.allowAgents')}
             </div>
             <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
@@ -698,11 +709,12 @@ export function CollaborationPanel() {
               <button
                 type="button"
                 onClick={() => patchConfig({ allowAgents: [] })}
-                className="rounded-full border px-2.5 py-1 text-caption"
+                aria-pressed={(config?.allowAgents.length ?? 0) === 0}
+                className="inline-flex h-8 items-center rounded-full border px-3 text-body transition-colors hover:bg-[var(--tc-fill-hover)]"
                 style={{
-                  borderColor: (config?.allowAgents.length ?? 0) === 0 ? 'var(--td-brand-color)' : 'var(--tc-divider)',
+                  borderColor: (config?.allowAgents.length ?? 0) === 0 ? 'var(--td-brand-color)' : 'var(--tc-edge-strong)',
                   color: (config?.allowAgents.length ?? 0) === 0 ? 'var(--td-brand-color)' : 'var(--td-text-color-secondary)',
-                  backgroundColor: (config?.allowAgents.length ?? 0) === 0 ? 'var(--td-brand-color-light)' : 'transparent',
+                  backgroundColor: (config?.allowAgents.length ?? 0) === 0 ? 'var(--td-brand-color-light)' : undefined,
                 }}
               >
                 {t('settings.collab.allowAll')}
@@ -714,14 +726,15 @@ export function CollaborationPanel() {
                     key={agent.id}
                     type="button"
                     onClick={() => toggleAllowAgent(agent.id)}
-                    className="rounded-full border px-2.5 py-1 text-caption"
+                    aria-pressed={active}
+                    className="inline-flex h-8 items-center rounded-full border px-3 text-body transition-colors hover:bg-[var(--tc-fill-hover)]"
                     style={{
-                      borderColor: active ? 'var(--td-brand-color)' : 'var(--tc-divider)',
+                      borderColor: active ? 'var(--td-brand-color)' : 'var(--tc-edge-strong)',
                       color: active ? 'var(--td-brand-color)' : 'var(--td-text-color-secondary)',
-                      backgroundColor: active ? 'var(--td-brand-color-light)' : 'transparent',
+                      backgroundColor: active ? 'var(--td-brand-color-light)' : undefined,
                     }}
                   >
-                    {active && <Check className="mr-1 inline h-3 w-3" />}
+                    {active && <Check size={14} className="mr-1 shrink-0" />}
                     {agent.name}
                   </button>
                 );
@@ -739,7 +752,7 @@ export function CollaborationPanel() {
                 />
                 <Button
                   variant="outline"
-                  icon={<Copy />}
+                  icon={<Copy size={14} />}
                   onClick={() => void copyText(config?.token ?? '')}
                 >
                   {t('settings.collab.copy')}
@@ -748,7 +761,7 @@ export function CollaborationPanel() {
                   content={t('settings.collab.rotateConfirm')}
                   onConfirm={() => void rotateToken()}
                 >
-                  <Button variant="outline" loading={rotating} icon={<KeyRound />}>
+                  <Button variant="outline" loading={rotating} icon={<KeyRound size={14} />}>
                     {t('settings.collab.rotate')}
                   </Button>
                 </Popconfirm>
@@ -759,13 +772,29 @@ export function CollaborationPanel() {
               <Field label={t('settings.collab.endpoint')}>
                 <div className="flex gap-1">
                   <Input readonly value={status?.endpoint ?? ''} />
-                  <Button variant="text" icon={<Copy />} onClick={() => void copyText(status?.endpoint ?? '')} />
+                  <button
+                    type="button"
+                    className="tc-icon-btn size-8 shrink-0"
+                    aria-label={t('settings.collab.copyEndpoint')}
+                    title={t('settings.collab.copyEndpoint')}
+                    onClick={() => void copyText(status?.endpoint ?? '')}
+                  >
+                    <Copy size={14} strokeWidth={1.75} aria-hidden="true" />
+                  </button>
                 </div>
               </Field>
               <Field label={t('settings.collab.cardUrl')}>
                 <div className="flex gap-1">
                   <Input readonly value={status?.cardUrl ?? ''} />
-                  <Button variant="text" icon={<Copy />} onClick={() => void copyText(status?.cardUrl ?? '')} />
+                  <button
+                    type="button"
+                    className="tc-icon-btn size-8 shrink-0"
+                    aria-label={t('settings.collab.copyCardUrl')}
+                    title={t('settings.collab.copyCardUrl')}
+                    onClick={() => void copyText(status?.cardUrl ?? '')}
+                  >
+                    <Copy size={14} strokeWidth={1.75} aria-hidden="true" />
+                  </button>
                 </div>
               </Field>
             </div>
@@ -784,7 +813,7 @@ export function CollaborationPanel() {
           {!peerDraft && (
             <Button
               variant="outline"
-              icon={<Plus />}
+              icon={<Plus size={14} />}
               onClick={() => setPeerDraft({ name: '', url: '', token: '' })}
             >
               {t('settings.collab.addPeer')}
@@ -865,8 +894,8 @@ export function CollaborationPanel() {
                             : 'var(--td-bg-color-component)',
                       }}
                     >
-                      {peer.lastError ? <WifiOff className="h-3 w-3" /> : <Wifi className="h-3 w-3" />}
-                      {peer.lastError ? '不可访问' : peer.lastProbeAt ? '可访问' : '未探测'}
+                      {peer.lastError ? <WifiOff size={14} /> : <Wifi size={14} />}
+                      {peer.lastError ? t('settings.collab.peerUnreachable') : peer.lastProbeAt ? t('settings.collab.peerReachable') : t('settings.collab.peerUnchecked')}
                     </span>
                     {peer.hasToken && (
                       <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
@@ -905,15 +934,17 @@ export function CollaborationPanel() {
                   <CompactButton
                     variant="outline"
                     loading={probingId === peer.id}
-                    icon={<Radar />}
+                    icon={<Radar size={14} />}
                     onClick={() => void probePeer(peer)}
                   >
                     {t('settings.collab.probe')}
                   </CompactButton>
-                  <CompactButton
+                  <Button
                     variant="text"
-                    icon={<PencilLine />}
+                    shape="circle"
+                    icon={<PencilLine size={14} />}
                     aria-label={t('settings.collab.editPeer')}
+                    title={t('settings.collab.editPeer')}
                     onClick={() =>
                       setPeerDraft({ id: peer.id, name: peer.name, url: peer.url, token: '' })
                     }
@@ -922,11 +953,13 @@ export function CollaborationPanel() {
                     content={t('settings.collab.deleteConfirm')}
                     onConfirm={() => void deletePeer(peer.id)}
                   >
-                    <CompactButton
+                    <Button
                       variant="text"
+                      shape="circle"
                       loading={deletingId === peer.id}
-                      icon={<Trash2 />}
+                      icon={<Trash2 size={14} />}
                       aria-label={t('settings.collab.deletePeer')}
+                      title={t('settings.collab.deletePeer')}
                     />
                   </Popconfirm>
                 </div>
@@ -949,7 +982,7 @@ export function CollaborationPanel() {
                 <Field label={t('settings.collab.peer')}>
                   <EnumSelect label={t('settings.collab.peer')} size="field" value={selectedPeerId} onChange={setSelectedPeerId}
                     disabled={!peers.length} options={peers.length
-                      ? peers.map(peer => ({ value: peer.id, label: `${peer.name} · ${peer.url}`, hint: peer.url }))
+                      ? peers.map(peer => ({ value: peer.id, label: `${peer.name}（${peer.url}）`, hint: peer.url }))
                       : [{ value: '', label: t('settings.collab.needPeer') }]} />
                 </Field>
                 <Field label={t('settings.collab.skill')} hint={t('settings.collab.skillHint')}>
@@ -970,7 +1003,7 @@ export function CollaborationPanel() {
                     </Field>
                     <Field label={t('settings.collab.permission')} hint={t('settings.collab.permissionHint')}>
                       <EnumSelect label={t('settings.collab.permission')} size="field" value={remotePermission}
-                        onChange={setRemotePermission} options={PERMISSION_MODES} />
+                        onChange={setRemotePermission} options={PERMISSION_MODES.map(({ value, labelKey }) => ({ value, label: t(labelKey) }))} />
                     </Field>
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -1016,7 +1049,7 @@ export function CollaborationPanel() {
                   theme="primary"
                   loading={taskRunning}
                   disabled={!selectedPeer}
-                  icon={<Send />}
+                  icon={<Send size={14} />}
                   onClick={() => void sendTask()}
                 >
                   {taskRunning ? t('settings.collab.sending') : t('settings.collab.send')}
@@ -1028,7 +1061,7 @@ export function CollaborationPanel() {
                 )}
                 {taskState !== 'unknown' && (
                   <span className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                    {TASK_STATE_LABEL[taskState] ?? taskState}
+                    {taskStateLabel(taskState)}
                   </span>
                 )}
               </div>
@@ -1043,7 +1076,7 @@ export function CollaborationPanel() {
               {taskArtifact && (
                 <CompactButton
                   variant="text"
-                  icon={<Copy />}
+                  icon={<Copy size={14} />}
                   onClick={() => void copyText(taskArtifact)}
                 >
                   {t('settings.collab.copy')}
@@ -1083,18 +1116,18 @@ export function CollaborationPanel() {
       <section>
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="tc-section-title">任务记录</h2>
+            <h2 className="tc-section-title">{t('settings.collab.taskHistory')}</h2>
             <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-              本机收到与发出的 A2A 任务；任务落盘在 a2a.db，重启后仍可查看。
+              {t('settings.collab.taskHistoryHint')}
             </p>
           </div>
           <Button
             variant="outline"
-            icon={<RefreshCw />}
+            icon={<RefreshCw size={14} />}
             loading={historyBusy}
             onClick={() => void loadHistory()}
           >
-            刷新
+            {t('settings.collab.refreshHistory')}
           </Button>
         </div>
 
@@ -1102,7 +1135,7 @@ export function CollaborationPanel() {
           <Card>
             <div className="flex items-center justify-between gap-2">
               <div className="text-sm font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-                本机接收
+                {t('settings.collab.receivedTasks')}
               </div>
               <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                 {receivedTasks.length}
@@ -1111,7 +1144,7 @@ export function CollaborationPanel() {
             <div className="mt-2 flex max-h-80 flex-col gap-2 overflow-auto">
               {receivedTasks.length === 0 ? (
                 <div className="py-6 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                  还没有远端任务
+                  {t('settings.collab.noReceivedTasks')}
                 </div>
               ) : (
                 receivedTasks.map(task => (
@@ -1126,13 +1159,13 @@ export function CollaborationPanel() {
                           {task.title}
                         </div>
                         <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                          {task.agentId || '—'} · {task.stateLabel} ·{' '}
-                          {new Date(task.updatedAt).toLocaleString()}
+                          {task.agentId || '—'}，{taskStateLabel(INCOMING_TASK_STATE[task.state] ?? task.stateLabel)}，
+                          {new Date(task.updatedAt).toLocaleString(locale)}
                         </div>
                       </div>
                       {(task.state === 1 || task.state === 2) && (
                         <CompactButton variant="text" onClick={() => void cancelReceivedTask(task.id)}>
-                          中止
+                          {t('settings.collab.cancelTask')}
                         </CompactButton>
                       )}
                     </div>
@@ -1153,7 +1186,7 @@ export function CollaborationPanel() {
           <Card>
             <div className="flex items-center justify-between gap-2">
               <div className="text-sm font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-                本机发出
+                {t('settings.collab.outgoingTasks')}
               </div>
               <span className="text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                 {outgoingTasks.length}
@@ -1162,7 +1195,7 @@ export function CollaborationPanel() {
             <div className="mt-2 flex max-h-80 flex-col gap-2 overflow-auto">
               {outgoingTasks.length === 0 ? (
                 <div className="py-6 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                  还没有发出任务
+                  {t('settings.collab.noOutgoingTasks')}
                 </div>
               ) : (
                 outgoingTasks.map(task => (
@@ -1174,11 +1207,11 @@ export function CollaborationPanel() {
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="truncate text-caption font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-                          {task.peerName || task.peerId} · {task.skill === 'knowledge_query' ? '检索知识库' : '运行 Agent'}
+                          {task.peerName || task.peerId}：{task.skill === 'knowledge_query' ? t('settings.collab.skillKnowledge') : t('settings.collab.runAgent')}
                         </div>
                         <div className="mt-0.5 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                          {task.agentId || '—'} · {TASK_STATE_LABEL[task.state] ?? task.state} ·{' '}
-                          {new Date(task.updatedAt).toLocaleString()}
+                          {task.agentId || '—'}，{taskStateLabel(task.state)}，
+                          {new Date(task.updatedAt).toLocaleString(locale)}
                         </div>
                       </div>
                     </div>

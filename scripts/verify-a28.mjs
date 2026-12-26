@@ -123,6 +123,8 @@ async function newContext(transparency = 100, dark = false) {
     const url = route.request().url();
     const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
     if (url.includes('/api/check-login')) return json({ isLoggedIn: true, method: 'cli', envConfigured: true, cliConfigured: true });
+    if (url.endsWith('/api/shared-providers')) return json({ providers: [], bindings: {} });
+    if (/\/api\/sessions\/[^/]+\/forwards$/.test(url)) return json({ forwards: [] });
     if (url.includes('/api/permission-response')) return json({ ok: true });
     if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
     if (/\/api\/agents\/[^/]+\/models/.test(url)) return json({ models: [] });
@@ -372,24 +374,24 @@ console.log('\n[6] 设置页分区：互斥渲染 + 副标题跟着走');
   // A83–A95 又加了「关于与隐私」→ 7 个；A115 加了「我的资料」→ 8 个。
   // 按**显式标签表**断言而不是「有几项」——A37 已经证明按数量断言的探针
   // 每次加分区都会误报一次，而按标签断言只会漏掉「该在的没在」。
-  // A137：A129 把「自定义 Agent」改名为「助手人设」（理由：与通讯录里用户自建的厂商同名），
-  // 当时只同步了前两项（权限门禁 / 登录配置），漏了这一项 —— 于是本闸门红了整整一版。
-  // 文案变更属于契约变更，改断言是**对的**；但改的时候要显式记下是哪次改名，
-  // 否则下一个人看到这里只会以为「当初就写错了」。
-  // T7-1（UI 优化 2026-11-18）：「助手人设」随效果图 07~14 全量改名「自定义助手」。
-  const NAV_LABELS = ['我的资料', '记忆', '权限门禁', '外观', '登录配置', '模型清单', '自定义助手', '关于与隐私'];
+  const NAV_LABELS = ['常规', '外观', '聊天与输入', '工作区', '账号与服务', '模型服务', '模型与路由', '记忆', '知识库', '权限与审批', '远程访问', '微信与协作', '关于与隐私'];
   const navTexts = await page.locator('[data-settings-section]').allInnerTexts();
   const navCount = navTexts.length;
   const navOk =
     navCount === NAV_LABELS.length &&
     NAV_LABELS.every((label, i) => navTexts[i]?.trim().startsWith(label));
-  ok(navOk, '分区导航为八项且顺序正确（我的资料/记忆/权限门禁/外观/登录配置/模型清单/自定义助手/关于）', navTexts.map(t => t.trim()).join(' | '));
+  ok(navOk, '设置分区标签与顺序正确（按组归类，语言并入外观）', navTexts.map(t => t.trim()).join(' | '));
+  const groupCount = await page.locator('[data-settings-group]').count();
+  ok(groupCount === 4, '设置左侧按 4 个功能组归类', String(groupCount));
   // 默认分区改成「我的资料」（用户要求：设置弹窗一打开先看到自己的资料）。
-  ok(await page.locator('[data-settings-panel="profile"]').count() > 0, '默认落在「我的资料」');
+  ok(await page.locator('[data-settings-panel="profile"]').count() > 0, '默认落在「常规」中的个人资料');
 
-  // 外观分区不再默认打开，先切过去再验它的内容
   await page.locator('[data-settings-section="appearance"]').click();
   await page.waitForTimeout(300);
+  const appearancePanel = page.locator('[data-settings-panel="appearance"]');
+  ok(await appearancePanel.locator('[data-interface-language-select]').isVisible() &&
+    await appearancePanel.locator('[data-answer-language-select]').isVisible(), '界面语言和回答语言并入外观分区且可分别设置');
+  ok(await page.locator('[data-settings-panel="language"]').count() === 0, '不再存在独立的一级语言面板');
   ok(await page.locator('[data-settings-panel="appearance"] .t-switch').count() > 0, '外观分区含光斑开关');
 
   // 切到登录配置：光斑那一套必须整个消失（分类的目的就是别挤在一起）
@@ -401,33 +403,30 @@ console.log('\n[6] 设置页分区：互斥渲染 + 副标题跟着走');
   const sub1 = await page.evaluate(() => /API Key|登录/.test(document.body.innerText));
   ok(sub1, '登录分区渲染的是登录内容');
 
-  // 切到自定义 Agent
-  await page.locator('[data-settings-section="agents"]').click();
+  ok(await page.locator('[data-settings-section="agents"]').count() === 0, '提示词模板已移到输入框');
+  await page.locator('[data-settings-section="models"]').click();
   await page.waitForTimeout(300);
-  ok(await page.locator('[data-settings-panel="agents"]').count() > 0, '切到「自定义 Agent」有内容');
+  ok(await page.locator('[data-settings-panel="models"]').count() > 0, '切到「模型与路由」有内容');
   ok(await page.locator('[data-settings-panel="login"]').count() === 0, '登录分区已卸载');
 
   // A37：分区说明从「导航项里的一行小字」改成 `title`（用户要求去掉组件内小字）。
   // 断言随之改读属性 —— 信息仍在，只是不再常驻占一行。
   const hint = await page.evaluate(() => {
-    const nav = document.querySelector('[data-settings-section="agents"]');
+    const nav = document.querySelector('[data-settings-section="models"]');
     return nav?.getAttribute('title') ?? '';
   });
-  ok(hint.includes('本地提示词'), '分区说明保留在 title 上（A37：不再占一行）', hint);
+  ok(hint.includes('模型清单'), '分区说明保留在 title 上（A37：不再占一行）', hint);
 
-  // 窄屏：竖导航让位给横向药丸（1440 下隐藏，375 下显示）
+  // 用实际分区选择器验收窄屏，不让长标签在边缘截断。
   await page.setViewportSize({ width: 375, height: 780 });
-  await page.waitForTimeout(400);
-  const narrow = await page.evaluate(() => {
-    const nav = document.querySelector('nav[aria-label="设置分区"]');
-    const pills = nav?.parentElement?.querySelector('.sm\\:hidden');
-    return {
-      navVisible: nav ? getComputedStyle(nav).display !== 'none' : false,
-      pillVisible: pills ? getComputedStyle(pills).display !== 'none' : false,
-    };
-  });
-  ok(narrow.navVisible === false, '窄屏收起左侧竖导航');
-  ok(narrow.pillVisible === true, '窄屏显示横向药丸');
+  const jump = page.locator('[data-settings-jump]');
+  await jump.waitFor();
+  ok(!await page.locator('nav[aria-label="设置分区"]').isVisible(), '窄屏收起左侧竖导航');
+  ok(await jump.getAttribute('data-value') === 'models', '窄屏分区选择器保留当前分区');
+  await jump.click();
+  await page.locator('[role="option"][data-value="workspace"]').click();
+  await page.locator('[data-pane-widths]').waitFor();
+  ok(await jump.getAttribute('data-value') === 'workspace', '窄屏可切换到工作区');
   await ctx.close();
 }
 

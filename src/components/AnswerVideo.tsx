@@ -4,12 +4,7 @@ import { CHAT_VIDEO_PATH } from '../../shared/chat-video';
 import { useTranslation } from '../i18n';
 import '../answer/reading.css';
 
-function formatTime(seconds: number): string {
-  const total = Math.floor(seconds);
-  const minutes = Math.floor(total / 60);
-  const tail = String(total % 60).padStart(2, '0');
-  return minutes < 60 ? `${minutes}:${tail}` : `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}:${tail}`;
-}
+import { mediaTime as formatTime } from '../answer/media';
 
 function drawVideoFrame(video: HTMLVideoElement, width: number) {
   const canvas = document.createElement('canvas');

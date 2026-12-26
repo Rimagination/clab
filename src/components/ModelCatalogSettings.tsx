@@ -154,7 +154,7 @@ export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps)
       }
       MessagePlugin.success(
         parts.length
-          ? t('settings.models.refreshedWith', { parts: parts.join(' · ') })
+          ? t('settings.models.refreshedWith', { parts: parts.join('，') })
           : t('settings.models.refreshed')
       );
       onRefreshed?.();
@@ -340,8 +340,7 @@ export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps)
                       data-catalog-source={row.id}
                     >
                       <span className="shrink-0">{t('settings.models.colSource')}</span>
-                      <span aria-hidden>·</span>
-                      <span className="truncate">{t(row.sourceKey)}</span>
+                                            <span className="truncate">{t(row.sourceKey)}</span>
                     </div>
                     {typeof row.count !== 'number' || row.count === 0 ? (
                       <p className="tc-hint">{t('settings.models.never')}</p>
@@ -390,7 +389,7 @@ export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps)
         </div>
       )}
 
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         {/* A137：分区级动作（整块模型清单的唯一操作），与「配置环境变量」
             「添加厂商」同档走 32。它原来 24，同屏下面就是 32 的输入框。 */}
         <Button

@@ -145,7 +145,7 @@ export function availabilityToDiagnostic(a: ProbeAvailability): DiagnosticClass 
  *     有得显示），「解析降级」是另一条独立的 DEGRADED 事实，不走文本归类。
  */
 const QUOTA_RE =
-  /(429|too many requests|rate.?limit|usage limit|quota|insufficient_quota|free usage limit|额度|限流|余额不足|配额)/i;
+  /(429|too many requests|rate.?limit|usage limit|quota|insufficient[_ -](?:quota|balance)|free usage limit|额度|限流|余额不足|配额)/i;
 const AUTH_RE =
   /(401|403|unauthorized|unauthenticated|not logged in|please log ?in|login required|authentication required|invalid api key|missing api key|no api key|token (?:expired|invalid)|credential|未登录|凭据(?:无效|失效)|认证失败|需要先登录)/i;
 const MISSING_RE =
@@ -153,8 +153,31 @@ const MISSING_RE =
 const NETWORK_RE =
   /(ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|502|503|504|network|proxy|代理|网络不可达|连接超时|tunnel)/i;
 
+/**
+ * 原生会话不存在（Agent 侧的 transcript 已被清理/过期，或从未真正创建）。
+ *
+ * 这是**会话级**事实：凭据、CLI、网络都可以是好的，换一个原生会话即可
+ * 继续。放在共享层供前端错误卡、恢复话术与聊天路由共用，避免各处再写
+ * 一份不同口径的判断。
+ */
+export function isNativeSessionMissingError(message: string): boolean {
+  const text = message ?? '';
+  return (
+    /no\s+(?:conversation|session|thread)\s+(?:found|exists)/i.test(text) ||
+    /(?:session|conversation|thread)\s+not\s+found/i.test(text) ||
+    /session[_-]?not[_-]?found(?:error)?/i.test(text) ||
+    /unknown\s+(?:session|conversation|thread)(?:\s+id)?/i.test(text) ||
+    /(?:session|conversation|thread)\s+(?:does\s+not|doesn't)\s+exist/i.test(text) ||
+    /(?:会话|对话|线程)(?:已)?(?:不存在|未找到|找不到|失效|丢失|无效)/.test(text) ||
+    /(?:未找到|找不到)(?:该|这个|这条)?(?:会话|对话|线程)/.test(text)
+  );
+}
+
 export function classifyErrorMessage(message: string): DiagnosticClass {
   const text = message ?? '';
+  // 原生会话不存在不是登录/安装故障；先于上游正则，避免 "Session not found"
+  // 被 MISSING_RE 误归成 not_installed（会话 ID 里的数字也不该触发 quota/auth）。
+  if (isNativeSessionMissingError(text)) return 'unknown';
   if (QUOTA_RE.test(text)) return 'quota';
   if (AUTH_RE.test(text)) return 'auth_expired';
   if (MISSING_RE.test(text)) return 'not_installed';
