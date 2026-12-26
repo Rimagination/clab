@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Clab</h1>
 <p align="center">和不同 Agent 单聊，或把它们拉进同一个群里分工。</p>
-<p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">下载 Windows 版</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS 预览版</a> · <a href="./README.en.md">English</a></p>
+<p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.2.0-x64-setup.exe">下载 Windows 版</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS 预览版</a> · <a href="./README.en.md">English</a></p>
 <p align="center"><a href="#这是什么">这是什么</a> · <a href="#能做什么">能做什么</a> · <a href="#快速开始">快速开始</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a> · <a href="#致谢">致谢</a></p>
 
 [![Clab 群聊实录，点名 Codex 和 Claude Code，为其中一位选择模型，两位成员各写一版客户通知](docs/screenshots/clab-team.gif)](website/assets/product-team.mp4)
@@ -45,11 +45,13 @@ Clab 把 Codex、Claude Code、Gemini CLI 等 Agent 放进同一个本地桌面�
 
 ## 快速开始
 
-1. 下载 [Windows x64 安装包](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe) 或 [Apple Silicon 预览版](https://www.clab.work/download/Clab-0.1.0-arm64.dmg)。macOS 预览版未经 Apple 公证，首次打开可能被系统拦截。
+1. 下载 [Windows x64 安装包](https://www.clab.work/download/Clab-0.2.0-x64-setup.exe) 或 [Apple Silicon 预览版](https://www.clab.work/download/Clab-0.1.0-arm64.dmg)。macOS 预览版未经 Apple 公证，首次打开可能被系统拦截。
 2. 打开「通讯录」，选一位已登录的 Agent 开始单聊。点「＋」可以添加 Agent，在名片里完成安装或配置。
 3. 在会话列表点「＋ → 发起群聊」，选好成员，保留「智能协作」。试着问「周五 20:00 到 20:30 暂停导出，报表仍可查看。请分别写一版邮件通知和一条页面提示。」
 
-安装包为 0.1.0，功能以[发布说明](https://github.com/Rimagination/clab/releases)为准。上图展示开发中的功能，部分界面可能还未进入公开源码或安装包。登录、额度和费用由各服务管理，工具和模型取决于 Agent 的配置。
+**Windows 0.1.0 用户需要手动升级一次。** 请先另存草稿，从托盘退出 Clab，再用 0.2.0 安装包覆盖原目录，无需卸载。详见[升级步骤](https://github.com/Rimagination/clab/releases/tag/v0.2.0)。
+
+Windows 版为 0.2.0，macOS 预览版为 0.1.0。上图展示开发中的功能，部分界面可能还未进入公开源码或安装包。登录、额度和费用由各服务管理，工具和模型取决于 Agent 的配置。
 
 ## 进阶参考
 

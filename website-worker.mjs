@@ -1,5 +1,11 @@
 const releaseBase = 'https://github.com/Rimagination/clab/releases/download';
 const downloads = new Map([
+  ['/download/Clab-0.2.0-x64-setup.exe', {
+    installer: 'Clab-0.2.0-x64-setup.exe',
+    installerSize: '174710126',
+    releaseTag: 'v0.2.0',
+    contentType: 'application/octet-stream',
+  }],
   ['/download/Clab-0.1.0-x64-setup.exe', {
     installer: 'Clab-0.1.0-x64-setup.exe',
     installerSize: '185165034',
