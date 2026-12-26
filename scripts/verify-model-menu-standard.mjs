@@ -46,6 +46,7 @@ function ok(cond, label, detail) {
 }
 
 const AGENTS = [
+  { id: 'qoder', name: 'Qoder', vendor: 'Qoder', kind: 'cli', color: '#101010', description: '模型倍率', capabilities: ['chat'], status: { availability: 'ready', version: '1' } },
   { id: 'alpha', name: 'Alpha', vendor: '测试', kind: 'cli', color: '#0EC8A9', description: '目录模型', capabilities: ['chat'], status: { availability: 'ready', version: '1' } },
   { id: 'beta', name: 'Beta', vendor: '测试', kind: 'cli', color: '#0EC8A9', description: '手动模型', capabilities: ['chat'], status: { availability: 'ready', version: '1' } },
   { id: 'gamma', name: 'Gamma', vendor: '测试', kind: 'cli', color: '#0EC8A9', description: '只读模型', capabilities: ['chat'], status: { availability: 'ready', version: '1' } },
@@ -77,6 +78,7 @@ const READONLY_MODELS = [
 ];
 
 const SESSIONS = [
+  { id: 's-qoder', title: 'Qoder 会话', agent_id: 'qoder', model: 'Step-5', kind: 'direct', created_at: new Date(2026, 11, 26, 8, 0).toISOString(), updated_at: new Date(2026, 11, 26, 8, 5).toISOString() },
   { id: 's-alpha', title: 'Alpha 会话', agent_id: 'alpha', model: 'm-1', kind: 'direct', created_at: new Date(2026, 11, 26, 9, 0).toISOString(), updated_at: new Date(2026, 11, 26, 9, 5).toISOString() },
   { id: 's-beta', title: 'Beta 会话', agent_id: 'beta', model: '', kind: 'direct', created_at: new Date(2026, 11, 26, 10, 0).toISOString(), updated_at: new Date(2026, 11, 26, 10, 5).toISOString() },
   { id: 's-gamma', title: 'Gamma 会话', agent_id: 'gamma', model: '', kind: 'direct', created_at: new Date(2026, 11, 26, 11, 0).toISOString(), updated_at: new Date(2026, 11, 26, 11, 5).toISOString() },
@@ -85,6 +87,14 @@ const SESSIONS = [
 ];
 
 const MODEL_SOURCES = {
+  qoder: {
+    models: [
+      { modelId: 'Step-5', name: 'Step-5', multiplier: '0.18x' },
+      { modelId: 'GLM-5.4', name: 'GLM-5.4', multiplier: '0.8x' },
+      { modelId: 'Future', name: 'Future' },
+    ],
+    defaultModel: 'Step-5', source: 'catalog', selectable: true, configured: [],
+  },
   alpha: { models: CATALOG_MODELS, defaultModel: 'm-1', source: 'catalog', selectable: true, configured: [] },
   beta: {
     models: [], defaultModel: '', source: 'manual', selectable: true, manual: true,
@@ -268,6 +278,10 @@ try {
       `${theme} 芯片是按钮而非灰色死标签`);
     await assertStandardShell(page, `${theme} Alpha`, { expectCount: true });
     ok(await page.locator('[data-model-row]').count() === 7, `${theme} 完整目录 7 条全部列出`);
+    const unknownRate = page.locator('[data-model-id="m-7"] [data-model-multiplier]');
+    ok(await unknownRate.count() === 1 && await unknownRate.innerText() === '未知' &&
+      !(await unknownRate.getAttribute('title'))?.includes('Qoder'),
+      `${theme} 有倍率的非 Qoder 目录在缺项处显示通用提示`);
 
     const rows = await measureRows(page);
     const heights = new Set(rows.map(r => Math.round(r.height)));
@@ -315,6 +329,20 @@ try {
 
     ok((await page.locator('[data-model-popup]').count()) === 0, `${theme} 键盘选完后无残留弹层`);
     ok(errors.length === 0, `${theme} 无页面异常与控制台错误`, errors.join(' | '));
+    await ctx.close();
+  }
+
+  console.log('\n[Qoder 模型倍率]');
+  {
+    const { ctx, page } = await newPage({ viewport: { width: 320, height: 800 } });
+    await openModelPopup(page, 's-qoder');
+    for (const view of ['选择模型', '管理模型']) {
+      if (view === '管理模型') await page.locator('[data-model-manage]').click();
+      const rates = page.locator('[data-model-multiplier]');
+      ok((await rates.allTextContents()).join(',') === '0.18x,0.8x,未知' &&
+        !!(await rates.last().getAttribute('title', { timeout: 1500 }))?.includes('/model'),
+        `Qoder ${view} 倍率完整，缺失时给出查询方式`);
+    }
     await ctx.close();
   }
 
@@ -381,6 +409,7 @@ try {
   for (const [id, theme] of [['pi', 'light'], ['zcode', 'dark']]) {
     const { ctx, page, errors } = await newPage({ theme });
     const trigger = await openModelPopup(page, 's-' + id);
+    ok(await page.locator('[data-model-multiplier]').count() === 0, '全部未声明倍率的目录不添加倍率栏');
     const row = page.locator('[data-model-row][data-model-readonly="1"]:has([data-model-current-tag])');
     const mask = await row.locator('[data-brand-avatar-mono]').evaluate(el => getComputedStyle(el).maskImage);
     await page.keyboard.press('Escape');

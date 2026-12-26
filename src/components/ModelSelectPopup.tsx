@@ -146,6 +146,19 @@ export function ModelSelectPopup({
   const showReasoning = view === 'reasoning' && !!reasoning;
   const models = useMemo(() => allModels.filter(model => model.enabled !== false), [allModels]);
 
+  const showMultipliers = !!onSetModelEnabled || allModels.some(m => m.multiplier);
+  function renderMultiplier(model: Model) {
+    if (!showMultipliers) return null;
+    return (
+      <span data-model-multiplier
+        className="shrink-0 text-caption tabular-nums leading-4 text-[var(--td-text-color-secondary)]"
+        title={model.multiplier ? undefined : t(onSetModelEnabled
+          ? 'chat.input.modelMultiplierUnknown' : 'chat.input.modelMultiplierUnavailable')}>
+        {model.multiplier || t('chat.input.modelMultiplierUnknownLabel')}
+      </span>
+    );
+  }
+
   const toggleEnabled = async (model: Model) => {
     if (!onSetModelEnabled || savingModel) return;
     setSavingModel(true);
@@ -379,10 +392,7 @@ export function ModelSelectPopup({
                 data-model-switch={model.modelId}>
                 <ModelAvatar id={model.modelId} name={model.name} provider={model.providerName} />
                 <span className="min-w-0 flex-1 truncate text-body" title={model.name}>{model.name}</span>
-                <span className="shrink-0 text-caption tabular-nums text-[var(--td-text-color-secondary)]"
-                  title={model.multiplier ? undefined : t('chat.input.modelMultiplierUnknown')}>
-                  {model.multiplier ?? '—'}
-                </span>
+                {renderMultiplier(model)}
                 <Switch className="tc-switch-hit" size="small" aria-label={model.name} aria-checked={model.enabled !== false} value={model.enabled !== false}
                   disabled={savingModel} onChange={() => void toggleEnabled(model)} />
               </div>
@@ -652,14 +662,7 @@ export function ModelSelectPopup({
               </span>
 
               {/* 倍率右对齐：与官方菜单同款位置，不混进说明文字 */}
-              {m.multiplier && (
-                <span
-                  className="shrink-0 pl-2 text-caption tabular-nums leading-4"
-                  style={{ color: 'var(--td-text-color-secondary)' }}
-                >
-                  {m.multiplier}
-                </span>
-              )}
+              {renderMultiplier(m)}
 
               {isCurrent ? (
                 /* 只读时不用 ✓（✓ 表示「已选中并会生效」），改用「当前」两个字：

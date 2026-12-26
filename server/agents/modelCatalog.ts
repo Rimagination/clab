@@ -39,6 +39,7 @@ import { modelTagKind } from '../../shared/model-tag.js';
 import { makeProvenance, type Provenance } from '../../shared/provenance.js';
 import { expandPath, findExecutable, findOpenCodeCli, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
 import { OPENCODE_CATALOG_SNAPSHOT } from './opencodeCatalogSnapshot.js';
+import { readQoderRates } from './qoder-rates.js';
 import {
   hasPiConfigFiles,
   filterPiModelRefsForConfig,
@@ -126,6 +127,7 @@ export interface ReasoningLevel {
 export interface ModelDetail {
   name?: string;
   description?: string;
+  multiplier?: string;
   /** 同上：没有档位信息就不填，前端据此隐藏控件 */
   reasoning?: ReasoningConfig;
 }
@@ -325,8 +327,7 @@ const CATALOG_SOURCES: Record<string, CatalogSource> = {
  * （注意：上面那行路径里的 <uid> 不能换成星号 —— 星号紧跟斜杠会把本注释块
  *  就地闭合，剩下的说明全变成代码，报一串看不懂的语法错误。）
  *
- * 价格倍率拿不到（只在 catalog-v7 里），所以这两条**不标角标**——
- * 与 `buildListOptions` 的既有纪律一致：拿不到的数据不标也不猜。
+ * 这里不写死价格角标，倍率由国际版 CLI 的独立目录查询补充。
  *
  * ⚠️ 这份清单是**快照**：官方后续上新/下线模型后，只要 CLI 还是不吐，
  * 这里就不会跟着变。要维持它，需要定期重跑上面的实测表并更新本常量。
@@ -814,6 +815,7 @@ export function buildListOptions(
       modelId: id,
       name: d?.name || id,
       description: d?.description,
+      ...(d?.multiplier ? { multiplier: d.multiplier } : {}),
       reasoning: d?.reasoning,
     };
   });
@@ -957,12 +959,10 @@ function childEnv(): NodeJS.ProcessEnv {
   };
 }
 
-/** 跑一次 CLI 枚举，返回 stdout；失败（未安装 / 非 0 退出）返回 null */
-async function runCliEnumeration(spec: {
+function resolveCatalogTarget(spec: {
   bin: string;
-  args: string[];
   extraDirs?: string[];
-}): Promise<string | null> {
+}) {
   const binPath = runtimeForCommand(spec.bin) ?? (spec.bin === 'opencode' ? findOpenCodeCli() :
     findExecutable(spec.bin, [...(spec.extraDirs ?? []).map(expandPath), ...userAgentBinDirs()]));
   if (!binPath) return null;
@@ -971,6 +971,12 @@ async function runCliEnumeration(spec: {
     console.warn(`[ModelCatalog] ${spec.bin} 不可执行：${target.problem}`);
     return null;
   }
+  return target;
+}
+
+/** 跑一次 CLI 枚举，返回 stdout；失败（未安装 / 非 0 退出）返回 null */
+async function runCliEnumeration(spec: NonNullable<CatalogSource['cli']>, target = resolveCatalogTarget(spec)): Promise<string | null> {
+  if (!target) return null;
   const res = await runCapture(target, spec.args, {
     timeoutMs: CLI_TIMEOUT_MS,
     env: childEnv(),
@@ -1137,8 +1143,15 @@ async function refreshCatalog(): Promise<CatalogState> {
   const enumerated = await Promise.all(
     Object.entries(CATALOG_SOURCES).map(async ([agentId, src]) => {
       if (!src.cli) return null;
-      const stdout = await runCliEnumeration(src.cli);
-      return stdout === null ? null : { agentId, src, stdout };
+      const target = resolveCatalogTarget(src.cli);
+      if (!target) return null;
+      // Only enrich the CLI list. The SDK catalog can include extra models
+      // that are unavailable in a CLI session, and never applies to Qoder CN.
+      const [stdout, rates] = await Promise.all([
+        runCliEnumeration(src.cli, target),
+        agentId === 'qoder' ? readQoderRates(target).catch(() => undefined) : undefined,
+      ]);
+      return stdout === null ? null : { agentId, src, stdout, rates };
     })
   );
 
@@ -1187,9 +1200,11 @@ async function refreshCatalog(): Promise<CatalogState> {
     refsByAgent[agentId] = entries.map(e => e.id);
     const detail: Record<string, ModelDetail> = {};
     for (const e of entries) {
+      const multiplier = hit.rates?.get(e.id.toLowerCase());
       detail[e.id] = {
         name: e.name,
         description: e.description,
+        ...(multiplier ? { multiplier } : {}),
         reasoning: e.reasoning,
       };
     }

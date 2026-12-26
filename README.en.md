@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Clab</h1>
 <p align="center">Chat with one agent, bring a team together, and review their work in one desktop app.</p>
-<p align="center"><a href="https://www.clab.work/">Website</a> · <a href="https://www.clab.work/download/Clab-0.1.0-x64-setup.exe">Windows</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS preview</a> · <a href="./README.md">简体中文</a></p>
+<p align="center"><a href="https://www.clab.work/">Website</a> · <a href="https://www.clab.work/download/Clab-0.2.0-x64-setup.exe?build=55b00e77">Windows</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS preview</a> · <a href="./README.md">简体中文</a></p>
 <p align="center"><a href="#what-it-is">What it is</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#quick-start">Quick start</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a> · <a href="#acknowledgments">Acknowledgments</a></p>
 
 [![Clab group chat showing how to select Codex and Claude Code, change one model and receive two replies](docs/screenshots/clab-team.gif)](website/assets/product-team.mp4)
@@ -45,11 +45,15 @@ Direct and group chats use the same cards for documents, spreadsheets, web pages
 
 ## Quick start
 
-1. Download the [Windows x64 installer](https://www.clab.work/download/Clab-0.1.0-x64-setup.exe) or the [Apple Silicon preview](https://www.clab.work/download/Clab-0.1.0-arm64.dmg). Apple hasn't notarized the preview, so macOS may block it on first launch.
+1. Download the [Windows x64 installer](https://www.clab.work/download/Clab-0.2.0-x64-setup.exe?build=55b00e77) or the [Apple Silicon preview](https://www.clab.work/download/Clab-0.1.0-arm64.dmg). Apple hasn't notarized the preview, so macOS may block it on first launch.
 2. Open Contacts and pick an agent that's signed in. To add one, click **+** and follow the setup instructions on its profile.
 3. Use **+** in the conversation list to start a group. Choose the members, keep Smart collaboration and ask, “Customers can still view reports while exports are paused on Friday from 8 to 8:30 pm. Write an email and a short in-app notice.”
 
-The downloads are for 0.1.0. The demos preview features that may not yet be in the public source or installers. See the [release notes](https://github.com/Rimagination/clab/releases) for availability. Sign-in, quotas and charges depend on each provider. Tools and models depend on the agent's configuration.
+**The Windows 0.2.0 model multiplier fix is available.** If you installed the original 0.2.0, save any drafts, quit Clab from the system tray and run the current installer in the same folder. The version is unchanged, so the app won’t prompt you to update.
+
+**Windows 0.1.0 users need to upgrade manually once.** Save any drafts separately, quit Clab from the system tray and install 0.2.0 in the same folder. No uninstall is needed. See the [upgrade instructions](https://github.com/Rimagination/clab/releases/tag/v0.2.0).
+
+The Windows installer is for 0.2.0 and the macOS preview is for 0.1.0. The demos preview features that may not yet be in the public source or installers. See the [release notes](https://github.com/Rimagination/clab/releases) for availability. Sign-in, quotas and charges depend on each provider. Tools and models depend on the agent's configuration.
 
 ## Further reading
 

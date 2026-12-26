@@ -62,6 +62,7 @@ import {
   type PermissionOption,
 } from '../../../shared/permissions.js';
 import {
+  acpBillingMetadata,
   parseAcpModelConfigOptions,
   parseModelRouteValue,
   routeKey,
@@ -100,6 +101,7 @@ interface AcpModelOption {
   modelId: string;
   name: string;
   description?: string;
+  multiplier?: string;
   reasoning?: ReasoningConfig;
 }
 
@@ -145,6 +147,7 @@ export function acpModelOptionsFromRoutes(routes: readonly ModelRoute[]): AcpMod
   return routes.map(route => ({
     modelId: routeToValue(route),
     name: routeLabel(route),
+    ...acpBillingMetadata(route),
     ...(route.description ? { description: route.description } : {}),
   }));
 }
@@ -161,13 +164,18 @@ export function mergeAcpModelOptions(
     ? reported.filter(isAcpModelOption).map(item => ({
         modelId: item.modelId,
         name: typeof item.name === 'string' && item.name ? item.name : item.modelId,
+        ...acpBillingMetadata(item),
         ...(typeof item.description === 'string' ? { description: item.description } : {}),
       }))
     : [];
-  const seen = new Set(out.map(item => item.modelId));
+  const seen = new Map(out.map(item => [item.modelId, item]));
   for (const item of acpModelOptionsFromRoutes(routes)) {
-    if (seen.has(item.modelId)) continue;
-    seen.add(item.modelId);
+    const existing = seen.get(item.modelId);
+    if (existing) {
+      if (item.multiplier) existing.multiplier ??= item.multiplier;
+      continue;
+    }
+    seen.set(item.modelId, item);
     out.push(item);
   }
   return out;

@@ -35,6 +35,10 @@ import {
   type RawProviderModel,
 } from '../server/agents/modelCatalog.js';
 import { parseCredits, mapSdkModels } from '../server/agents/sdk-models.js';
+import { qoderRates } from '../server/agents/qoder-rates.js';
+import { qoderModelSettings } from '../server/agents/qoder-models.js';
+import { mergeAcpModelOptions } from '../server/agents/adapters/acp.js';
+import { parseAcpModelConfigOptions, routeToValue } from '../shared/model-route.js';
 import { OPENCODE_CATALOG_SNAPSHOT } from '../server/agents/opencodeCatalogSnapshot.js';
 import { resolveModelForAgent, setCatalogModelLookup } from '../server/model-routing.js';
 import { findDef, RETIRED_AGENT_IDS, agentAcceptsModel } from '../server/agents/definitions.js';
@@ -301,6 +305,26 @@ function honestEmptySummary(catalogSrc: string): boolean {
   eq(parseCredits('x6.67'), 6.67, 'SDK：倍率无后缀也能解析');
   eq(parseCredits(''), null, 'SDK：空串 = 未标价（不猜）');
   eq(parseCredits(undefined), null, 'SDK：缺字段 = 未标价（不猜）');
+  eq(parseCredits('0.15× credits'), 0.15, 'SDK：倍率单位也可放在末尾');
+  eq(parseCredits('×0.5'), 0.5, 'SDK：支持乘号前缀');
+  for (const text of ['2x speed', 'max 10 credits', 'x1.2.3', '2', '-1x']) {
+    eq(parseCredits(text), null, 'SDK：排除非倍率或错误数值 ' + text);
+  }
+  const snapshot = {
+    declared: ['a', 'b', 'd'],
+    byId: new Map([
+      ['a', { id: 'a', credits: 'x0.10' }], ['b', { id: 'b', credits: 'x1' }],
+      ['c', { id: 'c', credits: 'x0' }], ['d', { id: 'd', credits: 'x0', disabled: true }],
+    ]),
+  };
+  const recovered = mapSdkModels([
+    { id: 'a', name: 'Shared name' }, { id: 'b', name: 'B', credits: 'x0.00' },
+    { id: 'c', name: 'Shared name' }, { id: 'd' }, { id: 'e', credits: '0.003x' },
+  ], snapshot);
+  eq(recovered.models.map(m => m.multiplier), ['0.10x', '0.00x', undefined, undefined, '0.003x'],
+    'WorkBuddy：只补同 ID 缺失倍率，保留实时零倍率，排除内部模型和禁用项，不舍入成免费');
+  eq(mapSdkModels([{ id: 'a' }], null).models[0].multiplier, undefined,
+    'WorkBuddy：官方快照不可用时不伪造倍率');
 
   const { models, defaultModel } = mapSdkModels([
     {
@@ -399,6 +423,22 @@ function honestEmptySummary(catalogSrc: string): boolean {
     1,
     'Qoder：重复行去重'
   );
+
+  const rates = qoderRates([
+    { value: 'jmodel', displayName: 'Step-5', priceFactor: 0.3, promotion: { active: true, discount_factor: 0.18 } },
+    { displayName: 'Zero', priceFactor: 1, promotion: { active: true, discount_factor: 0 } },
+    { displayName: 'Inactive', priceFactor: 0.8, promotion: { active: false, discount_factor: 0.4 } },
+    { displayName: 'Missing' }, { displayName: 'Invalid', priceFactor: -1 },
+    { displayName: 'Text', priceFactor: '1' }, { displayName: 'Broken', priceFactor: NaN }, null,
+  ]);
+  eq([...rates], [['step-5', '0.18x'], ['jmodel', '0.18x'], ['zero', '0x'], ['inactive', '0.8x']],
+    'Qoder：显示名和内部 ID 共用倍率，识别生效优惠和零倍率，忽略无效数据');
+  const offline = ['Step-5', 'GLM-5.4', 'Kimi-K3.2-Flash', 'MiniMax-M4', 'MiMo-V2.6-Pro'];
+  eq(offline.map(id => qoderModelSettings(id).multiplier), ['0.18x', '0.8x', '0.1x', '0.2x', '0.1x'],
+    'Qoder：旧 CLI 或离线时仍显示已核实的参考倍率');
+  eq(qoderModelSettings('Future-model').multiplier, undefined, 'Qoder：不为新模型捏造倍率');
+  eq(buildListOptions(['Step-5'], { 'Step-5': { multiplier: '0.27x' } })[0].multiplier, '0.27x',
+    'Qoder：目录缓存的实时倍率能传到模型菜单');
 
   // codex `debug models` 的 JSON（截取真实条目，含一条 hide）
   const CODEX_JSON = JSON.stringify({
@@ -743,6 +783,23 @@ function honestEmptySummary(catalogSrc: string): boolean {
     indexSrc.includes('sdkDefaultModel'),
     'SDK：默认模型应取 SDK 的 isDefault，而不是平台常量 claude-sonnet-4'
   );
+}
+
+{
+  const routes = parseAcpModelConfigOptions([{ id: 'model', options: [
+    { value: 'alpha', multiplier: '0.25×' },
+    { value: 'beta', _meta: { creditMultiplier: 0 } },
+    { value: 'gamma', billingMultiplier: '0.7x' },
+  ] }]);
+  const merged = mergeAcpModelOptions([
+    { modelId: 'alpha', name: 'A' },
+    { modelId: 'beta', name: 'B', multiplier: 1.5 },
+    { modelId: 'delta', _meta: { billingMultiplier: 0 } },
+    { modelId: 'epsilon', description: '2x speed', price: 3, multiplier: '2x speed' },
+  ], routes);
+  eq(merged.map(m => m.multiplier), ['0.25x', '1.5x', '0x', undefined, '0.7x'],
+    'ACP：两种模型清单合并只补缺失倍率，保留零值，不猜速度或单价');
+  eq(routes.map(routeToValue), ['alpha', 'beta', 'gamma'], 'ACP：倍率不影响模型路由值');
 }
 
 // ── 10. 源码契约：刷新入口（A59）────────────────────────────────

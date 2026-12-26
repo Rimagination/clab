@@ -792,7 +792,9 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
     }
 
     if (agentId === 'qoder') {
-      list = list.map(model => ({ ...model, ...qoderModelSettings(model.modelId) }));
+      // Live account rates take precedence. Keep the model enablement policy
+      // independent of temporary discounts.
+      list = list.map(model => ({ ...qoderModelSettings(model.modelId), ...model }));
     }
 
     /* P3：合并完仍然没有清单，但它真的接受 `--model` → 退回手动输入。

@@ -772,6 +772,7 @@ async function loadSdkModels(force = false): Promise<{
   });
 
   let mapped: { models: ModelOption[]; defaultModel?: string } = { models: [] };
+  const declared = readDeclaredModels();
   try {
     // `getAvailableModelsRaw()` 在 SDK 的 d.ts 里没有声明（标了 experimental，
     // 只有运行时实现），所以这里显式收窄类型，而不是 any 满天飞。
@@ -787,7 +788,6 @@ async function loadSdkModels(force = false): Promise<{
       // 官方配置读不到就静默只用 SDK，绝不因此让菜单变空。
       let merged: unknown[] = raw;
       let filled = 0;
-      const declared = readDeclaredModels();
       if (declared) {
         const have = new Set(
           raw.map(m => (m && typeof m === 'object' ? (m as { id?: unknown }).id : undefined))
@@ -801,7 +801,7 @@ async function loadSdkModels(force = false): Promise<{
           filled = gap.length;
         }
       }
-      mapped = mapSdkModels(merged);
+      mapped = mapSdkModels(merged, declared);
       console.log("[Models] raw 元数据:", raw.length, "条，其中免费",
         mapped.models.filter(m => m.tag === '限时免费' || m.tag === '免费').length, "条",
         filled > 0 ? `；按官方产品配置补齐 ${filled} 条（共 ${mapped.models.length}）` : "");
@@ -814,7 +814,7 @@ async function loadSdkModels(force = false): Promise<{
     const models = await session.getAvailableModels();
     console.log("[Models] Got", models?.length ?? 0, "models (thin)");
     if (models && Array.isArray(models)) {
-      mapped = { models: models.map(m => ({ modelId: m.modelId, name: m.name })) };
+      mapped = mapSdkModels(models.map(m => ({ ...m, id: m.modelId })), declared);
     }
   }
 

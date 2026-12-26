@@ -501,9 +501,11 @@ group('7. 源码契约：剥注释 + 锚行首 + 反向探针');
     '★ 自定义模型读取器不碰 apiKey / url 键（否定式，配上面的隐私肯定式）');
   ok(hasLine(routing, /configuredLookup\?\.\(agentId, modelId\)/),
     'isStaleSdkModel 放行了本机配置模型');
-  ok(hasLine(settings, /<WorkbuddyProfileSettings onChanged=\{onCredentialsSaved\}/),
+  ok(/<WorkbuddyProfileSettings\s+onChanged=\{\(\)\s*=>\s*\{\s*onCredentialsSaved\?\.\(\);\s*void checkLoginStatus\(\);\s*\}\}/.test(settings),
     '设置页真的挂了产品版本组件，并复用 #16 刷新总线');
-  ok(hasLine(popup, /wbOnlyGroup \? 'WorkBuddy 自定义模型' : '本机 CLI 配置'/),
+  ok(hasLine(popup, /wbOnlyGroup \? 'chat\.input\.configuredWb' : 'chat\.input\.configuredCli'/) &&
+    read('src/i18n/zh.ts').includes("'chat.input.configuredWb': 'WorkBuddy 自定义模型'") &&
+    read('src/i18n/zh.ts').includes("'chat.input.configuredCli': '本机 CLI 配置'"),
     '模型菜单对纯 WorkBuddy 自定义模型显示正确分组标题');
 
   // 「坏响应不白屏」：夹具兜底 json({}) / 反代错误页 / 旧服务端都会给不完整 JSON。

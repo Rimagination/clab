@@ -36,6 +36,8 @@ export interface ModelRoute {
   /** 展示名；缺省用 `provider/model` 或 `modelId` */
   displayName?: string;
   description?: string;
+  /** Display only. Never sent as part of the model routing value. */
+  multiplier?: string;
   /** 只存引用名，凭据正文在 agent-credentials.json */
   credentialRef?: string;
   /** 自定义 provider 的端点（不含密钥） */
@@ -54,6 +56,10 @@ export interface RouteConfigOption {
   name?: string;
   group?: string;
   description?: string;
+  multiplier?: unknown;
+  creditMultiplier?: unknown;
+  billingMultiplier?: unknown;
+  _meta?: unknown;
   /** DSH 实测：model 选项下先按 provider 分组，叶子在 group.options 里 */
   options?: readonly RouteConfigOption[];
 }
@@ -176,6 +182,25 @@ export function parseRouteConfigOptions(options: readonly RouteConfigOption[] | 
   return out;
 }
 
+/** 只保留模型条目直接声明的倍率，不透传其余扩展字段。 */
+export function acpBillingMetadata(value: unknown): { multiplier?: string } {
+  if (!value || typeof value !== 'object') return {};
+  const item = value as Record<string, unknown>;
+  for (const source of [item, item._meta]) {
+    if (!source || typeof source !== 'object') continue;
+    const fields = source as Record<string, unknown>;
+    // ACP extensions can provide a factor. Never infer one from a price,
+    // a token count, or a speed claim in the model name or description.
+    for (const raw of [fields.billingMultiplier, fields.creditMultiplier, fields.multiplier]) {
+      const text = typeof raw === 'string' ? raw.trim() : '';
+      const match = text.match(/^(?:[x×]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*[x×]?)$/i);
+      const factor = typeof raw === 'number' ? raw : Number(match?.[1] ?? match?.[2]);
+      if (Number.isFinite(factor) && factor >= 0) return { multiplier: `${factor}x` };
+    }
+  }
+  return {};
+}
+
 /**
  * 从 ACP 顶层 configOptions 里挑出模型那一项再解析。
  *
@@ -221,6 +246,7 @@ function collectRouteOptions(
     out.push({
       ...route,
       source: 'session-config',
+      ...acpBillingMetadata(option),
       ...(option.name ? { displayName: option.name } : {}),
       ...(group ? { providerId: route.providerId ?? group } : {}),
       ...(option.description ? { description: option.description } : {}),

@@ -26,6 +26,7 @@
  * ⚠️ `credits` 不是美元，别换算成价格；它是平台自己的计费倍率，原样展示。
  */
 import type { ModelOption } from './modelCatalog.js';
+import type { DeclaredModels } from './wbProductConfig.js';
 
 /** SDK `getAvailableModelsRaw()` 单条里我们用得到的字段（其余忽略） */
 export interface SdkRawModel {
@@ -51,9 +52,9 @@ export interface SdkRawModel {
 /** 从 `"x0.34 credits"` 里取 0.34；取不到返回 null（**不猜**） */
 export function parseCredits(raw: unknown): number | null {
   if (typeof raw !== 'string') return null;
-  const m = raw.match(/x\s*([0-9]+(?:\.[0-9]+)?)/i);
+  const m = raw.trim().match(/^(?:[x×]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*[x×])(?:\s+credits?)?$/i);
   if (!m) return null;
-  const n = Number(m[1]);
+  const n = Number(m[1] ?? m[2]);
   return Number.isFinite(n) ? n : null;
 }
 
@@ -67,12 +68,11 @@ function fmtContext(n?: number): string | null {
 /**
  * 倍率展示：0.34 → `0.34x`（与官方菜单同款；不做任何货币换算）
  *
- * 固定两位小数、**不要**再过一遍 `Number()` —— 官方菜单就是 `0.14x` / `3.31x` /
- * `6.67x` 这种两位形态，0 也写作 `0.00x`。早先写成 `Number(n.toFixed(2))`，
- * 0 会被还原成数字 0 再拼成 `"0x"`，和官方对不上。
+ * 常规倍率保留两位小数，0 也写作 `0.00x`。更小的正数保留原精度，避免显示成免费。
  */
 function fmtMultiplier(n: number): string {
-  return `${n.toFixed(2)}x`;
+  const fixed = n.toFixed(2);
+  return `${Number(fixed) === n ? fixed : n}x`;
 }
 
 /** 第二行说明：中文简介 · 上下文 200K（倍率单独右对齐，不混进来） */
@@ -136,7 +136,7 @@ function disambiguateNames(entries: { id: string; name: string }[]): Map<string,
  *     它是官方客户端按**账号订阅状态**贴的标，本应用拿不到账号套餐，
  *     所以**不猜** —— 猜错会让免费用户以为能用，或让 Pro 用户以为不能用。
  */
-export function mapSdkModels(raw: unknown[]): {
+export function mapSdkModels(raw: unknown[], declared?: DeclaredModels | null): {
   models: ModelOption[];
   defaultModel?: string;
 } {
@@ -159,7 +159,11 @@ export function mapSdkModels(raw: unknown[]): {
 
   for (const m of picked) {
     const id = m.id as string;
-    const credits = parseCredits(m.credits);
+    // A fresh CLI snapshot can fill a missing rate, including on the thin
+    // SDK path. Never match by display name or borrow hidden model rates.
+    const fallback = declared?.declared.includes(id) ? declared.byId.get(id) : undefined;
+    const credits = parseCredits(m.credits) ??
+      (fallback && !fallback.disabled ? parseCredits(fallback.credits) : null);
     const suffix = suffixById.get(id);
     models.push({
       modelId: id,
