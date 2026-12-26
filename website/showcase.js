@@ -5,6 +5,21 @@
   const tours = [...document.querySelectorAll('.tour')];
   const auto = () => !motion.matches && !navigator.connection?.saveData && 'IntersectionObserver' in window;
 
+  // The static host can return 200 for a Range request, leaving the first
+  // playback unseekable. Share one seekable copy per short clip, on demand.
+  const sources = new WeakMap();
+  function prepare(clip) {
+    if (!sources.has(clip)) {
+      const url = clip.dataset.clip;
+      const source = fetch(url)
+        .then(async response => response.ok ? URL.createObjectURL(await response.blob()) : url)
+        .catch(() => url)
+        .then(src => { clip.src = src; });
+      sources.set(clip, source);
+    }
+    return sources.get(clip);
+  }
+
   for (const tour of tours) {
     const panel = tour.querySelector('.tour-panels');
     const bar = panel.querySelector('.player-actions');
@@ -23,10 +38,17 @@
       if (clip.duration > 0) activeLink.style.setProperty('--progress', clip.currentTime / clip.duration);
     }
 
-    function showLarge(start, resume) {
+    async function showLarge(start, resume) {
       dialog.querySelector('strong').textContent = activeLink.lastElementChild.textContent;
       large.poster = original.href;
-      large.src = video.dataset.clip;
+      const current = video;
+      if (!current.hasAttribute('src')) {
+        large.removeAttribute('src');
+        large.load();
+        await prepare(current);
+        if (!expanded || !dialog.open || current !== video) return;
+      }
+      large.src = current.src;
       large.currentTime = start;
       if (resume) large.play().catch(() => {});
     }
@@ -40,7 +62,10 @@
         return;
       }
       if (video.ended) return next();
-      if (!video.hasAttribute('src')) video.src = video.dataset.clip;
+      if (!video.hasAttribute('src')) {
+        prepare(video).then(update);
+        return;
+      }
       if (video.paused) {
         const current = video;
         video.play().catch(error => {
@@ -103,7 +128,7 @@
         if (large.readyState && !large.error) {
           const playing = !large.paused;
           if (playing !== enabled()) preference = playing;
-          if (!video.hasAttribute('src')) video.src = video.dataset.clip;
+          video.preload = 'auto';
           video.currentTime = large.currentTime;
           video.classList.add('has-frame');
         }
