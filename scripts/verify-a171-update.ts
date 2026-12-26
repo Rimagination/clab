@@ -374,7 +374,7 @@ ok(
 ok(stale.includes('data-update-legacy'), '旧版提示带测试锚点');
 ok(stale.includes('data-update-manual-link'), '普通失败仍保留「手动下载」入口');
 
-const updaterSource = read('electron/updater/index.ts');
+const updaterSource = read('electron/updater/index.ts') + '\n' + read('electron/updater/transfer.ts');
 ok(!updaterSource.includes('CLAB_DATA_DIR'), '更新链路不读写 data/（无 CLAB_DATA_DIR）');
 ok(updaterSource.includes('isLegacyPubkeyFailure'), '主进程只在签名失败 + 旧版本时置旧版标记');
 ok(updaterSource.includes("message: '此版本需手动更新一次'"), '旧版错误文案与界面一致');

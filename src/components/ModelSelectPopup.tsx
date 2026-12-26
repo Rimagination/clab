@@ -814,6 +814,6 @@ export function ModelSelectPopup({
       </div>
       </>}
     </div>,
-    document.body
+    triggerRef.current?.closest('dialog[open]') ?? document.body
   );
 }

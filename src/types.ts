@@ -1015,7 +1015,7 @@ export function agentStatusViewOf(agent: {
     return {
       ...AVAILABILITY_META['not-installed'],
       key: 'sdk-missing',
-      label: agent.status.version ? 'CLI 已装，缺 SDK' : '缺少接入 SDK',
+      label: agent.status.version ? '需要检查连接' : '需要安装运行组件',
       labelKey: agent.status.version ? 'status.cli-installed-sdk-missing' : 'status.sdk-missing',
     };
   }
@@ -1023,7 +1023,7 @@ export function agentStatusViewOf(agent: {
     return {
       ...AVAILABILITY_META['not-installed'],
       key: 'runtime-missing',
-      label: '桌面已装，缺 CLI',
+      label: '需要安装运行组件',
       labelKey: 'status.runtime-missing',
     };
   }
@@ -1031,7 +1031,7 @@ export function agentStatusViewOf(agent: {
     return {
       ...AVAILABILITY_META['needs-auth'],
       key: 'cli-auth-required',
-      label: '桌面已登录，CLI 待授权',
+      label: '需要登录',
       labelKey: 'status.cli-auth-required',
     };
   }
@@ -1133,6 +1133,23 @@ export function diagnosticActionOf(agent: {
   }
   const action = DIAGNOSTIC_META[cls].action;
   return action ? { action, labelKey: `diag.action.${action}` } : null;
+}
+
+export function contactName(agent: RegisteredAgent) {
+  return agent.custom ? agent.name : agent.name.replace(/\s+CLI$/i, '');
+}
+
+export function contactStatusKey(agent: RegisteredAgent) {
+  const view = agentStatusViewOf(agent);
+  const entry = agentEntryAction(agent, view.key);
+  if (view.key === 'ready') return 'contacts.runtimeReady';
+  if (entry === 'key' && view.key !== 'credential-invalid' && view.key !== 'diag-auth_expired') return 'contacts.keyRequired';
+  if (entry === 'login' && ['needs-auth', 'cli-auth-required', 'diag-auth_missing'].includes(view.key))
+    return 'contacts.runtimeLogin';
+  if (entry === 'install' && !agent.status.installed && !agent.status.binaryPath &&
+      !(agent.status.sdkMissing && agent.status.version) && agent.status.availability === 'not-installed')
+    return 'contacts.runtimeMissing';
+  return view.labelKey ?? `status.${view.key}`;
 }
 
 export type AgentSetupSection = 'install' | 'login' | 'key';

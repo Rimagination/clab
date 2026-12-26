@@ -121,6 +121,7 @@ function withOpencodeDb<T>(fn: (db: DatabaseSync) => T): T | null {
 }
 
 interface OpencodeMessageRow {
+  seq: number;
   type: string;
   data: string;
 }
@@ -177,7 +178,7 @@ function probeOpencode(resumeToken: string): OpencodeProbe {
     try {
       rows = db
         .prepare(
-          `SELECT type, data FROM session_message
+          `SELECT seq, type, data FROM session_message
            WHERE session_id = ? AND type IN ('user','assistant')
            ORDER BY seq DESC LIMIT 16`
         )
@@ -200,6 +201,19 @@ function probeOpencode(resumeToken: string): OpencodeProbe {
     }
 
     if (!lastData) return null;
+
+    // OpenCode 2 stores the body separately even when the message says content: [].
+    // Scope parts to this exact reply, so an earlier success cannot mask a failed turn.
+    if (!Array.isArray(lastData.content) || !lastData.content.length) {
+      try {
+        const parts = db.prepare(`SELECT p.data FROM session_part p JOIN session_message m
+          ON m.id = p.message_id AND m.session_id = p.session_id
+          WHERE m.session_id = ? AND m.seq = ? AND p.type IN ('text','tool') ORDER BY p.ordinal`)
+          .all(resumeToken, last.seq);
+        lastData.content = parts.map(p => parseData(String(p.data))).filter(p =>
+          p?.type === 'tool' || (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()));
+      } catch { /* Older builds only store inline content. */ }
+    }
 
     // 先看「问不出去」：这种回合可能有正文（模型自行继续执行了），
     // 按「content 是否为空」判断会漏掉。

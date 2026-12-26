@@ -28,6 +28,9 @@ try {
   page.on('pageerror',e => errors.push(e.message));
   await page.route('**/*',r => r.request().url().startsWith(local+'/') ? r.continue() : r.abort());
   await page.route(/\/api\/(?:agents\/[^/]+\/)?models(?:\?|$)/,r => r.fulfill({json:{models:[]}}));
+  await page.route('**/api/agents/codex/models',r => r.fulfill({json:{selectable:true,models:[
+    {modelId:'gpt-5.4',name:'GPT-5.4',enabled:true,verified:true}
+  ]}}));
   const button = name => page.getByRole('button',{name,exact:true});
   const select = async (name,option) => {
     await panel.getByRole('combobox',{name,exact:true}).click();
@@ -45,6 +48,16 @@ try {
     await panel.getByText('团队模板',{exact:true}).click();
   };
   await open();
+  const modelsPanel = panel.getByText('成员默认模型',{exact:true});
+  const modelButton = panel.getByRole('button',{name:'Codex 的本群默认模型'});
+  await modelsPanel.click();
+  await modelButton.click();
+  await panel.locator('[data-model-popup] [data-model-id="gpt-5.4"]').click();
+  await modelButton.getByText('GPT-5.4').waitFor();
+  await page.setViewportSize({width:320,height:740});
+  assert.ok(await panel.evaluate(e=>e.scrollWidth <= e.clientWidth+1));
+  await page.setViewportSize({width:390,height:780});
+  await modelsPanel.click();
   await select('预览团队模板','研究评论／观点文章');
   await panel.getByText(/公平呈现相反证据/).waitFor();
   await button('新建模板').click();
@@ -71,6 +84,11 @@ try {
   await page.setViewportSize({width:1240,height:860});
   await open();
   await panel.getByText(/本群正在使用 评论小组 v1/).waitFor();
+  await modelsPanel.click();
+  await modelButton.getByText('GPT-5.4').waitFor();
+  await button('恢复 Codex 的助手默认模型').click();
+  await modelButton.getByText('跟随助手').waitFor();
+  await modelsPanel.click();
   await panel.getByText('真实任务评测',{exact:true}).click();
   await select('任务来源','模拟样题 / 研究评论／观点文章');
   const models = panel.getByLabel('模型 ID',{exact:true});

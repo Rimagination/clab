@@ -14,7 +14,10 @@
  */
 
 import type { Express } from 'express';
+import { usesOriginalThread } from '../../shared/local-continuation.js';
+import { checkDesktopWriters } from '../agents/antigravity-desktop-thread.js';
 import { getAllSessions } from '../db.js';
+import { ContinuationError, linkedConversationKeys, localDraftId, prepareContinuation, previewContinuation } from '../library/continuation.js';
 import {
   getConversation,
   getConversationMeta,
@@ -26,6 +29,7 @@ import {
   updateLibraryConversation,
 } from '../library/store.js';
 import { runImportAll } from '../library/importers.js';
+import { waitForUsageImport } from '../library/usage-bootstrap.js';
 import { resolveLibraryImage } from '../library/images.js';
 import {
   getPaper,
@@ -60,6 +64,7 @@ export function registerLibraryRoutes(app: Express): void {
 
   app.post('/api/library/sync', async (req, res) => {
     try {
+      await waitForUsageImport();
       const summary = await runImportAll(req.query.conversations === '1');
       res.json({ ok: true, summary, stats: libraryStats() });
     } catch (err) {
@@ -75,10 +80,12 @@ export function registerLibraryRoutes(app: Express): void {
       const q = typeof req.query.q === 'string' ? req.query.q : undefined;
       const limit = Number(req.query.limit) || 50;
       const offset = Number(req.query.offset) || 0;
-      const liveSessionIds = req.query.archive === '1' ? getAllSessions().map(session => session.id) : undefined;
+      const sessions = req.query.archive === '1' ? getAllSessions() : undefined;
+      const liveSessionIds = sessions?.map(session => session.id);
       const archived = archivedOf(req.query.archived);
       res.json({ conversations: listConversations({
         source, agent, external: req.query.external === '1', liveSessionIds, archived, project, q, limit, offset,
+        linkedKeys: sessions && archived !== undefined ? linkedConversationKeys(sessions) : undefined,
         searchMessages: req.query.searchMessages === '1',
       }) });
     } catch (err) {
@@ -132,6 +139,33 @@ export function registerLibraryRoutes(app: Express): void {
     }
   });
 
+  function continuationError(res: import('express').Response, err: unknown) {
+    if (err instanceof ContinuationError) return res.status(err.status).json({ error: err.message });
+    return res.status(500).json({ error: '无法打开本机会话，请重新尝试。' });
+  }
+
+  app.get('/api/library/conversations/:key/continue', (req, res) => {
+    try { res.set('Cache-Control', 'no-store').json(previewContinuation(req.params.key)); }
+    catch (err) { continuationError(res, err); }
+  });
+
+  app.post('/api/library/conversations/:key/continue', async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      if (req.params.key.startsWith('antigravity:')) {
+        // Don't create a local chat or consume the draft if the desktop is already open.
+        // The send path rechecks under the lock, and prepare revalidates the revision.
+        const plan = previewContinuation(req.params.key);
+        if (!plan.sessionId && plan.antigravityDesktop && usesOriginalThread(plan, body.agentId, body.cwd, body.permissionMode)) {
+          try { await checkDesktopWriters(); }
+          catch (err) { throw new ContinuationError((err as Error).message); }
+        }
+      }
+      res.json(prepareContinuation(req.params.key, body));
+    }
+    catch (err) { continuationError(res, err); }
+  });
+
   app.patch('/api/library/conversations/:key', (req, res) => {
     try {
       const { title, archived, pinned } = req.body ?? {};
@@ -164,10 +198,10 @@ export function registerLibraryRoutes(app: Express): void {
           deleteLibraryConversation(key, true);
           deletedLibraryKeys.push(key);
         }
-        return res.json({ success: true, deletedLibraryKeys });
+        return res.json({ success: true, deletedLibraryKeys, removedDrafts: deletedLibraryKeys.map(localDraftId) });
       }
       if (!deleteLibraryConversation(key)) return res.status(404).json({ error: '本机会话不存在' });
-      res.json({ success: true });
+      res.json({ success: true, removedDrafts: [localDraftId(key)] });
     } catch (err) {
       if (err instanceof NativeDeletionError) return res.status(err.status).json({ error: err.message });
       res.status(500).json({ error: (err as Error).message });

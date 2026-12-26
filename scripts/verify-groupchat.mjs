@@ -163,6 +163,9 @@ const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
 let chatCalls = 0;
 let modeWrites = 0;
 let sentReplyTarget;
+let sentPermission;
+let savedPermission;
+const permissionPatch = Promise.withResolvers();
 let panelWidth;
 let usageRequests = 0;
 let researchSent = false;
@@ -190,6 +193,7 @@ await ctx.route('**/api/**', async route => {
     chatCalls++;
     const request = route.request().postDataJSON();
     sentReplyTarget = request.replyTarget;
+    sentPermission = request.permissionMode;
     researchSent = request.orchestration === 'research';
     return route.fulfill({ status: 200, contentType: 'text/event-stream; charset=utf-8', body: researchSent ? RESEARCH_SSE : SSE_BODY });
   }
@@ -237,6 +241,10 @@ await ctx.route('**/api/**', async route => {
     // GET 返夹具；PATCH（编排模式持久化）收下即可
     if (route.request().method() === 'PATCH') {
       const patch = route.request().postDataJSON();
+      if (patch.permissionMode) {
+        if (patch.permissionMode === 'bypassPermissions') await permissionPatch.promise;
+        savedPermission = SESSION.permission_mode = patch.permissionMode;
+      }
       if (patch.orchestration === 'research') researchSaved = true;
       if (patch.orchestration) { modeWrites++; SESSION.orchestration = patch.orchestration; }
       if (typeof patch.groupMemory === 'string') groupMemory = patch.groupMemory;
@@ -642,9 +650,13 @@ check('选择 OpenCode 后同时显示成员与 GLM 品牌图标', await modelTr
 // ── [4] 真 SSE 流驱动 useGroupChat ──────────────────────────────────
 console.log('\n[4] 真 SSE 流（发一条消息）');
 check('选择模型同时点名', await ta.inputValue() === '@OpenCode ' + QUESTION);
+await page.locator('[data-permission-mode-select] .clab-chip-select').click();
+await page.locator('.permission-select-popup:visible').getByText('全放行', { exact: true }).click();
 await page.locator('t-chat-sender button, [class*="chat-input__actions"] button').last()
   .click({ timeout: 5000 }).catch(e => check('点击发送', false, String(e).slice(0, 80)));
 
+check('群聊权限仍在保存时不抢先派发', chatCalls === 0);
+permissionPatch.resolve();
 // 等流跑完：opencode 的执行正文出现且流式光标已消失
 await page.waitForFunction(() => {
   const walk = (n, out) => {
@@ -660,6 +672,7 @@ await page.waitForFunction(() => {
 }, { timeout: 10000 }).catch(() => {});
 
 const full = await page.evaluate(DEEP_TEXT);
+check('群聊点名按已保存的全放行权限发出', savedPermission === 'bypassPermissions' && sentPermission === savedPermission);
 check('真的打了 /api/group-chat', chatCalls === 1, `${chatCalls} 次`);
 check('点名发送不回写群协作模式', modeWrites === 0);
 check('发送携带明确的成员及模型', sentReplyTarget?.agentId === 'opencode' && sentReplyTarget?.modelId === 'zai/glm-4.7');
@@ -797,6 +810,7 @@ await page.locator('t-chat-sender button, [class*="chat-input__actions"] button'
 const sourceLink = page.locator(`[data-clab-url="${RESEARCH_URL}"]`);
 await sourceLink.waitFor({ timeout: 5000 }).catch(() => {});
 check('界面保存模式并按深度研究发出请求', researchSaved && researchSent);
+check('研究轮次保留只读', sentPermission === 'plan');
 check('报告来源指向原文', await sourceLink.getAttribute('href', { timeout: 1500 }).catch(() => null) === RESEARCH_URL);
 const task = page.locator('[data-research-task="u3"]');
 await task.waitFor();

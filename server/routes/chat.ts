@@ -16,7 +16,8 @@ import * as db from '../db.js';
 import { registerChatFollowups } from '../chat-followups.js';
 import { registerPromptSuggestions, SuggestionSource } from '../prompt-suggestions.js';
 import { startSseHeartbeat } from '../sse-heartbeat.js';
-import { REATTACH_GRACE_MS, GROUP_TURN_IDLE_TIMEOUT_MS } from '../../shared/timing.js';
+import { claimContinuation, trackContinuation, validContinuation } from '../turn-continuations.js';
+import { GROUP_TURN_IDLE_TIMEOUT_MS } from '../../shared/timing.js';
 import {
   BUILTIN_NOTE,
   PERMISSION_RULES_PATH,
@@ -55,10 +56,10 @@ import { errorTextOfBlocks, textOfBlocks, toolCallsOfBlocks, type Block, type Ru
 import { findDanglingTurn, findLocalDanglingTurn, opencodeSessionDirectory, sameDirectory } from '../dangling.js';
 import { isContinueRequest } from '../../shared/conversation-continue.js';
 import { isAutoSessionTitle } from '../../shared/session-title.js';
-import { getScenario, PERMISSION_MODE_LABEL } from '../../shared/scenarios.js';
+import { getScenario, PERMISSION_MODE_LABEL, type PermissionMode } from '../../shared/scenarios.js';
 import { parsePermissionBody } from '../../shared/permissions.js';
-import { runHub, publishRunEvent, isSessionWorkActive } from '../run-hub.js';
-import { sessionMoving, withWorkspaceWork } from '../workspace-activity.js';
+import { runHub, publishRunEvent, isSessionWorkActive, hasActiveWork } from '../run-hub.js';
+import { sessionMoving, withWorkspaceWork, stopWorkspaceRequest } from '../workspace-activity.js';
 import { parseChatInvite } from '../../shared/chat-invite.js';
 import { beginRunTiming, isFirstContentEvent, noteFirstContent, observeTurnText, takeRunTiming } from '../agents/runTimingMeta.js';
 import { classifyProviderFailure, mergeProviderReceipt, retainProviderFailure, type TurnProviderReceipt } from '../../shared/turn-provider-receipt.js';
@@ -68,7 +69,7 @@ import { takePendingPermissionMeta } from '../agents/permissionMeta.js';
 import { registry } from '../agents/registry.js';
 import { describeOpenCodeFreeLimit, isOpenCodeQuotaQuestion, readOpenCodeFreeLimit } from '../agents/opencode-free-limit.js';
 import { canEnforce } from '../agents/permissions.js';
-import { agentAcceptsModel, findDef } from '../agents/definitions.js';
+import { findDef } from '../agents/definitions.js';
 import { RunProjector } from '../agents/projector.js';
 import { scoreAgentSkills } from '../agents/types.js';
 import { resolveStoredModelForAgent } from '../model-routing.js';
@@ -120,7 +121,7 @@ import { scanSensitive } from '../extensions/safety.js';
 import { createTurnRunner } from '../turn-runner.js';
 import { groupCallLimit } from '../team-budget.js';
 import { recordTeamLearning, teamMemoryContext } from '../team-memory.js';
-import { activeBlueprint, autoBlueprint, blueprintContext } from '../team-blueprints.js';
+import { activeBlueprint, autoBlueprint, blueprintContext, canSetGroupModel, groupModelDefaults } from '../team-blueprints.js';
 import { inferGroupDecision, matchSingle } from '../smart-group.js';
 import { decideGroup, onlyMember, instructionText, wantsSingle } from '../../shared/smart-group.js';
 import type { GroupProgressStep } from '../../shared/group-progress.js';
@@ -186,6 +187,16 @@ export interface ChatRoutesDeps {
   serverPort: number | null;
   /** 进程监听端口（PORT 环境变量解析后的模块级常量） */
   port: number;
+}
+
+function isPermissionMode(mode: unknown): mode is PermissionMode {
+  return typeof mode === 'string' && Object.hasOwn(PERMISSION_MODE_LABEL, mode);
+}
+
+// Desktop sends wait for their PATCH. Reject a stale window rather than dispatching
+// the turn with a different scope from the one shown in the composer.
+function permissionChanged(mode: unknown, session: { permission_mode?: string | null }) {
+  return mode != null && mode !== (session.permission_mode || 'default');
 }
 
 export function registerChatRoutes(app: Express, deps: ChatRoutesDeps): void {
@@ -628,7 +639,7 @@ function allowedToolsFor(
  * 拿到同一套 AgentEvent 流，本函数只负责「事件 → SSE → 落库」的翻译。
  * 新增一个 Agent 时这个文件不需要改。
  */
-app.post("/api/chat", withWorkspaceWork(async (req, res) => {
+app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   const {
     sessionId,
     requireExistingSession,
@@ -686,6 +697,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
     catch (err) { return res.status(400).json({ error: (err as Error).message }); }
   }
   const assistantDelegated = assistant && /后台|长任务|长期|离开后|不在线/.test(typeof message === 'string' ? message : '');
+  const restart = req.body.restartTicket ? claimContinuation(req.body.restartTicket, sessionId) : undefined;
+  if (req.body.restartTicket && (!restart || isSessionWorkActive(sessionId, true))) {
+    return res.status(409).json({ error: '原任务已变更，跳过续接。' });
+  }
   const boundSession = sessionId ? db.getSession(sessionId) : undefined;
   const continuePaused = resumePausedMessageId !== undefined ||
     (!!boundSession?.paused_message_id && !regenerate && !backgroundTurn && rawResumeChoice !== 'fresh' &&
@@ -716,7 +731,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
   if (!message) {
     return res.status(400).json({ error: "消息不能为空" });
   }
-  if (permissionMode && (typeof permissionMode !== 'string' || !Object.hasOwn(PERMISSION_MODE_LABEL, permissionMode))) {
+  if (permissionMode != null && !isPermissionMode(permissionMode)) {
     return res.status(400).json({ error: '权限模式不合法' });
   }
   const requestedPermissionMode = assistant && backgroundTurn ? undefined : permissionMode || undefined;
@@ -749,6 +764,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
   const requestedModel = assistant && session ? (await resolveAssistantModel(sessionAssistantModel(session))).model
     : model || session?.model || undefined;
   const resolvedModel = resolveStoredModelForAgent(agentId, requestedModel);
+  if (restart && (resolvedModel || '') !== session?.model) return res.status(409).json({ error: '原模型已变更，跳过续接。' });
 
   if (!session) {
     console.log(`[Chat] 创建新会话`);
@@ -817,17 +833,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
     session.permission_mode || (assistant ? 'plan' : 'default');
 
   /**
-   * Codex 的特殊约束：`codex exec resume` 没有 `--sandbox` 选项。
-   *
-   * 续接只能沿用**线程创建时**定下的沙箱，没法在 resume 时改档；而本应用
-   * 允许每轮换权限档。所以创建线程时把当时的档位记在会话上，本轮档位与
-   * 记录不一致就丢掉续接令牌、强制新建线程 —— 代价是丢一次上下文，换来
-   * 「界面上选的权限 = 实际跑的沙箱」，而不是静默错配。
-   *
-   * 老库没有这一列（NULL）：按 'default' 兜底比较。早期会话绝大多数就是
-   * 默认档，只有真换了档的才会被强制新建一次。
-   *
-   * 只管 codex：别的适配器每轮都能重新传权限参数，没必要为了记账丢上下文。
+   * Codex 每轮通过 exec 指定沙箱。切换权限档时仍然隔离原生线程，
+   * 避免复用其他权限下保存的上下文。旧记录按默认权限比对。
    */
   if (
     agentId === 'codex' &&
@@ -1063,6 +1070,9 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
     );
   }
 
+  if (restart && (!resumeToken || !validContinuation(restart) || isSessionWorkActive(session.id, true))) {
+    return res.status(409).json({ error: '原会话已变更，跳过续接。' });
+  }
   const userMessageId = typeof clientMessageId === 'string' && isUuid(clientMessageId) &&
     !db.getMessage(clientMessageId) ? clientMessageId : uuidv4();
   const assistantMessageId = uuidv4();
@@ -1114,36 +1124,9 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
   // C8：静默期心跳，唤醒前端 reader 的重连看门狗（注释帧，前端不解析）
   startSseHeartbeat(res);
 
-  // 中止信号：客户端断开时通知适配器杀掉子进程
-  //
-  // 注意这里必须监听 res 而不是 req：对 POST 请求，req 的 'close' 在
-  // **请求体被读完**时就触发了（express.json() 一读完就触发），根本等不到
-  // 客户端真正断开 —— 实测会导致每次对话刚开始就被误判为「客户端断开」，
-  // 子进程当场被杀、一个字都吐不出来。
-  const ac = new AbortController();
-  /**
-   * 断线宽限（E5）。
-   *
-   * 以前客户端一断就立刻杀子进程 —— 于是「网络抖一下」等于「这次回答作废」。
-   * 现在留 20 秒：前端可以用 `GET /api/runs/:id/stream?after=N` 接回来，
-   * 期间事件一直进 runHub 的缓冲。宽限期内没人接才真的中止。
-   * H-04：宽限值已搬 shared/timing.ts（REATTACH_GRACE_MS），群聊/工作流两处
-   * 内联 20_000 也统一引用它——登记册「同语义不同形态」冲突项。
-   */
-  res.on('close', () => {
-    if (res.writableEnded) return;
-    clientGone = true;
-    console.log(`[Chat] 客户端断开，${REATTACH_GRACE_MS / 1000}s 内可重连`);
-    const timer = setTimeout(() => {
-      if (runHub.subscriberCount(runId) > 0) return; // 已经有人接回去了
-      if (!ac.signal.aborted) {
-        console.log(`[Chat] 重连窗口结束，中止 ${agentId}`);
-        ac.abort();
-        registry.abort(agentId, session!.id);
-      }
-    }, REATTACH_GRACE_MS);
-    timer.unref?.();
-  });
+  // The server owns execution. A socket close only detaches this subscriber.
+  let clientGone = res.destroyed;
+  res.once('close', () => { clientGone = true; });
 
   /**
    * 本轮的事件投影器（E1）。
@@ -1157,8 +1140,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
   suggestions.clear(session.id);
   // 必须先于 run_start，否则首个正文事件进来时还没有这一轮的旁路记录。
   beginRunTiming(runId, clientSentAt);
-  /** 客户端是否已断开：断开后继续跑（等重连），但不再往死连接里写 */
-  let clientGone = false;
+
   runHub.create(runId);
   // M01：run 台账落一行（「进行中的回合记中断」依赖它 —— 助手消息只在收尾
   // 落库，崩溃的回合没有任何痕迹可查）。台账失败绝不影响聊天主链路。
@@ -1167,8 +1149,6 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
   } catch (e) {
     console.warn('[Runs] 台账落行失败（不影响对话）:', (e as Error).message);
   }
-  // A122：界面上的「停止」按 runId 即时中止。断开宽限那条路要等 20 秒，
-  // 而「停止」的语义是「现在就别跑了」——子进程继续跑等于继续花用户的额度。
   const abortRun = () => {
     if (!ac.signal.aborted) ac.abort();
     registry.abort(agentId, session!.id);
@@ -1287,7 +1267,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
   let newResumeToken: string | null = null;
   // 原生会话不存在只作废该会话的续接令牌与池条目，不改 Agent 健康状态；
   // 下一条消息（或「用新会话重试」）会新建原生会话，Clab 聊天记录保留。
+  const antigravityDesktop = agentId === 'antigravity' && !!resumeToken &&
+    db.isAntigravityDesktopThread(session.id, resumeToken);
   const clearMissingNativeSession = (text: string): boolean => {
+    if (antigravityDesktop) return false;
     if (!isNativeSessionMissingError(text)) return false;
     db.updateSession(session.id, { sdk_session_id: null, sdk_thread_permission: null });
     const stale = newResumeToken ?? resumeToken;
@@ -1327,7 +1310,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
     // 中间那一级是这轮补上的：前端每轮都会带 session.cwd，但万一哪个客户端
     // （或重新生成一类的内部路径）没带，会话里 PATCH 过的工作目录仍然该生效，
     // 而不是悄悄退回后端进程目录 —— 那正是「会话里改了工作区却不生效」的 bug。
-    cwd: cwd || session.cwd || process.cwd(),
+    cwd: cwd || session.cwd || (antigravityDesktop ? undefined : process.cwd()),
     // A98：记忆作用域**不做回落** —— 只认会话自己绑定的目录。
     // 上面那行为了工具能跑会退到 process.cwd()，但记忆不能跟着退：
     // 否则没绑目录的纯问答会话会吃进「后端进程所在仓库」的项目记忆。
@@ -1339,6 +1322,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
     // 免得给 CLI 传一个空串档位。
     reasoningEffort: (session.reasoning_effort ?? undefined) || undefined,
     resumeToken,
+    requireNativeResume: !!restart,
+    antigravityDesktop,
     // A208：只有无状态 HTTP 适配器会用；CLI 适配器忽略
     history: chatHistory,
     // A123：生效顺序与 cwd / 档位一致 —— 请求体 > 会话里存的值 > 'default'。
@@ -1401,8 +1386,17 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
     return res.end();
   }
 
+  // Only directly addressed turns with a real native resume path can continue.
+  // Scheduled jobs, delegated tasks and workflows have their own delivery ledgers.
+  const resumable = provider.descriptor.kind === 'sdk' || provider.descriptor.kind === 'acp' ||
+    (agentId !== 'gemini' && !!findDef(agentId)?.cli?.extractResumeToken);
+  const checkpoint = resumable && !assistant && !backgroundTurn && !projectTaskRun && !regenerate &&
+    !localReply && !clabTools && !pausedTask && !forwardRetry && !session.handoff_context &&
+    !isDelegationMember(session.id) && loadPrefs().resumeInterruptedRuns !== false
+    ? trackContinuation(runId, session, userMessageId, ac.signal) : undefined;
   try {
     for await (const ev of stream) {
+      checkpoint?.accept(ev);
       // A217：零产出失败（initialize / 首字护栏超时）时，适配器要求作废它
       // 本轮刚写下的 cliSessionId —— 那个令牌对应的 CLI 转录是空的，下一轮
       // 拿它去 resume 会稳定报 "No conversation found with session ID"。
@@ -1424,8 +1418,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
         newResumeToken = ev.resumeToken;
         db.updateSession(session.id, {
           sdk_session_id: ev.resumeToken,
-          // 新建线程时把**实际生效**的权限档记下。Codex resume 没有 sandbox
-          // 选项，下一轮只能靠这条记录判断「档位变了就得新建线程」。
+          // 下轮续接前核对线程的权限档。
           ...(agentId === 'codex'
             ? { sdk_thread_permission: effectivePermissionMode }
             : {}),
@@ -1472,6 +1465,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res) => {
     }
   }
 
+  checkpoint?.close();
   // 收尾：关闭所有打开的块（文本/思考/工具），先于落库
   acceptingPause = false;
   const runStatus = ac.signal.aborted ? 'aborted' : hadError ? 'error' : 'ok';
@@ -2422,6 +2416,7 @@ app.put("/api/permission-rules", (req, res) => {
 });
 
 app.get("/api/runs/active", (req, res) => {
+  if (req.query.power === "1") return res.json({ awake: loadPrefs().keepAwakeWhileWorking !== false && hasActiveWork() });
   const exclude = typeof req.query.exclude === "string" ? req.query.exclude : "";
   const runs = runHub.activeRuns().filter(r => r.sessionId !== exclude);
   if (req.query.research !== '1') return res.json({ runs });
@@ -2431,17 +2426,14 @@ app.get("/api/runs/active", (req, res) => {
 /**
  * 即时停止一个还在跑的 run（A122）。
  *
- * 为什么必须有这么一个接口，而不是让前端直接把 fetch 掐掉：
- * 断线后的子进程**故意**继续跑 20 秒（E5 的断线宽限，为了网络抖动时能接回来），
- * 而「点了停止」不是网络抖动 —— 让它等 20 秒等于用户的 Agent 还在改文件、还在烧额度。
- *
+ * 断开 SSE 只取消订阅，主动停止才中止任务。
  * 语义：只对「还在跑且注册过中止动作」的 run 有效。已结束 / 不存在的 run 回 404，
  * 因为这里没有任何东西可停；不返回 200 假装成功，否则前端会以为停过了一次已结束的对话。
  */
 app.post("/api/runs/:runId/stop", (req, res) => {
   const { runId } = req.params;
   const sessionId = runHub.activeRuns().find(run => run.runId === runId)?.sessionId;
-  const stopped = runHub.stop(runId);
+  const stopped = runHub.stop(runId) || stopWorkspaceRequest(runId);
   if (!stopped) {
     return res.status(404).json({ error: "该运行已结束或不存在，无需中止" });
   }
@@ -2537,7 +2529,7 @@ app.get("/api/runs/:runId/stream", (req, res) => {
  *   group_note  —— 编排过程说明（谁被跳过、主控选了谁、第几棒）
  */
 app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefined
-  ? next() : workflowLocalOnly(req,res,next), withWorkspaceWork(async (req, res) => {
+  ? next() : workflowLocalOnly(req,res,next), withWorkspaceWork(async (req, res, ac) => {
   const receivedAt = Date.now();
   const {
     sessionId,
@@ -2589,6 +2581,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     return res.status(400).json({ error: "消息不能为空" });
   }
 
+  if (permissionMode != null && !isPermissionMode(permissionMode)) return res.status(400).json({ error: '权限模式不合法' });
   const mode = parseOrchestrationMode(requestedMode);
   if (!mode) {
     return res.status(400).json({ error: '未知的群聊编排模式' });
@@ -2612,6 +2605,9 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     if (!parsed?.agentId) return res.status(400).json({ error: '未找到唯一匹配的 Agent，请使用通讯录中的完整名称。' });
     invitation = { agentId: parsed.agentId, prompt: parsed.prompt };
     orchestration = parseOrchestrationMode(existingSession.orchestration) ?? 'dispatch';
+  }
+  if (requireExistingSession === true && existingSession && orchestration !== 'research' && permissionChanged(permissionMode, existingSession)) {
+    return res.status(409).json({ error: '会话权限已变更，请刷新并核对后重新发送。' });
   }
   const workerItem = typeof sessionId === 'string' && orchestration === 'research' && !invitation
     ? researchWorkerPrompt(sessionId, req.get('x-clab-research-worker'), req.get('x-clab-research-item'))
@@ -2649,10 +2645,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     if (!directRecipients.includes(id) || !agent || typeof modelId !== 'string' || !modelId.trim() || modelId.length > 512) {
       return res.status(400).json({ error: '请选择群聊中的有效成员与模型。' });
     }
-    const def = findDef(id);
-    const canChoose = def?.modelSelection === 'client' || def?.models?.length ||
-      (def?.descriptor.kind === 'sdk' && (def.sdk?.provider ?? 'tencent') === 'tencent') || agentAcceptsModel(id);
-    if (!canChoose || resolveStoredModelForAgent(id, modelId) !== modelId) {
+    if (!canSetGroupModel(id, modelId)) {
       return res.status(400).json({ error: `${agent.name} 当前无法使用指定的模型，请重新选择。` });
     }
     directModels[id] = modelId;
@@ -2763,6 +2756,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       kind: 'group',
       agent_ids: membersJson,
       orchestration,
+      permission_mode: orchestration === 'research' ? 'plan' : permissionMode ?? null,
       // P4：群聊同样可绑定工作目录/场景
       cwd: cwd || null,
       // A62：群聊也存档位（turn-runner 会真的传给每个成员）
@@ -2880,7 +2874,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     const scheduleOutcome = scheduledMessage && conversationOutcome(true);
     const sse = (payload: Record<string, unknown>) => {
       if (scheduleOutcome) scheduleOutcome.accept(payload);
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
       if (scheduledAttempt && payload.type === 'turn_done' && typeof payload.messageId === 'string') {
         const reason = scheduleReplyError(db.getMessage(payload.messageId));
         if (reason) sse({ type: 'error', message: reason });
@@ -2941,7 +2935,6 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
 
     // 客户端断开 → 宽限 20 秒后中止**所有**正在跑的成员（群聊可能同时有多个子进程）。
     // 宽限期内前端可以用各 run 的重放端点接回来（E5），期间事件不会丢。
-    const ac = new AbortController();
     const abortRound = () => {
       if (ac.signal.aborted) return;
       ac.abort();
@@ -2967,18 +2960,6 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       sse(done);
       res.end();
     };
-    res.on('close', () => {
-      if (res.writableEnded || isResearch) return;
-      console.log(`[GroupChat] 客户端断开，20s 内可重连`);
-      const timer = setTimeout(() => {
-        const reattached = [...turn.activeRuns].some(id => runHub.subscriberCount(id) > 0);
-        if (reattached || ac.signal.aborted) return;
-        console.log(`[GroupChat] 重连窗口结束，中止 ${members.length} 个成员`);
-        abortRound();
-      }, REATTACH_GRACE_MS);
-      timer.unref?.();
-    });
-
     /**
      * 「让某个 Agent 就给定 prompt 发言」搬到了 server/turn-runner.ts（A41）：
      * 动态工作流的 dispatch/broadcast/relay/debate 走的是同一份实现，
@@ -2986,21 +2967,26 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
      */
     // A225：worktree 批次。在下面按需创建；createTurnRunner 的 cwdFor 用闭包取值
     let wtBatch: Awaited<ReturnType<typeof createWorktrees>> | null = null;
-    const crossPermission = permissionMode || session.permission_mode || 'plan';
+    // Legacy AI Cross groups without an explicit setting default to plan.
+    const turnPermission = requireExistingSession === true ? session.permission_mode : permissionMode || session.permission_mode;
+    const crossPermission = turnPermission || 'plan';
+    const groupDefaults = ordinaryGroup ? groupModelDefaults(session.id, members) : {};
     const crossModels = isAiCross ? Object.fromEntries(members.map(id => [id, resolveStoredModelForAgent(id,
       model || session.model || (id === 'claude' ? getRawCredential(id).model : undefined) || getCachedDefaultModelForAgent(id))])) : undefined;
     const reviewModels = isReview ? Object.fromEntries(members.map(id => [id, resolveStoredModelForAgent(id,
       getCachedDefaultModelForAgent(id) || findDef(id)?.defaultModel)])) : undefined;
     const assistantModel = assistantSession && ownerAgent && registry.getProvider(ownerAgent)
       ? await resolveAssistantModel(sessionAssistantModel(assistantSession)) : undefined;
-    const turnDeadline = Date.now() + (Number(process.env.CLAB_GROUP_DEADLINE_MS) || 15 * 60 * 1000);
+    const budgetMs = Number(process.env.CLAB_GROUP_DEADLINE_MS);
+    const turnDeadline = budgetMs > 0 ? Date.now() + budgetMs : Infinity;
     const turn = createTurnRunner({
       session: directed || isReview ? { ...session, model: '' } : session,
       enforceTeamLimits: true, deadline: turnDeadline, onBudgetNote: text => routingNotes.push(text),
       model: directed || isReview ? undefined : model,
       roundId: reviewRoundId,
       promptId: userMessageId,
-      pinnedModels: directed ? directModels : reviewModels ?? crossModels ?? researchTeam?.models,
+      pinnedModels: directed ? { ...groupDefaults, ...directModels }
+        : reviewModels ?? crossModels ?? researchTeam?.models ?? groupDefaults,
       assistant: ownerName && ownerAgent ? {
         agentId: ownerAgent, name: ownerName, model: assistantModel?.model,
         sessionId: assistantRunSession,
@@ -3014,7 +3000,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       cwdFor: agentId => wtBatch?.slots.get(agentId)?.dir,
       reasoningEffort: reasoningEffort || session.reasoning_effort || undefined,
       // A123：每一棒也要吃会话里存的权限档（请求体没带时兜住），与一对一同一口径
-      permissionMode: orchestration === 'research' ? 'plan' : isAiCross ? crossPermission : permissionMode || session.permission_mode || undefined,
+      permissionMode: orchestration === 'research' ? 'plan' : isAiCross ? crossPermission : turnPermission || undefined,
       scenarioId,
       triggerPrompt: taskPrompt,
       teamRound: teamRound || auto || (!directed && effectiveMode === 'discussion'),
@@ -3038,7 +3024,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
         for (const e of events) {
           if (scheduleOutcome) scheduleOutcome.accept({ ...e });
           try {
-            res.write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
+            if (!res.destroyed && !res.writableEnded) res.write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
           } catch {
             // 客户端已断开：继续跑完并落库，事件仍在 runHub 里等重连
           }
@@ -3262,12 +3248,12 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
         effectiveMode = decision.mode === 'solo' ? 'dispatch' : decision.mode;
         trackTask = !directReply;
         teamRound = decision.mode === 'leader';
-        if (inferred.agent && ((permissionMode || session.permission_mode) !== 'plan' || canEnforce(inferred.agent,'plan')))
+        if (inferred.agent && (turnPermission !== 'plan' || canEnforce(inferred.agent,'plan')))
           responder = inferred.agent;
       } else routingNotes.push('本轮未取得可靠的协调建议，沿用本地判断。');
     }
     if (auto) {
-      if (directReply) responder = matchSingle(decision, members, responder,(permissionMode || session.permission_mode)==='plan');
+      if (directReply) responder = matchSingle(decision, members, responder,turnPermission==='plan');
       routingNotes.push(decision.reason + (directReply ? '，' + displayNameOf(responder) : ''));
     }
     // A244：群聊背景转录。取本轮提问之前的已完成发言（末尾悬空的 user 就是
@@ -3475,7 +3461,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
             capabilities: id => registry.get(id)?.capabilities ?? [],
             history: id => history?.get(id),
             economyCost: id => turn.budget?.economyCost(id),
-            sharedTeamWorkspace: teamRound && !!(cwd || session.cwd) && (!wtBatch || wtBatch.failures.length > 0) && (permissionMode || session.permission_mode) !== 'plan',
+            sharedTeamWorkspace: teamRound && !!(cwd || session.cwd) && (!wtBatch || wtBatch.failures.length > 0) && turnPermission !== 'plan',
             teamIncomplete: () => { teamIncomplete = true; },
             teamDelivered: result => { if (result.messageId) delivered.add(result.messageId); },
             teamWorkspaceIssue: async () => wtBatch ? teamWorkspaceIssue(wtBatch, displayNameOf) : undefined,
@@ -3496,9 +3482,9 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
             canPlan: id => canEnforce(id, 'plan'),
             canReview: id => registry.supportsIsolatedReview(id) && registry.get(id)?.status.availability === 'ready',
             canWork: isAiCross ? id => canEnforce(id, crossPermission) :
-              (teamRound || effectiveMode === 'discussion') && (permissionMode || session.permission_mode) === 'plan' ? id => canEnforce(id, 'plan') : undefined,
+              (teamRound || effectiveMode === 'discussion') && turnPermission === 'plan' ? id => canEnforce(id, 'plan') : undefined,
             modelFor: reviewModels || crossModels ? id => (reviewModels ?? crossModels)?.[id] : undefined,
-            retryReadOnlyWork: (isAiCross && crossPermission === 'plan') || (teamRound && (permissionMode || session.permission_mode) === 'plan'),
+            retryReadOnlyWork: (isAiCross && crossPermission === 'plan') || (teamRound && turnPermission === 'plan'),
             skillScore: (id, task) => {
               const agent = registry.get(id);
               return agent ? scoreAgentSkills(agent.skills ?? [], teamRound ? task : message) : 0;
@@ -3688,7 +3674,7 @@ app.get('/api/workflow/runs', workflowLocalOnly, (req, res) => {
  * 协议：不发明新帧。`ctx.note()` → group_note；最终结论 → group_note；
  * 失败 → error；结束 → done。前端零改动即可显示。
  */
-app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, res) => {
+app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, res, ac) => {
   const {
     sessionId,
     source: requestedSource,
@@ -3722,6 +3708,10 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
     return res.status(404).json({ error: "会话不存在，请先建群再跑工作流" });
   }
   if (session.archived_at) return res.status(409).json({ error: '请先取消归档，再运行工作流' });
+  if (permissionMode != null && !isPermissionMode(permissionMode)) return res.status(400).json({ error: '权限模式不合法' });
+  if (session.orchestration !== 'research' && permissionChanged(permissionMode, session)) {
+    return res.status(409).json({ error: '会话权限已变更，请刷新并核对后重新运行工作流。' });
+  }
   if (session.kind !== 'group' || isSessionWorkActive(session.id, true) || isProjectTaskSessionReserved(session.id) ||
       groupChatBusy.has(session.id) || researchQueueReserved(session.id) || !mayEnterScheduleSession(session.id, undefined)) {
     return res.status(409).json({ error: '请在空闲群会话中执行工作流。' });
@@ -3734,7 +3724,8 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
   const binding = {
     members, cwd: cwd || session.cwd || process.cwd(), model: model || session.model || undefined,
     reasoningEffort: reasoningEffort || session.reasoning_effort || undefined,
-    permissionMode: session.permission_mode || permissionMode || undefined,
+    permissionMode: session.orchestration === 'research' ? 'plan' as const
+      : isPermissionMode(session.permission_mode) ? session.permission_mode : undefined,
     scenarioId: session.scenario_id || scenarioId || undefined,
   };
   let workflow;
@@ -3744,8 +3735,7 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
     return res.status(409).json({ error: (error as Error).message });
   }
   const { source, id: roundId } = workflow;
-  const ac = new AbortController();
-  let disconnect: NodeJS.Timeout | undefined;
+
   // Include gaps between steps and the initial probe, when there is no live run yet.
   groupChatBusy.add(session.id);
   try {
@@ -3758,19 +3748,9 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
     startSseHeartbeat(res);
 
     const sse = (payload: Record<string, unknown>) => {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
-    res.on('close', () => {
-      if (res.writableEnded || ac.signal.aborted) return;
-      disconnect = setTimeout(() => {
-        if (ac.signal.aborted) return;
-        console.log('[Workflow] 重连窗口结束，中止');
-        ac.abort();
-        for (const id of members) registry.abort(id, session.id);
-      }, REATTACH_GRACE_MS);
-      disconnect.unref?.();
-    });
 
     // 触发词写明了这是工作流：A39 沉淀时能区分「一句话」和「一整段流程」
     const triggerPrompt = `[工作流] ${String(source).slice(0, 200)}`;
@@ -3794,7 +3774,7 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
       emitBlocks: events => {
         for (const e of events) {
           try {
-            res.write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
+            if (!res.destroyed && !res.writableEnded) res.write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
           } catch {
             // 断开也跑完：事件在 runHub 里等重连
           }
@@ -3852,7 +3832,6 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
     console.log('[Workflow] 请求完成 ✓');
     res.end();
   } finally {
-    clearTimeout(disconnect);
     ac.abort();
     groupChatBusy.delete(session.id);
     workflow.close();

@@ -61,14 +61,14 @@ function group(title: string) {
 
 group('[1] 超时值解析');
 delete process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS;
-ok(resolveFirstTokenTimeoutMs() === 120_000, '默认 120s');
+ok(resolveFirstTokenTimeoutMs() === 900_000, '普通对话默认 15 分钟');
 process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS = '3000';
 ok(resolveFirstTokenTimeoutMs() === 15_000, '下限 15s（3s 的请求被抬到 15s）');
 process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS = '45000';
 ok(resolveFirstTokenTimeoutMs() === 45_000, '环境覆盖生效');
 delete process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS;
 process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS = 'not-a-number';
-ok(resolveFirstTokenTimeoutMs() === 120_000, '非法值回落默认（不 NaN）');
+ok(resolveFirstTokenTimeoutMs() === 900_000, '非法值回落默认（不 NaN）');
 delete process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS;
 
 group('[2] 到点触发');

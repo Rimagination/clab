@@ -23,7 +23,24 @@ function CollaborationModeAvatar() {
   </span>;
 }
 
-export function GroupComposerMenu({ members, defaultLabel, defaultReplyName, selected, selections, onToggle, onSelect, onDone }: {
+export type GroupCatalog = {
+  models: Model[]; configured?: CliConfiguredModel[]; defaultModel?: string;
+  selectable?: boolean; manual?: boolean; source?: string; note?: string;
+};
+
+export async function loadGroupCatalog(member: RegisteredAgent, signal: AbortSignal, refresh = false): Promise<GroupCatalog> {
+  const response = await api.get('/api/agents/' + encodeURIComponent(member.id) + '/models' + (refresh ? '?refresh=1' : ''), { signal });
+  if (!response.ok) throw new Error('未能读取模型清单。');
+  let data = await response.json();
+  if (member.kind === 'sdk' && (member.sdkProvider ?? 'tencent') === 'tencent' && !data.models?.length) {
+    const platform = await api.get('/api/models', { signal });
+    if (platform.ok) data = { ...data, ...await platform.json(), selectable: true };
+  }
+  return { ...data, models: data.models ?? [] };
+}
+
+export function GroupComposerMenu({ sessionId, members, defaultLabel, defaultReplyName, selected, selections, onToggle, onSelect, onDone }: {
+  sessionId?: string;
   members: RegisteredAgent[];
   defaultLabel: string;
   defaultReplyName?: string;
@@ -37,13 +54,16 @@ export function GroupComposerMenu({ members, defaultLabel, defaultReplyName, sel
   const en = locale === 'en';
   const [member, setMember] = useState<RegisteredAgent | undefined>();
   const [query, setQuery] = useState('');
-  const [catalog, setCatalog] = useState<{
-    models: Model[];
-    selectable?: boolean;
-    defaultModel?: string;
-    configured?: CliConfiguredModel[];
-    manual?: boolean;
-  }>();
+  const [catalog, setCatalog] = useState<GroupCatalog>();
+  const [defaults, setDefaults] = useState<Record<string,string>>({});
+  useEffect(() => {
+    if (!sessionId) return;
+    const controller = new AbortController();
+    void api.get('/api/team-blueprints/' + encodeURIComponent(sessionId) + '/models', {signal:controller.signal})
+      .then(r => r.ok ? r.json() : undefined)
+      .then(data => { if (!controller.signal.aborted) setDefaults(data?.defaults ?? {}); }).catch(() => {});
+    return () => controller.abort();
+  }, [sessionId]);
   const [error, setError] = useState(false);
 
   useEffect(() => {
@@ -51,13 +71,7 @@ export function GroupComposerMenu({ members, defaultLabel, defaultReplyName, sel
     const controller = new AbortController();
     void (async () => {
       try {
-        const response = await api.get(`/api/agents/${encodeURIComponent(member.id)}/models`, { signal: controller.signal });
-        if (!response.ok) throw new Error();
-        let data = await response.json();
-        if (member.kind === 'sdk' && (member.sdkProvider ?? 'tencent') === 'tencent' && !data.models?.length) {
-          const platform = await api.get('/api/models', { signal: controller.signal });
-          if (platform.ok) data = { ...data, ...await platform.json(), selectable: true };
-        }
+        const data = await loadGroupCatalog(member, controller.signal);
         if (!controller.signal.aborted) setCatalog(data);
       } catch {
         if (!controller.signal.aborted) setError(true);
@@ -120,13 +134,13 @@ export function GroupComposerMenu({ members, defaultLabel, defaultReplyName, sel
   for (const { id, label } of catalog?.configured ?? []) {
     models.set(id, { modelId: id, name: label || id });
   }
-  const defaultId = catalog?.defaultModel;
+  const defaultId = defaults[member.id] || catalog?.defaultModel;
   const defaultModel = defaultId ? models.get(defaultId) ?? { modelId: defaultId, name: defaultId } : undefined;
   const filter = query.trim().toLowerCase();
   const choices = catalog?.selectable === false ? [] : [...models.values()].filter(({ modelId, name }) =>
     `${name} ${modelId}`.toLowerCase().includes(filter));
   function pick(model?: GroupComposerModel) {
-    // 选「默认模型」时只保留展示信息，实际请求继续由成员决定模型。
+    // 默认选项只展示当前名称，由服务端按本群设置解析。
     if (!member) return;
     onSelect(member, { modelId: model?.modelId, displayModel: model ?? defaultModel });
     if (selected.length > 1) setMember(undefined);

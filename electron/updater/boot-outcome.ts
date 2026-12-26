@@ -24,6 +24,7 @@ export type BootOutcomeKind =
   | 'apply-failed';
 
 export interface BootMarker {
+  build?: number;
   state?: string;
   version?: string;
   error?: string;
@@ -68,7 +69,7 @@ export function compareVersions(a: string, b: string): number {
  * `failed` / `rolled-back` 只有在「当前版本已经追上（或越过）记录版本」
  * 时才算消解；记录里没有版本号时不敢替用户判断，照旧展示（用户可点忽略）。
  */
-export function decideBootOutcome(marker: BootMarker | null, currentVersion: string): BootOutcome {
+export function decideBootOutcome(marker: BootMarker | null, currentVersion: string, currentBuild = 0): BootOutcome {
   if (!marker) return { kind: 'none' };
   const state = marker.state;
   // 文件在、却没有可识别状态（例如人工复位成 idle、或写了一半）：陈旧垃圾，
@@ -81,7 +82,8 @@ export function decideBootOutcome(marker: BootMarker | null, currentVersion: str
   }
 
   const recorded = marker.version?.trim();
-  if (recorded && compareVersions(currentVersion, recorded) >= 0) {
+  if (recorded && (compareVersions(currentVersion, recorded) > 0 ||
+      (currentVersion === recorded && currentBuild >= (marker.build ?? 0)))) {
     return { kind: 'resolved', version: recorded };
   }
   return {

@@ -84,7 +84,7 @@ import { AsyncQueue, PendingReplies, linkAbort } from '../channel.js';
 import { toUnpackedPath } from '../sdkRuntime.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
 import { locateClaudeSdk, CLAUDE_SDK_INSTALL_HINT } from '../claudeSdkLocator.js';
-import { findExecutable, probeVersion, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from '../probe.js';
+import { findExecutable, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from '../probe.js';
 import { CliAdapter } from './cli.js';
 import { CLAUDE_STDIO_APPROVAL_ARGS } from './claude-control.js';
 import { claudeProfileEnv, effectiveClaudeCredential } from '../claudeCredentials.js';
@@ -245,6 +245,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
   private readonly localCli: CliAdapter | undefined;
   private localStatus: AgentStatus | null | undefined;
   private localProbe?: Promise<AgentStatus | null>;
+  private localIssue?: AgentStatus;
   private status: AgentStatus | null = null;
   private active = new Map<string, { abort: () => void }>();
   private replies = new PendingReplies<PermissionDecision>();
@@ -272,10 +273,15 @@ export class ClaudeSdkAdapter implements AgentProvider {
   }
 
   private async probeLocalCli(): Promise<AgentStatus | null> {
+    this.localIssue = undefined;
     const binary = this.localCli && findStandaloneClaude();
     if (!binary || !this.localCli) return null;
     const target = resolveAnyLaunchTarget(binary);
-    if (target.problem) return null;
+    this.localIssue = {
+      installed: true, availability: 'needs-setup', binaryPath: binary, probedAt: new Date().toISOString(),
+      message: '找到了 Claude Code，但启动检查未通过。请重新检测或检查本机安装。',
+    };
+    if (target.problem || isUnresolvedShim(target, binary) || isIdeLauncher(target)) return null;
     const requestId = 'clab-runtime-probe';
     const [status, handshake, auth] = await Promise.all([
       this.localCli.probe(),
@@ -284,7 +290,12 @@ export class ClaudeSdkAdapter implements AgentProvider {
       }) + '\n' }),
       runCapture(target, ['auth', 'status', '--json'], { timeoutMs: 4_000 }),
     ]);
-    if (!status.installed || !status.version || status.availability === 'unsupported' ||
+    this.localIssue.version = status.version;
+    if (handshake.timedOut || status.probeState === 'timeout') {
+      this.localIssue.message = '已找到 Claude Code，本次连接检查超时。请稍后重新检测。';
+    }
+    // A valid protocol reply proves compatibility even on a slow --version probe.
+    if (!status.installed || status.availability === 'unsupported' ||
         !handshake.stdout.split(/\r?\n/).some(line => {
           try {
             const event = JSON.parse(line);
@@ -306,7 +317,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
       transport: 'cli',
       availability: gateway ? (gatewayCredential ? 'ready' : 'needs-auth') :
         loggedIn || hasKey ? 'ready' : loggedIn === false ? 'needs-auth' : 'unknown',
-      statusSummary: `复用本机 Claude Code CLI v${status.version}`,
+      statusSummary: `复用本机 Claude Code${status.version ? ' v' + status.version : ''}`,
       message: gateway ? (gatewayCredential ? 'Claude Code CLI 使用已配置的网关，连接时验证' : '未配置 API Key，请填写当前网关的密钥') :
         loggedIn ? 'Claude Code CLI 检测到本机登录，发送时验证' : hasKey ? '已配置 Claude API Key' :
         loggedIn === false ? 'Claude Code CLI 待登录' : 'Claude Code CLI 的登录状态待确认',
@@ -318,25 +329,19 @@ export class ClaudeSdkAdapter implements AgentProvider {
     const local = await this.resolveLocalCli(true);
     if (local) return (this.status = local);
 
-    // 2026-11-23 合规改造：SDK 本体为专有许可，已排除出安装包，由用户自装。
-    // 先查本体再查 exe —— 两者缺一都(true)不可用，且必须如实报「未安装」，
-    // 不能显示「已就绪」却在发消息时才抛错（假绿）。
+    // Keep an existing command's connection failure distinct from missing software.
     if (!locateClaudeSdk()) {
-      const cli = findStandaloneClaude();
-      const version = cli ? (await probeVersion(cli)).version : undefined;
-      this.status = {
-        availability: 'not-installed',
-        installed: false,
-        sdkMissing: true,
-        ...(version && cli ? { version, binaryPath: cli, statusSummary: '已检测到本机 Claude Code CLI' } : {}),
-        message: `Claude SDK 本体未安装。请在终端运行：${CLAUDE_SDK_INSTALL_HINT}`,
+      if (this.localIssue) return (this.status = this.localIssue);
+      return (this.status = {
+        availability: 'not-installed', installed: false, sdkMissing: true,
+        message: `未找到可用的 Claude Code 运行组件。备用接入方式：${CLAUDE_SDK_INSTALL_HINT}`,
         probedAt: now,
-      };
-      return this.status;
+      });
     }
 
     const binary = bundledBinary();
     if (!binary) {
+      if (this.localIssue) return (this.status = this.localIssue);
       this.status = {
         availability: 'not-installed',
         installed: false,

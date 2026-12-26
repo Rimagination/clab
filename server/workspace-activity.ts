@@ -60,7 +60,16 @@ export function occupyWorkspace(directory: string, sessionId: string) {
   return () => requests.delete(token);
 }
 
-export function withWorkspaceWork(handler: (req: Request, res: Response) => Promise<unknown>) {
+// A request may outlive its SSE subscriber or have no member run while queued.
+const controllers = new Map<string, AbortController>();
+export function stopWorkspaceRequest(id: string): boolean {
+  const controller = controllers.get(id);
+  if (!controller) return false;
+  controller.abort();
+  return true;
+}
+
+export function withWorkspaceWork(handler: (req: Request, res: Response, controller: AbortController) => Promise<unknown>) {
   return withSessionWork(async (req, res) => {
     const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
     const bound = sessionId ? getSession(sessionId)?.cwd : undefined;
@@ -69,11 +78,19 @@ export function withWorkspaceWork(handler: (req: Request, res: Response) => Prom
       return res.status(409).json({ error: '工作目录正在切换或已变更，请刷新会话后再试。' });
     }
     const directory = requested || bound;
-    if (!directory) return handler(req, res);
-    let release: () => void;
-    try { release = occupyWorkspace(directory, sessionId); }
+    const key = req.body?.controlId;
+    if (key !== undefined && (typeof key !== 'string' || !/^[a-f0-9-]{36}$/i.test(key) || controllers.has(key))) {
+      return res.status(409).json({ error: '请求编号无效或已在执行' });
+    }
+    let release: (() => void) | undefined;
+    try { if (directory) release = occupyWorkspace(directory, sessionId); }
     catch (error) { return res.status(409).json({ error: (error as Error).message }); }
-    try { return await handler(req, res); }
-    finally { release(); }
+    const controller = new AbortController();
+    if (key) controllers.set(key, controller);
+    try { return await handler(req, res, controller); }
+    finally {
+      if (key) controllers.delete(key);
+      release?.();
+    }
   });
 }

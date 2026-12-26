@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { useEffect, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { InstallCard } from './InstallCard';
-import { VendorComponentRow } from './VendorComponentCard';
+import { AgentRuntimeSetup } from './AgentRuntimeSetup';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
 import { GroupAgentCheck } from './GroupAgentCheck';
 import { AntigravityProxySettings } from './AntigravityProxySettings';
@@ -11,6 +11,7 @@ import { describeProvenance, asProvenance } from '../../shared/provenance';
 import { subscribeCredentialChanges } from '../lib/credentialEvents';
 import { useAgentLogin } from '../agentLogin';
 import { agentStatusCopy } from '../agentStatusCopy';
+import { useRuntime } from '../agentRuntimes';
 import { useTranslation } from '../i18n';
 import {
   AVAILABILITY_META,
@@ -100,7 +101,9 @@ export function AgentDetailSections({
   const view = agentStatusViewOf(agent);
   const entry = agentEntryAction(agent, view.key);
   /** 状态文案统一走 token 层：主行只有结论，解释性文字只在必要时出现 */
+  const runtime = useRuntime(agent.id);
   const statusCopy = agentStatusCopy(agent);
+  const technicalDetail = /\b(?:CLI|ACP|SDK|PATH)\b|[A-Z]:[\\/]/i.test(statusCopy.detail ?? '');
   const environmentStatus = agent.id === 'antigravity' && agent.status.installed
     ? view.key === 'diag-network' || view.key === 'unreachable' ? 'agentDetail.environmentNetwork'
       : entry === 'login' ? 'agentDetail.environmentLogin'
@@ -185,13 +188,6 @@ export function AgentDetailSections({
     ? agent.status.availability === 'needs-auth'
     : entry === 'install' || agent.status.availability === 'not-installed' ||
       agent.status.availability === 'needs-setup';
-  const vendorComponent = (
-    !flat && !agent.status.sdkMissing && !(agent.id === 'claude' && agent.status.binaryPath) && <VendorComponentRow
-      agentId={agent.id}
-      onInstalled={onReprobe ? () => onReprobe(agent.id) : undefined}
-    />
-  );
-
   const hasIdentity = Boolean(
     agent.familyName ||
       surfaceLabel ||
@@ -266,7 +262,7 @@ export function AgentDetailSections({
           {environmentStatus && (
             <DetailRow label={t('agentDetail.environment')} value={<span data-agent-environment>{t(environmentStatus)}</span>} />
           )}
-          {(entry === 'details' || view.key !== 'ready') && statusCopy.detail && (
+          {(entry === 'details' || view.key !== 'ready') && statusCopy.detail && !technicalDetail && (
             <DetailRow label={t('agentDetail.connectionDetails')} value={<span data-agent-status-detail>{statusCopy.detail}</span>} />
           )}
           {view.key !== 'ready' && (
@@ -281,18 +277,6 @@ export function AgentDetailSections({
             </div>
           )}
           {agent.id === 'antigravity' && <AntigravityProxySettings />}
-          {agent.status.desktopInstallations?.length ? (
-            <DetailRow label={t('agentDetail.detectedDesktopApps')} value={
-              <ul className="m-0 list-none space-y-2 p-0" role="list" data-agent-desktop-apps>
-                {agent.status.desktopInstallations.map(({ name, path }) => (
-                  <li key={path}>
-                    <span className="block">{name}</span>
-                    <span className="block break-all text-secondary">{path}</span>
-                  </li>
-                ))}
-              </ul>
-            } />
-          ) : null}
           {agent.status.desktopSignedIn && view.key !== 'cli-auth-required' && (
             <DetailRow label={t('agentDetail.desktopApp')} value={t('agentDetail.desktopSignedIn')} />
           )}
@@ -327,18 +311,14 @@ export function AgentDetailSections({
               {(agent.kind === 'cli' && agent.recoveryHint) || t('agentDetail.loginGuide', { name: agent.name })}
             </p>
           )}
-          <DetailRow
-            label="版本"
-            value={agent.status.version ? `v${agent.status.version}` : '未上报'}
-          />
-          <DetailRow label="接入方式" value={kindLabel(agent.status.transport ?? agent.kind, t('agentDetail.apiConnection'))} />
           {/* A71：没装（或装了起不来）时仍由「获取」卡片承担具体安装说明；
               已装状态的接入方式只留结论，不再重复一段灰色散文。 */}
           {/* A71：没装（或装了起不来）时，把「接入说明」这句散文升级成「获取」卡片。
               为什么只在这两个状态下出现：`needs-auth` 是"已经装好了、只差登录"，
               这时候给下载按钮会把用户引去重装一个本来就没坏的东西 —— 越修越乱。
               `ready` 更不用说。这条边界由 verify:header-contacts 的反例断言守着。 */}
-          {showInstallCard && (
+          {!flat && !isKeyOnly && <AgentRuntimeSetup agent={agent} />}
+          {showInstallCard && isKeyOnly && (
             <div
               className="border-t"
               /* A115 续：分区间的分隔线走 --tc-edge（4.5% 墨）——
@@ -347,7 +327,6 @@ export function AgentDetailSections({
               data-agent-install
               tabIndex={-1}
             >
-              {agent.id === 'antigravity' && vendorComponent}
               {/* A222：删掉「获取」这个常驻小标签 —— 下面那张卡有命令、有安装
                   按钮、有来源核实，布局本身已经说清这是什么，不需要再挂个标题。 */}
               <InstallCard
@@ -361,7 +340,6 @@ export function AgentDetailSections({
             </div>
           )}
 
-          {agent.id !== 'antigravity' && vendorComponent}
 
           {/* key 类 Agent：就地凭据配置（取 / 存 / 清 + 连通性 + 模型）。
               不论 availability 是什么都显示 —— 已配置时用户可能想换 Key 或
@@ -885,7 +863,7 @@ export function AgentDetailSections({
       )}
 
       {/* 技术信息：路径与错误只在存在时才出现，没有就不占位 */}
-      {show('tech') && (agent.status.binaryPath || agent.status.lastError) && (
+      {show('tech') && (
         <DetailGroup
           grouped={grouped}
           flat={flat}
@@ -894,9 +872,24 @@ export function AgentDetailSections({
           defaultOpen={false}
         >
           <div className={ROWS_BOX} style={ROWS_STYLE}>
+            <DetailRow label="接入方式" value={kindLabel(agent.status.transport ?? agent.kind, t('agentDetail.apiConnection'))} />
+            {agent.status.version && <DetailRow label="版本" value={`v${agent.status.version}`} />}
+            {runtime?.source && <DetailRow label="受管安装源" value={runtime.source} />}
+            {agent.status.desktopInstallations?.length ? (
+              <DetailRow label={t('agentDetail.detectedDesktopApps')} value={
+                <ul className="m-0 list-none space-y-2 p-0" role="list" data-agent-desktop-apps>
+                  {agent.status.desktopInstallations.map(({name,path}) =>
+                    <li className="break-all text-secondary" key={path}>{name} · {path}</li>)}
+                </ul>
+              } />
+            ) : null}
+            {!agent.custom && agent.description && /\b(?:CLI|SDK|ACP)\b/i.test(agent.description) &&
+              <DetailRow label="接入说明" value={agent.description} />}
             {agent.status.binaryPath && (
               <DetailRow label="可执行文件" value={agent.status.binaryPath} mono />
             )}
+            {(technicalDetail || agent.status.availability === 'not-installed') && !agent.status.lastError &&
+              <DetailRow label="检测详情" value={agent.status.statusDetail || statusCopy.detail || agent.status.message || view.label} />}
             {agent.status.lastError && (
               <DetailRow label="上次错误" value={agent.status.lastError} error />
             )}

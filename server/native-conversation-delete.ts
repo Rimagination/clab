@@ -8,6 +8,7 @@ import { registry } from './agents/registry.js';
 import { isSessionWorkActive } from './run-hub.js';
 import { isProjectTaskSessionReserved } from './project-task-runs.js';
 import { getConversationMeta, deleteLibraryConversation } from './library/store.js';
+import { dshId } from './library/acp-history.js';
 import { openChatmemDatabase } from './library/local-memory.js';
 
 const supported = new Set(['codex', 'claude', 'antigravity', 'opencode', 'gemini', 'qoder', 'qoder-cn']);
@@ -23,7 +24,11 @@ export class NativeDeletionError extends Error {
 }
 
 function identity(agent?: string | null, id?: string | null, cwd?: string | null): Identity | undefined {
-  if (!agent || !id || !(agent === 'opencode' ? /^ses_[a-z0-9]{8,100}$/i.test(id) : uuid.test(id))) return;
+  if (!agent || !id) return;
+  const validId = agent === 'opencode' ? /^ses_[a-z0-9]{8,100}$/i
+    : agent === 'deepseek-harness' ? dshId
+    : agent === 'zcode' ? /^sess[a-z0-9_-]{8,100}$/i : uuid;
+  if (!validId.test(id)) return;
   return { agent, id, cwd: cwd || undefined };
 }
 

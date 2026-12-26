@@ -8,6 +8,7 @@
  * 路由参数只接受白名单 id，拒绝任何自由字符串（防路径拼接）。
  */
 import type { Express } from 'express';
+import { runtimeEvidence } from '../../shared/agent-runtime.js';
 import { createRuntimeManager } from '../agents/managedRuntimes.js';
 import { registry } from '../agents/registry.js';
 import { runHub } from '../run-hub.js';
@@ -22,8 +23,8 @@ import {
 export function registerVendorComponentRoutes(app: Express): void {
   const runtimes = createRuntimeManager({
     busy: () => runHub.activeRuns().length > 0,
-    installed: id => !!registry.get(id)?.status.installed,
-    probe: async id => !!(await registry.probeOne(id, true))?.status.installed,
+    detect: async id => runtimeEvidence((await registry.probeOne(id, true))?.status),
+    probe: async id => runtimeEvidence((await registry.probeOne(id, true))?.status) === 'present',
   });
   app.get('/api/agent-runtimes', (_req, res) => {
     res.json({ runtimes: runtimes.list() });

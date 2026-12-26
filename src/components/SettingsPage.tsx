@@ -1,7 +1,7 @@
 import { useState, useEffect, useLayoutEffect, useCallback, type CSSProperties } from 'react';
 import { SettingsNavigation, sections, type SettingsSectionKey } from './SettingsNavigation';
 import { WorkspaceSettings, type WorkspaceSettingsProps } from './WorkspaceSettings';
-import { modifierRequiredForSend, saveSendWithModifier } from '../prefs';
+import { bootPref, pushPrefs, modifierRequiredForSend, saveSendWithModifier } from '../prefs';
 import './settings-page.css';
 import { useSearchParams } from 'react-router-dom';
 import { useOverflowY } from '../hooks/useOverflowY';
@@ -631,6 +631,8 @@ export function SettingsPage({
             <div className="clab-setting-surface settings-enums">
               <CloseBehaviorSetting />
               <LinkOpenModeSetting />
+              <TaskPreference name="keepAwakeWhileWorking" />
+              <TaskPreference name="resumeInterruptedRuns" />
             </div>
           </section>
           <section data-shortcuts>
@@ -814,6 +816,24 @@ const CLOSE_BEHAVIOR_OPTIONS: Array<{
     Icon: HelpCircle,
   },
 ];
+
+function TaskPreference({ name }: { name: 'keepAwakeWhileWorking' | 'resumeInterruptedRuns' }) {
+  const { t } = useTranslation();
+  const [enabled, setEnabled] = useState(() => bootPref(name) !== false);
+  const label = t(name === 'keepAwakeWhileWorking' ? 'settings.tasks.awake' : 'settings.tasks.resume');
+  return <div className="clab-enum-setting" data-task-setting={name}>
+    <div className="clab-enum-setting__row">
+      <div className="clab-enum-setting__text">
+        <div className="clab-enum-setting__label">{label}</div>
+        <div className="mt-1 text-xs text-[var(--td-text-color-secondary)]" id={name}>
+          {t(name === 'keepAwakeWhileWorking' ? 'settings.tasks.awakeHint' : 'settings.tasks.resumeHint')}
+        </div>
+      </div>
+      <Switch className="tc-switch-hit" aria-label={label} aria-describedby={name} aria-checked={enabled} value={enabled}
+        onChange={value => { setEnabled(!!value); pushPrefs({ [name]: !!value }); }} />
+    </div>
+  </div>;
+}
 
 function CloseBehaviorSetting() {
   const { t } = useTranslation();

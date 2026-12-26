@@ -77,6 +77,9 @@ jobs:
       - name: 更新链路闸门
         run: npm run verify:a171-update
 
+      - name: 验证差分更新与失败处理
+        run: node --import tsx scripts/verify-delta-update.ts
+
       - name: 解析版本号
         shell: pwsh
         env:
@@ -238,7 +241,12 @@ jobs:
           Get-Content release-notes.md
           Write-Host '::endgroup::'
 
-      # 输出 release/update/{latest.json, app-<version>.asar, Clab-<version>-x64-full.zip}
+      - name: 收集最近正式版的差分基准
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node --import tsx scripts/update-bases.ts
+
       - name: 生成并签名更新清单
         shell: pwsh
         env:
@@ -265,8 +273,12 @@ jobs:
             "release/Clab-$env:VERSION-x64-setup.exe",
             'release/update/latest.json',
             "release/update/app-$env:VERSION.asar",
-            "release/update/Clab-$env:VERSION-x64-full.zip"
+            "release/update/Clab-$env:VERSION-x64-full.zip",
+            'release/update/latest-v2.json'
           )
+          $delivery = (Get-Content 'release/update/latest-v2.json' -Raw | ConvertFrom-Json).delivery
+          $assets += "release/update/$($delivery.compressed.name)"
+          foreach ($delta in $delivery.deltas) { $assets += "release/update/$($delta.name)" }
           # 已安装的老版本固定读 /releases/latest，测试包不能占用正式发布入口。
           $beta = $env:UPDATE_CHANNEL -eq 'beta'
           $existing = gh release view $tag --json isPrerelease --jq '.isPrerelease' 2>$null
@@ -283,7 +295,7 @@ jobs:
 
   verify-published:
     needs: release
-    if: ${{ always() && github.repository == 'Rimagination/clab' && github.ref == 'refs/tags/v0.2.0' && (needs.release.result == 'success' || inputs.verify_only == true) }}
+    if: ${{ always() && github.repository == 'Rimagination/clab' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && inputs.channel != 'beta' && (needs.release.result == 'success' || inputs.verify_only == true) }}
     name: Windows 正式版安装与跨版本更新
     runs-on: windows-latest
     timeout-minutes: 15

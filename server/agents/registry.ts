@@ -34,6 +34,7 @@ import { authDiagnosticFor, classifyErrorMessage, isAcpSessionTimeout, isNativeS
 import type { CanaryState, Diagnostic } from '../../shared/diagnostics.js';
 // C3 / 1.1c：全通道首字护栏。包在 stream() 返回侧，外层兜底，不动适配器。
 import { withFirstTokenGuard } from './firstTokenGuardStream.js';
+import { firstResponseTimeoutMs } from './adapters/firstTokenGuard.js';
 import { readAgentConfigModels } from './agentConfigModels.js';
 import { listCliConfiguredModels } from './cliConfiguredModels.js';
 import { modelRoutesForAgent } from '../modelRoutes.js';
@@ -878,11 +879,13 @@ class AgentRegistry {
     };
     // C3 / 1.1c：全通道首字护栏（外层兜底）。只守首字前，超时交给 turn-runner
     // 的既有 catch/finish 发 error + run_end。CLAB_REGISTRY_FIRST_TOKEN_GUARD=0
-    // 可整体关闭（回退=去掉这一层）；阈值沿用 FirstTokenGuard 的 120s 默认值。
+    // 批量回传推理的 ACP 在首个可见事件前也可能静默。探测仍沿用独立的短预算。
+    const canary = ctx.sessionId?.startsWith('canary:');
+    const timeoutMs = firstResponseTimeoutMs(ctx.sessionId, findDef(id));
     const send = (input: SendContext) => this.sendWithFallback(id, provider, input);
     const guarded = process.env.CLAB_REGISTRY_FIRST_TOKEN_GUARD === '0' ? send(request)
-      : withFirstTokenGuard(signal => send({ ...request, signal }), { signal: request.signal });
-    return ctx.sessionId?.startsWith('canary:') ? guarded : this.observeResponse(id, provider, guarded);
+      : withFirstTokenGuard(signal => send({ ...request, signal }), { signal: request.signal, timeoutMs });
+    return canary ? guarded : this.observeResponse(id, provider, guarded);
   }
 
   private async *sendWithFallback(id: string, provider: AgentProvider, ctx: SendContext): AsyncIterable<AgentEvent> {

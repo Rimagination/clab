@@ -25,6 +25,7 @@ import {
 } from '@a2a-js/sdk';
 import * as db from '../db.js';
 import { findDef, type PermissionMode } from '../agents/definitions.js';
+import { GROUP_TURN_IDLE_TIMEOUT_MS } from '../../shared/timing.js';
 import { createTurnRunner } from '../turn-runner.js';
 import { queryKnowledge, type KnowledgeQueryResult, type KnowledgeScope } from '../knowledge/gateway.js';
 import { getA2AConfig } from './config.js';
@@ -327,7 +328,7 @@ export class ClabA2AExecutor implements AgentExecutor {
         permissionMode,
         triggerPrompt: prompt,
         signal: controller.signal,
-        idleTimeoutMs: 10 * 60_000,
+        idleTimeoutMs: GROUP_TURN_IDLE_TIMEOUT_MS,
         emitBlocks: () => {
           /* A2A 只回传最终产物；过程事件留在本机 runHub */
         },

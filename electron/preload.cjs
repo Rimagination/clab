@@ -41,6 +41,11 @@ contextBridge.exposeInMainWorld('clab', {
    * 这层桥，前端按非 darwin 渲染，DOM 与现有打靶脚本完全一致。
    */
   platform: process.platform,
+  drafts: {
+    load: () => ipcRenderer.invoke('clab:drafts-load'),
+    write: (key, value) => ipcRenderer.invoke('clab:drafts-write', key, value),
+    onChange: listener => ipcRenderer.on('clab:drafts-changed', (_event, key, value) => listener(key, value)),
+  },
   readWorkBuddyWebQuota() {
     return ipcRenderer.invoke('clab:workbuddy-web-quota');
   },

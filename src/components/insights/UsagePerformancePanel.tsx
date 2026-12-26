@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ChevronRight, RefreshCw } from 'lucide-react';
-import { USAGE_WINDOWS, type UsageDashboard, type UsageDimension, type UsageRequest, type UsageWindow } from '../../../shared/usage-dashboard';
+import { USAGE_WINDOWS, type UsageDashboard, type UsageDimension, type UsageRequest, type UsageScope, type UsageWindow } from '../../../shared/usage-dashboard';
 import { api } from '../../api';
 import { useTranslation, type Translate } from '../../i18n';
 import type { RegisteredAgent } from '../../types';
@@ -11,6 +11,7 @@ import { UsageAnalytics } from './UsageAnalytics';
 const USAGE_REFRESH_MS = 3000;
 
 function statusText(row: UsageRequest, t: Translate) {
+  if (row.status === 'replied') return t('insights.usage.replied');
   if (row.status === 'aborted' || row.status === 'stopped') return t('insights.usage.stopped');
   if (row.status === 'interrupted') return t('insights.usage.interrupted');
   switch (row.failure) {
@@ -57,6 +58,7 @@ function MetricBar({ value, maximum, label, unit, samples, formatter, t }: {
 
 export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] }) {
   const { t, locale } = useTranslation();
+  const [scope, setScope] = useState<UsageScope>('all');
   const [days, setDays] = useState<UsageWindow>(7);
   const [model, setModel] = useState('');
   const [channel, setChannel] = useState('');
@@ -67,9 +69,26 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
   const [data, setData] = useState<UsageDashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [initError, setInitError] = useState(false);
+  const history = data?.localState;
+  const busy = submitting || history === 'initializing' || history === 'backfilling' || history === 'syncing';
+  const initialize = async () => {
+    if (busy) return;
+    setInitError(false);
+    setSubmitting(true);
+    try {
+      const res = await api.post('/api/metrics/usage/initialize');
+      if (!res.ok) throw new Error('Initialization unavailable');
+      const result = await res.json();
+      setData(current => current && { ...current, localState: result.localState });
+      setRefresh(value => value + 1);
+    } catch { setInitError(true); }
+    finally { setSubmitting(false); }
+  };
   useEffect(() => {
     const controller = new AbortController();
-    const query = new URLSearchParams({ days: String(days) });
+    const query = new URLSearchParams({ days: String(days), scope });
     if (model) query.set('model', model);
     if (channel) query.set('channel', channel);
     query.set('dimension', dimension);
@@ -111,7 +130,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
       document.removeEventListener('visibilitychange', refreshVisible);
       window.removeEventListener('focus', refreshVisible);
     };
-  }, [days, model, channel, dimension, group, refresh]);
+  }, [days, model, channel, dimension, group, scope, refresh]);
 
   const agentsById = new Map(agents.map(agent => [agent.id, agent]));
   const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
@@ -141,6 +160,18 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
       <div className="usage-controls usage-dashboard-filters">
         {channel && <button type="button" className="usage-channel" onClick={() => setChannel('')}>{t('insights.usage.recent')}</button>}
         {group && <button type="button" className="usage-channel" onClick={() => setGroup('')}>{t('insights.usage.allGroups')}</button>}
+        <EnumSelect size="compact" label={t('insights.usage.scope')} value={scope}
+          options={[
+            { value: 'all', label: t('insights.usage.allSources') },
+            { value: 'clab', label: t('insights.usage.onlyClab') },
+            { value: 'local', label: t('insights.usage.imported') },
+          ]}
+          onChange={value => {
+            setScope(value as UsageScope);
+            setModel('');
+            setChannel('');
+            setGroup('');
+          }} />
         <EnumSelect size="compact" label={t('insights.usage.range')} value={String(days)}
           options={USAGE_WINDOWS.map(window => ({ value: String(window), label: t('insights.usage.lastDays', { days: window }) }))}
           onChange={value => {
@@ -166,6 +197,22 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
           <RefreshCw size={16} className={loading ? 'animate-spin' : undefined} aria-hidden="true" />
         </button>
       </div>
+      {scope !== 'clab' && history && history !== 'ready' && (
+        <div className="usage-initialize">
+          <p role="status" className="quota-muted">
+            {busy ? t(history === 'backfilling' ? 'insights.usage.backfilling' : 'insights.usage.initializing')
+              : initError || history === 'failed' ? t('insights.usage.initFailed')
+              : history === 'partial' ? t('insights.usage.partial')
+              : history === 'empty' ? t('insights.usage.noHistory')
+              : t('insights.usage.initHint')}
+          </p>
+          {!busy && <button type="button" className="tc-btn-secondary" onClick={() => void initialize()}>
+            {t(history === 'available' && !initError ? 'insights.usage.initialize' : 'insights.usage.tryAgain')}
+          </button>}
+        </div>
+      )}
+      {data && data.imported > 0 && !failed && !loading &&
+        <p className="quota-muted usage-history-hint">{t('insights.usage.includesHistory', { count: number.format(data.imported) })}</p>}
       {data?.analysis && data.total > 0 && !failed && (
         <UsageAnalytics data={data.analysis} dimension={dimension} selectedGroup={group}
           onDimension={next => { setDimension(next); setGroup(''); }}
@@ -217,7 +264,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
                   <td>
                     <span className="usage-agent" title={provider(row)}>
                       <AgentAvatar id={row.agentId} name={name} icon={agent?.icon} src={agent?.logoUrl} tileSize={16} showTooltip={false} />
-                      <span>{name}</span><small>{row.provider ?? row.host ?? t('insights.usage.nativeRoute')}</small>
+                      <span>{name}</span><small>{row.status === 'replied' ? t('insights.usage.imported') : row.provider ?? row.host ?? t('insights.usage.nativeRoute')}</small>
                     </span>
                   </td>
                   <td className="usage-secondary usage-optional" title={row.requestedModel ?? undefined}>{row.requestedModel ?? missing}</td>
@@ -233,18 +280,24 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
                   <td className="usage-number">{row.cacheHitRate === null ? missing : percent.format(row.cacheHitRate)}</td>
                   <td className="usage-number usage-cost">
                     {row.costUsd !== null && <div>{currency.format(row.costUsd)}</div>}
+                    {row.estimatedCostUsd != null && <div className="usage-credit">
+                      {t('insights.usage.estimate', { value: currency.format(row.estimatedCostUsd) })}</div>}
+                    {row.workbuddyCredits != null && <div className="usage-credit">
+                      {t('chat.turnUsage.qoderCredits', { count: credits.format(row.workbuddyCredits) })}</div>}
                     {row.qoderCredits !== null &&
                       <div className="usage-credit">{t('chat.turnUsage.qoderCredits', { count: credits.format(row.qoderCredits) })}</div>}
                     {row.qoderSessionCredits !== null && row.qoderCredits === null &&
                       <div className="usage-credit" title={t('chat.turnUsage.qoderSessionCredits', { count: credits.format(row.qoderSessionCredits) })}>
                         {t('chat.turnUsage.qoderSessionCredits', { count: credits.format(row.qoderSessionCredits) })}
                       </div>}
-                    {row.costUsd === null && row.qoderCredits === null && row.qoderSessionCredits === null && missing}
+                    {row.costUsd === null && row.estimatedCostUsd == null && row.workbuddyCredits == null && row.qoderCredits === null && row.qoderSessionCredits === null && missing}
                   </td>
                   <td className="usage-number">{seconds(row.firstTextMs)}</td>
                   <td className="usage-number" data-latency={row.status === 'ok' && row.durationMs !== null
                     ? row.durationMs >= 45_000 ? 'slow' : row.durationMs >= 20_000 ? 'elevated' : undefined : undefined}>
                     {seconds(row.durationMs)}
+                    {row.durationKind && <div className="usage-credit usage-secondary">
+                      {t(row.durationKind === 'api' ? 'insights.usage.apiTime' : 'insights.usage.elapsed')}</div>}
                   </td>
                   <td className="usage-number">{row.tokensPerSecond === null ? missing : `${number.format(row.tokensPerSecond)}${t('insights.usage.speedUnit')}`}</td>
                   <td><RequestStatus row={row} t={t} /></td>

@@ -27,8 +27,7 @@ import { CAPABILITY_PROBE_TTL_MS, sortCapabilities } from '../../shared/capabili
 import { loadCapabilityProbe, saveCapabilityProbe } from '../db.js';
 import type { LaunchTarget } from './probe.js';
 import {
-  expandPath,
-  findExecutable,
+  findAgentExecutable,
   isIdeLauncher,
   isUnresolvedShim,
   resolveAnyLaunchTarget,
@@ -165,8 +164,7 @@ export function eventsFromJsonObject(
 function locateBin(agentId: string): { bin?: string; error?: string } {
   const def = findDef(agentId);
   if (!def?.cli) return { error: `${agentId} 不是 CLI 接入，无法用 CLI 标定` };
-  const dirs = (def.extraPaths ?? []).map(expandPath);
-  const bin = findExecutable(def.cli.bin, dirs, def.cli.binExts ?? []);
+  const bin = findAgentExecutable(def, def.cli.bin, def.cli.binExts);
   if (!bin) {
     const label = Array.isArray(def.cli.bin) ? def.cli.bin.join(' / ') : def.cli.bin;
     return { error: `PATH 中未找到 \`${label}\`。${def.descriptor.installHint ?? ''}`.trim() };

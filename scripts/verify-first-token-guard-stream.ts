@@ -10,6 +10,9 @@
  * 运行：npx tsx scripts/verify-first-token-guard-stream.ts
  */
 import './lib/temp-data-dir.js';
+import { firstResponseTimeoutMs } from '../server/agents/adapters/firstTokenGuard.js';
+import { AGENT_DEFS, findDef } from '../server/agents/definitions.js';
+import { customCliSpecToDefinition } from '../server/agents/customCliAgents.js';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withFirstTokenGuard, guardTimeoutMessage } from '../server/agents/firstTokenGuardStream.js';
@@ -137,6 +140,28 @@ async function main() {
   // 反向探针：包装调用出现在 stream 方法体内（不是 import 完没用）
   const streamBlock = src.slice(src.indexOf('stream(id: string'), src.indexOf('private async *observeResponse'));
   ok(streamBlock.includes('withFirstTokenGuard'), '包装在 stream() 方法体内');
+  ok(streamBlock.includes('firstResponseTimeoutMs(ctx.sessionId, findDef(id))') &&
+    streamBlock.includes('signal: request.signal, timeoutMs'), '首条回复计时采用当前 Agent 的配置');
+  const priorTimeout = process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS;
+  try {
+    delete process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS;
+    ok(AGENT_DEFS.every(def => firstResponseTimeoutMs('chat', def) >= 900_000),
+      '所有内置通道均允许至少 15 分钟静默推理');
+    ok(firstResponseTimeoutMs('group', findDef('pi')) === 1_200_000, 'Pi 的首条回复沿用 20 分钟等待窗口');
+    ok(firstResponseTimeoutMs('canary:workbuddy:test') === 120_000 &&
+      firstResponseTimeoutMs('chat') === 900_000, 'SDK 健康检测保留 120 秒，普通回复可等待 15 分钟');
+    for (const protocol of ['text', 'jsonl'] as const) {
+      const def = customCliSpecToDefinition({ id: 'test', name: 'test', command: 'example', args: [],
+        protocol, stdin: false, capabilities: ['chat'], createdAt: 0 });
+      ok(def.cli?.timeoutMs === undefined && firstResponseTimeoutMs('chat', def) === 900_000,
+        '自定义 CLI 使用公共空闲窗口和总时限 ' + protocol);
+    }
+    process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS = '25000';
+    ok(firstResponseTimeoutMs('chat', findDef('pi')) === 25_000, '保留用户指定的首字时限');
+  } finally {
+    if (priorTimeout === undefined) delete process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS;
+    else process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS = priorTimeout;
+  }
 
   // [7] 静态闸门：turn-runner 既有 catch/finish 负责 error + run_end（护栏不重复造）
   const runner = readFileSync(new URL('../server/turn-runner.ts', import.meta.url), 'utf8');

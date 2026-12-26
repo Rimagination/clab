@@ -23,7 +23,7 @@
 import type { Diagnostic, DiagnosticClass } from '../../shared/diagnostics.js';
 import { classifyErrorMessage, authDiagnosticFor, isAcpSessionTimeout, isMissingApiKey } from '../../shared/diagnostics.js';
 // H-04：SDK 预算与首字护栏对齐（shared/timing.ts 集中登记）
-import { FIRST_TOKEN_TIMEOUT_DEFAULT_MS } from '../../shared/timing.js';
+import { SDK_CANARY_TIMEOUT_MS } from '../../shared/timing.js';
 import { registry } from './registry.js';
 import { loadPrefs } from '../preferences.js';
 
@@ -32,12 +32,12 @@ export const CANARY_TTL_MS = 30 * 60 * 1000;
 /** 自动检测的并发上限（与探测的 2 并发同一纪律，避免冷启动风暴） */
 const CONCURRENCY = 2;
 
-/** 各通道的检测预算。SDK 冷启动慢（A214 首字护栏 120s），预算对齐防误报 */
+/** 各通道的健康检测预算。SDK 冷启动较慢，单独留出 120 秒。 */
 function budgetFor(kind: string): number {
   switch (kind) {
     case 'sdk':
-      // H-04：显式对齐首字护栏默认值（shared/timing.ts）——护栏调参时这里跟着走
-      return FIRST_TOKEN_TIMEOUT_DEFAULT_MS;
+      // 独立的检测时限，普通对话等待深度推理时不延长后台检测。
+      return SDK_CANARY_TIMEOUT_MS;
     case 'acp':
       return 45_000;
     case 'http':

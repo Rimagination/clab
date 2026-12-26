@@ -11,7 +11,7 @@ import { CLAUDE_SDK_INSTALL_HINT, CLAUDE_SDK_PACKAGE } from './claudeSdkLocator.
 import { CLAUDE_STDIO_APPROVAL_ARGS } from './adapters/claude-control.js';
 import type { ScenarioTool } from '../../shared/scenarios.js';
 import type { EventSource } from '../../shared/blocks.js';
-import { codexSandboxFor } from './permissions.js';
+import { restrictsDangerousTools } from '../../shared/scenarios.js';
 import { mcpArgsFor, skillArgsFor } from '../extensions/distribute.js';
 import { kbMcpArgsFor, KB_MCP_ALLOWED_TOOL_IDS } from '../kb/tool.js';
 import { clabMcpArgsFor } from '../assistant-control.js';
@@ -96,6 +96,29 @@ export function mapClaudeCodeLine(obj: unknown): AgentEvent | AgentEvent[] | nul
 /** 权限模式 → 各 CLI 的审批参数 */
 export type PermissionMode = NonNullable<SendContext['permissionMode']>;
 
+/** codex 的 `-s/--sandbox` 取值（`codex exec --help` 实测） */
+export type CodexSandbox = 'read-only' | 'workspace-write' | 'danger-full-access';
+
+/**
+ * 权限模式 → codex 沙箱策略。
+ *
+ * `default` 返回 null，表示不传 `-s`，交给 codex 自己的默认策略 ——
+ * 替用户挑一个他没要求的沙箱级别属于擅自扩大行为，不做。
+ */
+export function codexSandboxFor(mode: PermissionMode | undefined): CodexSandbox | null {
+  switch (mode) {
+    case 'plan':
+      // 只读：禁止写文件、禁止执行会改磁盘的命令
+      return 'read-only';
+    case 'acceptEdits':
+      return 'workspace-write';
+    case 'bypassPermissions':
+      return 'danger-full-access';
+    default:
+      return null;
+  }
+}
+
 /** CLI 调用规格 */
 export interface CliSpec {
   /**
@@ -160,7 +183,7 @@ export interface CliSpec {
    */
   ignoreLine?(line: string): boolean;
   /**
-   * 总墙钟兜底（毫秒，含全部工具步骤）。默认 60 分钟。
+   * 总墙钟兜底（毫秒，含全部工具步骤）。流式默认 6 小时，单次 JSON 默认 60 分钟。
    *
    * 为什么必须有：这些 CLI 在遇到网络故障时会**无限重连**而不是退出
    * （codex 实测会一直打印 "Reconnecting... waiting for network"）。
@@ -173,7 +196,7 @@ export interface CliSpec {
   timeoutMs?: number;
   /**
    * 静默上限（毫秒，流式协议专用）：连续这么久没有任何 stdout/stderr
-   * 输出才判死。默认 8 分钟（DEFAULT_IDLE_TIMEOUT_MS）。
+   * 输出才判死。默认 15 分钟（DEFAULT_IDLE_TIMEOUT_MS）。
    * `json-object` 单次模式（无增量输出）不适用 —— 只受 timeoutMs 约束。
    */
   idleTimeoutMs?: number;
@@ -242,7 +265,10 @@ export interface HttpSpec {
   temperature?: number;
   /** Anthropic 的 max_tokens（必填项，该方言没有默认值） */
   maxTokens?: number;
+  /** 整轮绝对上限，持续输出不会延长。 */
   timeoutMs?: number;
+  /** 等待首段输出或后续进度的窗口。 */
+  idleTimeoutMs?: number;
 }
 
 /**
@@ -355,7 +381,6 @@ export interface AgentDefinition {
     managedComponent?: VendorComponentId;
     probeSession?: boolean;
     resumeSessions?: boolean;
-    clientApprovesFullAccess?: boolean;
     sessionOptions?: {
       model: string;
       reasoning: string;
@@ -1626,15 +1651,16 @@ const RAW_DEFS: AgentDefinition[] = [
       // 它藏在 debug 子命令下，`codex --help` 里看不到 —— 由
       // `modelCatalog.ts` 的 CATALOG_SOURCES 接进模型菜单（A58）。
       buildArgs: (prompt, ctx) => {
-        // A106：会话续接走官方子命令 `codex exec resume <SESSION_ID> <PROMPT>`
-        // （`codex exec resume --help` 本机实测：位置参数 SESSION_ID 在前、
-        // PROMPT 在后，选项在前）。续接时**不能**传 `-s/--sandbox` ——
-        // resume 子命令的选项表里没有它（只有 -c/-m/--json/--skip-git-repo-check
-        // 等），续接的会话沿用第一次创建时的沙箱配置。于是「同一会话中途
-        // 切场景」在 codex 上改不了沙箱强度，这一点不假装支持
-        // （permissions.ts 的 limitation 里已有 plan 强制的边界说明）。
+        // --sandbox belongs to exec. Leaving it out on resume can restore the
+        // machine's default permissions instead of the current Clab selection.
+        const sandbox = codexSandboxFor(ctx.permissionMode);
+        // Match the SDK on full-access turns, including a resumed thread.
+        const approval = ctx.permissionMode === 'bypassPermissions' && !ctx.conversationOnly
+          ? ['-c', 'approval_policy="never"'] : [];
         if (ctx.resumeToken) {
-          const resumeArgs = ['exec', 'resume', '--skip-git-repo-check', '--json'];
+          const resumeArgs = ['exec', ...approval];
+          if (sandbox) resumeArgs.push('-s', sandbox);
+          resumeArgs.push('resume', '--skip-git-repo-check', '--json');
           if (ctx.model) resumeArgs.push('-m', ctx.model);
           if (ctx.reasoningEffort) {
             resumeArgs.push('-c', `model_reasoning_effort=${ctx.reasoningEffort}`);
@@ -1644,14 +1670,13 @@ const RAW_DEFS: AgentDefinition[] = [
         }
         // `--json`：输出 JSONL 事件流（thread/turn/item）。不加就退化成纯文本，
         // 工具与思考永远进不了 UI —— 这是 codex 之前「只有一坨文字」的根因。
-        const args = ['exec', '--skip-git-repo-check', '--json'];
+        const args = ['exec', '--skip-git-repo-check', '--json', ...approval];
         if (ctx.liveWebSearch) args.push('-c', 'web_search="live"');
         if (ctx.model) args.push('-m', ctx.model);
         // P4-5：权限模式必须落到 codex 的沙箱策略上。
         // 之前这里完全忽略 permissionMode —— 于是「问答」场景（plan = 只读）配 codex 时，
         // codex 仍以默认沙箱运行、照样能改文件，「只读」是个空承诺。
         // `-s/--sandbox` 的三个取值由 `codex exec --help` 实测确认。
-        const sandbox = codexSandboxFor(ctx.permissionMode);
         if (sandbox) args.push('-s', sandbox);
         // 推理强度：codex 不认 `--reasoning-effort` 这类专用参数，它统一走
         // `-c <key>=<value>` 覆盖 config.toml 的任意键。这个键名来自本机
@@ -1863,6 +1888,9 @@ cli: {
         // 所以 `ctx.reasoningEffort` 在这里没有落点。若某个模型本身不支持
         // 思考，CLI 不会报错，只是不发事件 —— 前端据此什么都不渲染。
         const args = ['run', '--format', 'json', '--thinking'];
+        // OpenCode run --auto still honors explicit provider denials.
+        if (ctx.permissionMode === 'bypassPermissions' && !ctx.conversationOnly &&
+            (!ctx.allowedTools || !restrictsDangerousTools(ctx.allowedTools))) args.push('--auto');
         if (isOpenCodeFreeModel(ctx.model)) args.push('--print-logs', '--log-level', 'ERROR');
         if (ctx.resumeToken) args.push('--session', ctx.resumeToken);
         if (ctx.model) args.push('-m', ctx.model);
@@ -2050,7 +2078,7 @@ cli: {
       installHint: 'Hermes 通过 ACP（stdio JSON-RPC）接入，需 hermes-acp 可执行文件',
     },
     // Hermes 的 bin 目录不在 PATH 中，需要显式加入搜索
-    extraPaths: ['%LOCALAPPDATA%\\hermes\\bin'],
+    extraPaths: ['%LOCALAPPDATA%\\hermes\\bin', '~/.hermes/bin', '~/.hermes/hermes-agent/venv/bin', '~/.hermes/hermes-agent/venv/Scripts'],
     authFiles: ['AppData/Local/hermes/auth.json', '.hermes/auth.json'],
   },
   {
@@ -2100,7 +2128,12 @@ cli: {
     modelSelection: 'client',
     // 安装目录用户自选（如 E:\AI\DeepSeek Harness），不在 PATH ——
     // 与 ZCode 同一策略：桌面快捷方式反推安装根，再按 exe 名命中。
-    engineCandidates: ['{root}/DeepSeek Harness.exe'],
+    engineCandidates: [
+      '{root}/DeepSeek Harness.exe',
+      '%LOCALAPPDATA%/Programs/DeepSeek Harness/DeepSeek Harness.exe',
+      '%LOCALAPPDATA%/DeepSeek Harness/DeepSeek Harness.exe',
+      '%ProgramFiles%/DeepSeek Harness/DeepSeek Harness.exe',
+    ],
     shortcutNames: ['DeepSeek Harness.lnk'],
     // 自定义 provider 的 apiKeyEnv 由用户在 DSH 的 patch/profile 里自己定，
     // 这里只列实测见过的通用名；官方登录凭据在 DSH 自己的 profile 里。
@@ -2263,14 +2296,14 @@ cli: {
       parse: 'jsonl',
       createMapper: createQoderMapper,
       extractResumeToken: qoderResumeToken,
-      // 不设 timeoutMs 覆盖：走通用口径（60 分钟总墙钟兜底 + 15 分钟静默看门狗）。
+      // 不设 timeoutMs 覆盖：走通用口径（6 小时总时长兜底 + 15 分钟静默看门狗）。
       // 持续有输出（含 --include-partial-messages 的流式增量）就不会被固定
       // 时长打断；长时间没有任何输出才判卡住。
     },
     // 只走 CLI 通道。曾经这里有 `sdk: { flavor: 'qoder-intl' }`（A76），
     // 2026-10-30 因授权依据不足移除，理由见上面 `SdkSpec` 那段注释。
     // qodercli 装在 PATH 之外，必须显式加搜索目录（目录名与可执行名同名）
-    extraPaths: ['%USERPROFILE%\\.qoder\\bin\\qodercli'],
+    extraPaths: ['%USERPROFILE%\\.qoder\\bin\\qodercli', '%USERPROFILE%\\.qoder\\bin'],
     probeBudgetMs: 8_000,
     authEnvs: ['QODER_PERSONAL_ACCESS_TOKEN'],
     login: {
@@ -2361,7 +2394,7 @@ cli: {
       parse: 'jsonl',
       createMapper: createQoderMapper,
       extractResumeToken: qoderResumeToken,
-      // 与国际版同口径：走默认 60 分钟总墙钟兜底 + 15 分钟静默看门狗。
+      // 与国际版同口径：走默认 6 小时总墙钟兜底 + 15 分钟静默看门狗。
     },
     // 只走 CLI 通道（理由同国际版，见 `SdkSpec` 那段注释）。
     // 两个候选目录都搜：`~/.qoder-cn/bin/qoderclicn`（与 `~/.qoder/bin/qodercli`
@@ -2659,7 +2692,6 @@ cli: {
       managedComponent: 'antigravity',
       probeSession: true,
       resumeSessions: true,
-      clientApprovesFullAccess: true,
       sessionOptions: {
         model: 'model',
         reasoning: 'thought_level',
@@ -3022,7 +3054,7 @@ cli: {
       baseUrlEnv: 'CODEBUDDY_BASE_URL',
       hint: 'BYOK 模型通道会同时写入 models.json 模型清单并注入这两个变量；单独填写 Key 时请一并填 API 地址',
     },
-    extraPaths: ['%LOCALAPPDATA%\\codebuddy\\bin'],
+    extraPaths: ['%LOCALAPPDATA%\\codebuddy\\bin', '%LOCALAPPDATA%\\Programs\\codebuddy\\bin'],
     modelSelection: 'client',
     probeBudgetMs: 45_000,
   },

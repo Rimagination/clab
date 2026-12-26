@@ -11,7 +11,7 @@
  * 2. **不假装支持交互审批**：源码里不应出现 `canUseTool`，`approvalPolicy`
  *    固定 `never`（headless 进程没人能应答，用 on-request 只会挂死一轮对话）；
  * 3. **权限真的落到沙箱**：`codexSandboxFor` 的映射与 CLI 通道同一矩阵，
- *    且续接会话不重复传 sandboxMode（`exec resume` 没有这个选项）；
+ *    新建与续接共用 sandboxMode。
  * 4. **事件映射复用**：SDK 的 item.* 与 CLI `--json` 是同一份 schema，
  *    必须用带状态的 `createCodexLineageMapper` 算增量文本。
  *
@@ -122,13 +122,12 @@ console.log('\n[2] 源码契约：无假审批 / 续接不传沙箱 / 映射复�
     '★ approvalPolicy 固定 never（headless 无人应答）');
   ok(codex.some(l => l.includes('skipGitRepoCheck: true')), '跳过 git 仓库检查');
 
-  // 续接时不能传 sandboxMode：exec resume 选项表里没有它
-  ok(codex.some(l => l.includes('!ctx.resumeToken') && l.includes('codexSandboxFor(ctx.permissionMode)')),
-    '★ 仅新建会话传 sandboxMode，续接不硬塞（exec resume 没有该选项）');
+  ok(codex.some(l => l.includes('const sandboxMode = codexSandboxFor(ctx.permissionMode)')) &&
+    codex.some(l => l.includes('...(sandboxMode ? { sandboxMode } : {})')) &&
+    codex.some(l => l.includes('codex.resumeThread(ctx.resumeToken, threadOptions)')),
+    '★ 新建与续接共用当前权限档，防止续接时回到本机默认沙箱');
 
-  /* 权限档变更必须新建线程：resume 沿用创建时的 sandbox，改档后续接
-     会让「界面选的权限」与「实际沙箱」静默错配。所以创建时记档、续接前比对，
-     不一致就丢令牌。这里钉住 chat 路由里的两条实现契约。 */
+  // 跨权限档仍隔离线程。
   // F0-02③：/api/chat 权限档/续接逻辑已迁 routes/chat.ts
   const chat = codeLines(read('server/routes/chat.ts'));
   ok(chat.some(l => l.includes('sdk_thread_permission') && l.includes('effectivePermissionMode')),

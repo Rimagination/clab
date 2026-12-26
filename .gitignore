@@ -9,6 +9,7 @@ release-p*/
 # 两者都是本地产物，绝不能进库（漏一个 `git add -A` 就是 775 MB 进历史）。
 release-latest/
 release-builds/
+/output/clab-mobile/
 .trash-*/
 .tmp/
 # 根级 `.tmp-*` 是各棒会话留下的研究草稿（一次 A12x 调研留下 38 个文件、17.5 MB 的
@@ -38,6 +39,7 @@ Thumbs.db
 # 验证脚本的截图产物：每次跑 verify:* 都会整批重写。
 # 它们是「给人看的证据」，不是需要版本化的资产 —— 留在磁盘上即可。
 .render-check/
+/output/playwright/
 # 设计预览页（preview-thinking.html）的截图产物，同理。
 .preview-shots/
 
@@ -64,14 +66,14 @@ data/
 # 施工记录类文档（需求原话、本机绝对路径、内部决策与踩坑记录）不是产品的一部分 ——
 # 推到远端既泄露上下文，也让仓库读起来像草稿堆。**文件保留在本地，只是不被跟踪。**
 #
-# 被跟踪的 Markdown 共 24 份（`git ls-files '*.md'`），都是「产品的一部分」：
+# 产品文档和项目公共规则随仓库维护：
 #   README.md          对外说明
+#   AGENTS.md / PRODUCT.md  项目入口与产品手册
 #   DEVELOPMENT.md     怎么构建/跑测试
 #   CHANGELOG.md / CONTRIBUTING.md / SECURITY.md / THIRD-PARTY.md / TRADEMARKS.md
 #   DESIGN-SYSTEM.md   设计规范（4 表面 / 8 档字号 / 8pt 网格 / 15 控件类）
 #   release-notes/*.md 各版本发布说明、.github/PULL_REQUEST_TEMPLATE.md
 # 下面排除的是**内部施工记录**；别把上面这几份公开文档也一起 ignore 了。
-/AGENTS.md
 /TASKS.md
 /HANDOFF.md
 /HANDOFF-*.md

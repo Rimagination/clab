@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { UsersRound } from 'lucide-react';
+import { Check, Copy, FileCheck2, Plus, UsersRound } from 'lucide-react';
+import './team-blueprints.css';
 import { capabilities, type Blueprint, type BlueprintHome, type FunctionRole } from '../../shared/team-lab';
 import { EnumSelect } from './EnumSelect';
 import { SettingDisclosure } from './SettingDisclosure';
@@ -74,15 +75,21 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
     steps:d.steps.filter(Boolean).length ? d.steps.filter(Boolean) : undefined, tools:d.tools.filter(Boolean),
   } });
   return <SettingDisclosure className="clab-setting-surface" label="团队模板" icon={UsersRound}
-    onToggle={e => { if (e.currentTarget.open && !draft) void sync(); }}>
-    <fieldset disabled={busy} className="min-w-0 space-y-3 text-secondary break-words">
-      <p>{current ? '本群正在使用 ' + current.spec.name + ' v' + current.version : '自动匹配。智能协作会根据本轮目标选择工作方案，也可为本群固定分工。'}</p>
-      <p>{mode === 'research' ? '深度研究按规划、取证、复核和撰写使用模板，已确认的研究分工优先。' :
-        ['dispatch','leader','supervisor'].includes(mode) ? '模板规定谁负责什么、前后顺序和交付标准。预览不会启动任务。' :
-        '当前方式使用自己的流程。智能协作、任务执行中的分工完成和深度研究可使用本群模板。'}</p>
+    onToggle={e => {
+      const node = e.currentTarget;
+      if (node.open && !draft) {
+        void sync().then(() => {
+          if (node.open && node.isConnected) node.scrollIntoView({ block:'start', behavior:'instant' });
+        });
+      }
+    }}>
+    <fieldset disabled={busy} data-team-template className="min-w-0 space-y-3 text-body break-words">
+      {!d && current && <p className="flex items-center gap-1.5 text-secondary text-[var(--td-brand-color)]">
+        <Check size={14} className="shrink-0" />本群正在使用 {current.spec.name} v{current.version}</p>}
+      {!home && busy && <p role="status">正在读取模板…</p>}
       {d ? <>
-        <label className="block">团队名<input className={input} maxLength={64} value={d.name} onChange={e => change({name:e.target.value})} /></label>
-        {d.roles.map((r,i) => <div className="space-y-1" key={i}>
+        <label className="block font-medium">团队名<input className={input} maxLength={64} value={d.name} onChange={e => change({name:e.target.value})} /></label>
+        {d.roles.map((r,i) => <div className="team-template-edit space-y-2" key={i}>
           <div className={line}>
             <label className="min-w-0 flex-1">角色 {i+1}<input className={input} maxLength={40} value={r.title} onChange={e => role(i,{title:e.target.value})} /></label>
             {d.roles.length > 1 && <button type="button" className="tc-btn-secondary" onClick={() => remove(i)}>移除</button>}
@@ -111,52 +118,74 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
           <button type="button" className="tc-btn-secondary" onClick={() => { setDraft(undefined); setError(''); }}>取消</button>
         </div>
       </> : home && spec && version && <>
-        <div className={line}>
-          <button type="button" className="tc-btn-secondary" onClick={() => edit(empty)}>新建模板</button>
-          <label className={line}><input type="checkbox" checked={more} onChange={e => setMore(e.target.checked)} />更多预设与历史版本</label>
+        <div className="team-template-chooser">
+          <EnumSelect size="field" label="预览团队模板" value={chosen} onChange={id => choose(home,id)}
+            options={home.versions.filter((v,i,list) => more || v.id === chosen || v.id === home.active || (v.builtIn ? first.includes(v.id) : list.findIndex(a => a.family === v.family) === i))
+              .map(v => ({ value:v.id, label:v.spec.name + (v.builtIn ? '' : ' v' + v.version) }))} />
+          <button type="button" className="tc-btn-secondary" onClick={() => edit(empty)}><Plus size={14} />新建模板</button>
         </div>
-        <EnumSelect size="field" label="预览团队模板" value={chosen} onChange={id => choose(home,id)}
-          options={home.versions.filter((v,i,list) => more || v.id === chosen || v.id === home.active || (v.builtIn ? first.includes(v.id) : list.findIndex(a => a.family === v.family) === i))
-            .map(v => ({ value:v.id, label:v.spec.name + (v.builtIn ? '' : ' v' + v.version) }))} />
-        <p>交付物为{spec.deliverable}</p>
-        {spec.roles.map((r,i) => {
-          const preview = home.previews[chosen][i];
-          const choices = home.options.filter(a => a.capabilities.includes(r.capability));
-          return <div key={r.title} className="space-y-1">
-            <strong>{i+1}. {r.title}</strong>
-            <p>{r.duty}</p>
-            {r.after !== undefined && <p>等待{spec.roles[r.after].title}交付</p>}
-            <EnumSelect size="field" label={r.title + '的执行成员'} value={picks[i] || ''}
-              options={[{value:'',label:preview.name ? '自动匹配，建议 ' + preview.name : '自动匹配，当前缺少可用成员'},
-                ...choices.map(a => ({ value:a.id,label:a.name }))]}
-              onChange={value => setPicks(prev => prev.map((p,j) => i === j ? value : p))} />
-            {!choices.length && preview.suggested && <p>可考虑邀请 {preview.suggested}</p>}
-            {picks[i] && !choices.some(c => c.id === picks[i]) && <p role="alert">原指定成员已不可用，请重新选择。</p>}
-          </div>;
-        })}
-        <p>{spec.review ? '独立验收' : '验收标准'}，{spec.acceptance}</p>
-        {(spec.review || mode==='supervisor') && mode!=='research' && <p role="status">{reviewer
-          ? '可独立验收的成员包括 ' + reviewer.name + '，派工前将复查权限。'
-          : first.includes(chosen) && mode!=='supervisor'
-            ? '没有合适的独立验收员。此预设仅交付待人工复核的草稿。'
-            : '缺少独立验收员。请添加支持隔离审阅的成员，或为验收员移除执行分工。'}</p>}
-        <p>每轮最多调用 {spec.calls} 次，受群预算和已有权限限制。下次分工时生效。</p>
-        {spec.tools.length > 0 && <p>建议工具为 {spec.tools.join('、')}，需另行授权。</p>}
-        {spec.notes && !version.builtIn && <p>{spec.notes}</p>}
-        {version.results && <p>本群完成 {version.results.runs} 次完整评测，四组平均 {version.results.avg} 分。</p>}
-        <div className={line}>
+        <div className="team-template-output">
+          <FileCheck2 size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <div className="min-w-0">
+            <p className="font-medium">{spec.deliverable}</p>
+            <p className="mt-1 text-secondary text-[var(--td-text-color-secondary)]">{spec.roles.length} 个角色　最多调用 {spec.calls} 次{spec.review ? '　独立验收' : ''}</p>
+          </div>
+        </div>
+        <div className="team-template-roles">
+          {spec.roles.map((r,i) => {
+            const preview = home.previews[chosen][i];
+            const choices = home.options.filter(a => a.capabilities.includes(r.capability));
+            return <div key={i} className="team-template-role">
+              <span className="team-template-position" aria-hidden="true">{i + 1}</span>
+              <div className="min-w-0">
+                <p className="font-medium">{r.title}</p>
+                <p className="mt-1 text-secondary leading-5 text-[var(--td-text-color-secondary)]">{r.duty}</p>
+                {r.after !== undefined && <p className="text-secondary text-[var(--td-text-color-secondary)]">等待{spec.roles[r.after].title}交付</p>}
+              </div>
+              <div className="team-template-assignee">
+                <EnumSelect size="field" label={r.title + '的执行成员'} value={picks[i] || ''}
+                  options={[{value:'',label:preview.name ? '自动（' + preview.name + '）' : '自动匹配'},
+                    ...choices.map(a => ({ value:a.id,label:a.name }))]}
+                  onChange={value => setPicks(prev => prev.map((p,j) => i === j ? value : p))} />
+                {!choices.length && <p className="mt-1 text-secondary text-[var(--td-text-color-secondary)]">{preview.suggested ? '可邀请 ' + preview.suggested : '暂无可用成员'}</p>}
+                {picks[i] && !choices.some(c => c.id === picks[i]) && <p role="alert">原成员不可用，请重新选择。</p>}
+              </div>
+            </div>;
+          })}
+        </div>
+        <div className="space-y-1.5 text-secondary leading-5 text-[var(--td-text-color-secondary)]">
+          <p><span className="mr-2 font-medium text-[var(--td-text-color-primary)]">验收标准</span>{spec.acceptance}</p>
+          {(spec.review || mode==='supervisor') && mode!=='research' && <p role="status">{reviewer
+            ? reviewer.name + ' 可独立验收，派工前会复查权限。'
+            : first.includes(chosen) && mode!=='supervisor'
+              ? '暂无独立验收员，本轮会交付待人工复核的草稿。'
+              : '缺少独立验收员，请为验收员移除执行分工或添加成员。'}</p>}
+          {mode === 'research' ? <p>已确认的研究分工优先。</p> :
+            !['dispatch','leader','supervisor'].includes(mode) && <p>切换到智能协作、分工完成或深度研究后使用此模板。</p>}
+          {spec.tools.length > 0 && <p>建议工具为 {spec.tools.join('、')}，需另行授权。</p>}
+          {spec.notes && !version.builtIn && <p>{spec.notes}</p>}
+          {version.results && <p>本群完成 {version.results.runs} 次完整评测，四组平均 {version.results.avg} 分。</p>}
+        </div>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <button type="button" className="tc-btn-secondary" onClick={() => edit({ ...spec, notes:'' })}><Copy size={14}/>复制并编辑</button>
           <button type="button" className="tc-btn-brand" onClick={() => sync('apply',{ version:chosen,picks })}>{chosen === home.active ? '更新分工' : '本群采用'}</button>
-          <button type="button" className="tc-btn-secondary" onClick={() => edit({ ...spec, notes:'' })}>复制并编辑</button>
-          {!version.builtIn && home.versions.find(v => v.family === version.family)?.id === chosen &&
-            <button type="button" className="tc-btn-secondary" onClick={() => edit({ ...spec,notes:'' },chosen)}>创建新版本</button>}
-          {home.previous && <button type="button" className="tc-btn-secondary" onClick={() => sync('rollback')}>恢复上一模板</button>}
-          {current && <button type="button" className="tc-btn-secondary" onClick={() => sync('clear')}>停用模板</button>}
         </div>
-        <SettingDisclosure label="导入与导出">
-          <p>仅传递模板定义，导入后先核对内容。成员绑定、权限和聊天记录留在本机。</p>
-          <input type="file" aria-label="导入模板" className="w-full" accept=".json" onChange={e => { const f=e.target.files?.[0]; if (f) void inspect(f); e.target.value=''; }} />
-          <button type="button" className="tc-btn-secondary" onClick={() => downloadTeamJSON('clab-team.json',spec)}>导出模板</button>
-        </SettingDisclosure>
+        <div className="team-template-tools">
+          <label className="flex min-h-8 items-center gap-2 text-secondary"><input type="checkbox" checked={more} onChange={e => setMore(e.target.checked)} />更多预设与历史版本</label>
+          <SettingDisclosure label="导入与导出">
+            <p className="mb-2 text-secondary text-[var(--td-text-color-secondary)]">只传递模板定义，成员、默认模型、权限和聊天记录保留在本机。</p>
+            <div className={line}>
+              <input type="file" aria-label="导入模板" className="min-w-0 max-w-full flex-1 text-secondary" accept=".json" onChange={e => { const f=e.target.files?.[0]; if (f) void inspect(f); e.target.value=''; }} />
+              <button type="button" className="tc-btn-secondary" onClick={() => downloadTeamJSON('clab-team.json',spec)}>导出模板</button>
+            </div>
+          </SettingDisclosure>
+          <div className={line}>
+            {!version.builtIn && home.versions.find(v => v.family === version.family)?.id === chosen &&
+              <button type="button" className="tc-btn-secondary" onClick={() => edit({ ...spec,notes:'' },chosen)}>创建新版本</button>}
+            {home.previous && <button type="button" className="tc-btn-secondary" onClick={() => sync('rollback')}>恢复上一模板</button>}
+            {current && <button type="button" className="tc-btn-secondary" onClick={() => sync('clear')}>停用模板</button>}
+          </div>
+        </div>
       </>}
       {error && <p role="alert">{error}</p>}
       {!home && !busy && <button type="button" className="tc-btn-secondary" onClick={() => sync()}>重新加载</button>}

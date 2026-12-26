@@ -24,6 +24,11 @@ function sync(id?: string, action?: 'install' | 'cancel' | 'check' | 'update') {
         return;
       }
       const next = result.runtimes;
+      for (const item of next) {
+        if (item.reused && rows.find(row => row.id === item.id)?.phase === 'detecting') {
+          void MessagePlugin.success('已找到本机组件，无需再次安装。');
+        }
+      }
       const settled = rows.some(prev => runtimeBusy(prev) && prev.phase !== 'checking' &&
         !runtimeBusy(next.find(r => r.id === prev.id)));
       rows = next;
@@ -46,9 +51,9 @@ const subscribe = (fn: () => void) => {
 };
 const snapshot = () => rows;
 
-export function useAgentRuntimes() {
+export function useAgentRuntimes(enabled = true) {
   const runtimes = useSyncExternalStore(subscribe, snapshot);
-  useEffect(() => { void sync(); }, []);
+  useEffect(() => { if (enabled) void sync(); }, [enabled]);
   return runtimes;
 }
 export function useRuntime(id: string) {

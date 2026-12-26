@@ -233,6 +233,38 @@ eq(runHub.subscribe('no-such-run', () => {}), null, '不存在的 run：subscrib
   ok(/emit\(\[\.\.\.closes,\s*end(?:\b|\.)[^\n]*\]\)/.test(src), 'turn-runner：正常结束同时下发块关闭与 run_end');
 }
 
+// 跨过 30 分钟的清理周期时，仍有输出的会话必须能重连和停止。
+{
+  const clock = Date.now;
+  const start = clock();
+  let now = start;
+  const runId = 'rh-long';
+  const sweep = () => (runHub as unknown as { sweep(): void }).sweep();
+  try {
+    Date.now = () => now;
+    runHub.create(runId);
+    runHub.create('rh-orphan');
+    let stopped = false;
+    runHub.setAbortHandler(runId, () => { stopped = true; });
+    const projector = new RunProjector({ ...meta, runId }, () => now);
+    now += 29 * 60_000;
+    for (const e of projector.push({ type: 'text', content: 'progress' })) runHub.publish(e);
+    now += 2 * 60_000;
+    sweep();
+    eq(runHub.replay('rh-orphan', 0), null, '无事件的孤立记录仍会回收');
+    eq(runHub.activeRuns().find(r => r.runId === runId)?.startedAt, start, '活跃回合保留原始开始时间');
+    ok(!!runHub.replay(runId, 0)?.length, '超过 30 分钟仍能补发进度');
+    runHub.stop(runId);
+    eq(stopped, true, '超过 30 分钟仍能停止');
+    runHub.publish(projector.finish('aborted').end);
+    now += 3 * 60_000;
+    sweep();
+    eq(runHub.replay(runId, 0), null, '已结束回合按原有保留时间回收');
+  } finally {
+    Date.now = clock;
+  }
+}
+
 // ============= 结果 =============
 if (failures.length === 0) {
   console.log(`\n✅ verify-run-hub：${checks.total}/${checks.total} 通过\n`);

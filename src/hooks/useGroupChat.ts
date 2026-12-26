@@ -1,7 +1,8 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import { MessagePlugin } from 'tdesign-react';
 import { v4 as uuidv4 } from 'uuid';
-import { Message, type MessageDelivery, OrchestrationMode } from '../types';
+import { Message, type MessageDelivery, OrchestrationMode, type PermissionMode } from '../types';
+import { waitForSessionPermission } from '../lib/session-permissions';
 import { parseOrchestrationMode } from '../../shared/orchestration';
 import type { GroupReplyTarget } from '../../shared/group-addressing';
 import type { GroupProgressEvent } from '../../shared/group-progress';
@@ -168,6 +169,7 @@ interface UseGroupChatOptions {
   currentSessionId: string | null;
   agentIds: string[];
   orchestration: OrchestrationMode;
+  permissionMode?: PermissionMode;
   title?: string;
   /** 追加或合并一条消息到当前会话（按 id 匹配，命中则合并字段） */
   upsertMessage: (message: Message) => void;
@@ -202,6 +204,7 @@ function createEventStreamSession(opts: {
    * 不区分就会在用户按下停止后立刻自动重连回去（等于停止无效）。
    */
   const controller = new AbortController();
+  const controlId = uuidv4();
   let stopped = false;
   let progress: GroupProgressState | undefined;
   let receivedDone = false;
@@ -502,6 +505,7 @@ function createEventStreamSession(opts: {
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    api.post(`/api/runs/${controlId}/stop`).catch(() => {});
     for (const r of runs.values()) {
       if (!r.streaming) continue;
       api.post(`/api/runs/${r.runId}/stop`).catch(() => {});
@@ -520,6 +524,7 @@ function createEventStreamSession(opts: {
     stop,
     /** 给 fetch 用：停止时掐掉本端这条 SSE */
     signal: controller.signal,
+    controlId,
     /** 给调用方用：区分「用户停的」与「断线的」，前者不该贴错误气泡 */
     isStopped: () => stopped,
   };
@@ -530,6 +535,7 @@ export function useGroupChat(options: UseGroupChatOptions) {
     currentSessionId,
     agentIds,
     orchestration,
+    permissionMode,
     title,
     upsertMessage,
     onInviteSync,
@@ -584,13 +590,17 @@ export function useGroupChat(options: UseGroupChatOptions) {
         const targets = options?.replyTargets ?? [];
         // 多人仍由正文里的 @ 决定，只传本轮明确指定的模型。
         const overrides = targets.length > 1 ? targets.filter(target => target.modelId) : [];
+        await waitForSessionPermission(currentSessionId, permissionMode);
+        if (stream.isStopped()) return;
         const response = await api.stream('/api/group-chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           // A122：停止要能掐掉这条流（否则气泡继续往下长字）
           signal: stream.signal,
           body: JSON.stringify({
+            controlId: stream.controlId,
             sessionId: currentSessionId,
+            permissionMode,
             requireExistingSession: !!currentSessionId,
             clientMessageId,
             message: messageContent,
@@ -648,7 +658,7 @@ export function useGroupChat(options: UseGroupChatOptions) {
         stream.dispose();
       }
     },
-    [currentSessionId, agentIds, orchestration, title, isLoading, upsertMessage, onInviteSync, onDelivery]
+    [currentSessionId, agentIds, orchestration, permissionMode, title, isLoading, upsertMessage, onInviteSync, onDelivery]
   );
 
   /**
@@ -668,13 +678,17 @@ export function useGroupChat(options: UseGroupChatOptions) {
       publish(currentSessionId, { stop: stream.stop });
 
       try {
+        await waitForSessionPermission(currentSessionId, permissionMode);
+        if (stream.isStopped()) return;
         const response = await api.stream('/api/workflow/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           // A122：与群聊同一个停止把手
           signal: stream.signal,
           body: JSON.stringify({
+            controlId: stream.controlId,
             sessionId: currentSessionId,
+            permissionMode,
             source: recovery ? undefined : source,
             recovery,
             agentIds,
@@ -704,7 +718,7 @@ export function useGroupChat(options: UseGroupChatOptions) {
         stream.dispose();
       }
     },
-    [currentSessionId, agentIds, orchestration, title, isLoading, upsertMessage]
+    [currentSessionId, agentIds, orchestration, permissionMode, title, isLoading, upsertMessage]
   );
 
   /**

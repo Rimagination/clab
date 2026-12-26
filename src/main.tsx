@@ -26,6 +26,7 @@ import 'tdesign-react/esm/style/index.js';
 import '@tdesign/web-components-chat/style/index.css';
 import './index.css';
 import { applyUiPrefs } from './uiPrefs';
+import { prepareDrafts } from './draftStorage';
 import { initI18n, useTranslation } from './i18n';
 
 const RemoteChatPage = React.lazy(() => import('./pages/RemoteChatPage'));
@@ -76,7 +77,7 @@ if (new URLSearchParams(window.location.search).has('glass')) {
  */
 applyUiPrefs();
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
+void prepareDrafts().then(() => ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ErrorBoundary>
       {/*
@@ -109,4 +110,4 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       </BrowserRouter>
     </ErrorBoundary>
   </React.StrictMode>,
-);
+));

@@ -72,6 +72,9 @@ import { IdCard, Search } from 'lucide-react';
 import { AgentDetailPanel } from './components/AgentDetailPanel';
 import { ChatHeader } from './components/ChatHeader';
 import type { ComposerDraftExtras } from './components/ChatInput';
+import { discardDraftItems } from './draftStorage';
+import { LocalConversationComposer, useLocalContinuation } from './components/library/LocalConversationComposer';
+import { WorkspaceBadge } from './components/WorkspaceBadge';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { ConversationPanels } from './components/ConversationPanels';
 import { TerminalDrawer } from './components/TerminalDrawer';
@@ -623,7 +626,9 @@ function AppContent() {
   const childHub = useChildChats(sessions,currentSessionId,activeSessionIds);
 
   // 当前会话绑定的 Agent
-  const currentAgent = registry.getAgent(currentSession?.agentId);
+  const local = useLocalContinuation(chatArchiveKey && !returnMemoryView && !/^(app|own|paper):/.test(chatArchiveKey)
+    ? chatArchiveKey : null);
+  const currentAgent = registry.getAgent(local.choice?.agentId ?? currentSession?.agentId);
   const currentAgentId = currentAgent?.id;
   const [authRecovered, setAuthRecovered] = useState<Record<string, number>>({});
   const refreshAgents = registry.load;
@@ -1321,6 +1326,46 @@ function AppContent() {
     [navigate, setCurrentSessionId, returnProjectId, viewLocation.search, location]
   );
 
+  // The library remains read-only until Send. Wait for the normal session loader
+  // so the first streamed answer cannot overwrite (or be overwritten by) its history.
+  const [firstLocalTurn, setFirstLocalTurn] = useState<{ session: Session; message: string }>();
+  const dispatchedLocalTurn = useRef<string>();
+  const openLocalChat = useCallback((id: string, first?: { session: Session; message: string }) => {
+    if (first) {
+      setSessions(previous => [first.session, ...previous.filter(s => s.id !== id)]);
+      setFirstLocalTurn(first);
+    } else if (!sessions.some(s => s.id === id)) {
+      void fetchSessions();
+    }
+    setCurrentSessionId(id);
+    // Replace the preview so Back cannot immediately redirect to this same chat.
+    navigate('/chat/' + encodeURIComponent(id), { replace: true });
+  }, [sessions, setSessions, fetchSessions, setCurrentSessionId, navigate]);
+
+  const linkedChat = local.choice?.plan.sessionId;
+  useEffect(() => {
+    if (linkedChat) openLocalChat(linkedChat);
+  }, [linkedChat, openLocalChat]);
+
+  useEffect(() => {
+    if (!firstLocalTurn) return;
+    const { session, message } = firstLocalTurn;
+    if (currentSessionId !== session.id || currentSession?.agentId !== session.agentId ||
+        messageLoadFailures.has(session.id) || inputValue !== message) {
+      setFirstLocalTurn(undefined);
+      return;
+    }
+    if (!isMessagesLoaded(session.id) || dispatchedLocalTurn.current === session.id) return;
+    dispatchedLocalTurn.current = session.id;
+    setFirstLocalTurn(undefined);
+    if (selectedModel === session.model && !activeSessionIds.includes(session.id)) {
+      void sendMessage(message);
+    } else {
+      MessagePlugin.info(getLocale() === 'en' ? 'Review the draft before sending.' : '会话状态已变化，请核对草稿后发送。');
+    }
+  }, [firstLocalTurn, currentSessionId, currentSession, selectedModel, activeSessionIds, inputValue,
+    isMessagesLoaded, messageLoadFailures, sendMessage]);
+
   const openTaskWorkspace = useCallback(async (projectId: string, sessionId: string, taskId: string) => {
     setCurrentSessionId(sessionId);
     const params = new URLSearchParams({ fromProject: projectId, task: taskId });
@@ -1402,6 +1447,7 @@ function AppContent() {
         : nativeTarget ? await api.delete(path + '/native', { headers: { 'x-clab-native-session': nativeTarget } }) : await api.delete(path);
       const data = await response.json().catch(() => ({}));
       if (!response.ok && (patch || nativeTarget || response.status !== 404)) throw new Error(data.error || t('chat.actions.localFailed'));
+      for (const id of data.removedDrafts ?? []) discardDraftItems(id);
       for (const alias of data.deletedLibraryKeys ?? []) {
         if (alias === key) continue;
         const notice = { key: alias, conversation: null };
@@ -2542,6 +2588,7 @@ function AppContent() {
                 probing={registry.probing}
                 error={registry.error}
                 onProbe={registry.probe}
+                onProbeOne={handleProbeAgent}
                 onHideAgent={handleHideBuiltinAgent}
                 onShowAgent={handleShowBuiltinAgent}
                 onViewDetail={openAgentDetail}
@@ -2581,17 +2628,37 @@ function AppContent() {
                       ? handleSelectSession(item.sessionId, undefined, undefined, item.messageId)
                       : handleSelectSession(item.sessionId, item.decision.answer ? undefined : item.decision.id, item.chapterId)} />
                 ) : isKnowledgeSearch || chatArchiveKey ? (
+                  <>
                   <LibraryDetail
+                    workspace={local.choice && <WorkspaceBadge cwd={local.choice.cwd} onChange={cwd => local.change({ cwd })} />}
                     key={isKnowledgeSearch ? knowledgeSelected : chatArchiveKey}
                     convKey={isKnowledgeSearch ? knowledgeSelected : chatArchiveKey}
                     updatedConversation={libraryChange.change?.conversation ?? undefined}
-                    onRestore={chatArchiveKey ? () => void changeLibraryConversation(chatArchiveKey, { archived: false }) : undefined}
+                    onRestore={chatArchiveKey && !local.choice ? () => void changeLibraryConversation(chatArchiveKey, { archived: false }) : undefined}
                     getAgent={registry.getAgent}
                     onBack={chatArchiveKey && returnMemoryView ? closeChatArchive : compact ? (isKnowledgeSearch ? () => openKnowledgeResult(null) : closeChatArchive) : undefined}
                     backLabel={chatArchiveKey && returnMemoryView ? t('chat.actions.backMemory') : isKnowledgeSearch ? t('chat.actions.backSearch') : t('chat.actions.backChats')}
                     onOpenChat={handleSelectSession}
                     onOpenPaper={isKnowledgeSearch ? id => openKnowledgeResult(`paper:${id}`) : undefined}
                   />
+                  {local.choice && !linkedChat && <LocalConversationComposer
+                    key={local.choice.plan.key} choice={local.choice} agents={registry.agents}
+                    select={agentId => { setSelectedModel(''); local.change({ agentId }); }}
+                    onSetup={openAgentDetail} onOpen={openLocalChat}
+                    models={activeModels} selectedModel={selectedModel} modelSource={activeModelSource}
+                    onModelChange={setSelectedModel} onSelectUnverified={handleProbeModel}
+                    onSetModelEnabled={currentAgentId === 'qoder' ? setQoderModelEnabled : undefined}
+                    configuredModels={agentModelSource.forAgent === currentAgentId ? configuredModels : []}
+                    onRefreshModelList={() => {
+                      forceModelRefresh.current = true;
+                      setAgentModelSource(source => ({ ...source, loading: true }));
+                      setModelsEpoch(epoch => epoch + 1);
+                      if (usesPlatformModels) void fetchModels(true);
+                    }} />}
+                  {local.error && <div className="flex items-center justify-center gap-2 p-3 text-secondary" role="alert">
+                    {local.error}<button type="button" className="tc-btn-secondary" onClick={local.retry}>{t('chat.history.retry')}</button>
+                  </div>}
+                  </>
                 ) : nav === 'memory' ? (
                   /* 阅读本应用记忆和 ChatMem 项目记忆。 */
                   <MemoryDetail

@@ -6,9 +6,9 @@
  * 2026-11-13 真机实锤（chat.db + CLI 会话注册表 + 转录文件三源互证）：
  * WorkBuddy 新对话的首个模型请求挂起——CLI 进程活着、心跳正常，但转录
  * 0 字节 14 分钟+，用户侧永远「正在处理」。四个通道里这是唯一缺口：
- *   - CLI 通道：整轮 8 分钟兜底（DEFAULT_TIMEOUT_MS）
- *   - ACP 通道：90s 握手超时 + 会话超时自愈（A211）
- *   - HTTP 通道：socket timeout
+ *   - 流式 CLI 通道：静默超时和整轮兜底分别计时
+ *   - ACP 通道：握手、建会话和等待模型进度分别计时，支持会话超时自愈（A211）
+ *   - HTTP 通道：响应进度超时和整轮兜底分别计时
  *   - SDK 通道：**此前两头都不设防** —— send() 与首条流事件可以无限等。
  *
  * ## 守卫范围（刻意只守一段）
@@ -32,15 +32,21 @@
 /** 首字超时的哨兵。用 unique symbol 而不是字符串，杜绝和真实事件撞形 */
 export const FIRST_TOKEN_TIMEOUT = Symbol('clab-first-token-timeout');
 
-// H-04：默认值/下限已搬 shared/timing.ts（canary SDK 预算与之显式对齐）。
-import { FIRST_TOKEN_TIMEOUT_DEFAULT_MS, FIRST_TOKEN_TIMEOUT_FLOOR_MS } from '../../../shared/timing.js';
+import type { AgentDefinition } from '../definitions.js';
+import { FIRST_TOKEN_TIMEOUT_DEFAULT_MS, FIRST_TOKEN_TIMEOUT_FLOOR_MS, SDK_CANARY_TIMEOUT_MS } from '../../../shared/timing.js';
 
-/** 环境变量覆盖（秒级调参用）；下限 15s，默认 120s */
-export function resolveFirstTokenTimeoutMs(): number {
+/** 环境变量覆盖（秒级调参用）；下限 15s，普通对话默认 15 分钟 */
+export function resolveFirstTokenTimeoutMs(defaultMs = FIRST_TOKEN_TIMEOUT_DEFAULT_MS): number {
   const raw = Number(process.env.CLAB_SDK_FIRST_TOKEN_TIMEOUT_MS ?? '');
   return Number.isFinite(raw) && raw > 0
     ? Math.max(FIRST_TOKEN_TIMEOUT_FLOOR_MS, raw)
-    : FIRST_TOKEN_TIMEOUT_DEFAULT_MS;
+    : defaultMs;
+}
+
+// 首字计时尊重适配器的等待窗口（例如 Pi 的 20 分钟）。
+export function firstResponseTimeoutMs(sessionId: string, def?: AgentDefinition): number {
+  if (sessionId?.startsWith('canary:')) return resolveFirstTokenTimeoutMs(SDK_CANARY_TIMEOUT_MS);
+  return resolveFirstTokenTimeoutMs(def?.cli?.idleTimeoutMs ?? def?.http?.idleTimeoutMs);
 }
 
 export function firstTokenTimeoutMessage(ms: number): string {

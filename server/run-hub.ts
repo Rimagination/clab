@@ -28,14 +28,15 @@ import type { Request, RequestHandler, Response } from 'express';
 const MAX_EVENTS = 4096;
 /** 结束后的保留时长：够前端重连一次即可 */
 const TTL_MS = 2 * 60 * 1000;
-/** 未结束的 run 最长保留时间，防止异常情况下内存只增不减 */
-const MAX_AGE_MS = 30 * 60 * 1000;
+/** 只清理长期没有事件的孤立记录，活跃回合仍需支持重连和停止。 */
+const MAX_IDLE_MS = 30 * 60 * 1000;
 
 interface RunRecord {
   events: RunEvent[];
   blocks: Block[];
   subscribers: Set<(event: RunEvent) => void>;
   createdAt: number;
+  lastEventAt: number;
   finishedAt: number | null;
   /** 这个 run 属于哪个会话。`run_start` 事件里带，收到时补上 */
   sessionId?: string;
@@ -45,9 +46,7 @@ interface RunRecord {
    * 用户点「停止」时这一 run 该做的事（A122）。
    *
    * 由各路由在创建 run 之后注册：中止本轮的 AbortController + 让适配器杀掉子进程。
-   * 存在的必要：路由只在「客户端断开 + 20s 宽限」这条路径上握着 ac，
-   * 而重连端点明确「不因断开而中止」——所以前端把 fetch 掐掉并不能停下 Agent，
-   * 必须有一条按 runId 走的即时中止路。
+   * 断开订阅不影响后台执行，停止必须按本轮编号显式请求。
    */
   onAbort?: () => void;
   onPause?: () => boolean;
@@ -72,11 +71,13 @@ class RunHub {
   }
 
   create(runId: string): void {
+    const now = Date.now();
     this.runs.set(runId, {
       events: [],
       blocks: [],
       subscribers: new Set(),
-      createdAt: Date.now(),
+      createdAt: now,
+      lastEventAt: now,
       finishedAt: null,
     });
   }
@@ -85,6 +86,7 @@ class RunHub {
     const run = this.runs.get(event.runId);
     if (!run) return;
 
+    run.lastEventAt = Date.now();
     run.events.push(event);
     if (run.events.length > MAX_EVENTS) {
       run.events.splice(0, run.events.length - MAX_EVENTS);
@@ -96,7 +98,7 @@ class RunHub {
       run.agentId = event.agentId;
     }
     if (event.type === 'run_end') {
-      run.finishedAt = Date.now();
+      run.finishedAt = run.lastEventAt;
       // 收尾之后已经没有可中止的东西；留着会把路由闭包（res / session / ac）
       // 一直吊到 sweep 才回收
       run.onAbort = undefined;
@@ -240,7 +242,7 @@ class RunHub {
     for (const [id, run] of this.runs) {
       const expired = run.finishedAt
         ? now - run.finishedAt > TTL_MS
-        : now - run.createdAt > MAX_AGE_MS;
+        : !run.onAbort && now - run.lastEventAt > MAX_IDLE_MS;
       if (expired) this.runs.delete(id);
     }
   }
@@ -248,6 +250,10 @@ class RunHub {
 
 export const runHub = new RunHub();
 const requestsBySession = new Map<string, number>();
+
+export function hasActiveWork(): boolean {
+  return requestsBySession.size > 0 || runHub.activeRuns().length > 0;
+}
 
 export function isSessionWorkActive(sessionId: string, ignoreCurrentRequest = false): boolean {
   return (requestsBySession.get(sessionId) ?? 0) > (ignoreCurrentRequest ? 1 : 0)

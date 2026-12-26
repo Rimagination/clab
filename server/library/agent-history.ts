@@ -1,18 +1,34 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import * as zlib from 'node:zlib';
+import { nativeBill, recoverCodexIndex } from './native-usage.js';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { getMeta, isDeletedLibraryConversation, libraryDb, setMeta, upsertConversation, type LibraryMessage } from './store.js';
-import { openChatmemDatabase } from './local-memory.js';
+import { acpEntries, readAcpHistory, type AcpHistoryAgent } from './acp-history.js';
+import { LocalReceipts, receiptsCurrent } from './local-usage.js';
+import { openChatmemDatabase } from './chatmem-source.js';
 
-const SOURCES = [
-  { agent: 'codex', roots: ['.codex/sessions', '.codex/archived_sessions'] },
-  { agent: 'claude', roots: ['.claude/projects'] },
-  { agent: 'qoder', roots: ['.qoder/projects', '.qoder-cn/projects'] },
-  { agent: 'workbuddy', roots: ['.workbuddy/projects', '.workbuddy-ai/projects'] },
-];
+async function sources() {
+  // Preserve the original marker paths when CODEX_HOME points to ~/.codex
+  // through a junction. Changing that path would reimport unchanged chats.
+  let codex = path.join(os.homedir(), '.codex');
+  if (process.env.CODEX_HOME) {
+    const resolved = (p: string) => realpath(p).catch(() => p);
+    if (await resolved(process.env.CODEX_HOME) !== await resolved(codex)) codex = process.env.CODEX_HOME;
+  }
+  const projects = (...bases: (string | undefined)[]) => [...new Set(bases.filter(Boolean)
+    .map(base => path.resolve(os.homedir(), base!, 'projects')))];
+  return [
+    { agent: 'codex', roots: ['sessions', 'archived_sessions'].map(dir => path.join(codex, dir)) },
+    { agent: 'claude', roots: projects(process.env.CLAUDE_CONFIG_DIR, '.claude') },
+    { agent: 'pi', roots: [path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent'), 'sessions')] },
+    { agent: 'qoder', roots: projects(process.env.QODER_CONFIG_DIR, '.qoder', '.qoder-cn') },
+    { agent: 'workbuddy', roots: projects('.workbuddy', '.workbuddy-ai') },
+  ];
+}
 
 function mirroredSessions(): Map<string, string> {
   const imported = new Set(libraryDb().prepare("SELECT conv_key FROM conv WHERE source = 'chatmem' UNION SELECT conv_key FROM deleted_conversation WHERE conv_key LIKE 'chatmem:%'")
@@ -46,7 +62,7 @@ async function* transcriptFiles(dir: string): AsyncGenerator<string> {
   for (const entry of entries) {
     const filename = path.join(dir, entry.name);
     if (entry.isDirectory() && !['subagents', 'tool-results'].includes(entry.name)) yield* transcriptFiles(filename);
-    else if (entry.isFile() && entry.name.endsWith('.jsonl') && !entry.name.startsWith('agent-')) yield filename;
+    else if (entry.isFile() && /\.jsonl(?:\.zst)?$/.test(entry.name) && !entry.name.startsWith('agent-')) yield filename;
   }
 }
 
@@ -58,19 +74,29 @@ function textPart(content: unknown): string {
 }
 
 async function readTranscript(filename: string, agent: string, fallbackId: string) {
-  let id = fallbackId;
+  let id = agent === 'pi' ? '' : fallbackId;
   let cwd: string | null = null;
   let title = '';
   let created: number | null = null;
   let updated: number | null = null;
   const messages: LibraryMessage[] = [];
-  const input = createReadStream(filename, { encoding: 'utf8' });
+  const receipts = new LocalReceipts();
+  let qoderRequest: string | undefined;
+  const compressed = filename.endsWith('.zst');
+  const decoder = compressed ? zlib.createZstdDecompress() : null;
+  const file = createReadStream(filename);
+  const input = decoder ? file.pipe(decoder) : file;
+  if (decoder) file.on('error', err => decoder.destroy(err));
+  input.once('close', () => file.destroy());
   const lines = createInterface({ input, crlfDelay: Infinity });
   for await (const line of lines) {
     let row;
     try { row = JSON.parse(line); } catch { continue; }
     if (!row || row.isSidechain || row.type === 'summary') continue;
     const payload = row.payload;
+    if (agent === 'codex') receipts.codex(row);
+    if (agent === 'claude' && row.type === 'cost-state' && row.sessionId === id) receipts.claudeStateRow(row);
+    if (agent === 'workbuddy' && (row.type === 'function_call' || row.role === 'assistant')) receipts.workbuddy(row);
     if (agent === 'codex' && row.type === 'session_meta') {
       if (payload?.source && typeof payload.source === 'object' && 'subagent' in payload.source) {
         input.destroy();
@@ -79,14 +105,22 @@ async function readTranscript(filename: string, agent: string, fallbackId: strin
       id = typeof payload?.id === 'string' ? payload.id : id;
       cwd = typeof payload?.cwd === 'string' ? payload.cwd : cwd;
     }
-    if (typeof row.sessionId === 'string') id = row.sessionId;
+    if (agent === 'pi') {
+      if (row.type === 'session' && row.id === fallbackId && typeof row.cwd === 'string') {
+        id = row.id;
+        cwd = row.cwd;
+      }
+      if (!id || row.type !== 'message') continue;
+    } else if (typeof row.sessionId === 'string') id = row.sessionId;
     if (!cwd && typeof row.cwd === 'string') cwd = row.cwd;
     if (row.type === 'ai-title' && typeof row.aiTitle === 'string') title = row.aiTitle;
     if (row.type === 'custom-title' && typeof row.customTitle === 'string') title = row.customTitle;
     const message = agent === 'codex'
       ? row.type === 'response_item' && payload?.type === 'message' ? payload : null
+      : agent === 'pi' ? row.message
       : row.type === 'message' ? row : row.type === 'user' || row.type === 'assistant' ? row.message : null;
     if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue;
+    if (message.role === 'assistant' && agent !== 'codex' && agent !== 'workbuddy') receipts.assistant(agent, message);
     const content = textPart(message.content);
     if (!content || /^(?:<environment_context>|<system-reminder>|<local-command-caveat>|# AGENTS\.md instructions|<user_instructions>)/.test(content)) continue;
     const time = typeof row.timestamp === 'number' ? row.timestamp : Date.parse(row.timestamp);
@@ -95,35 +129,70 @@ async function readTranscript(filename: string, agent: string, fallbackId: strin
       created = created === null ? ts : Math.min(created, ts);
       updated = updated === null ? ts : Math.max(updated, ts);
     }
+    if (message.role === 'user') {
+      const request = agent === 'qoder' ? row.requestSetId : agent === 'workbuddy' ? row.providerData?.conversationRequestId : undefined;
+      // Qoder inserts internal prompts in the middle of a request set.
+      // Keep the transcript intact, but open only one billing slot per set.
+      if (agent === 'qoder' && typeof request === 'string' && request) qoderRequest = request;
+      receipts.user(messages.length, ts, qoderRequest || (typeof request === 'string' ? request : undefined));
+    }
     messages.push({ seq: messages.length, role: message.role, author: null, content: content.slice(0, 50000), ts });
   }
   const first = messages.find(row => row.role === 'user');
   if (!first) return null;
-  return { id, cwd, title: (title.trim() || first.content.replace(/\s+/g, ' ')).slice(0, 150), created, updated, messages };
+  return { id, cwd, title: (title.trim() || first.content.replace(/\s+/g, ' ')).slice(0, 150), created, updated, messages, receipts };
 }
 
-export async function importAgentHistories() {
+export async function importAgentHistories(usageOnly = false, initialize = false) {
   const mirrored = mirroredSessions();
   const existing = libraryDb().prepare('SELECT updated_at, created_at, title, project_dir, message_count FROM conv WHERE conv_key = ?');
   const totals = [];
-  for (const { agent, roots } of SOURCES) {
+  for (const { agent, roots } of await sources()) {
     let imported = 0;
     let skipped = 0;
     let failures = 0;
     for (const relative of roots) {
-      for await (const filename of transcriptFiles(path.join(os.homedir(), relative))) {
+      for await (const filename of transcriptFiles(path.resolve(os.homedir(), relative))) {
         try {
-          const stem = path.basename(filename, '.jsonl');
+          const compressed = filename.endsWith('.zst');
+          const stem = path.basename(filename, compressed ? '.jsonl.zst' : '.jsonl');
           const id = stem.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i)?.[0] ?? stem;
           const key = `${agent}:${id}`;
+          const expected = mirrored.get(key) ?? key;
+          // Background upgrades can only enrich existing conversations.
+          // A user-initiated first import can also discover compressed rollouts.
+          const known = !!existing.get(expected);
+          if (isDeletedLibraryConversation(expected) || isDeletedLibraryConversation(key) ||
+            (usageOnly && !known) ||
+            (compressed && (agent !== 'codex' || (!initialize && !known) ||
+              typeof zlib.createZstdDecompress !== 'function' || await stat(filename.slice(0, -4)).then(() => true, () => false)))) {
+            skipped++;
+            continue;
+          }
           const file = await stat(filename);
           const version = `${file.size}:${file.mtimeMs}`;
+          const bill = nativeBill(agent, id, os.homedir(), undefined,
+            agent === 'workbuddy' ? path.dirname(relative) : undefined);
+          const receiptVersion = agent === 'pi' ? version : `v2:${version}:${bill.version ?? ''}`;
           const marker = `agent-transcript:${createHash('sha1').update(filename).digest('hex')}`;
-          if (isDeletedLibraryConversation(mirrored.get(key) ?? key) || getMeta(marker) === version) {
-            skipped += 1;
+          const current = known && (compressed || initialize || getMeta(marker) === version);
+          if ((current || usageOnly) && receiptsCurrent(expected, receiptVersion)) {
+            skipped++;
             continue;
           }
           const parsed = await readTranscript(filename, agent, id);
+          if (compressed && parsed && parsed.id !== id) {
+            skipped++;
+            continue;
+          }
+          if (current || usageOnly) {
+            if (parsed) {
+              const k = agent + ':' + parsed.id;
+              parsed.receipts.save(mirrored.get(k) ?? k, parsed.messages, receiptVersion, parsed.id === id ? bill.receipts : undefined);
+            }
+            skipped++;
+            continue;
+          }
           if (!parsed) {
             skipped += 1;
             continue;
@@ -131,6 +200,11 @@ export async function importAgentHistories() {
           const nativeKey = `${agent}:${parsed.id}`;
           const archiveKey = mirrored.get(nativeKey);
           const convKey = archiveKey ?? nativeKey;
+          if (initialize && convKey !== expected && existing.get(convKey)) {
+            parsed.receipts.save(convKey, parsed.messages, receiptVersion, parsed.id === id ? bill.receipts : undefined);
+            skipped++;
+            continue;
+          }
           if (isDeletedLibraryConversation(convKey) || isDeletedLibraryConversation(nativeKey)) {
             skipped += 1;
             continue;
@@ -141,6 +215,7 @@ export async function importAgentHistories() {
           const previousCount = Number(previous?.message_count ?? 0);
           if (typeof previousTime === 'number' && (previousTime > updated ||
             !!archiveKey && (previousCount > parsed.messages.length || previousTime === updated && previousCount === parsed.messages.length))) {
+            parsed.receipts.save(convKey, parsed.messages, receiptVersion, parsed.id === id ? bill.receipts : undefined);
             setMeta(marker, version);
             skipped += 1;
             continue;
@@ -156,6 +231,7 @@ export async function importAgentHistories() {
             created_at: typeof previous?.created_at === 'number' ? previous.created_at : parsed.created ?? file.birthtimeMs,
             updated_at: updated,
           }, parsed.messages);
+          parsed.receipts.save(convKey, parsed.messages, receiptVersion, parsed.id === id ? bill.receipts : undefined);
           setMeta(marker, version);
           imported += 1;
         } catch {
@@ -165,5 +241,53 @@ export async function importAgentHistories() {
     }
     totals.push({ source: agent, imported, skipped, error: failures ? `${failures} 份会话日志读取失败` : undefined });
   }
+  recoverCodexIndex(mirrored);
+  totals.push(...await importAcpHistories(os.homedir(), mirrored, usageOnly, initialize));
   return totals;
+}
+
+// A targeted refresh never touches other history sources or Clab chats.
+export async function importAcpHistories(home = os.homedir(), mirrored = mirroredSessions(), usageOnly = false, initialize = false) {
+  const previous = libraryDb().prepare('SELECT updated_at, created_at, message_count FROM conv WHERE conv_key=?');
+  const results = [];
+  for (const agent of ['antigravity','deepseek-harness'] as AcpHistoryAgent[]) {
+    let imported = 0, skipped = 0, failed = 0;
+    try {
+      for (const entry of acpEntries(agent, home)) {
+        try {
+          const key = agent + ':' + entry.id;
+          // An existing ChatMem mirror keeps its own source, name and full message history.
+          if (mirrored.has(key) || isDeletedLibraryConversation(key)) { skipped++; continue; }
+          const file = await stat(entry.filename);
+          const marker = 'acp-transcript:' + key;
+          const version = JSON.stringify([file.size, file.mtimeMs, entry.title, entry.cwd]);
+          const existing = previous.get(key);
+          if (usageOnly && !existing) { skipped++; continue; }
+          const current = existing && (initialize || getMeta(marker) === version);
+          if ((current || usageOnly) && receiptsCurrent(key, version)) { skipped++; continue; }
+          const data = await readAcpHistory(agent, entry);
+          if (!data) { skipped++; continue; }
+          if (current || usageOnly) {
+            data.receipts.save(key, data.messages, version);
+            skipped++;
+            continue;
+          }
+          const updated = data.updated ?? file.mtimeMs;
+          if (existing && (Number(existing.updated_at) > updated || Number(existing.message_count) > data.messages.length)) {
+            skipped++;
+            continue;
+          }
+          upsertConversation({ conv_key: key, source: agent, source_id: data.id, agent, title: data.title,
+            project_dir: data.cwd || null, message_count: data.messages.length,
+            created_at: typeof existing?.created_at === 'number' ? existing.created_at : data.created ?? file.birthtimeMs,
+            updated_at: updated }, data.messages);
+          data.receipts.save(key, data.messages, version);
+          setMeta(marker, version);
+          imported++;
+        } catch { failed++; }
+      }
+    } catch { failed++; }
+    results.push({ source: agent, imported, skipped, error: failed ? failed + ' 份本机记录暂时无法读取' : undefined });
+  }
+  return results;
 }

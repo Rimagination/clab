@@ -126,11 +126,11 @@ function cliApprovalContract(cliSrc: string): boolean {
 /**
  * ACP 通道契约：每轮权限（白名单 / fullAccess / clabTools）按会话存进 turnPermissions，
  * `session/request_permission` 读回同一个 map 交给 decideAcpToolAccess，被拒时回 deny；
- * clientApprovesFullAccess 的 fullAccess 自动放行也必须走这份每轮状态。
+ * fullAccess 自动放行也必须走这份每轮状态。
  */
 function acpPermissionContract(acpSrc: string): boolean {
   const code = stripComments(acpSrc);
-  const stored = /turnPermissions\.set\s*\(\s*acpSessionId\s*,\s*\{[\s\S]*?allowedTools:\s*ctx\.allowedTools[\s\S]*?fullAccess:\s*this\.def\.acp\?\.clientApprovesFullAccess\s*===\s*true/.test(code);
+  const stored = /turnPermissions\.set\s*\(\s*acpSessionId\s*,\s*\{[\s\S]*?allowedTools:\s*ctx\.allowedTools[\s\S]*?fullAccess:\s*ctx\.permissionMode\s*===\s*['"]bypassPermissions['"]\s*&&\s*!ctx\.conversationOnly/.test(code);
   const readBack = /const\s+permissions\s*=\s*this\.turnPermissions\.get\s*\(\s*acpSessionId\s*\)/.test(code);
   const gate = /const\s+gate\s*=\s*decideAcpToolAccess\s*\(\s*permissions\?\.allowedTools\s*,/.test(code);
   const denied = /if\s*\(\s*!gate\.allowed\s*\)[\s\S]{0,260}?behavior:\s*['"]deny['"]/.test(code);
@@ -326,6 +326,18 @@ for (const id of ['opencode', 'hermes']) {
 ok(!!permissionSupportFor('claude').toolWhitelist?.limitation, 'claude 的工具白名单有 limitation 说明');
 eq(permissionSupportFor('__nope__').enforced, [], '未知 Agent 安全兜底为不支持');
 
+eq(permissionSupportFor('deepseek-harness').enforced, ['bypassPermissions'], 'DeepSeek Harness 仅声明支持全放行');
+for (const def of AGENT_DEFS.filter(d => d.descriptor.kind === 'acp')) {
+  ok(canEnforce(def.descriptor.id, 'bypassPermissions'), def.descriptor.id + ' 支持本轮单次审批');
+  ok(permissionSupportFor(def.descriptor.id).toolWhitelist?.enforced === true, def.descriptor.id + ' 保留场景限制');
+}
+ok(argsOf('opencode', 'bypassPermissions').includes('--auto'), 'OpenCode 全放行传 --auto');
+for (const mode of ['plan', 'default', 'acceptEdits'] as const) {
+  ok(!argsOf('opencode', mode).includes('--auto'), 'OpenCode 其他档位不传 --auto');
+}
+ok(!argsOf('opencode', 'bypassPermissions', { allowedTools: [] }).includes('--auto'), 'OpenCode 禁用工具时不自动批准');
+ok(!argsOf('opencode', 'bypassPermissions', { conversationOnly: true }).includes('--auto'), 'OpenCode 仅对话时不自动批准');
+
 // Antigravity 的 ACP 模式通过 session/set_config_option 下发。
 {
   const support = permissionSupportFor('antigravity');
@@ -334,7 +346,6 @@ eq(permissionSupportFor('__nope__').enforced, [], '未知 Agent 安全兜底为�
   const anti = AGENT_DEFS.find(d => d.descriptor.id === 'antigravity');
   const modes = anti?.acp?.sessionOptions?.modes;
   eq(modes, { default: 'default', acceptEdits: 'accept-edits', plan: 'plan' }, 'Antigravity 使用原生会话权限映射');
-  ok(anti?.acp?.clientApprovesFullAccess === true, 'Antigravity bypassPermissions 由客户端在权限请求里放行');
   ok(support.toolWhitelist?.enforced === true, 'Antigravity 复用 ACP 请求的工具白名单');
 }
 
@@ -361,7 +372,7 @@ section('E. canEnforce');
 
 ok(canEnforce('codex', 'plan'), 'canEnforce(codex, plan)');
 {
-  eq(permissionSupportFor('zcode').enforced, ['plan'], 'ZCode 声明已验证的计划模式');
+  eq(permissionSupportFor('zcode').enforced, ['plan', 'bypassPermissions'], 'ZCode 可按计划或全放行执行');
   const plan = argsOf('zcode', 'plan');
   eq(plan[plan.indexOf('--mode') + 1], 'plan', 'ZCode 使用原生计划模式');
   eq(plan[plan.indexOf('--disallowed-tools') + 1], 'ExitPlanMode', '只读轮次禁止自行退出计划模式');
@@ -369,6 +380,19 @@ ok(canEnforce('codex', 'plan'), 'canEnforce(codex, plan)');
   eq(limited[limited.indexOf('--disallowed-tools') + 1], 'Agent Read Bash Execute WebSearch WebFetch ExitPlanMode', '空工具场景与计划模式的限制同时生效');
   ok(!argsOf('zcode', 'default').includes('--disallowed-tools'), '普通 ZCode 会话保留原先的模式切换');
 }
+for (const [agent, option] of [
+  ['codex', 'approval_policy="never"'], ['zcode', 'yolo'], ['cursor', '-f'],
+  ['qoder', 'bypass_permissions'], ['qoder-cn', 'bypass_permissions'],
+  ['gemini', 'yolo'], ['grok-build', 'bypassPermissions'], ['trae', '-y'],
+] as const) {
+  for (const mode of MODES) {
+    for (const resumeToken of [undefined, 'fixture']) {
+      eq(argsOf(agent, mode, { resumeToken }).includes(option), mode === 'bypassPermissions',
+        [agent, mode, resumeToken ? '续接' : '新建', '仅全放行带自动审批参数'].join(' '));
+    }
+  }
+}
+ok(canEnforce('cursor', 'bypassPermissions'), 'Cursor 使用 -f 执行全放行');
 ok(!canEnforce('opencode', 'plan'), 'canEnforce(opencode, plan) 为 false');
 ok(!canEnforce('hermes', 'plan'), 'canEnforce(hermes, plan) 为 false');
 ok(!canEnforce('__nope__', 'plan'), '未知 Agent 一律 false');
@@ -684,7 +708,7 @@ for (const id of ['workbuddy', 'gemini', 'codex', 'claude']) {
   }
 }
 
-// J-2 只强制 default 的 Agent（opencode/hermes）：
+// J-2 支持 default 与全放行的 Agent（opencode/hermes）：
 //   plan 落不了地 = 安全缺口，必须提示；
 //   acceptEdits / bypassPermissions 落不了地 = 默认行为本就放行，提示属噪音；
 //   default 是 enforced 里有的，不算缺口。

@@ -30,33 +30,13 @@
  * 仍以本矩阵的启动参数为准 —— 门禁对它们是**不生效**，不是「也生效」。
  */
 
+import { findDef } from './definitions.js';
 import type { PermissionMode, PermissionSupport } from './types.js';
 import { enforcementGap, getScenario } from '../../shared/scenarios.js';
 
 export type { PermissionSupport };
 
-/** codex 的 `-s/--sandbox` 取值（`codex exec --help` 实测） */
-export type CodexSandbox = 'read-only' | 'workspace-write' | 'danger-full-access';
-
-/**
- * 权限模式 → codex 沙箱策略。
- *
- * `default` 返回 null，表示不传 `-s`，交给 codex 自己的默认策略 ——
- * 替用户挑一个他没要求的沙箱级别属于擅自扩大行为，不做。
- */
-export function codexSandboxFor(mode: PermissionMode | undefined): CodexSandbox | null {
-  switch (mode) {
-    case 'plan':
-      // 只读：禁止写文件、禁止执行会改磁盘的命令
-      return 'read-only';
-    case 'acceptEdits':
-      return 'workspace-write';
-    case 'bypassPermissions':
-      return 'danger-full-access';
-    default:
-      return null;
-  }
-}
+export { codexSandboxFor, type CodexSandbox } from './definitions.js';
 
 const FULL: PermissionMode[] = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
 
@@ -111,8 +91,13 @@ const MATRIX: Record<string, PermissionSupport> = {
   // ZCode 0.17.1 rejects ordinary writes and shell redirection in native plan
   // mode. Clab also removes ExitPlanMode for the duration of a read-only turn.
   zcode: {
-    enforced: ['plan'],
+    enforced: ['plan', 'bypassPermissions'],
     toolWhitelist: { enforced: false, limitation: 'ZCode 按原生计划模式校验工具权限，Clab 未适配完整的工具类别白名单。' },
+  },
+  // cursor-agent -f / --yolo. Workspace trust alone does not grant tool access.
+  cursor: {
+    enforced: ['bypassPermissions'],
+    toolWhitelist: { enforced: false, limitation: 'Cursor CLI 不支持按场景限制工具类别。' },
   },
 
   // qodercli 1.1.73 --help 实测 `--permission-mode` 五值：
@@ -152,7 +137,7 @@ const MATRIX: Record<string, PermissionSupport> = {
   },
 
   opencode: {
-    enforced: ['default'],
+    enforced: ['default', 'bypassPermissions'],
     limitation:
       'opencode 没有只读或沙箱参数（`opencode run --help` 实测只有 --auto / --agent），无法强制只读',
     toolWhitelist: {
@@ -162,7 +147,7 @@ const MATRIX: Record<string, PermissionSupport> = {
   },
 
   hermes: {
-    enforced: ['default'],
+    enforced: ['default', 'bypassPermissions'],
     limitation:
       'ACP 只提供交互式审批（session/request_permission），没有只读模式；工具是否放行取决于 Hermes 自身策略',
     toolWhitelist: {
@@ -232,7 +217,15 @@ const MATRIX: Record<string, PermissionSupport> = {
 
 /** 取某个 Agent 的能力矩阵。未知 Agent → 不支持任何强制。 */
 export function permissionSupportFor(agentId: string): PermissionSupport {
-  return MATRIX[agentId] ?? { enforced: [], limitation: '未知 Agent，不声称支持任何强制' };
+  if (Object.hasOwn(MATRIX, agentId)) return MATRIX[agentId]!;
+  if (findDef(agentId)?.descriptor.kind === 'acp') {
+    return {
+      enforced: ['bypassPermissions'],
+      limitation: '全放行只自动同意本次工具调用。其他权限模式由 Agent 控制。',
+      toolWhitelist: { enforced: true, limitation: '仅对发起审批请求的工具生效' },
+    };
+  }
+  return { enforced: [], limitation: '未知 Agent，不声称支持任何强制' };
 }
 
 /** 该 Agent 能否真的强制某个权限模式 */

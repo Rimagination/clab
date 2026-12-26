@@ -29,7 +29,7 @@ import { api } from '../api';
 import { getAgentDefaultModels, setAgentDefaultModel } from '../prefs';
 import {
   CAPABILITY_META,
-  agentEntryAction,
+  agentEntryAction, contactName, contactStatusKey,
   agentStatusViewOf,
   type AgentSetupSection,
   type CliConfiguredModel,
@@ -127,7 +127,7 @@ export function AgentDetailPanel({
   const [editingName, setEditingName] = useState(false);
   const remark = useAgentRemarks()[agent.id];
   const canChat = entry === 'chat';
-  const statusLabel = meta.labelKey ? t(meta.labelKey as never) : meta.label;
+  const statusLabel = t(contactStatusKey(agent) as never);
 
   const detailColRef = useRef<HTMLDivElement>(null);
   const [openFolds, setOpenFolds] = useState<OpenFolds>(() => defaultOpenFolds(agent, setupFocus));
@@ -574,11 +574,11 @@ export function AgentDetailPanel({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
                   <h2 className="m-0 min-w-0 text-title-lg font-semibold [overflow-wrap:anywhere]" style={{ color: 'var(--td-text-color-primary)' }}>
-                    {remark || agent.name}
+                    {remark || contactName(agent)}
                   </h2>
                   <button type="button" className="tc-icon-btn size-6 self-center" title="修改备注" aria-label="修改备注"
                     onClick={() => setEditingName(true)}><PencilLine size={14} /></button>
-                  {remark && <span className="text-secondary">{agent.name}</span>}
+                  {remark && <span className="text-secondary">{contactName(agent)}</span>}
                   {agent.vendor && (
                     <span className="text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
                       {agent.vendor}
@@ -589,7 +589,7 @@ export function AgentDetailPanel({
                   <StatusDot color={meta.dot} shape={meta.dotShape} size={8} statusLabel={meta.label} />
                   {statusLabel}
                 </div>
-                {agent.description && (
+                {agent.description && (agent.custom || !/\b(?:CLI|SDK|ACP)\b/i.test(agent.description)) && (
                   <p
                     className="mb-0 mt-2 text-body leading-relaxed break-words"
                     style={{ color: 'var(--td-text-color-secondary)' }}
@@ -665,7 +665,7 @@ export function AgentDetailPanel({
                   {t('contacts.accessMethod')}
                 </span>
                 <span className="min-w-0 break-words text-right text-body" style={{ color: 'var(--td-text-color-primary)' }}>
-                  {kindLabel(agent.status.transport ?? agent.kind, t('agentDetail.apiConnection'))}
+                  {agent.kind === 'http' || agent.custom ? kindLabel(agent.status.transport ?? agent.kind, t('agentDetail.apiConnection')) : t('contacts.runtimeLocal')}
                 </span>
               </div>
 

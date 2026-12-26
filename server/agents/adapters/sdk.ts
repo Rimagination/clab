@@ -58,6 +58,7 @@ import { activeLoginFlowAuthUrl, isLoginFlowActive } from '../loginFlow.js';
 import {
   FIRST_TOKEN_TIMEOUT,
   FirstTokenGuard,
+  firstResponseTimeoutMs,
   firstTokenTimeoutMessage,
 } from './firstTokenGuard.js';
 // A217：失败分类 → 安全恢复决策。纯函数层，适配器只负责执行。
@@ -1125,7 +1126,7 @@ export class SdkAdapter implements AgentProvider {
       // ---- A214 首字护栏（池路径）----
       // 守「send() → 首条流事件」两个等待点；首字之后不守（工具调用的合法
       // 长间隔，见 firstTokenGuard.ts 顶注）。超时动作：驱逐 + 如实报错。
-      const guard = new FirstTokenGuard();
+      const guard = new FirstTokenGuard(firstResponseTimeoutMs(ctx.sessionId));
       const sendStage = await Promise.race([
         entry.session.send(ctx.prompt).then(() => null),
         guard.timeout,
@@ -1313,7 +1314,7 @@ export class SdkAdapter implements AgentProvider {
       // query() 起进程后到首条事件之间与池路径同源，是这条回退路上唯一的
       // 「无限等」窗口。超时动作：尽力关掉 generator（SDK 的清理逻辑会带走
       // 进程；若它也卡住就交给应用退出兜底）+ 如实报错。
-      const guard = new FirstTokenGuard();
+      const guard = new FirstTokenGuard(firstResponseTimeoutMs(ctx.sessionId));
       const iterator = (stream as AsyncIterable<unknown>)[Symbol.asyncIterator]();
       let step = await Promise.race([iterator.next(), guard.timeout]);
       if (step === FIRST_TOKEN_TIMEOUT) {

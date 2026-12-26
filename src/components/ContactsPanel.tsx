@@ -16,7 +16,7 @@ import {
   MessageSquarePlus,
 } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
-import { runtimeBusy } from '../../shared/agent-runtime';
+import { runtimeBusy, runtimeSetup } from '../../shared/agent-runtime';
 import { changeRuntime, useAgentRuntimes, useRuntime } from '../agentRuntimes';
 import { AgentAvatar } from './AgentAvatar';
 import { CompactButton } from './CompactButton';
@@ -38,7 +38,7 @@ import {
   ADD_ICON_SIZE,
 } from './columnHeader';
 import {
-  agentEntryAction, agentStatusViewOf, diagnosticActionOf,
+  agentEntryAction, agentStatusViewOf, contactName, contactStatusKey, diagnosticActionOf,
   type AgentSetupSection, type ComingSoonAgent, type RegisteredAgent,
 } from '../types';
 import { useTranslation, type MessageKey } from '../i18n';
@@ -61,6 +61,7 @@ interface ContactsPanelProps {
   probing: boolean;
   error: string | null;
   onProbe: () => void;
+  onProbeOne?: (id: string) => Promise<unknown>;
   /** 把内置 Agent 从列表移除（可恢复） */
   onHideAgent?: (agentId: string) => void;
   /** 把已移除的内置 Agent 放回列表 */
@@ -101,6 +102,7 @@ export function ContactsPanel({
   probing,
   error,
   onProbe,
+  onProbeOne,
   onHideAgent,
   onShowAgent,
   onViewDetail,
@@ -454,6 +456,7 @@ export function ContactsPanel({
                       agent={s.agent}
                       selected={selectedAgentId === s.agent.id}
                       onViewDetail={section => onViewDetail(s.agent.id, section)}
+                      onProbeOne={onProbeOne}
                       onStartChat={() => onStartChat(s.agent.id)}
                       onOpenCredential={onOpenCredential}
                       onOpenLogin={() => setLoginTerminalAgent(s.agent)}
@@ -486,6 +489,7 @@ export function ContactsPanel({
                             agent={agent}
                             selected={selectedAgentId === agent.id}
                             onViewDetail={section => onViewDetail(agent.id, section)}
+                            onProbeOne={onProbeOne}
                             onStartChat={() => onStartChat(agent.id)}
                             onOpenCredential={onOpenCredential}
                             onOpenLogin={() => setLoginTerminalAgent(agent)}
@@ -591,6 +595,7 @@ interface ContactRowProps {
   agent: RegisteredAgent;
   selected?: boolean;
   onViewDetail: (section?: AgentSetupSection) => void;
+  onProbeOne?: (id: string) => Promise<unknown>;
   onStartChat: () => void;
   onOpenCredential?: (agentId: string) => void;
   /**
@@ -609,14 +614,15 @@ interface ContactRowProps {
 }
 
 function ContactRow({
-  agent, selected = false, onViewDetail, onStartChat, onOpenCredential, onEdit, onRemove, onHide, onOpenLogin,
+  agent, selected = false, onViewDetail, onProbeOne, onStartChat, onOpenCredential, onEdit, onRemove, onHide, onOpenLogin,
 }: ContactRowProps) {
   const { t } = useTranslation();
   const remarks = useAgentRemarks();
   const runtime = useRuntime(agent.id);
+  const [checking, setChecking] = useState(false);
   const statusId = useId();
   const remark = remarks[agent.id] ?? '';
-  const displayName = remark || agent.name;
+  const displayName = remark || contactName(agent);
   const view = agentStatusViewOf(agent);
   const entry = agentEntryAction(agent, view.key);
   const qoderLoginLabel = agent.status.availability === 'unknown' ? 'contacts.connectQoder' : 'contacts.authorizeCli';
@@ -624,21 +630,25 @@ function ContactRow({
   const keyInvalid = view.key === 'credential-invalid' || view.key === 'diag-auth_expired';
   const profileLabel = t('contacts.viewProfile', { name: displayName });
   const newChatLabel = t('contacts.newChatWith', { name: displayName });
-  const statusLabel = entry === 'key' && !keyInvalid
-    ? t('contacts.keyRequired')
-    : t((view.labelKey ?? `status.${view.key}`) as MessageKey);
+  const statusLabel = t(contactStatusKey(agent) as MessageKey);
   const openProfile = () => onViewDetail();
 
   let followUp: { label: string; run: () => void } | undefined;
   switch (entry) {
     case 'install': {
-      const direct = runtime && !runtime.blocked && !runtime.managed && !agent.status.installed && !agent.custom && !runtimeBusy(runtime);
+      const setup = runtimeSetup(agent.status, runtime, !!agent.custom);
+      const direct = setup === 'install';
       followUp = {
-        label: runtimeBusy(runtime) ? '安装中' : direct ? '安装'
-          : t(view.key === 'runtime-missing' ? 'contacts.getRuntime' : 'contacts.installGuide'),
+        label: checking ? t('contacts.rechecking') : setup === 'busy' ? (runtime?.phase === 'detecting' ? '检测中' : '安装中') : direct ? '安装'
+          : t(setup === 'review' ? 'contacts.runtimeCheck' : 'contacts.installGuide'),
         run: () => {
           onViewDetail('install');
           if (direct) void changeRuntime(agent.id, 'install');
+          else if (setup === 'review' && onProbeOne) {
+            setChecking(true);
+            void onProbeOne(agent.id).catch(() => MessagePlugin.error('检测失败，请稍后重试。'))
+              .finally(() => setChecking(false));
+          }
         },
       };
       break;
@@ -709,8 +719,8 @@ function ContactRow({
             <span className="block truncate text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
               {displayName}
             </span>
-            <span id={statusId} className="block truncate text-caption" style={{ color: view.color }} data-agent-status={view.key}>
-              {statusLabel}{runtime?.update ? '（有更新）' : agent.status.version && agent.status.installed ? ' v' + agent.status.version.replace(/^v/, '') : ''}
+            <span id={statusId} className="block text-caption [overflow-wrap:anywhere]" style={{ color: view.color }} data-agent-status={view.key}>
+              {statusLabel}{runtime?.update ? '（有更新）' : ''}
             </span>
           </span>
         </button>
@@ -732,7 +742,8 @@ function ContactRow({
           <button
             type="button"
             onClick={followUp.run}
-            title={followUp.label === '安装' ? '将 ' + agent.name + ' 安装到 Clab 专用目录' : undefined}
+            disabled={checking}
+            title={followUp.label === '安装' ? '检查并安装 ' + contactName(agent) + ' 的运行组件' : undefined}
             data-agent-diag-action={agent.id}
             className="tc-btn-secondary min-h-8 max-w-[46%] shrink-0 px-2 py-1 text-secondary leading-snug"
           >

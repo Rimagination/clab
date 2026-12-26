@@ -6,6 +6,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { zstdCompressSync } from 'node:zlib';
 import { pickEnum } from './lib/enum-select.mjs';
 
 process.env.CLAB_AUTO_REFLECT = '0';
@@ -124,6 +125,7 @@ try {
   };
   const all = await read();
   assert.equal(all.total, 5);
+  assert.equal(all.localState, 'available');
   assert.equal(all.analysis.summary.metrics.tokens.value, 265);
   assert.deepEqual(all.analysis.summary.metrics.traffic, { value: traffic.reduce((a, b) => a + b, 0), samples: 4 });
   assert.equal(all.analysis.summary.metrics.cost.value, null);
@@ -270,6 +272,49 @@ try {
     finishTurnUsage('live', 'ok', { tokens: 321 });
     await page.getByRole('cell', { name: '321', exact: true }).waitFor({ timeout: 9000 });
     assert.equal(await page.getByRole('cell', { name: '进行中', exact: true }).count(), 0);
+    // Exercise the real one-click path in an empty home, including a case
+    // where the only surviving source is a compressed Codex archive.
+    const home = join(process.env.CLAB_DATA_DIR, 'empty-home');
+    mkdirSync(home, { recursive: true });
+    process.env.HOME = process.env.USERPROFILE = process.env.LOCALAPPDATA = process.env.APPDATA = home;
+    process.env.CODEX_HOME = process.env.CODEX_SQLITE_HOME = join(home, '.codex');
+    process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
+    process.env.QODER_CONFIG_DIR = join(home, '.qoder');
+    process.env.PI_CODING_AGENT_DIR = join(home, '.pi');
+    process.env.CHATMEM_DB_PATH = join(home, 'none.db');
+    const archive = join(home, '.codex', 'archived_sessions');
+    mkdirSync(archive, { recursive: true });
+    const id = '11111111-1111-4111-8111-111111111111';
+    const native = [
+      { type: 'session_meta', payload: { id } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: 'private question' } },
+      { type: 'token_usage_record', payload: { turn_token_usage: { total_tokens: 4567 } } },
+      { type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'private reply' } },
+      { type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'private reply 2' } },
+    ].map((row,i) => JSON.stringify({ ...row, timestamp: at + i })).join('\n');
+    writeFileSync(join(archive, id + '.jsonl.zst'), zstdCompressSync(native));
+    const sessions = () => db.prepare('SELECT count(*) AS n FROM sessions').get().n;
+    const beforeSetup = sessions();
+    await page.getByText(/对话副本仅保存在/).waitFor();
+    const setup = page.getByRole('button', { name: '初始化本机统计' });
+    await setup.waitFor();
+    assert.equal((await read('scope=local')).total, 0);
+    await setup.click();
+    await page.locator('.usage-initialize').waitFor({ state: 'detached', timeout: 12000 });
+    const initialized = await read('scope=local');
+    assert.equal(initialized.localState, 'ready');
+    assert.equal(initialized.total, 1);
+    assert.equal(initialized.analysis.summary.metrics.tokens.value, 4567);
+    assert.equal(sessions(), beforeSetup);
+    assert(!JSON.stringify(initialized).includes('private'));
+    const scope = page.getByRole('combobox', { name: '记录来源', exact: true });
+    await pickEnum(scope, 'local');
+    await page.getByText('显示 1 / 1 条', { exact: true }).waitFor();
+    await page.getByRole('cell', { name: '已回复', exact: true }).waitFor();
+    assert.equal(await details.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+    await pickEnum(scope, 'clab');
+    await page.getByRole('cell', { name: '321', exact: true }).waitFor();
+    assert.equal(await page.getByRole('cell', { name: '已回复', exact: true }).count(), 0);
   }
   const before = await read();
   for (let i = 0; i < 54; i++) {

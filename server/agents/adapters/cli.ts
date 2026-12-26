@@ -9,6 +9,8 @@
  *   消除了命令注入（`; rm -rf` 之类只会被当成普通文本参数）。
  */
 
+import { ACTIVE_TURN_HARD_CAP_MS, MODEL_IDLE_TIMEOUT_MS } from '../../../shared/timing.js';
+import { ActiveWork } from '../active-work.js';
 import { activeRuntime } from '../runtimeFiles.js';
 import { spawn, type ChildProcess, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
@@ -46,18 +48,14 @@ import { parseZcodeModelId } from '../../../shared/zcode-model.js';
 import { withAnswerLanguagePrefix } from '../../answer-language.js';
 import type { AgentDefinition, CliSpec } from '../definitions.js';
 import {
-  findExecutable,
-  findWindowsDesktopExecutable,
-  findOpenCodeCli,
-  userAgentBinDirs,
+  findAgentExecutable,
+  findOpenCodeDesktop,
   resolveAnyLaunchTarget,
   isUnresolvedShim,
   isIdeLauncher,
   probeVersion,
   PROBE_VERSION_TIMEOUT_MS,
   runCapture,
-  expandPath,
-  shortcutInstallRoot,
   allHostsUnreachable,
   type LaunchTarget,
 } from '../probe.js';
@@ -95,10 +93,11 @@ const ANSI_RE = /[\u001B\u009B][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.
  *
  * 现口径：流式协议（jsonl/text）由 DEFAULT_IDLE_TIMEOUT_MS 判生死 —— 任何
  * stdout/stderr 输出都重置；本值降级为失控兜底（进程哪怕一直吐进度也最多
- * 跑这么久），默认 60 分钟。仍可被 spec.timeoutMs / CLAB_CLI_TOTAL_TIMEOUT_MS
+ * 跑这么久），默认 6 小时。仍可被 spec.timeoutMs / CLAB_CLI_TOTAL_TIMEOUT_MS
  * 覆盖。导出给闸门断言。
  */
-export const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
+export const DEFAULT_TIMEOUT_MS = ACTIVE_TURN_HARD_CAP_MS;
+const SINGLE_RESPONSE_TIMEOUT_MS = 60 * 60_000;
 
 /**
  * 静默上限：流式协议下连续这么久没有任何输出（stdout/stderr 都算「活着」）
@@ -110,7 +109,7 @@ export const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
  * `json-object`（单次模式，进程结束前没有任何增量输出）不适用静默判定，
  * 只受总墙钟约束。可被 spec.idleTimeoutMs / CLAB_CLI_IDLE_TIMEOUT_MS 覆盖。
  */
-export const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+export const DEFAULT_IDLE_TIMEOUT_MS = MODEL_IDLE_TIMEOUT_MS;
 
 /** 总墙钟 / 静默上限的环境变量覆盖（>0 才生效；闸门与部署调参用） */
 const ENV_TOTAL_TIMEOUT_MS = Number(process.env.CLAB_CLI_TOTAL_TIMEOUT_MS) || 0;
@@ -467,63 +466,9 @@ export class CliAdapter implements AgentProvider {
 
   // ============= 可执行文件定位 =============
 
-  /**
-   * 全部搜索目录（A105）。
-   *
-   * 三部分拼起来：
-   *   1. `extraPaths` —— 装在 PATH 之外的工具（Hermes 的 bin 等）
-   *   2. `engineCandidates` 的所在目录 —— 引擎是 `.cjs`、且安装目录自选的
-   *      Agent（ZCode 桌面版）。`{root}` 占位符先被快捷方式反推的安装根替换
-   *   3. 快捷方式（开始菜单 / 桌面）反推的安装根 —— 安装目录由用户自选，
-   *      没有任何环境变量记录它，这是唯一稳定的线索
-   */
-  private searchDirs(): string[] {
-    const dirs = [...(this.def.extraPaths ?? []).map(expandPath), ...userAgentBinDirs()];
-
-    const root = (this.def.shortcutNames ?? [])
-      .map(name => shortcutInstallRoot(name))
-      .find((r): r is string => Boolean(r));
-
-    for (const cand of this.def.engineCandidates ?? []) {
-      const filled = root && cand.includes('{root}') ? cand.replace('{root}', root) : cand;
-      dirs.push(path.dirname(expandPath(filled)));
-    }
-    return dirs;
-  }
-
-  /** 引擎候选文件展开后的完整路径（供「文件直接命中」兜底） */
-  private engineFiles(): string[] {
-    const root = (this.def.shortcutNames ?? [])
-      .map(name => shortcutInstallRoot(name))
-      .find((r): r is string => Boolean(r));
-    return (this.def.engineCandidates ?? []).map(cand => {
-      const filled = root && cand.includes('{root}') ? cand.replace('{root}', root) : cand;
-      return path.resolve(expandPath(filled));
-    });
-  }
-
-  /**
-   * 定位可执行文件。
-   *
-   * 先按「命令名 + 扩展名」在 PATH / extraPaths / 引擎目录里找（常规形态），
-   * 再兜底逐个检查引擎候选文件本身（目录在、但文件名与 bin 名不完全对应时）。
-   */
   private findBin(): string | null {
-    const managed = activeRuntime(this.descriptor.id);
-    if (managed) return managed.binary;
-    const hit = findExecutable(this.spec.bin, this.searchDirs(), this.spec.binExts ?? []);
-    if (hit) return hit;
-    for (const file of this.engineFiles()) {
-      try {
-        if (fs.statSync(file).isFile()) return file;
-      } catch {
-        /* 不存在就试下一个 */
-      }
-    }
-    if (this.descriptor.id === 'opencode') {
-      return findOpenCodeCli();
-    }
-    return null;
+    return activeRuntime(this.descriptor.id)?.binary ??
+      findAgentExecutable(this.def, this.spec.bin, this.spec.binExts);
   }
 
   // ============= 探测 =============
@@ -624,7 +569,7 @@ export class CliAdapter implements AgentProvider {
     if (!binPath) {
       this.status = { ...(blocked ?? (this.status as AgentStatus)), ...desktop };
       if (id === 'opencode' && this.status.availability === 'not-installed') {
-        const path = findWindowsDesktopExecutable('OpenCode', 'OpenCode.exe', 'OpenCode.lnk');
+        const path = findOpenCodeDesktop();
         if (path) {
           this.status.desktopInstallations = [{ name: 'OpenCode 桌面版', path }];
           this.status.statusSummary = '已检测到 OpenCode 桌面版';
@@ -979,6 +924,10 @@ export class CliAdapter implements AgentProvider {
         : { source: 'agent', providerName: 'ZCode 本机配置' } };
     }
     let version = this.status?.version;
+    if (!version && this.descriptor.id === 'opencode' && this.spec.bin === 'opencode') {
+      const binary = this.status?.binaryPath ?? this.findBin();
+      if (binary) version = (await probeVersion(binary, this.def.probeBudgetMs)).version;
+    }
     // Only opt into a flag known to be present on the standalone CLI.
     const [major, minor, patch] = (version ?? '').split('.').map(Number);
     const suggestions = this.descriptor.id === 'claude' && bidi &&
@@ -1054,6 +1003,13 @@ export class CliAdapter implements AgentProvider {
         promptForCli,
         bidi ? { ...ctx, inputFormat: 'stream-json' as const } : ctx
       );
+      if (this.descriptor.id === 'opencode' && args[0] === 'run' && major >= 2) {
+        // v2 validates lowercase log levels and otherwise connects to an existing
+        // service, whose database and environment may differ from this invocation.
+        const level = args.indexOf('--log-level');
+        if (level >= 0 && args[level + 1] === 'ERROR') args[level + 1] = 'error';
+        args.splice(1, 0, '--standalone');
+      }
       if (suggestions) args.push('--prompt-suggestions');
       if (this.descriptor.id === 'gemini') {
         const auth = prepareGeminiKeyEnvironment(env, cwd);
@@ -1162,14 +1118,16 @@ export class CliAdapter implements AgentProvider {
       if (this.armSettlers.get(ctx.sessionId) === armSettleTimer) this.armSettlers.delete(ctx.sessionId);
     };
 
-    const timeoutMs = this.spec.timeoutMs ?? (ENV_TOTAL_TIMEOUT_MS || DEFAULT_TIMEOUT_MS);
     // 静默判定只对流式协议（jsonl/text）生效：json-object 单次模式在进程
     // 结束前没有任何增量输出，静默判定必然误杀，只受总墙钟约束。
     const streaming = output.parse !== 'json-object';
+    const timeoutMs = this.spec.timeoutMs ?? (ENV_TOTAL_TIMEOUT_MS ||
+      (streaming ? DEFAULT_TIMEOUT_MS : SINGLE_RESPONSE_TIMEOUT_MS));
     const idleMs = streaming
       ? this.spec.idleTimeoutMs ?? (ENV_IDLE_TIMEOUT_MS || DEFAULT_IDLE_TIMEOUT_MS)
       : 0;
     /** 最后一次收到子进程任何输出（stdout/stderr 都算活着）的时刻 */
+    const work = new ActiveWork();
     let lastOutputAt = Date.now();
     const noteOutput = () => {
       lastOutputAt = Date.now();
@@ -1195,7 +1153,9 @@ export class CliAdapter implements AgentProvider {
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(
         () => {
-          if (Date.now() - lastOutputAt >= idleMs) {
+          if (work.pending) {
+            noteOutput();
+          } else if (Date.now() - lastOutputAt >= idleMs) {
             timeoutKind = 'idle';
             stopAll('timeout');
           } else {
@@ -1539,6 +1499,7 @@ export class CliAdapter implements AgentProvider {
           lastStructuredError = ev.message;
         }
         if (ev.type === 'done') sawDone = true;
+        work.accept(ev);
         queue.push(ev);
       }
     };

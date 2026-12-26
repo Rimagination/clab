@@ -110,6 +110,8 @@ export interface Prefs {
    */
   canaryEnabled?: boolean;
   promptSuggestionsEnabled?: boolean;
+  keepAwakeWhileWorking?: boolean;
+  resumeInterruptedRuns?: boolean;
   sendWithModifier?: boolean;
   /** 仅在用户显式指定后，允许把最近一问一答交给这个共享服务补充预测。 */
   promptSuggestionProviderId?: string;
@@ -233,6 +235,8 @@ export function normalizePrefs(input: unknown): Prefs {
   if (isInterfaceLanguage(o.interfaceLanguage)) out.interfaceLanguage = o.interfaceLanguage;
   if (isAccentPreset(o.accentPreset)) out.accentPreset = o.accentPreset;
   if (typeof o.canaryEnabled === 'boolean') out.canaryEnabled = o.canaryEnabled;
+  if (typeof o.keepAwakeWhileWorking === 'boolean') out.keepAwakeWhileWorking = o.keepAwakeWhileWorking;
+  if (typeof o.resumeInterruptedRuns === 'boolean') out.resumeInterruptedRuns = o.resumeInterruptedRuns;
   if (typeof o.sendWithModifier === 'boolean') out.sendWithModifier = o.sendWithModifier;
   if (typeof o.promptSuggestionsEnabled === 'boolean') out.promptSuggestionsEnabled = o.promptSuggestionsEnabled;
   if (typeof o.promptSuggestionProviderId === 'string' && /^[a-f0-9-]{36}$/i.test(o.promptSuggestionProviderId)) {
@@ -304,6 +308,11 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
         if (v === null) patch.processPanel = null;
         else if (isProcessPanelPrefs(v)) patch.processPanel = v;
         else return { ok: false, error: 'processPanel 必须是 { mode, x?, y?, minX?, minY?, lastMode? }，mode 为 right/top/floating/minimized' };
+        break;
+      case 'keepAwakeWhileWorking':
+      case 'resumeInterruptedRuns':
+        if (v === null || typeof v === 'boolean') patch[key] = v;
+        else return { ok: false, error: '任务设置必须是布尔值' };
         break;
       case 'sendWithModifier':
         if (v === null || typeof v === 'boolean') patch.sendWithModifier = v;

@@ -28,6 +28,7 @@ export type AgentEvent =
       receipt?: Partial<TurnProviderReceipt>;
       model?: string;
       resumeToken?: string | null;
+      nativeResumeSupported?: boolean;
       /**
        * 这条 run 实际走的通道（A100）。
        *
@@ -749,6 +750,10 @@ export interface SendContext {
   reasoningEffort?: string;
   /** 上次调用返回的恢复令牌，用于续接上下文（CLI 的 --continue / --session） */
   resumeToken?: string | null;
+  /** Restart continuations must never silently start another session. */
+  requireNativeResume?: boolean;
+  /** Derived only from the persisted local thread link, never from a request body. */
+  antigravityDesktop?: boolean;
   /**
    * A208：已经整理好的历史对话（只给**无状态**的 HTTP 直连接口用）。
    *

@@ -1258,10 +1258,11 @@ export interface LibraryDetailProps {
   onOpenPaper?: (paperId: string) => void;
   updatedConversation?: Pick<ConversationRow, 'conv_key' | 'title'> & { archived?: number };
   onRestore?: () => void;
+  workspace?: React.ReactNode;
 }
 
 export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回历史列表', onOpenChat, onOpenPaper,
-  updatedConversation, onRestore }: LibraryDetailProps) {
+  updatedConversation, onRestore, workspace }: LibraryDetailProps) {
   const isPaper = !!convKey && convKey.startsWith('paper:');
   const isApp = !!convKey && convKey.startsWith('app:');
   const [conv, setConv] = useState<DetailConv | null>(null);
@@ -1629,8 +1630,8 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           </h2>
           {conv && (
             <div className="mt-0.5 truncate text-caption text-[var(--td-text-color-secondary)]" title={conv.project_dir ?? undefined}>
-              {[conversationAgentLabel(conversationAgent(conv.agent, conv.source)), baseName(conv.project_dir), `${conv.message_count} 条消息`,
-                conv.archived ? '已归档' : ''].filter(Boolean).join(' ')}
+              {[conversationAgentLabel(conversationAgent(conv.agent, conv.source)), !workspace && baseName(conv.project_dir), `${conv.message_count} 条消息`,
+                !workspace && conv.archived ? '已归档' : ''].filter(Boolean).join(' ')}
             </div>
           )}
         </div>
@@ -1659,6 +1660,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
             )}
           </div>
         )}
+        {workspace && <div className="shrink-0 max-sm:[&_summary_span]:hidden">{workspace}</div>}
         {isApp && onOpenChat && conv && (
           <button
             type="button"

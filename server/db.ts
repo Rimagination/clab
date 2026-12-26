@@ -500,9 +500,8 @@ ensureColumn('sessions', 'permission_mode', 'permission_mode TEXT');
 /**
  * Codex 线程创建时的权限档。
  *
- * `codex exec resume` 没有 `--sandbox` 选项，续接只能沿用线程创建时定下的
- * 沙箱；而本应用允许每轮换权限档。不记住创建时的档位，就会出现「界面上
- * 写着全放行、实际仍跑在只读沙箱里」这种没有任何报错的静默错配。
+ * 明确指定的沙箱策略在每轮请求时传给 exec。记录线程的权限档，
+ * 由聊天路由阻止跨权限复用原生上下文。
  *
  * 老库为 NULL = 迁移前创建的线程，读取侧按 'default' 处理；与显式选择了
  * 非默认档位的本轮请求不一致时会丢掉续接令牌、强制新建线程（宁可丢一次
@@ -540,6 +539,35 @@ ensureColumn('sessions', 'project_id', 'project_id TEXT');
 // A226：待消费的会话交接摘要（跨 Agent 转交）。NULL = 没有待交接内容。
 // 目标 Agent 成功回复并落库后才消费。切换记录另存当时的只读快照，便于核对。
 ensureColumn('sessions', 'handoff_context', 'handoff_context TEXT');
+
+// Independent of sdk_session_id, which rotates on handoff and on a fresh retry.
+db.exec(`CREATE TABLE IF NOT EXISTS local_conversation_links (
+  conv_key TEXT PRIMARY KEY,
+  native_key TEXT UNIQUE,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
+);
+-- Imported history may be opened after an existing Clab chat has already changed agents.
+-- Retain its previous native identity without touching the session or copying messages.
+CREATE TRIGGER IF NOT EXISTS remember_local_conversation_v3
+AFTER UPDATE OF sdk_session_id, agent_id ON sessions
+WHEN OLD.kind = 'direct' AND OLD.agent_id IN ('qoder','qoder-cn','claude','codex','workbuddy','opencode','zcode','pi','antigravity','deepseek-harness')
+ AND length(OLD.sdk_session_id) BETWEEN 8 AND 108
+ AND OLD.sdk_session_id NOT GLOB '*[^a-zA-Z0-9_-]*'
+ AND (OLD.sdk_session_id IS NOT NEW.sdk_session_id OR OLD.agent_id IS NOT NEW.agent_id)
+BEGIN
+  INSERT OR IGNORE INTO local_conversation_links(conv_key, native_key, session_id)
+  VALUES (OLD.agent_id || ':' || OLD.sdk_session_id, OLD.agent_id || ':' || OLD.sdk_session_id, OLD.id);
+END;
+DROP TRIGGER IF EXISTS remember_local_conversation;
+DROP TRIGGER IF EXISTS remember_local_conversation_v2;`);
+ensureColumn('local_conversation_links', 'native_store', 'native_store TEXT');
+ensureColumn('local_conversation_links', 'imported_through', 'imported_through INTEGER');
+
+export function isAntigravityDesktopThread(sessionId: string, token: string): boolean {
+  return !!db.prepare(`SELECT 1 FROM local_conversation_links
+    WHERE session_id = ? AND native_key = ? AND native_store = 'antigravity'`).get(sessionId, 'antigravity:' + token);
+}
+
 ensureColumn('session_switches', 'handoff_summary', 'handoff_summary TEXT');
 ensureColumn('sessions', 'paused_message_id', 'paused_message_id TEXT');
 ensureColumn('sessions', 'paused_reply_id', 'paused_reply_id TEXT');

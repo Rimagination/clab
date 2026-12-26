@@ -16,13 +16,23 @@
 import { build } from 'esbuild';
 import { chmod, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 
 const OUT_DIR = 'dist-electron';
 
 await rm(OUT_DIR, { recursive: true, force: true });
 await mkdir(OUT_DIR, { recursive: true });
 
+// App-only updates cannot add files to app.asar.unpacked. Bundle the
+// local, dependency-free usage worker into both server entry points.
+const usageWorker = await build({
+  entryPoints: ['server/library/usage-import.ts'],
+  bundle: true, platform: 'node', target: 'node22', format: 'cjs', write: false,
+});
+const define = { __CLAB_USAGE_WORKER__: JSON.stringify(usageWorker.outputFiles[0].text) };
+
 await build({
+  define,
   entryPoints: ['electron/main.ts', 'electron/startup-log.ts', 'electron/workbuddy-quota.ts'],
   outdir: OUT_DIR,
   outExtension: { '.js': '.cjs' },
@@ -83,6 +93,7 @@ await build({
  * `packages: 'external'`；asarUnpack 放行见 electron-builder.yml。
  */
 await build({
+  define,
   entryPoints: ['harness/index.ts'],
   outfile: `${OUT_DIR}/harness.cjs`,
   bundle: true,
@@ -171,8 +182,14 @@ if (await readFile('dist/index.html').catch(() => null)) {
   const manifest = { name: source.name, version: source.version, license: source.license,
     engines: source.engines, dependencies: source.dependencies };
   const files = { 'package.json': Buffer.from(JSON.stringify(manifest)).toString('base64') };
+  const references = {};
   async function include(filename) {
-    files[filename] = (await readFile(filename)).toString('base64');
+    const content = await readFile(filename);
+    // The ASAR already contains the web assets and server entrypoints. Avoid
+    // compressing them a second time into a single, unstable update block.
+    if (/^(dist|connect\/dist)\//.test(filename) || /^dist-electron\/[^/]+\.cjs$/.test(filename)) {
+      references[filename] = createHash('sha256').update(content).digest('hex');
+    } else files[filename] = content.toString('base64');
   }
   async function includeDirectory(directory) {
     for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -186,7 +203,7 @@ if (await readFile('dist/index.html').catch(() => null)) {
   await includeDirectory('dist');
   if (await readFile('connect/dist/index.html').catch(() => null)) await includeDirectory('connect/dist');
   await includeDirectory(`${OUT_DIR}/group-chat-skills`);
-  await writeFile(`${OUT_DIR}/ssh-workspace-runtime.json.gz`, gzipSync(JSON.stringify(files)));
+  await writeFile(`${OUT_DIR}/ssh-workspace-runtime.json.gz`, gzipSync(JSON.stringify({ files, references })));
 }
 
 console.log(`✓ ${OUT_DIR}/main.cjs + bootstrap.cjs + preload.cjs 构建完成`);

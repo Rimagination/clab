@@ -2,6 +2,7 @@ import { useState, useRef, useLayoutEffect, useCallback, useMemo, useEffect } fr
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { MessagePlugin } from 'tdesign-react';
 import { ArrowDown, Globe, Workflow } from 'lucide-react';
+import { readDraftFiles } from '../draftStorage';
 /*
  * 注意：chat 组件库的样式**不在这里引**，统一放在 main.tsx。
  * 在这里引会让 TDesign 的 :root 变量随懒加载后注入，把首屏的品牌色盖掉。
@@ -41,6 +42,7 @@ import { TeamLimits } from '../components/TeamLimits';
 import { TeamMemory } from '../components/TeamMemory';
 import { TeamSpace } from '../components/TeamSpace';
 import { TeamLab } from '../components/TeamLab';
+import { GroupDefaultModels } from '../components/GroupDefaultModels';
 import { TeamBlueprints } from '../components/TeamBlueprints';
 import { SettingDisclosure } from '../components/SettingDisclosure';
 import { GroupWorkflowSetting } from '../components/WorkflowDialog';
@@ -448,6 +450,7 @@ export function ChatPage({
     currentSessionId: currentSession?.id ?? null,
     agentIds: memberIds,
     orchestration,
+    permissionMode: effectivePermissionMode,
     // 本地新建的群还没落库，改名只能随首条消息一起交给后端（见 useGroupChat）
     title: currentSession?.title,
     upsertMessage: msg => {
@@ -463,7 +466,7 @@ export function ChatPage({
   const draftExtras = useMemo(() => {
     const existing = composerDrafts.get(composerKey);
     if (existing) return existing;
-    const draft: ComposerDraftExtras = { attachments: [] };
+    const draft: ComposerDraftExtras = { attachments: readDraftFiles(composerKey) };
     composerDrafts.set(composerKey, draft);
     return draft;
   }, [composerDrafts, composerKey]);
@@ -867,6 +870,8 @@ export function ChatPage({
             settings={<>
               <div className="group-collaboration-section clab-setting-surface">
                 <GroupCollaborationMode mode={orchestration} onChange={onOrchestrationChange} />
+                {['dispatch','leader','supervisor','discussion','debate','relay','broadcast'].includes(orchestration) &&
+                  <GroupDefaultModels sessionId={currentSession.id} members={groupMembers} />}
                 <TeamBlueprints sessionId={currentSession.id} mode={orchestration} />
               </div>
               <div className="group-collaboration-section clab-setting-surface">

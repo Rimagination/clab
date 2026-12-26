@@ -31,7 +31,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import { findDef } from './definitions.js';
 import { JsonRpcStdio, resolveAcpBin } from './adapters/acp.js';
-import { expandPath, findExecutable, findOpenCodeCli, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget, userAgentBinDirs } from './probe.js';
+import { findAgentExecutable, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget } from './probe.js';
 import { registry } from './registry.js';
 import { antigravityNetworkEnv } from './antigravityNetwork.js';
 
@@ -127,8 +127,7 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
   const qoderCli = agentId === 'qoder';
   const museCli = agentId === 'muse-code';
   const probedPath = acpMethodId || qoderCli || agentId === 'claude' ? registry.get(agentId)?.status.binaryPath : undefined;
-  const binPath = activeRuntime(agentId)?.binary ?? probedPath ?? (agentId === 'opencode' ? findOpenCodeCli() :
-    findExecutable(command, [...(def.extraPaths ?? []).map(expandPath), ...userAgentBinDirs()]));
+  const binPath = activeRuntime(agentId)?.binary ?? probedPath ?? findAgentExecutable(def, command, def.cli?.binExts);
   const target = binPath ? resolveAnyLaunchTarget(binPath) : null;
   if (acpMethodId && (!target || !binPath || target.problem || isUnresolvedShim(target, binPath))) {
     return { error: '请先安装或更新 Gemini CLI，再尝试登录' };

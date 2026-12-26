@@ -1,25 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openChatmemDatabase } from './chatmem-source.js';
 import { normalizeProjectPath } from '../project-key.js';
 import { readCoreMemory } from '../memory.js';
 import { listMemories } from '../memstore/store.js';
 import { getProjectByPath } from '../db.js';
-import { dataDirPath } from '../paths.js';
+export { openChatmemDatabase };
 import { listConversations } from './store.js';
-
-export function openChatmemDatabase(): DatabaseSync | null {
-  const paths = process.env.CHATMEM_DB_PATH ? [process.env.CHATMEM_DB_PATH] : [
-    path.join(dataDirPath, 'imports', 'chatmem-legacy.db'),
-    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'ChatMem', 'chatmem.db'),
-  ];
-  for (const filename of paths) {
-    if (!filename) continue;
-    try { return new DatabaseSync(filename, { readOnly: true }); } catch { /* Try the next location. */ }
-  }
-  return null;
-}
 
 export interface LocalMemoryDocument {
   source: string;

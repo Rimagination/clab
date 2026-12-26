@@ -4,7 +4,8 @@ import { X } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
 import { StatusDot } from './StatusDot';
 import { AgentDetailSections } from './AgentDetailSections';
-import { agentEntryAction, agentStatusViewOf, type RegisteredAgent } from '../types';
+import { useAgentRuntimes } from '../agentRuntimes';
+import { agentEntryAction, agentStatusViewOf, contactName, contactStatusKey, type RegisteredAgent } from '../types';
 import { useTranslation } from '../i18n';
 
 interface AgentDetailModalProps {
@@ -64,6 +65,7 @@ export function AgentDetailModal({
   onViewProfile,
 }: AgentDetailModalProps) {
   const { t } = useTranslation();
+  useAgentRuntimes(open);
   const closeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -129,11 +131,11 @@ export function AgentDetailModal({
               className="truncate text-title-lg font-semibold"
               style={{ color: 'var(--td-text-color-primary)' }}
             >
-              {agent.name}
+              {contactName(agent)}
             </h2>
             <div className="mt-1 flex items-center gap-1.5 text-secondary">
               <StatusDot color={meta.dot} shape={meta.dotShape} size={6} statusLabel={meta.label} />
-              <span style={{ color: meta.color }}>{meta.labelKey ? t(meta.labelKey as never) : meta.label}</span>
+              <span style={{ color: meta.color }}>{t(contactStatusKey(agent) as never)}</span>
               {agent.vendor && (
                 <span className="truncate" style={{ color: 'var(--td-text-color-placeholder)' }}>
                   {agent.vendor}

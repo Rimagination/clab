@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Session, SessionSwitch, Message, PermissionMode } from '../types';
 import { api } from '../api';
+import { saveSessionPermission } from '../lib/session-permissions';
+import { restoreDraftSessions } from '../draftStorage';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 import { DISCUSSION_SESSION_ID } from '../../shared/starter-group';
 import { parseOrchestrationMode } from '../../shared/orchestration';
@@ -214,7 +216,7 @@ export function useSessions(discussionReady = false) {
           if (starter) setSessions(previous => previous.some(s => s.id === starter.id) ? previous : [starter, ...previous]);
           return true;
         }
-        setSessions(loadedSessions);
+        setSessions(restoreDraftSessions(loadedSessions));
         // 列表重建后所有会话的 messages 都被清空，之前的「已尝试拉取」
         // 记录必须一并作废，否则消息会再也加载不出来。
         attemptedLoads.current.clear();
@@ -504,39 +506,23 @@ export function useSessions(discussionReady = false) {
     [sessions]
   );
 
-  /**
-   * A123：改会话的权限模式（输入框里那颗权限芯片）。
-   *
-   * 与 setSessionReasoningEffort 完全同构：先本地改（芯片立刻响应），再 PATCH 落库，
-   * 失败回滚并出声。这一档以前**根本没有这条链** —— 芯片写的是 App 里一个全局
-   * useState，发消息读的是 session 对象，于是「选了全放行、下一轮还是弹窗问授权」，
-   * 而且芯片上看不出错（它显示的确实是自己刚设的值）。
-   *
-   * 后端对非法值回 400（不静默纠正成 default），所以这里必须处理失败回滚：
-   * 不回滚的话芯片会停在一个适配器从来没收到的值上。
-   *
-   * 本地空壳会话（isLocal）不发请求：值留在内存里，首条消息由 /api/chat 带过去。
-   */
+  // 本地空会话仍由首条消息落库。已有会话按点击顺序保存，失败回到最后成功的档位。
   const setSessionPermissionMode = useCallback(
     async (sessionId: string, value: PermissionMode) => {
-      const prev = sessions.find(s => s.id === sessionId)?.permissionMode;
-      setSessions(p => p.map(s => (s.id === sessionId ? { ...s, permissionMode: value } : s)));
-
       const target = sessions.find(s => s.id === sessionId);
-      if (target?.isLocal) return;
-
-      try {
+      if (!target) return;
+      const show = (permissionMode?: PermissionMode) => setSessions(previous =>
+        previous.map(s => s.id === sessionId ? { ...s, permissionMode } : s)
+      );
+      show(value);
+      if (target.isLocal) return;
+      await saveSessionPermission(sessionId, target.permissionMode, value, async () => {
         const res = await api.patch(`/api/sessions/${sessionId}`, {
-          headers: { 'Content-Type': 'application/json' },
+          headers: JSON_REQUEST,
           body: JSON.stringify({ permissionMode: value }),
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      } catch (error) {
-        console.warn('[Sessions] 权限模式落库失败，已回滚:', error);
-        setSessions(p =>
-          p.map(s => (s.id === sessionId ? { ...s, permissionMode: prev } : s))
-        );
-      }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+      }, show);
     },
     [sessions]
   );

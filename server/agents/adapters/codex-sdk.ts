@@ -57,10 +57,11 @@ function loadSdk(): Promise<CodexSdkModule> {
   return sdkPromise;
 }
 import { AsyncQueue, linkAbort } from '../channel.js';
+import { MODEL_IDLE_TIMEOUT_MS } from '../../../shared/timing.js';
 import { clabMcpServerSpec } from '../../assistant-control.js';
 import { toUnpackedPath } from '../sdkRuntime.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
-import { findExecutable, resolveAnyLaunchTarget, runCapture } from '../probe.js';
+import { findExecutable, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from '../probe.js';
 import { createCodexLineageMapper } from '../definitions.js';
 import { codexSandboxFor } from '../permissions.js';
 import {
@@ -154,12 +155,13 @@ export function createCodexBinaryResolver({
     const bundled = findBundled();
     if (bundled) return bundled;
     if (process.env.CLAB_CODEX_SDK_BIN) throw new CodexRuntimeLookupError('无法读取指定的 Codex 运行组件');
-    if (platform !== 'win32') return find('codex');
-    const native = find('codex.exe');
+    const dirs = userAgentBinDirs();
+    if (platform !== 'win32') return find('codex', dirs);
+    const native = find('codex.exe', dirs);
     if (native) return native;
 
     // The SDK needs the native binary behind npm's Windows shim.
-    const shim = find('codex');
+    const shim = find('codex', dirs);
     const entry = shim && resolveAnyLaunchTarget(shim).prefixArgs[0];
     const npmBinary = entry && path.isAbsolute(entry) ? npmCodexBinary(createRequire(entry)) : null;
     if (npmBinary) return npmBinary;
@@ -378,7 +380,7 @@ export class CodexSdkAdapter implements AgentProvider {
         '--disable', 'shell_tool', '--disable', 'view_image', '--disable', 'image_generation',
         '--disable', 'apps', '--disable', 'plugins', '--disable', 'remote_plugin', '--disable', 'memories',
         '--disable', 'skill_search', '--disable', 'tool_suggest', '-',
-      ], { cwd, input: ctx.prompt, timeoutMs: 150_000, signal: controller.signal,
+      ], { cwd, input: ctx.prompt, timeoutMs: MODEL_IDLE_TIMEOUT_MS, signal: controller.signal,
         env: shared ? { OPENAI_API_KEY: undefined, CODEX_API_KEY: undefined, OPENAI_BASE_URL: undefined, [providerKeyEnv]: shared.key }
           : { OPENAI_BASE_URL: undefined } });
       if (controller.signal.aborted) return;
@@ -484,8 +486,9 @@ export class CodexSdkAdapter implements AgentProvider {
               }
             : {}),
         });
-        // 续接时**不传** sandboxMode：`codex exec resume` 没有这个选项，
-        // 传了只会让续接失败；沿用创建会话时的沙箱（与 CLI 通道一致）。
+        // The SDK places --sandbox on exec before the resume subcommand.
+        // Omitting it on resume may restore a more permissive machine default.
+        const sandboxMode = codexSandboxFor(ctx.permissionMode);
         const threadOptions: ThreadOptions = {
           workingDirectory: ctx.cwd || process.cwd(),
           // headless 没人能应答审批；沙箱才是真正的约束
@@ -498,9 +501,7 @@ export class CodexSdkAdapter implements AgentProvider {
           ...(ctx.reasoningEffort
             ? { modelReasoningEffort: ctx.reasoningEffort as ThreadOptions['modelReasoningEffort'] }
             : {}),
-          ...(!ctx.resumeToken && codexSandboxFor(ctx.permissionMode)
-            ? { sandboxMode: codexSandboxFor(ctx.permissionMode)! }
-            : {}),
+          ...(sandboxMode ? { sandboxMode } : {}),
         };
 
         const thread = ctx.resumeToken

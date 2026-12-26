@@ -17,7 +17,7 @@
  *   那一层，天然早于所有模块初始化。
  */
 
-import { app, BrowserWindow, screen, shell, nativeTheme, ipcMain, dialog, Tray, Menu, nativeImage, Notification, session as electronSession } from 'electron';
+import { app, BrowserWindow, powerSaveBlocker, screen, shell, nativeTheme, ipcMain, dialog, Tray, Menu, nativeImage, Notification, session as electronSession } from 'electron';
 import { once } from 'node:events';
 import { join, isAbsolute } from 'node:path';
 import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
@@ -30,6 +30,7 @@ import { ACCENT_PRESET_DEFAULT, isAccentPreset, type AccentPreset } from '../sha
 import { loadPrefs } from '../server/preferences.js';
 import { systemLocaleTag } from '../server/system-locale.js';
 import { decideCloseAction } from './close-policy.js';
+import { openComposerDrafts } from './composer-drafts.js';
 import { updater } from './updater/index.js';
 import { browserPanel, normalizeBrowserUrl, runBrowserSmoke } from './browser-view.js';
 import { listAvailableShells, terminal, TerminalSession, type TerminalState } from './terminal.js';
@@ -468,6 +469,33 @@ function pushWindowState() {
  * （主题重复设置看不出来，但窗口按钮会「最大化 → 又还原」）。
  */
 function registerIpc() {
+  // Only Clab's own top-level windows share drafts. Browser tabs and remote
+  // clients never have a route to the desktop profile.
+  let drafts: ReturnType<typeof openComposerDrafts> | undefined;
+  ipcMain.handle('clab:drafts-load', async event => {
+    if (!isTrustedIpcSender(event) && !isConversationWindowSender(event)) return null;
+    if (!app.isPackaged || !USE_HARNESS || DEV_URL) return null;
+    try {
+      drafts ??= openComposerDrafts(process.env.CLAB_DATA_DIR!);
+      return (await drafts).entries();
+    } catch (error) {
+      drafts = undefined;
+      recordStartup('draft_load_failed', startupErrorFields(error));
+      return null;
+    }
+  });
+  ipcMain.handle('clab:drafts-write', async (event, key: unknown, value: unknown) => {
+    if (!isTrustedIpcSender(event) && !isConversationWindowSender(event)) return false;
+    if (!drafts || !(await drafts).write(key, value)) return false;
+    for (const win of [mainWindow, ...conversationWindows]) {
+      if (!win || win.isDestroyed() || win.webContents === event.sender) continue;
+      if (new URL(win.webContents.getURL() || 'about:blank').origin === appOrigin) {
+        win.webContents.send('clab:drafts-changed', key, value);
+      }
+    }
+    return true;
+  });
+  app.once('will-quit', () => { void drafts?.then(store => store.close()).catch(() => {}); });
   ipcMain.handle('clab:workbuddy-web-quota', event => {
     if (rejectUntrustedIpc(event, 'clab:workbuddy-web-quota')) return null;
     return requestWorkBuddyQuota('read');
@@ -1297,8 +1325,29 @@ function readCloseBehavior() {
   }
 }
 
+// Only the desktop owner holds a system sleep inhibitor. Never hold the display on.
+function monitorTaskPower() {
+  let blocker: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  const release = () => {
+    if (blocker !== undefined) powerSaveBlocker.stop(blocker);
+    blocker = undefined;
+  };
+  const check = async () => {
+    const busy = await runningTaskCount(true);
+    if (closed) return;
+    if (busy) blocker ??= powerSaveBlocker.start('prevent-app-suspension');
+    else release();
+    timer = setTimeout(check, 5000);
+    timer.unref();
+  };
+  app.once('before-quit', () => { closed = true; clearTimeout(timer); release(); });
+  void check();
+}
+
 /** 还在跑的 Agent 任务数。读不到（异常/重启窗口期）就当 0，不因统计失败而挡住关闭。 */
-async function runningTaskCount(): Promise<number> {
+async function runningTaskCount(powerOnly = false): Promise<number> {
   // This window has no ownership of the existing server or its runs.
   if (EXISTING_SERVER_URL) return 0;
   try {
@@ -1306,15 +1355,17 @@ async function runningTaskCount(): Promise<number> {
       const origin = harnessManager.getOrigin();
       if (!origin) return 0;
       const token = harnessManager.getToken();
-      const res = await fetch(`${origin}/api/runs/active`, {
+      const res = await fetch(`${origin}/api/runs/active${powerOnly ? "?power=1" : ""}`, {
         headers: token ? { [CLAB_TOKEN_HEADER]: token } : undefined,
         signal: AbortSignal.timeout(1500),
       });
       if (!res.ok) return 0;
-      const body = (await res.json()) as { runs?: unknown[] };
+      const body = (await res.json()) as { runs?: unknown[]; awake?: boolean };
+      if (powerOnly) return body.awake ? 1 : 0;
       return Array.isArray(body.runs) ? body.runs.length : 0;
     }
-    const { runHub } = await import('../server/run-hub.js');
+    const { runHub, hasActiveWork } = await import('../server/run-hub.js');
+    if (powerOnly) return loadPrefs().keepAwakeWhileWorking !== false && hasActiveWork() ? 1 : 0;
     return runHub.activeRuns().length;
   } catch {
     return 0;
@@ -1505,6 +1556,7 @@ if (!ownsInstance) {
 
   app.whenReady().then(async () => {
     recordStartup('app_ready');
+    if (!EXISTING_SERVER_URL && !process.env.CLAB_SMOKE) monitorTaskPower();
     // 冒烟钩子：P2 的浏览器视图跑在 Electron 里，普通 Chrome（verify:render
     // 用的那个）根本没有 window.clab，所以给它一条独立的最小实例路径。
     // 必须走完整 bootstrap（环境变量与 userData 重定向都靠它），

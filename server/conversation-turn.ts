@@ -84,7 +84,7 @@ export async function deliverConversationTurn(
         scheduleWorkspaceRun: options.scheduleWorkspaceRun,
       } : { agentId: options.agentId ?? session.agent_id ?? undefined, model: options.model,
         ...(options.resume ? { resumeChoice: 'fresh' } : {}) }),
-  }, options.queued ? undefined : AbortSignal.timeout(30 * 60 * 1000));
+  });
   if (!response.ok) {
     const data = await response.json().catch(() => null) as { error?: unknown; confirm?: { title?: string } } | null;
     throw new Error(typeof data?.error === 'string' ? data.error : data?.confirm?.title ?? `发送失败（HTTP ${response.status}）`);

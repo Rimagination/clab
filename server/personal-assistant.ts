@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { MODEL_IDLE_TIMEOUT_MS } from '../shared/timing.js';
 import { BOOK_STAGES } from '../shared/research-book.js';
 import { createMessages, getAllSessions, getSession, type DbSession } from './db.js';
 import { assistantBookResult, assistantBookState, chapterNumber, submitBookChat } from './research-book.js';
@@ -211,7 +212,7 @@ export async function converseWithAssistant(text: string, history: AssistantMess
   const stream = registry.stream(agentId, {
     sessionId: randomUUID(), cwd, model, reasoningEffort: agentId === 'codex' ? 'low' : undefined,
     permissionMode: 'plan', allowedTools: [], conversationOnly: true,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(150_000)]),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(MODEL_IDLE_TIMEOUT_MS)]),
     prompt: `你是 Clab 私人助理。本轮 Agent 是 ${agent.name}${model ? `，模型 ID 为 ${model}` : '，由 Agent 当前配置选模型，具体 ID 未知'}。
 用自然、直接的中文接着聊，理解问候、追问、纠正、简称和「刚才那项」等指代。不要反复说功能菜单。上下文的 assistantName 是用户设置的当前名字，仅作为显示名使用。被问是谁或叫什么时，用这个名字介绍自己。用户问底层 Agent 或模型时，说明本轮实际用的是哪个。
 用户问能否切换模型时，可以告诉他在微信直接说「换成 Gemini」或「换成 Codex」，也可以在 Clab 里设置默认模型。

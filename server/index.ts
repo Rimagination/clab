@@ -87,6 +87,7 @@ import {
 // A224：定时派活。cron 是纯函数解析器；调度器到点后对**本机**聊天路由
 // 自取回（self-fetch），与手发消息走同一条链（理由见模块头注释）。
 // HTTP 面已迁 server/routes/schedules.ts（F0-02②）；这里只留启动接线。
+import { resumeInterruptedTurns } from './turn-continuations.js';
 import { startScheduler, stopScheduler } from "./scheduler.js";
 // A228：远程审批的 IM 通知渠道。config 存 data/notify-channels.json，
 // 审批走一次性 token 的 GET 链接（IM 卡片里能点的只有链接）。
@@ -207,6 +208,7 @@ import { createWechatChannel } from './wechat-channel.js';
 import { registerSessionRoutes } from "./routes/sessions.js";
 import { registerCustomAgentRoutes } from "./routes/custom-agents.js";
 import { registerLibraryRoutes } from "./routes/library.js";
+import { startUsageBackfill } from "./library/usage-bootstrap.js";
 import { registerKnowledgeRoutes } from "./routes/knowledge.js";
 import { registerA2ARoutes } from "./routes/a2a.js";
 import { createRemoteChat } from './remote-chat.js';
@@ -1243,11 +1245,13 @@ server = app.listen(PORT, HOST, () => {
   setAssistantControlHost(actualPort, HOST);
   wechat.start();
   srv.once('close', wechat.stop);
+  void resumeInterruptedTurns({ port: actualPort, host: HOST }).catch(() => console.warn('[Recovery] 续接检查失败，已跳过'));
   startScheduler({ port: actualPort, host: HOST });
   startResearchQueue(actualPort, localToken);
   srv.once('close', startAssistantWatch(listResearchAttention));
   srv.once('close', startPullRequestWatch(checkPullRequestWatches));
   srv.once('close', organizer.start());
+  srv.once('close', startUsageBackfill());
   void remoteChat.startIfEnabled().catch(error => {
     console.warn('[Remote Chat] 启动失败:', (error as Error).message);
   });

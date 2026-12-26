@@ -4,7 +4,7 @@ import { AgentAvatar } from './AgentAvatar';
 import { FeatureDialog } from './FeatureDialog';
 import { useOverflowY } from '../hooks/useOverflowY';
 import { useAgentRemarks } from '../agentRemarks';
-import { agentStatusViewOf, agentEntryAction, type AgentSetupSection, type ComingSoonAgent, type RegisteredAgent } from '../types';
+import { contactName, contactStatusKey, agentEntryAction, type AgentSetupSection, type ComingSoonAgent, type RegisteredAgent } from '../types';
 import { useTranslation } from '../i18n';
 
 interface GetAgentsDialogProps {
@@ -56,15 +56,14 @@ function Catalog({ agents, hiddenAgents = [], comingSoon = [], onClose, onReprob
 
   function tile(a: RegisteredAgent) {
     const removed = hiddenAgents.some(item => item.id === a.id);
-    const meta = agentStatusViewOf(a);
     return <button type="button" key={a.id} disabled={restoring || (removed && !onRestore)} data-get-agents-row={a.id}
       data-get-agents-hidden-row={removed ? a.id : undefined} data-get-agents-restore={removed ? a.id : undefined} onClick={() => void choose(a, removed)}
       className="flex min-h-12 min-w-0 items-center gap-2.5 rounded-lg border border-solid px-3 py-2 text-left hover:bg-[var(--td-bg-color-container-hover)]"
       style={{ borderColor: 'var(--tc-edge-strong)' }}>
       <AgentAvatar id={a.id} name={a.name} icon={a.icon} src={a.logoUrl} color={a.color} tileSize={24} showStatus={false} />
-      <span className="min-w-0 flex-1 truncate text-body font-medium" title={a.name}>{remarks[a.id] || a.name}</span>
-      <span className="max-w-[42%] truncate text-caption" style={muted}>
-        {removed ? '恢复到通讯录' : meta.labelKey ? t(meta.labelKey as never) : meta.label}
+      <span className="min-w-0 flex-1 truncate text-body font-medium" title={a.name}>{remarks[a.id] || contactName(a)}</span>
+      <span className="max-w-[48%] text-right text-caption [overflow-wrap:anywhere]" style={muted}>
+        {removed ? '恢复到通讯录' : t(contactStatusKey(a) as never)}
       </span>
     </button>;
   }

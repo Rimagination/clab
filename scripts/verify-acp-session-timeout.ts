@@ -33,7 +33,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { AcpAdapter } from '../server/agents/adapters/acp.js';
-import type { AgentDefinition } from '../server/agents/definitions.js';
+import { findDef, type AgentDefinition } from '../server/agents/definitions.js';
 import type { AgentEvent, SendContext } from '../server/agents/types.js';
 import { classifyFailure, failureAdvice } from '../server/agents/recovery.js';
 import { createModelRoute, deleteModelRoute } from '../server/modelRoutes.js';
@@ -93,7 +93,8 @@ rl.on('line', line => {
   }
   if (msg.method === 'initialize') {
     if (mode === 'hang-init') return; // 永不回复，进程保持存活
-    respond(msg.id, { protocolVersion: 1, agentInfo: { name: 'fake-hermes', version: '1.0.0-test' } });
+    respond(msg.id, { protocolVersion: 1, agentInfo: { name: 'fake-hermes', version: '1.0.0-test' },
+      agentCapabilities: mode === 'resume' ? { sessionCapabilities: { resume: {} } } : {} });
     return;
   }
   if (msg.method === 'session/new') {
@@ -163,6 +164,27 @@ rl.on('line', line => {
         }
         return;
       }
+      if (text === 'buffered' || text === 'stuck-after-tool') {
+        // DSH 不一定把内部推理逐段传给 ACP，工具前后都有可能经历一段无通知的等待。
+        setTimeout(() => {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'check', status: 'in_progress' });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'check', status: 'completed' });
+          if (text === 'buffered') setTimeout(() => {
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'final reply' } });
+            respond(msg.id, { stopReason: 'end_turn' });
+          }, 1100);
+        }, 950);
+        return;
+      }
+      if (text === 'silent-tool') {
+        update({ sessionUpdate: 'tool_call', toolCallId: 'background', status: 'in_progress' });
+        setTimeout(() => {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'background', status: 'completed' });
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'background complete' } });
+          respond(msg.id, { stopReason: 'end_turn' });
+        }, 2050);
+        return;
+      }
       if (text === 'render') {
         update({ sessionUpdate: 'tool_call', toolCallId: 'render', status: 'in_progress' });
         setTimeout(() => update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'composing' } }), 700);
@@ -186,7 +208,9 @@ rl.on('line', line => {
         options: [
           { optionId: 'reject', kind: 'reject_once', name: 'Deny' },
           { optionId: 'always', kind: 'allow_always', name: 'Always allow' },
-          { optionId: 'once', kind: 'allow_once', name: 'Allow' },
+          ...(msg.params.prompt[0].text === 'ambiguous'
+            ? [{ optionId: 'looks-safe', name: 'Allow once' }]
+            : [{ optionId: 'once', kind: 'allow_once', name: 'Allow' }]),
         ],
       } });
       return;
@@ -226,6 +250,10 @@ rl.on('line', line => {
     respond(msg.id, {});
     return;
   }
+  if (msg.method === 'session/resume' && msg.params.sessionId === 'missing') {
+    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Session not found' } });
+    return;
+  }
   if (msg.method === 'session/close' || msg.method === 'session/resume') {
     try { fs.appendFileSync(path.join(dir, 'config-set.jsonl'), JSON.stringify({ configId: msg.method, ...msg.params }) + '\\n'); } catch {}
     respond(msg.id, {});
@@ -251,7 +279,7 @@ const launchesPath = path.join(tmpDir, 'launches.jsonl');
 const modePath = path.join(tmpDir, 'mode.txt');
 const configSetPath = path.join(tmpDir, 'config-set.jsonl');
 
-function setMode(mode: 'ok' | 'hang-new' | 'hang-init' | 'dsh-config' | 'slow-prompt' | 'silent-prompt' | 'agy-auth' | 'agy-config' | 'agy-permission' | 'agy-work'): void {
+function setMode(mode: 'resume' | 'ok' | 'hang-new' | 'hang-init' | 'dsh-config' | 'slow-prompt' | 'silent-prompt' | 'agy-auth' | 'agy-config' | 'agy-permission' | 'agy-work'): void {
   fs.writeFileSync(modePath, mode, 'utf8');
 }
 function readLaunches(): number[] {
@@ -484,15 +512,24 @@ if (process.argv.includes('--probe')) {
 // ============= [D] 超时可注入：默认 90 秒 + 两种注入口 =============
 console.log('[D] 超时注入面（默认 90 秒 / options / 环境变量）');
 {
-  const plain = new AcpAdapter(buildDef()) as unknown as { requestTimeoutMs: number; initTimeoutMs: number };
+  const plain = new AcpAdapter(buildDef()) as unknown as { requestTimeoutMs: number; initTimeoutMs: number; promptHardCapMs: number; promptIdleTimeoutMs: number };
+  const dsh = findDef('deepseek-harness')!;
+  const dshDefaults = new AcpAdapter(dsh) as unknown as typeof plain;
+  say('D8', 'DSH 和其他 ACP 的生成等待均为 15 分钟，创建会话和握手保持原时限',
+    dshDefaults.promptIdleTimeoutMs === 15 * 60_000 && dshDefaults.requestTimeoutMs === 90_000 &&
+    dshDefaults.initTimeoutMs === 60_000 && plain.promptIdleTimeoutMs === 15 * 60_000);
+  say('D6', '持续产出的回合可以超过 30 分钟，仍有 6 小时兜底', plain.promptHardCapMs === 6 * 60 * 60_000);
   say('D1', '默认 requestTimeoutMs 是 90 秒（产品默认值）', plain.requestTimeoutMs === 90 * 1000, `got=${plain.requestTimeoutMs}`);
   say('D2', '默认 initTimeoutMs 仍是 60s', plain.initTimeoutMs === 60_000, `got=${plain.initTimeoutMs}`);
 
-  const injected = new AcpAdapter(buildDef(), { requestTimeoutMs: INJECTED_TIMEOUT, initTimeoutMs: INJECTED_TIMEOUT }) as unknown as { requestTimeoutMs: number; initTimeoutMs: number };
+  const injected = new AcpAdapter(buildDef(), { requestTimeoutMs: INJECTED_TIMEOUT, initTimeoutMs: INJECTED_TIMEOUT }) as unknown as typeof plain;
+  say('D7', '缩短空闲窗口不缩短整轮预算', injected.promptHardCapMs === plain.promptHardCapMs);
   say('D3', '构造 options 可注入短超时', injected.requestTimeoutMs === INJECTED_TIMEOUT && injected.initTimeoutMs === INJECTED_TIMEOUT, `got=${injected.requestTimeoutMs}/${injected.initTimeoutMs}`);
 
   const prevEnv = process.env.CLAB_ACP_REQUEST_TIMEOUT_MS;
   process.env.CLAB_ACP_REQUEST_TIMEOUT_MS = '2500';
+  say('D9', '显式 RPC 时限仍可覆盖 DSH 默认值',
+    (new AcpAdapter(dsh) as unknown as typeof plain).promptIdleTimeoutMs === 2500);
   const viaEnv = new AcpAdapter(buildDef()) as unknown as { requestTimeoutMs: number };
   say('D4', '环境变量 CLAB_ACP_REQUEST_TIMEOUT_MS 可注入', viaEnv.requestTimeoutMs === 2500, `got=${viaEnv.requestTimeoutMs}`);
 
@@ -520,6 +557,23 @@ console.log('[S] 基线：session/new 正常回包时行为不变');
     say('S5', 'session/new 的模型清单进入 availableModels', okAdapter.availableModels.length > 0, `models=${okAdapter.availableModels.length}`);
   } finally {
     okAdapter?.dispose();
+  }
+}
+
+{
+  setMode('resume');
+  resetLaunches();
+  const adapter = new AcpAdapter(buildDef(), { requestTimeoutMs: INJECTED_TIMEOUT, initTimeoutMs: INJECTED_TIMEOUT });
+  try {
+    const { events } = await collect(adapter, { ...makeCtx('new-process'), resumeToken: 'native-session' }, WATCHDOG_MS);
+    say('CAP1', '根据握手能力恢复原会话', readConfigSets().some(p => p.configId === 'session/resume' &&
+      p.sessionId === 'native-session') && events.some(e => e.type === 'init' && e.resumeToken === 'native-session') &&
+      events.some(e => e.type === 'text'));
+    const failed = await collect(adapter, { ...makeCtx('invalid-session'), resumeToken: 'missing' }, WATCHDOG_MS);
+    say('CAP2', '原会话不存在时报告失败，不在新会话重放指令', /Session not found/.test(errorMessage(failed.events)) &&
+      !failed.events.some(e => e.type === 'init' || e.type === 'text'));
+  } finally {
+    adapter.dispose();
   }
 }
 
@@ -788,7 +842,6 @@ console.log('[Antigravity] 探测登录、原生参数和 ACP 会话续接');
     acp: {
       probeSession: true,
       resumeSessions: true,
-      clientApprovesFullAccess: true,
       sessionOptions: {
         model: 'model', reasoning: 'thought_level', defaultReasoning: 'medium', mode: 'mode',
         modes: { default: 'default', plan: 'plan', acceptEdits: 'accept-edits' },
@@ -833,11 +886,44 @@ console.log('[Antigravity] 探测登录、原生参数和 ACP 会话续接');
   }
 }
 
-console.log('[Antigravity] 全放行、场景工具限制及手动授权等待');
+console.log('[DeepSeek Harness] 单次放行、拒绝和切换权限');
 {
   setMode('agy-permission');
   resetLaunches();
-  const adapter = new AcpAdapter({ ...buildDef(), acp: { clientApprovesFullAccess: true } }, {
+  const def = buildDef();
+  const dsh = findDef('deepseek-harness')!;
+  const adapter = new AcpAdapter({
+    ...def, descriptor: { ...def.descriptor, id: dsh.descriptor.id },
+  }, { requestTimeoutMs: INJECTED_TIMEOUT, promptHardCapMs: 5000 });
+  try {
+    const ctx: SendContext = {
+      ...makeCtx('dsh-permission'), permissionMode: 'bypassPermissions', allowedTools: undefined,
+    };
+    const open = await collect(adapter, ctx, WATCHDOG_MS);
+    say('DP1', '全放行只选本次允许，不写入永久授权',
+      open.events.some(e => e.type === 'text' && e.content === 'once') &&
+      !open.events.some(e => e.type === 'permission_request' || e.type === 'error'));
+    const denied = await collect(adapter, { ...ctx, allowedTools: [] }, WATCHDOG_MS);
+    say('DP2', '全放行不越过场景禁用工具限制',
+      denied.events.some(e => e.type === 'text' && e.content === 'reject'));
+    const manual: AgentEvent[] = [];
+    for await (const event of adapter.send({ ...ctx, permissionMode: 'default' })) {
+      manual.push(event);
+      if (event.type === 'permission_request') adapter.resolvePermission(event.requestId, { behavior: 'deny' });
+    }
+    say('DP3', '同一会话切回默认模式后重新请求确认',
+      manual.some(e => e.type === 'permission_request') &&
+      manual.some(e => e.type === 'text' && e.content === 'reject'));
+  } finally {
+    adapter.dispose();
+  }
+}
+
+console.log('[通用 ACP] 全放行、场景工具限制及手动授权等待');
+{
+  setMode('agy-permission');
+  resetLaunches();
+  const adapter = new AcpAdapter(buildDef(), {
     requestTimeoutMs: INJECTED_TIMEOUT,
     initTimeoutMs: INJECTED_TIMEOUT,
   });
@@ -848,11 +934,26 @@ console.log('[Antigravity] 全放行、场景工具限制及手动授权等待')
     say('AP1', '当前轮全放行返回一次性允许，且不发授权卡',
       open.events.some(e => e.type === 'text' && e.content === 'once') &&
       !open.events.some(e => e.type === 'permission_request' || e.type === 'error'));
+    const ambiguous: AgentEvent[] = [];
+    for await (const event of adapter.send({
+      ...makeCtx('agy-ambiguous'), prompt: 'ambiguous', allowedTools: ['shell'], permissionMode: 'bypassPermissions',
+    })) {
+      ambiguous.push(event);
+      if (event.type === 'permission_request') adapter.resolvePermission(event.requestId, { behavior: 'deny' });
+    }
+    say('AP6', '仅有永久授权或文字疑似允许一次时不会代替用户决定',
+      ambiguous.some(e => e.type === 'permission_request') && ambiguous.some(e => e.type === 'text' && e.content === 'reject'));
     const restricted = await collect(adapter, {
       ...makeCtx('agy-restricted'), permissionMode: 'bypassPermissions',
     }, WATCHDOG_MS);
     say('AP2', '全放行仍受场景工具白名单限制',
       restricted.events.some(e => e.type === 'text' && e.content === 'reject'));
+    const conversation = await collect(adapter, {
+      ...makeCtx('conversation-only'), permissionMode: 'bypassPermissions', conversationOnly: true,
+    }, WATCHDOG_MS);
+    say('AP5', '仅对话请求不会因全放行而使用工具',
+      !conversation.events.some(e => e.type === 'text' && e.content === 'once') &&
+      conversation.events.some(e => e.type === 'text' && e.content === 'reject'));
     const manual: AgentEvent[] = [];
     for await (const event of adapter.send({
       ...makeCtx('agy-manual'), allowedTools: ['shell'], permissionMode: 'default',
@@ -932,16 +1033,43 @@ console.log('[Antigravity] 运行中保存代理和空闲后重连');
   }
 }
 
-console.log('[Antigravity] 模型推理、工具执行和静默恢复');
-{
+console.log('[ACP] 工具结束后的推理缓冲');
+for (const agentId of ['deepseek-harness', 'fake-hermes']) {
+  console.log('  ' + agentId);
   setMode('agy-work');
   resetLaunches();
   const def = buildDef();
-  const adapter = new AcpAdapter({ ...def, descriptor: { ...def.descriptor, id: 'antigravity' } }, {
+  const adapter = new AcpAdapter({ ...def, descriptor: { ...def.descriptor, id: agentId } }, {
+    requestTimeoutMs: 250, initTimeoutMs: INJECTED_TIMEOUT, promptIdleTimeoutMs: 1600, promptHardCapMs: 5000,
+  });
+  try {
+    const base = makeCtx(agentId + '-hidden-progress');
+    const slow = await collect(adapter, { ...base, prompt: 'buffered' }, WATCHDOG_MS);
+    say('DB1', '工具前后两段无 ACP 增量，仍收到最终正文，工具只执行一次',
+      slow.events.some(e => e.type === 'text' && e.content === 'final reply') &&
+      slow.events.filter(e => e.type === 'tool_result').length === 1 &&
+      !slow.events.some(e => e.type === 'error'));
+    const stuck = await collect(adapter, { ...base, prompt: 'stuck-after-tool' }, WATCHDOG_MS);
+    say('DB2', '工具结束后真正静默仍超时，不自动重放任务',
+      errorMessage(stuck.events).includes('ACP 请求超时') && stuck.elapsedMs >= 2400 && stuck.elapsedMs < 4500 &&
+      stuck.events.filter(e => e.type === 'tool_result').length === 1);
+  } finally {
+    adapter.dispose();
+  }
+}
+
+console.log('[ACP] 模型推理、工具执行和静默恢复');
+for (const agentId of ['antigravity', 'fake-hermes']) {
+  console.log('  ' + agentId);
+  setMode('agy-work');
+  resetLaunches();
+  const def = buildDef();
+  const adapter = new AcpAdapter({ ...def, descriptor: { ...def.descriptor, id: agentId } }, {
     requestTimeoutMs: 500, initTimeoutMs: INJECTED_TIMEOUT, promptHardCapMs: 3500,
   });
-  const base = makeCtx('antigravity-work');
+  const base = makeCtx(agentId + '-work');
   const cancels = path.join(tmpDir, 'cancelled.jsonl');
+  fs.writeFileSync(cancels, '', 'utf8');
   try {
     await collect(adapter, { ...base, prompt: 'warmup' }, WATCHDOG_MS);
     const control = await collect(adapter, { ...base, prompt: 'control' }, WATCHDOG_MS);
@@ -951,7 +1079,11 @@ console.log('[Antigravity] 模型推理、工具执行和静默恢复');
     say('AW2', '已开始但卡住的推理明确指明阶段，并保留继续入口所需的会话',
       errorMessage(stalled.events).includes('推理长时间未回传进度') && stalled.elapsedMs >= 1300);
     const abort = new AbortController();
-    const resuming = makeCtx('antigravity-resume');
+    const silent = await collect(adapter, { ...base, prompt: 'silent-tool' }, WATCHDOG_MS);
+    say('AW4', '工具执行超过原静默上限仍等待工具完成', silent.elapsedMs >= 2000 &&
+      silent.events.some(event => event.type === 'text' && event.content === 'background complete') &&
+      !silent.events.some(event => event.type === 'error'));
+    const resuming = makeCtx(agentId + '-resume');
     let native: string | undefined;
     for await (const event of adapter.send({ ...resuming, prompt: 'cancel', signal: abort.signal })) {
       if (event.type === 'init') native = event.resumeToken ?? undefined;

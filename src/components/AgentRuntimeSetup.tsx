@@ -1,5 +1,5 @@
 import { Download, LoaderCircle, RefreshCw } from 'lucide-react';
-import { runtimeBusy } from '../../shared/agent-runtime';
+import { runtimeBusy, runtimeSetup } from '../../shared/agent-runtime';
 import { changeRuntime, useRuntime } from '../agentRuntimes';
 import { agentEntryAction, type RegisteredAgent } from '../types';
 import { InstallCard } from './InstallCard';
@@ -11,15 +11,20 @@ export function AgentRuntimeSetup({ agent }: { agent: RegisteredAgent }) {
   const missing = agentEntryAction(agent) === 'install';
   const busy = runtimeBusy(runtime);
   if (!missing && !runtime?.managed && !busy) return null;
+  const setup = runtimeSetup(agent.status, runtime, !!agent.custom);
   const manual = <InstallCard agent={agent} />;
-  if (!runtime || agent.custom || (missing && agent.status.installed && !runtime.managed)) {
-    return missing ? <div data-agent-install tabIndex={-1}>{manual}</div> : null;
-  }
+  const review = setup === 'review' && missing;
+  const manualOnly = setup === 'manual' && missing && !runtime?.blocked;
+  if (manualOnly) return <div data-agent-install tabIndex={-1}>{manual}</div>;
+  if (!runtime && !review) return null;
+  const guidance = agent.status.desktopInstallations?.length || agent.status.desktopSignedIn
+    ? '已找到桌面应用。安装运行组件后，Clab 才能与它协作。'
+    : '安装到 Clab 专用目录，保留本机已有配置。';
 
-  const { phase, bytes, total, managed, source, update, checkedAt, blocked, error } = runtime;
+  const { phase, bytes, total, managed, update, checkedAt, blocked, error } = runtime ?? {};
   const action = !managed ? 'install' : update ? 'update' : 'check';
-  const label = action === 'install' ? (phase === 'failed' ? '重试安装' : '安装 ' + agent.name) : update ? '更新至 ' + update : '检查更新';
-  const status = phase === 'checking' ? '正在检查更新' : phase === 'verifying' ? '正在检测安装结果'
+  const label = action === 'install' ? (phase === 'failed' ? '重试安装' : '安装运行组件') : update ? '更新至 ' + update : '检查更新';
+  const status = phase === 'detecting' ? '正在检查本机已有组件' : phase === 'checking' ? '正在检查更新' : phase === 'verifying' ? '正在检测安装结果'
     : phase === 'installing' ? (bytes ? '已下载 ' + mb(bytes) + (total ? ' / ' + mb(total) : '') : managed ? '正在更新' : '正在安装')
     : phase === 'cancelled' ? '已取消' : phase === 'failed' ? '' : update ? '有新版本 ' + update
     : managed && checkedAt && !error ? '已是最新版本' : '';
@@ -28,19 +33,20 @@ export function AgentRuntimeSetup({ agent }: { agent: RegisteredAgent }) {
       data-agent-install={missing || undefined} data-runtime-id={agent.id} tabIndex={-1}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 flex-1 basis-48 [overflow-wrap:anywhere]">
-          <div className="text-body font-medium">运行环境{managed && ' v' + managed}</div>
+          <div className="text-body font-medium">运行环境</div>
           <div className="mt-1 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
-            {managed ? '由 Clab 管理' : '安装到 Clab 专用目录'}（{source}）
+            {review ? '已找到运行组件。请先重新检测，仍无法连接时查看技术与管理。'
+              : managed ? '由 Clab 管理' : guidance}
           </div>
         </div>
-        {!busy && !blocked && (
+        {!busy && !blocked && (!review || managed) && (
           <button type="button" className={action === 'check' ? 'tc-btn-secondary' : 'tc-btn-brand'}
             data-runtime-action={action} onClick={() => void changeRuntime(agent.id, action)}>
             {action === 'check' ? <RefreshCw size={15} /> : <Download size={15} />}{label}
           </button>
         )}
-        {phase === 'installing' && <button type="button" className="tc-btn-secondary"
-          data-runtime-action="cancel" onClick={() => void changeRuntime(agent.id, 'cancel')}>{managed ? '取消更新' : '取消安装'}</button>}
+        {(phase === 'detecting' || phase === 'installing') && <button type="button" className="tc-btn-secondary"
+          data-runtime-action="cancel" onClick={() => void changeRuntime(agent.id, 'cancel')}>{phase === 'detecting' ? '取消检测' : managed ? '取消更新' : '取消安装'}</button>}
       </div>
       <div role="status" className="text-secondary [overflow-wrap:anywhere]">
         {status && <div className="mt-2 flex items-center gap-2">
@@ -50,7 +56,7 @@ export function AgentRuntimeSetup({ agent }: { agent: RegisteredAgent }) {
       </div>
       {missing && !busy && agent.install && (
         <details className="mt-2" data-runtime-manual>
-          <summary className="cursor-pointer text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>手动安装</summary>
+          <summary className="cursor-pointer text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>{review ? '手动修复' : '手动安装'}</summary>
           {manual}
         </details>
       )}

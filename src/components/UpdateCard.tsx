@@ -232,7 +232,7 @@ export function UpdateCard() {
               打包态照旧显示 v{版本}。 */}
           <span className="tc-about-ver">
             {state.currentVersion && state.currentVersion !== '—'
-              ? `v${state.currentVersion}`
+              ? `v${state.currentVersion}${state.currentBuild ? ' #' + state.currentBuild : ''}`
               : t('settings.about.devBadge')}
           </span>
           {state.checkedAt && phase !== 'checking' ? (
@@ -293,10 +293,14 @@ export function UpdateCard() {
               <div className="tc-update-available">
                 <div className="tc-update-text">
                   <Download size={14} />
-                  {t('settings.update.foundNew')} <b>v{release.version}</b>
+                  {t('settings.update.foundNew')} <b>v{release.version}{release.build ? ' #' + release.build : ''}</b>
                   <span className="tc-update-dim">
                     {release.requiresFull
                       ? t('settings.update.fullPackage', { size: formatSize(release.fullSize) })
+                      : release.method === 'delta' && release.codeSize
+                      ? t('settings.update.delta', { size: formatSize(release.size), saved: Math.floor(100 * (1 - release.size / release.codeSize)) })
+                      : release.method === 'compressed'
+                      ? t('settings.update.compressed', { size: formatSize(release.size) })
                       : t('settings.update.codeLayer', { size: formatSize(release.size) })}
                   </span>
                 </div>

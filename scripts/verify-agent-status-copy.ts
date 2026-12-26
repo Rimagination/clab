@@ -148,13 +148,13 @@ section('[3] 本机已连接可以直接发消息');
   const openCode = { ...connected, id: 'opencode', kind: 'cli' as const, diagnostic: undefined,
     status: { installed: false, availability: 'not-installed' as const, probedAt,
       desktopInstallations: [{ name: 'OpenCode 桌面版', path: 'OpenCode.exe' }] } };
-  ok(agentStatusCopy(openCode).primary === '桌面已装，缺 CLI' && agentEntryAction(openCode) === 'install',
-    '桌面端存在时提示缺 CLI，而不是要求重装桌面端');
+  ok(agentStatusCopy(openCode).primary === '需要安装运行组件' && agentEntryAction(openCode) === 'install',
+    '桌面端存在时仅提示安装运行组件');
   const claude = { ...connected, id: 'claude', kind: 'sdk' as const, diagnostic: undefined,
     status: { installed: false, availability: 'not-installed' as const, probedAt,
       sdkMissing: true as const, version: '2.1.284' } };
-  ok(agentStatusCopy(claude).primary === 'CLI 已装，缺 SDK' && agentEntryAction(claude) === 'install',
-    '显示本机 CLI，并引导安装缺失的 SDK');
+  ok(agentStatusCopy(claude).primary === '需要检查连接' && agentEntryAction(claude) === 'install',
+    '已发现可执行程序时引导检查连接');
 }
 
 // ============= [4] 各适配器都填 token 字段 =============

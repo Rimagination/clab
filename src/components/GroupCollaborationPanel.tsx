@@ -6,6 +6,7 @@ import {
   type ResearchAgent, type ResearchBatch, type ResearchRole, type ResearchTeamDraft, type ResearchTeamState,
   type ResearchTrialCell, type TrialVariant,
 } from '../../shared/research-team';
+import { useOverflowY } from '../hooks/useOverflowY';
 import { api } from '../api';
 import { AnswerMarkdown } from './AnswerMarkdown';
 import { ResearchBookPanel } from './ResearchBookPanel';
@@ -54,7 +55,7 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
   advanced?: ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const content = useRef<HTMLDivElement>(null);
+  const { ref: contentRef, el: content, overflowing } = useOverflowY<HTMLDivElement>();
   const title = useId();
   const path = `/api/research/${encodeURIComponent(sessionId)}/team`;
   const [open, setLocalOpen] = useState(false);
@@ -105,8 +106,8 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
   }, [open]);
 
   useLayoutEffect(() => {
-    if (content.current) content.current.scrollTop = 0;
-  }, [view]);
+    if (content) content.scrollTop = 0;
+  }, [view, content]);
 
   useEffect(() => {
     if (!open || !research) return;
@@ -240,8 +241,8 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
       }}><Split size={16} aria-hidden="true" /><span data-group-collaboration-label>智能体协作</span></button>
     <dialog ref={dialog} onClose={() => setLocalOpen(false)} aria-labelledby={title}
       className="clab-settings-dialog m-auto max-h-[calc(100dvh-24px)] max-w-none overflow-hidden"
-      style={{ width: `min(${research ? 720 : 560}px, calc(100% - 24px))` }}>
-      {open && <div className="flex max-h-[calc(100dvh-26px)] min-h-0 flex-col" data-group-collaboration>
+      style={{ width: `min(${research ? 720 : 640}px, calc(100% - 24px))` }}>
+      {open && <div className="flex h-[min(680px,calc(100dvh-26px))] min-h-0 flex-col" data-group-collaboration>
         <header className="clab-settings-dialog__header">
           <div className="clab-settings-dialog__icon"><Split size={16} aria-hidden="true" /></div>
           <div className="min-w-0 flex-1">
@@ -258,7 +259,7 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
             onClick={() => setView(active ? 'results' : 'setup')}>对照实验{active && <span className="ml-1 font-normal">运行中</span>}</button>
           {showBook && <button type="button" aria-pressed={view === 'book'} className={sectionButton} onClick={() => setView('book')}>章节</button>}
         </nav>}
-        <div ref={content} className="min-h-0 overflow-y-auto overscroll-contain p-3 text-body sm:p-4">
+        <div ref={contentRef} data-fade={overflowing ? '1' : undefined} className="tc-scroll-fade min-h-0 flex-1 overflow-y-auto overscroll-contain p-3 text-body sm:p-4">
           {error && <p role="alert" className="mb-3 text-[var(--td-error-color)]">{error}</p>}
           {saved && <p role="status" className="mb-3">{saved}</p>}
           {settings && view === 'project' && <ResearchProject sessionId={sessionId} />}

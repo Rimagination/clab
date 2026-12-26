@@ -34,11 +34,13 @@
  * 有代理就自己建 CONNECT 隧道，保证探测与调用走**同一条路**。
  */
 
+import { ACTIVE_TURN_HARD_CAP_MS, MODEL_IDLE_TIMEOUT_MS } from '../../../shared/timing.js';
 import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
 import { StringDecoder } from 'node:string_decoder';
-import { AsyncQueue, linkAbort } from '../channel.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { AsyncQueue } from '../channel.js';
 import type { AgentDefinition, HttpSpec } from '../definitions.js';
 import { chatUrlOf } from '../../../shared/providerUrl.js';
 import { usageValue } from '../../../shared/turn-usage.js';
@@ -57,9 +59,6 @@ import type {
   AgentDescriptor,
   SendContext,
 } from '../types.js';
-
-/** 整体超时。HTTP 调用没有「无限重连」的毛病，但不设上限仍可能挂住请求。 */
-const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 
 /** 取协议；url 畸形时返回空串而不是抛异常（探测不能因为配置写错而崩） */
 function safeProtocol(url: string): string {
@@ -253,8 +252,8 @@ export class HttpAdapter implements AgentProvider {
   private readonly def: AgentDefinition;
   private readonly spec: HttpSpec;
   private status: AgentStatus | null = null;
-  /** 进行中的请求：sessionId → req（abort 时 destroy） */
-  private running = new Map<string, http.ClientRequest>();
+  /** 中止在途请求，同时取消等待中的重试。 */
+  private running = new Map<string, AbortController>();
 
   constructor(def: AgentDefinition) {
     if (!def.http) throw new Error(`HttpAdapter 需要 http 规格: ${def.descriptor.id}`);
@@ -377,7 +376,8 @@ export class HttpAdapter implements AgentProvider {
 
     const queue = new AsyncQueue<AgentEvent>();
     const started = Date.now();
-    const timeoutMs = this.spec.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const timeoutMs = this.spec.timeoutMs ?? ACTIVE_TURN_HARD_CAP_MS;
+    const idleMs = this.spec.idleTimeoutMs ?? MODEL_IDLE_TIMEOUT_MS;
     /**
      * 请求地址。有 `baseUrl` 就按**当前模型**重拼（自建厂商切换模型时，
      * 模型名可能同时出现在路径里）；否则用定义里那条固定地址（内置条目）。
@@ -396,6 +396,7 @@ export class HttpAdapter implements AgentProvider {
     let cacheCreationTokens: number | null = null;
     let generatedTokens: number | null = null;
     let reasoning = false;
+    let lastThinkingAt: number | undefined;
     const observeResponse = (payload: unknown) => {
       if (!payload || typeof payload !== 'object') return;
       type Usage = { input_tokens?: number; output_tokens?: number; total_tokens?: number; completion_tokens?: number;
@@ -431,18 +432,15 @@ export class HttpAdapter implements AgentProvider {
           ? anthropicSse
           : geminiSse;
 
-    let killed = false;
-    let activeRequest: http.ClientRequest | undefined;
-    // 用 holder 而不是裸 let：TS 的控制流分析收窄不到「只在 try 里赋值」
-    // 的变量，在 finally 里会把它当作 never，于是 `unlinkAbort?.()` 编译不过。
-    const abortLink: { off: (() => void) | null } = { off: null };
-    let errDetail = '';
+    const controller = new AbortController();
+    const signal = ctx.signal ? AbortSignal.any([controller.signal, ctx.signal]) : controller.signal;
+    this.running.set(ctx.sessionId, controller);
+    let responseStatus: number | undefined;
     let trafficBytes: number | undefined;
 
     const finish = (errMessage?: string) => {
       if (errMessage) {
-        errDetail = errMessage;
-        emit({ type: 'error', message: errMessage });
+        emit({ type: 'error', message: errMessage, httpStatus: responseStatus && responseStatus >= 400 ? responseStatus : undefined });
       }
       const input = inputTokens === null ? undefined : this.spec.dialect === 'anthropic'
         ? inputTokens + (cachedInputTokens ?? 0) + (cacheCreationTokens ?? 0) : inputTokens;
@@ -463,7 +461,6 @@ export class HttpAdapter implements AgentProvider {
     // （verify-agent-access 第一次跑就是这么挂的）。
     void (async () => {
       try {
-        await new Promise<void>((resolve, reject) => {
         const parsed = new URL(requestUrl);
         emit({ type: 'init', sessionId: ctx.sessionId, receipt: { source: 'agent', providerName: this.descriptor.name,
           providerHost: parsed.host, requestedModel: model } });
@@ -544,8 +541,12 @@ export class HttpAdapter implements AgentProvider {
         headers['content-length'] = String(requestBytes);
 
         const proxy = proxyUrl();
-        const requestOnce = (useTunnel: boolean) => {
+        const useTunnel = !!proxy && isHttps;
+        let retryAfter: string | undefined;
+        let permanent = false;
+        const requestOnce = () => new Promise<void>((resolve, reject) => {
           const opts: https.RequestOptions & { createConnection?: unknown } = {
+            signal,
             hostname: parsed.hostname,
             port,
             path: `${parsed.pathname}${parsed.search}`,
@@ -557,7 +558,7 @@ export class HttpAdapter implements AgentProvider {
             agent = new https.Agent({ keepAlive: false });
             (agent as unknown as { createConnection: (o: unknown, cb: (e: Error | null, s?: tls.TLSSocket) => void) => void }).createConnection =
               (_options, cb) => {
-                tunneledTls(proxy, parsed.hostname, port, Math.min(timeoutMs, 15000))
+                tunneledTls(proxy, parsed.hostname, port, Math.min(idleMs, timeoutMs, 15000))
                   .then(sock => cb(null, sock))
                   .catch(err => cb(err as Error));
               };
@@ -578,12 +579,15 @@ export class HttpAdapter implements AgentProvider {
               res.on('end', () => consume(decoder.end()));
             };
             const code = res.statusCode ?? 0;
+            responseStatus = code;
+            retryAfter = res.headers['retry-after'];
             if (code < 200 || code >= 300) {
               // 非 2xx：读完整 body 当错误信息。各家把真正的理由放在 body 里
               // （限流、模型名写错、key 无效……），只看状态码等于浪费一次排查。
               let buf = '';
               readBody(chunk => { buf += chunk; });
               res.on('end', () => {
+                permanent = /insufficient[_ -]?(quota|balance)|quota[_ -]?exceeded|billing|余额不足|额度用尽|配额耗尽/i.test(buf);
                 const detail = buf.slice(0, 400) || res.statusMessage;
                 const message = appendFailureAdvice(
                   this.descriptor.id,
@@ -612,7 +616,24 @@ export class HttpAdapter implements AgentProvider {
               try {
                 const payload = JSON.parse(data);
                 observeResponse(payload);
-                handler(payload, emitReply);
+                // Reasoning and partial tool arguments do not always produce visible text.
+                const delta = payload?.choices?.[0]?.delta ?? payload?.delta;
+                const thinking = [delta?.reasoning_content, delta?.reasoning, delta?.thinking]
+                  .some(value => typeof value === 'string' && value.trim());
+                if (thinking && (lastThinkingAt === undefined || Date.now() - lastThinkingAt >= 60_000)) {
+                  // 让首字护栏知道模型已开始工作，不把供应商的隐藏推理内容传给界面。
+                  lastThinkingAt = Date.now();
+                  emit({ type: 'thinking', content: '', redacted: true });
+                }
+                if (thinking || delta?.partial_json ||
+                    (Array.isArray(delta?.tool_calls) && delta.tool_calls.some(
+                      (call: { function?: { arguments?: string } }) => call?.function?.arguments))) {
+                  idle.refresh();
+                }
+                handler(payload, event => {
+                  if (event.type === 'text' && event.content) idle.refresh();
+                  emitReply(event);
+                });
               } catch {
                 // 单行解析失败不该中断整条流：SSE 里常见心跳/注释行
               }
@@ -622,7 +643,7 @@ export class HttpAdapter implements AgentProvider {
             // 不认这种响应的话，回复会被逐行当 SSE 丢掉，表现为「成功但无输出」。
             if (!String(res.headers['content-type'] ?? '').includes('text/event-stream')) {
               let raw = '';
-              readBody(chunk => { raw += chunk; });
+              readBody(chunk => { if (chunk) idle.refresh(); raw += chunk; });
               res.on('end', () => {
                 try {
                   const payload = JSON.parse(raw);
@@ -650,35 +671,37 @@ export class HttpAdapter implements AgentProvider {
             });
           });
 
-          const timer = setTimeout(() => {
-            killed = true;
-            req.destroy(new Error('请求超时'));
-          }, timeoutMs);
-          timer.unref?.();
+          const expire = (message: string) => {
+            req.destroy(new Error(message));
+          };
+          const idle = setTimeout(expire, idleMs, '模型长时间没有返回进度，请求超时。');
+          const total = setTimeout(expire, Math.max(1, timeoutMs - (Date.now() - started)), '已达到单轮运行时限，请求超时。');
+          idle.unref();
+          total.unref();
+          req.once('close', () => {
+            clearTimeout(idle);
+            clearTimeout(total);
+          });
 
           req.on('error', (err: Error) => reject(err));
           req.once('finish', () => { trafficBytes = (trafficBytes ?? 0) + requestBytes; });
-          activeRequest = req;
-          this.running.set(ctx.sessionId, req);
           req.end(payload);
-        };
-
-        // 有代理就先走隧道；隧道本身失败（代理挂了）时退回直连一次，
-        // 避免「代理不可用」被误判成「模型不可用」。
-        if (proxy && isHttps) {
-          requestOnce(true);
-        } else {
-          requestOnce(false);
+        });
+        // Retry only rejected requests or failures before establishing a connection.
+        // Never replay a lost response, partial stream, tool call or an exhausted account.
+        for (let attempt = 0; ; attempt++) {
+          responseStatus = undefined;
+          retryAfter = undefined;
+          try {
+            await requestOnce();
+            break;
+          } catch (err) {
+            const wait = retryDelay(responseStatus, (err as NodeJS.ErrnoException).code, retryAfter, attempt);
+            if (permanent || signal.aborted || ctx.sessionId?.startsWith('canary:') || wait === undefined ||
+                Date.now() - started + wait >= Math.min(idleMs, timeoutMs)) throw err;
+            await delay(wait, undefined, { signal });
+          }
         }
-
-        // 中止信号。**必须在 Promise 之外注册、在主协程的 finally 里注销**：
-        // 写在 new Promise 的执行体里的话，promise 完成后就没机会再调用它，
-        // abort signal 上的 listener 会随每次对话泄漏一个。
-        abortLink.off = linkAbort(ctx.signal, () => {
-          killed = true;
-          activeRequest?.destroy(new Error('已取消'));
-        });
-        });
         // 正常走完（没有异常）也要 finish()：它负责 emit done 并 close queue。
         // 少了这一句，stream-json 全收完了但队列永不关闭，前端会一直等。
         // （重构时漏过一次，症状是"只有 init、然后永久挂住"。）
@@ -686,7 +709,7 @@ export class HttpAdapter implements AgentProvider {
       } catch (err) {
         const msg = (err as Error).message || String(err);
         // 主动取消不当作错误播报：调用方已经走了，没人听
-        if (killed && /已取消/.test(msg)) {
+        if (signal.aborted) {
           queue.close();
           return;
         }
@@ -702,16 +725,21 @@ export class HttpAdapter implements AgentProvider {
     try {
       for await (const ev of queue) yield ev;
     } finally {
-      abortLink.off?.();
-      if (this.running.get(ctx.sessionId) === activeRequest) this.running.delete(ctx.sessionId);
+      controller.abort();
+      if (this.running.get(ctx.sessionId) === controller) this.running.delete(ctx.sessionId);
     }
   }
 
   abort(sessionId: string): void {
-    const req = this.running.get(sessionId);
-    if (req && !req.destroyed) {
-      req.destroy(new Error('已取消'));
-      this.running.delete(sessionId);
-    }
+    this.running.get(sessionId)?.abort();
   }
+}
+
+function retryDelay(status: number | undefined, code: string | undefined, after: string | undefined, attempt: number) {
+  if (attempt >= 2) return;
+  if (status !== 429 && status !== 503 && !(status === undefined &&
+    ['ECONNREFUSED', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code ?? ''))) return;
+  if (!after) return 1000 * 2 ** attempt;
+  const ms = /^\d+$/.test(after) ? Number(after) * 1000 : Date.parse(after) - Date.now();
+  if (Number.isFinite(ms) && ms <= 5 * 60_000) return Math.max(250, ms);
 }

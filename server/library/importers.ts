@@ -23,10 +23,10 @@ import {
   pruneConversations,
   setMeta,
 } from './store.js';
-import { importScansciPapers } from './scansci.js';
-import { openChatmemDatabase } from './local-memory.js';
+import { openChatmemDatabase } from './chatmem-source.js';
+import { LocalReceipts, receiptsCurrent } from './local-usage.js';
 import { importAgentHistories } from './agent-history.js';
-import { migrateLegacyMemories } from './migrate-memory.js';
+
 
 type SqliteDb = DatabaseSync;
 
@@ -192,7 +192,7 @@ export interface ImportResult {
   reviewRequired?: number;
 }
 
-export function importZcode(): ImportResult {
+export function importZcode(usageOnly = false, initialize = false): ImportResult {
   const dbPath = path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite');
   const src = openReadonly(dbPath);
   if (!src) return { source: 'zcode', imported: 0, skipped: 0, error: 'zcode db 不存在' };
@@ -231,11 +231,15 @@ export function importZcode(): ImportResult {
       }
       const title = (s.title || '').trim().slice(0, 200) || null;
       const previous = indexed.get(`zcode:${s.id}`);
-      if (previous && previous.updated_at === ms(s.time_updated) && previous.title === title && previous.project_dir === (s.directory || null)) {
-        kept.add(String(s.id));
+      const current = previous && (initialize || previous.updated_at === ms(s.time_updated) && previous.title === title && previous.project_dir === (s.directory || null));
+      const key = 'zcode:' + s.id;
+      const version = String(s.time_updated);
+      if (current || usageOnly) kept.add(String(s.id));
+      if ((usageOnly && !previous) || ((current || usageOnly) && receiptsCurrent(key, version))) {
         skipped += 1;
         continue;
       }
+      const receipts = new LocalReceipts();
       const rows = msgStmt.all(s.id) as Array<{ id: string; data: string; time_created: number | null }>;
       const messages: LibraryMessage[] = [];
       /**
@@ -272,19 +276,22 @@ export function importZcode(): ImportResult {
         const ts = ms(m.time_created);
 
         if (role === 'user') {
+          // ZCode stores injected instructions and context as synthetic user messages.
+          if (md.synthetic === true) continue;
           const texts: string[] = [];
           for (const pd of parts) {
-            if (pd.type === 'text' && typeof pd.text === 'string' && !isSyntheticText(pd.text)) {
+            if (pd.synthetic !== true && pd.type === 'text' && typeof pd.text === 'string' && !isSyntheticText(pd.text)) {
               texts.push(pd.text);
             }
           }
           // 没有 part 表（老库）时才退回 message.data.content
-          if (!texts.length && typeof md.content === 'string') {
+          if (!texts.length && !parts.some(pd => pd.synthetic === true) && typeof md.content === 'string') {
             const c = md.content.trim();
             if (c && !isSyntheticText(c) && !isNoise(c)) texts.push(md.content);
           }
           if (!texts.length) continue;
           flush();
+          receipts.user(messages.length);
           const content = texts.join('\n').trim().slice(0, 50000);
           messages.push({
             seq: 0,
@@ -298,6 +305,7 @@ export function importZcode(): ImportResult {
         }
 
         if (role !== 'assistant') continue;
+        receipts.assistant('zcode', md);
         if (!acc) acc = { segs: [], texts: [], ts };
         for (const pd of parts) {
           if (pd.type === 'text' && typeof pd.text === 'string') {
@@ -328,6 +336,11 @@ export function importZcode(): ImportResult {
       messages.forEach((m, i) => {
         m.seq = i;
       });
+      if (current || usageOnly) {
+        receipts.save(key, messages, version);
+        skipped++;
+        continue;
+      }
       upsertConversation(
         {
           conv_key: `zcode:${s.id}`,
@@ -342,11 +355,12 @@ export function importZcode(): ImportResult {
         },
         messages
       );
+      receipts.save(key, messages, version);
       kept.add(String(s.id));
       imported += 1;
     }
     // 派生库跟随源库：本次扫描没有保留的会话（源已删除 / 过滤后为空）从库里移除
-    pruneConversations('zcode', [...kept]);
+    if (!usageOnly && !initialize) pruneConversations('zcode', [...kept]);
     return { source: 'zcode', imported, skipped };
   } catch (err) {
     return { source: 'zcode', imported: 0, skipped: 0, error: (err as Error).message };
@@ -465,7 +479,7 @@ export function importOwn(sessionId?: string): ImportResult {
 
 // ─────────────────────────── ChatMem ───────────────────────────
 
-export function importChatmem(): ImportResult {
+export function importChatmem(initialize = false): ImportResult {
   const src = openChatmemDatabase();
   if (!src) return { source: 'chatmem', imported: 0, skipped: 0 };
   try {
@@ -511,6 +525,7 @@ export function importChatmem(): ImportResult {
         continue;
       }
       const previous = indexed.get(key);
+      if (initialize && previous) { skipped++; continue; }
       const updatedAt = ms(c.updated_at);
       if (previous && typeof previous.updated_at === 'number' && (updatedAt === null || previous.updated_at > updatedAt)) {
         skipped += 1;
@@ -578,6 +593,19 @@ export interface SyncSummary {
 }
 
 let activeSync: Promise<SyncSummary> | undefined;
+export const syncInProgress = () => !!activeSync;
+
+// This path deliberately excludes Clab chats, memory migration, pruning
+// and paper imports. Missing optional providers are normal on a new device.
+export async function runUsageImport(initialize: boolean): Promise<boolean> {
+  const results: ImportResult[] = [];
+  if (fs.existsSync(path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite'))) {
+    results.push(importZcode(!initialize, initialize));
+  }
+  if (initialize) results.push(importChatmem(true));
+  results.push(...await importAgentHistories(!initialize, initialize));
+  return !results.some(row => row.error);
+}
 
 export function runImportAll(conversationsOnly = false): Promise<SyncSummary> {
   activeSync ??= syncLibrary(conversationsOnly).finally(() => { activeSync = undefined; });
@@ -587,7 +615,8 @@ export function runImportAll(conversationsOnly = false): Promise<SyncSummary> {
 async function syncLibrary(conversationsOnly: boolean): Promise<SyncSummary> {
   const t0 = Date.now();
   const results: ImportResult[] = [];
-  for (const fn of [importZcode, importOwn, importChatmem, ...(conversationsOnly ? [] : [importScansciPapers])]) {
+  const papers = conversationsOnly ? [] : [(await import('./scansci.js')).importScansciPapers];
+  for (const fn of [importZcode, importOwn, importChatmem, ...papers]) {
     try {
       results.push(fn());
     } catch (err) {
@@ -595,7 +624,7 @@ async function syncLibrary(conversationsOnly: boolean): Promise<SyncSummary> {
     }
   }
   results.push(...await importAgentHistories());
-  results.push(migrateLegacyMemories());
+  results.push((await import('./migrate-memory.js')).migrateLegacyMemories());
   const summary: SyncSummary = {
     startedAt: new Date(t0).toISOString(),
     elapsedMs: Date.now() - t0,

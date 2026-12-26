@@ -98,6 +98,13 @@ CREATE TABLE IF NOT EXISTS msg (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_conv ON msg(conv_key);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS local_usage (
+  conv_key TEXT PRIMARY KEY,
+  version TEXT NOT NULL,
+  receipts TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS purge_local_usage AFTER DELETE ON conv
+BEGIN DELETE FROM local_usage WHERE conv_key=OLD.conv_key; END;
 CREATE TABLE IF NOT EXISTS deleted_conversation (
   conv_key TEXT PRIMARY KEY
 );
@@ -349,6 +356,7 @@ function removeLibraryMessages(d: DatabaseSync, key: string): void {
         EXCEPT SELECT content FROM msg WHERE conv_key <> ? AND content IN (SELECT content FROM removed)
       )`).run(key, key);
   }
+  d.prepare('DELETE FROM local_usage WHERE conv_key = ?').run(key);
   d.prepare('DELETE FROM msg WHERE conv_key = ?').run(key);
 }
 
@@ -487,6 +495,7 @@ interface ConversationFilters {
   external?: boolean;
   project?: string;
   liveSessionIds?: readonly string[];
+  linkedKeys?: readonly string[];
   archived?: boolean;
 }
 
@@ -499,6 +508,10 @@ function conversationFilters(opts: ConversationFilters) {
   if (opts.archived !== undefined) {
     where.push('archived = ?');
     args.push(Number(opts.archived));
+  }
+  if (opts.linkedKeys?.length) {
+    where.push("conv_key NOT IN (SELECT value FROM json_each(?))");
+    args.push(JSON.stringify(opts.linkedKeys));
   }
   if (opts.liveSessionIds?.length) {
     where.push("NOT (source = 'own' AND source_id IN (SELECT value FROM json_each(?)))");

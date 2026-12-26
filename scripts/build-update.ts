@@ -4,14 +4,16 @@
  * 产物（默认写到 `release/update/`）：
  *   · `app-<version>.asar`         —— 从 `release/win-unpacked/resources/app.asar` 拷出
  *   · `Clab-<version>-x64-full.zip` —— 完整包（win-unpacked 整目录）
- *   · `latest.json`                —— 已签名的清单
+ *   · `latest.json`                —— 供旧客户端使用的签名清单
+ *   · `latest-v2.json`             —— 包含构建号与差分信息的独立签名清单
+ *   · `*.asar.br` / `*.delta.br`   —— 压缩代码包与通过回放校验的差分包
  *
  * 前置：先跑 `npm run electron:build`（或 CI 里 `node scripts/build-installer.mjs --dir`）
  * 让 `release/win-unpacked/` 存在。
  *
  * 用法：
  *   npx tsx scripts/build-update.ts \
- *     --version 1.1.0 --notes "修复了…" \
+ *     --version 0.2.0 --base-dir release/update-bases --notes "修复了…" \
  *     --key .tmp/update-signing-key.json
  *
  * 私钥优先级：`--key <文件>` > 环境变量 `CLAB_UPDATE_PRIVATE_KEY`（base64 PKCS#8）。
@@ -29,8 +31,10 @@ import path from 'node:path';
 import process from 'node:process';
 import { createHash, createPrivateKey, sign } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { buildPayloads } from './update-payloads.js';
 import {
   canonicalManifestBody,
+  parseManifest,
   isValidVersion,
   verifyManifestSignature,
 } from '../shared/update-manifest.js';
@@ -38,6 +42,7 @@ import { UPDATE_PUBLIC_KEY_BASE64 } from '../electron/updater/config.js';
 import {
   UPDATE_REPO_SLUG,
   UPDATE_SCHEMA_VERSION,
+  DELTA_SCHEMA_VERSION,
   type UpdateAsset,
   type UpdateManifest,
 } from '../shared/update.js';
@@ -178,6 +183,10 @@ function loadPrivateKey(): string {
   return '';
 }
 
+const delivery = await buildPayloads(
+  asarOut, path.resolve(arg('unpacked', asarSource + '.unpacked')!), outDir,
+  path.resolve(arg('base-dir', 'release/update-bases')!), version, asarAsset, assetUrl
+);
 const privateKey = createPrivateKey({
   key: Buffer.from(loadPrivateKey(), 'base64'),
   format: 'der',
@@ -200,6 +209,14 @@ if (!verifyManifestSignature(manifest, UPDATE_PUBLIC_KEY_BASE64).ok) {
 }
 
 const manifestPath = path.join(outDir, 'latest.json');
+const v2 = { ...manifest, schemaVersion: DELTA_SCHEMA_VERSION, delivery, signature: '' };
+v2.signature = sign(null, Buffer.from(canonicalManifestBody(v2), 'utf8'), privateKey).toString('base64');
+const parsed = parseManifest(v2);
+if (!parsed.manifest || !verifyManifestSignature(parsed.manifest, UPDATE_PUBLIC_KEY_BASE64).ok) {
+  fail(parsed.error ?? '差分清单签名验证失败');
+}
+fs.writeFileSync(path.join(outDir, 'latest-v2.json'), JSON.stringify(v2, null, 2) + '\n', 'utf8');
+console.log('构建 #' + delivery.build, '压缩代码包', delivery.compressed.size, '差分包', delivery.deltas.map(d => d.size));
 fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
 
 /* ── 汇报 ─────────────────────────────────────────────────── */
@@ -210,7 +227,7 @@ console.log(`  版本           v${version}（runtime Electron ${runtimeVersion}
 console.log(`  代码层 asar    ${asarOut}（${mb(asarDigest.size)}）`);
 console.log(`  完整包 zip     ${fullOut}（${mb(fullDigest.size)}）`);
 console.log(`  清单           ${manifestPath}`);
-console.log('\n上传到同一 Release（tag v' + version + '）：');
-console.log(`  gh release create v${version} --title "Clab v${version}" --notes-file <说明文件> \\`);
-console.log(`    "${asarOut}" "${fullOut}" "${manifestPath}"`);
-console.log('\n本地验证整条链路：npm run verify:a171-update\n');
+console.log('  差分清单       ' + path.join(outDir, 'latest-v2.json'));
+console.log('  压缩代码包     ' + delivery.compressed.name);
+for (const delta of delivery.deltas) console.log('  差分包         ' + delta.name);
+console.log('\n本地验证更新流程可运行 npm run verify:a171-update 和 node --import tsx scripts/verify-delta-update.ts\n');

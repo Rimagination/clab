@@ -2,7 +2,7 @@ import path from 'node:path';
 import https from 'node:https';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import { type AgentRuntime, runtimeBusy } from '../../shared/agent-runtime.js';
+import { type AgentRuntime, type runtimeEvidence, runtimeBusy } from '../../shared/agent-runtime.js';
 import { AcpRegistryError, createAcpRegistry, resolveRegistryDistribution, resolveRegistryPlatformTarget, type AcpRegistryAgent } from './acpRegistry.js';
 import { activeRuntime, activateRuntime, runtimeRoot, runtimeSources, stableVersion } from './runtimeFiles.js';
 import { withSystemHttpsProxy } from './antigravityNetwork.js';
@@ -15,7 +15,7 @@ import {
 type Client = ReturnType<typeof createAcpRegistry>;
 type Dependencies = {
   busy: () => boolean;
-  installed: (id: string) => boolean;
+  detect: (id: string) => Promise<ReturnType<typeof runtimeEvidence>>;
   probe: (id: string) => Promise<boolean>;
   client?: (signal: AbortSignal, progress: (bytes: number) => void) => Pick<Client, 'resolveBuiltin' | 'stageBuiltin'>;
 };
@@ -113,6 +113,20 @@ export function createRuntimeManager(deps: Dependencies) {
     const vendor = vendors.find(v => v.id === id);
     let changed = false;
     try {
+      if (task.phase === 'detecting') {
+        const evidence = await deps.detect(id);
+        signal.throwIfAborted();
+        if (evidence === 'present') {
+          task.phase = 'idle';
+          task.reused = true;
+          return;
+        }
+        if (evidence !== 'missing' || prior || task.bundled) {
+          throw new Error(evidence === 'uncertain' ? '检测未完成，请稍后重新检测。' : '已找到运行组件，请查看连接详情或手动修复。');
+        }
+        if (task.blocked) throw new Error(task.blocked);
+        task.phase = 'installing';
+      }
       if (vendor) {
         const accepted = startVendorComponentDownload(vendor.id);
         if (!accepted.ok) throw new Error(accepted.error);
@@ -181,20 +195,21 @@ export function createRuntimeManager(deps: Dependencies) {
       const current = status(id);
       if (!current) throw new Error('此助手没有受管安装方式。');
       if (action === 'cancel') {
-        if (current.phase !== 'installing') throw new Error('没有可取消的安装任务。');
+        if (current.phase !== 'installing' && current.phase !== 'detecting') throw new Error('没有可取消的安装任务。');
         controllers.get(id)?.abort();
         const vendor = vendors.find(v => v.id === id);
         if (vendor) cancelVendorComponentDownload(vendor.id);
         return;
       }
       if (runtimeBusy(current) || controllers.has(id)) throw new Error('该助手正在处理，请稍候。');
-      if (action === 'install' && (deps.installed(id) || current.managed)) throw new Error('已安装，请重新检测。');
+      if (action === 'install' && (current.managed || current.bundled)) throw new Error('已安装，请重新检测。');
       if (action !== 'install' && !activeRuntime(id)) throw new Error('只更新由 Clab 管理的安装。');
       if (action === 'update' && !current.update) throw new Error('请先检查可用更新。');
       if (action === 'update' && deps.busy()) throw new Error('有任务正在运行，请在任务结束后更新。');
-      if (current.blocked) throw new Error(current.blocked);
+      if (current.blocked && action !== 'install') throw new Error(current.blocked);
       const controller = new AbortController();
-      const task: AgentRuntime = { ...current, error: undefined, bytes: undefined, phase: action === 'check' ? 'checking' : 'installing' };
+      const task: AgentRuntime = { ...current, error: undefined, reused: false, bytes: undefined,
+        phase: action === 'check' ? 'checking' : action === 'install' ? 'detecting' : 'installing' };
       states.set(id, task);
       controllers.set(id, controller);
       void perform(task, action === 'check', controller).catch(() => {

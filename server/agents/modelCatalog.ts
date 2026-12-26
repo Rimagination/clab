@@ -37,7 +37,7 @@ import path from 'path';
 import { dataDirPath } from '../paths.js';
 import { modelTagKind } from '../../shared/model-tag.js';
 import { makeProvenance, type Provenance } from '../../shared/provenance.js';
-import { expandPath, findExecutable, findOpenCodeCli, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
+import { findAgentExecutable, resolveAnyLaunchTarget, runCapture } from './probe.js';
 import { OPENCODE_CATALOG_SNAPSHOT } from './opencodeCatalogSnapshot.js';
 import { readQoderRates } from './qoder-rates.js';
 import {
@@ -220,7 +220,7 @@ const CATALOG_SOURCES: Record<string, CatalogSource> = {
   qoder: {
     cli: { bin: 'qodercli', args: ['--list-models'] },
     format: 'qoder',
-    extraDirs: ['%USERPROFILE%\\.qoder\\bin\\qodercli'],
+    extraDirs: ['%USERPROFILE%\\.qoder\\bin\\qodercli', '%USERPROFILE%\\.qoder\\bin'],
     fallbackProviders: [],
   },
   // 国内版（A76）：命令名是 `qoderclicn`（@qodercn-ai/qoderclicn 的 bin 名）。
@@ -280,6 +280,7 @@ const CATALOG_SOURCES: Record<string, CatalogSource> = {
   pi: {
     cli: { bin: 'pi', args: ['--list-models'] },
     format: 'pi-table',
+    extraDirs: ['%LOCALAPPDATA%\\hermes\\node'],
     fallbackProviders: [],
   },
 };
@@ -959,12 +960,8 @@ function childEnv(): NodeJS.ProcessEnv {
   };
 }
 
-function resolveCatalogTarget(spec: {
-  bin: string;
-  extraDirs?: string[];
-}) {
-  const binPath = runtimeForCommand(spec.bin) ?? (spec.bin === 'opencode' ? findOpenCodeCli() :
-    findExecutable(spec.bin, [...(spec.extraDirs ?? []).map(expandPath), ...userAgentBinDirs()]));
+function resolveCatalogTarget(spec: NonNullable<CatalogSource['cli']>, extraPaths?: string[]) {
+  const binPath = runtimeForCommand(spec.bin) ?? findAgentExecutable({ extraPaths }, spec.bin);
   if (!binPath) return null;
   const target = resolveAnyLaunchTarget(binPath);
   if (target.problem) {
@@ -975,7 +972,7 @@ function resolveCatalogTarget(spec: {
 }
 
 /** 跑一次 CLI 枚举，返回 stdout；失败（未安装 / 非 0 退出）返回 null */
-async function runCliEnumeration(spec: NonNullable<CatalogSource['cli']>, target = resolveCatalogTarget(spec)): Promise<string | null> {
+async function runCliEnumeration(spec: NonNullable<CatalogSource['cli']>, target: ReturnType<typeof resolveCatalogTarget>): Promise<string | null> {
   if (!target) return null;
   const res = await runCapture(target, spec.args, {
     timeoutMs: CLI_TIMEOUT_MS,
@@ -1085,7 +1082,7 @@ async function refreshPiCatalog(): Promise<boolean> {
     }
     const src = CATALOG_SOURCES.pi;
     if (!src.cli) return false;
-    const stdout = await runCliEnumeration(src.cli);
+    const stdout = await runCliEnumeration(src.cli, resolveCatalogTarget(src.cli, src.extraDirs));
     if (stdout === null) return false;
     const parsed = parsePiModels(stdout);
     const allowed = new Set(filterPiModelRefsForConfig(parsed.map(e => e.id)));
@@ -1143,7 +1140,7 @@ async function refreshCatalog(): Promise<CatalogState> {
   const enumerated = await Promise.all(
     Object.entries(CATALOG_SOURCES).map(async ([agentId, src]) => {
       if (!src.cli) return null;
-      const target = resolveCatalogTarget(src.cli);
+      const target = resolveCatalogTarget(src.cli, src.extraDirs);
       if (!target) return null;
       // Only enrich the CLI list. The SDK catalog can include extra models
       // that are unavailable in a CLI session, and never applies to Qoder CN.

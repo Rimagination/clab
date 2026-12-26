@@ -82,6 +82,22 @@ try {
   }
   console.log('PASS mixed default and explicit models, next-turn reset and invalid overrides rejected before any call');
 
+  const modelPath = 'team-blueprints/'+paired+'/models';
+  const assign = async (agent, model, expected = '') => JSON.parse(await post(modelPath, {agent,model,expected})).defaults;
+  assert.deepEqual(await assign('opencode',openCodeModel),{opencode:openCodeModel});
+  await send('@Pi @OpenCode 请分别回答',paired,{replyModels:{pi:piModel}});
+  assert.deepEqual(modelsUsed(),{...defaults,pi:piModel,opencode:openCodeModel});
+  await send('@Pi @OpenCode 请分别回答',paired);
+  assert.deepEqual(modelsUsed(),{...defaults,opencode:openCodeModel});
+  await send('@Pi @OpenCode 请分别回答',make());
+  assert.deepEqual(modelsUsed(),defaults);
+  for (const [agent,model,status] of [['codex','unknown',400],['opencode','',409]]) {
+    const res=await fetch(local+'/api/'+modelPath,{method:'POST',headers:{...headers,'Content-Type':'application/json'},
+      body:JSON.stringify({agent,model,expected:''})});
+    assert.equal(res.status,status);
+  }
+  assert.deepEqual(await assign('opencode','',openCodeModel),{});
+  console.log('PASS member defaults, per-turn overrides, group isolation, stale writes and reset');
   assert.equal(decideGroup('RAG 是不是已经过时了？').mode,'discussion');
   assert.equal(decideGroup('简单说一下 RAG 是不是已经过时了？').mode,'solo');
   assert.equal(decideGroup('如何写一篇综述，需要检索和整理哪些资料？').mode,'solo');

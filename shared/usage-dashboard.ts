@@ -1,6 +1,7 @@
 import type { ProviderFailure } from './turn-provider-receipt';
 
 export const USAGE_WINDOWS = [1, 7, 30] as const;
+export type UsageScope = 'all' | 'clab' | 'local';
 export type UsageWindow = (typeof USAGE_WINDOWS)[number];
 export const USAGE_DIMENSIONS = ['model', 'modelProvider', 'provider', 'agent'] as const;
 export type UsageDimension = (typeof USAGE_DIMENSIONS)[number];
@@ -42,6 +43,9 @@ export interface UsageRequest extends UsageRoute {
   cacheHitRate: number | null;
   costUsd: number | null;
   trafficBytes: number | null;
+  estimatedCostUsd?: number | null;
+  workbuddyCredits?: number | null;
+  durationKind?: 'api' | 'elapsed';
   qoderCredits: number | null;
   qoderSessionCredits: number | null;
   tokensOmitted: boolean;
@@ -58,7 +62,11 @@ export interface UsageChannel extends UsageRoute {
   speedSamples: number;
 }
 
+export type LocalUsageState = 'available' | 'initializing' | 'backfilling' | 'syncing' | 'ready' | 'empty' | 'partial' | 'failed';
+
 export interface UsageDashboard {
+  localState?: LocalUsageState;
+  imported: number;
   channels: UsageChannel[];
   requests: UsageRequest[];
   models: string[];
@@ -75,6 +83,8 @@ export interface UsageSummary {
   cachedTokens: number | null;
   cacheHitRate: UsageMeasure;
   credits: number | null;
+  workbuddyCredits?: number | null;
+  estimatedCostUsd?: number | null;
 }
 
 export interface UsageBreakdown extends UsageRoute {

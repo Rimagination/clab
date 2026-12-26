@@ -394,6 +394,18 @@ async function collect(
   let presetRequest: { headers: http.IncomingHttpHeaders; body: Record<string, unknown> } | undefined;
   const server = http.createServer(async (req, res) => {
     const url = req.url ?? '';
+    if (url.startsWith('/timing/')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      let tick = 0;
+      const pulse = setInterval(() => {
+        const delta = ++tick <= 4 ? { reasoning_content: 'thinking' } : { content: 'progress' };
+        res.write(url.endsWith('stalled') ? ': ping\n\ndata: {"choices":[]}\n\n'
+          : 'data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n');
+        if (tick === 7) res.end();
+      }, 150);
+      res.once('close', () => clearInterval(pulse));
+      return;
+    }
     if (url.startsWith('/err500')) {
       res.writeHead(500, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: { message: '内部错误详情' } }));
@@ -434,6 +446,29 @@ async function collect(
   process.env.ARK_API_KEY = 'test-key-not-real';
 
   try {
+    for (const scenario of ['active', 'stalled', 'capped']) {
+      const adapter = new HttpAdapter({
+        descriptor: { id: 'local-timing', name: 'Test', kind: 'http', capabilities: ['chat'] },
+        http: {
+          dialect: 'openai', host: '127.0.0.1:' + port, defaultModel: 'test-model',
+          url: 'http://127.0.0.1:' + port + '/timing/' + scenario,
+          idleTimeoutMs: 500, timeoutMs: scenario === 'capped' ? 450 : 3500,
+        },
+        authEnvs: ['ARK_API_KEY'],
+      });
+      const events = await collect(adapter.send({ sessionId: scenario, prompt: 'hi' }));
+      const error = events.find(e => e.type === 'error');
+      if (scenario === 'active') {
+        ok(!error && events.filter(e => e.type === 'text').length === 3, '连续思考和正文增量均能延长 HTTP 静默计时');
+        const progress = events.filter(e => e.type === 'thinking');
+        ok(progress.length === 1 && progress[0]?.redacted === true && progress[0].content === '',
+          'HTTP 隐藏推理仅报告一次进度，首字计时可以撤销，内容不外传');
+      } else {
+        ok(error?.type === 'error' && error.message.includes(scenario === 'capped' ? '单轮运行时限' : '没有返回进度'),
+          'HTTP 心跳不能延长静默计时，持续输出也受显式总时限约束 ' + scenario);
+      }
+    }
+
     for (const dialect of ['openai', 'anthropic', 'gemini'] as const) {
       const def: AgentDefinition = {
         descriptor: {

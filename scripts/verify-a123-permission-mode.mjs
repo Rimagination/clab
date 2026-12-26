@@ -577,9 +577,14 @@ async function main() {
     //（一对一/群聊/工作流）随聊天区迁 chat.ts。
     const chatRoutes = read('server/routes/chat.ts');
     const sessionRoutes = read('server/routes/sessions.ts');
-    ok(/permissionMode \|\| session\.permission_mode \|\| 'default'/.test(chatRoutes), '[5] 一对一：请求体 > 会话值 > default');
-    const fallbackHits = (chatRoutes.match(/permissionMode \|\| session\.permission_mode/g) ?? []).length;
-    ok(fallbackHits === 3, '[5] 群聊与工作流同口径（三处回落，漏一条就是半修）', `命中 ${fallbackHits}`);
+    ok(/requestedPermissionMode \|\|\s*session\.permission_mode \|\| \(assistant \? 'plan' : 'default'\)/.test(chatRoutes),
+      '[5] 单聊优先使用本轮档位，未指定才看会话和默认档');
+    const group = read('src/hooks/useGroupChat.ts');
+    ok((group.match(/await waitForSessionPermission\(currentSessionId, permissionMode\)/g) ?? []).length === 2 &&
+      (group.match(/sessionId: currentSessionId,\s*permissionMode,/g) ?? []).length === 2,
+      '[5] 群聊和工作流都等待权限保存并提交本轮档位');
+    ok(/permissionChanged\(permissionMode, existingSession\)/.test(chatRoutes) && /permissionChanged\(permissionMode, session\)/.test(chatRoutes),
+      '[5] 群聊与工作流都核对会话权限');
     ok(/function permissionModeOf/.test(sessionRoutes), '[5] 合法性有单一校验入口（非法值 400）');
 
     const sessions = read('src/hooks/useSessions.ts');

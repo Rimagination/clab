@@ -17,6 +17,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { localHistory, repetitionCounts } from './library/history-metrics.js';
 import { dataDirPath } from './paths.js';
 import type { WorkActivityDay } from '../shared/work-activity.js';
 
@@ -78,6 +79,15 @@ export function computeWorkActivity(): WorkActivityDay[] {
       day.userMessages += 1 - event.completed;
       if (event.sessionId) day.sessions.add(event.sessionId);
     }
+    const local = localHistory(chat);
+    for (const event of [...local.users, ...local.turns]) {
+      if (event.at === null || event.at < since * 1000 || event.at >= cursor.getTime()) continue;
+      const day = days.get(calendar.format(event.at));
+      if (!day) continue;
+      if ('agent' in event) day.completedRuns++;
+      else day.userMessages++;
+      day.sessions.add(event.session);
+    }
     return [...days].map(([date, { userMessages, completedRuns, sessions }]) => ({
       date, userMessages, completedRuns, activeSessions: sessions.size,
     }));
@@ -93,7 +103,7 @@ export interface AgentCardStats {
   week: number;
 }
 
-/** 名片三个真实指标：已完成轮次、近 20 轮平均耗时、本周交付（本地周一 00:00 起）。只读 chat.db。 */
+/** 合并已完成运行与本机已回复轮次，耗时只使用有计时的样本。 */
 export function computeAgentCardStats(agentId: string): AgentCardStats {
   const empty: AgentCardStats = { turns: 0, avgMs: null, sampleN: 0, week: 0 };
   if (!agentId || !agentId.trim()) return empty;
@@ -112,16 +122,20 @@ export function computeAgentCardStats(agentId: string): AgentCardStats {
       .prepare("SELECT COUNT(*) n FROM runs WHERE agent_id = ? AND status = 'finished' AND unixepoch(finished_at) >= ?")
       .get(id, monday.getTime() / 1000) as { n?: number } | undefined;
     const recent = chat
-      .prepare(`SELECT (julianday(finished_at) - julianday(started_at)) * 86400000 AS ms
-        FROM runs WHERE agent_id = ? AND status = 'finished' AND finished_at IS NOT NULL
+      .prepare(`SELECT unixepoch(finished_at)*1000 AS at, (julianday(finished_at) - julianday(started_at)) * 86400000 AS ms
+        FROM runs WHERE agent_id = ? AND status = 'finished' AND finished_at IS NOT NULL AND julianday(finished_at)>=julianday(started_at)
         ORDER BY finished_at DESC LIMIT 20`)
-      .all(id) as unknown as Array<{ ms?: number }>;
-    const samples = recent.map(r => Number(r?.ms)).filter(ms => Number.isFinite(ms) && ms >= 0);
+      .all(id) as unknown as Array<{ ms: number; at: number }>;
+    const local = localHistory(chat).turns.filter(t => t.agent === id);
+    for (const row of local) {
+      if (row.durationMs != null && row.at != null) recent.push({ ms: row.durationMs, at: row.at });
+    }
+    const samples = recent.sort((a, b) => b.at - a.at).slice(0, 20).map(r => r.ms);
     return {
-      turns: num(total?.n),
+      turns: num(total?.n) + local.length,
       avgMs: samples.length ? Math.round(samples.reduce((a, b) => a + b, 0) / samples.length) : null,
       sampleN: samples.length,
-      week: num(weekRow?.n),
+      week: num(weekRow?.n) + local.filter(t => t.at != null && t.at >= monday.getTime() && t.at <= Date.now()).length,
     };
   } catch {
     return empty;
@@ -132,6 +146,7 @@ export function computeAgentCardStats(agentId: string): AgentCardStats {
 
 export interface MetricsOverview {
   generatedAt: string;
+  imported: { sessions: number; userMessages: number; turns: number; withTokens: number };
   sessions: { total: number; direct: number; group: number };
   tasks: {
     runsTotal: number;
@@ -175,6 +190,7 @@ export function computeMetrics(): MetricsOverview {
   const mem = openRo(path.join(dataDirPath, 'memory.db'));
   const out: MetricsOverview = {
     generatedAt: new Date().toISOString(),
+    imported: { sessions: 0, userMessages: 0, turns: 0, withTokens: 0 },
     sessions: { total: 0, direct: 0, group: 0 },
     tasks: { runsTotal: 0, runsFinished: 0, successRate: 0, escalateSessions: 0, escalateRate: 0, avgTurnsPerGroup: 0 },
     cost: { totalMessageTokens: 0, avgTokensPerGroupSession: 0, sessionsWithUsage: 0 },
@@ -194,12 +210,15 @@ export function computeMetrics(): MetricsOverview {
 
   try {
     if (chat) {
+      const local = localHistory(chat);
+      const metered = local.turns.filter(t => t.tokens != null);
+      out.imported = { sessions: local.sessions.size, userMessages: local.users.length, turns: local.turns.length, withTokens: metered.length };
       // 会话
       if (tableExists(chat, 'sessions')) {
         const r = chat
           .prepare("SELECT COUNT(*) n, SUM(CASE WHEN kind='group' THEN 1 ELSE 0 END) g FROM sessions")
           .get() as { n?: number; g?: number };
-        out.sessions.total = num(r?.n);
+        out.sessions.total = num(r?.n) + local.sessions.size;
         out.sessions.group = num(r?.g);
         out.sessions.direct = out.sessions.total - out.sessions.group;
       }
@@ -250,8 +269,11 @@ export function computeMetrics(): MetricsOverview {
           t?: number;
           s?: number;
         };
-        out.cost.totalMessageTokens = num(r?.t);
-        out.cost.sessionsWithUsage = num(r?.s);
+        out.cost.totalMessageTokens = num(r?.t) + metered.reduce((sum, t) => sum + t.tokens!, 0);
+        const covered = new Set(chat.prepare('SELECT DISTINCT session_id FROM messages WHERE tokens IS NOT NULL AND session_id IS NOT NULL')
+          .all().map(r => String(r.session_id)));
+        for (const t of metered) covered.add(t.session);
+        out.cost.sessionsWithUsage = covered.size;
         // 群会话平均
         const g = chat
           .prepare(
@@ -280,22 +302,7 @@ export function computeMetrics(): MetricsOverview {
       }
       // 重复解释率（用户消息跨会话重复的近似）
       if (tableExists(chat, 'messages')) {
-        const r = chat
-          .prepare(
-            `WITH u AS (
-               SELECT lower(replace(replace(substr(content,1,200),' ',''),char(10),'')) k, session_id
-               FROM messages WHERE role='user' AND length(content) >= 8
-             ), agg AS (
-               SELECT k, COUNT(*) c, COUNT(DISTINCT session_id) s FROM u GROUP BY k
-             )
-             SELECT SUM(c) total, SUM(CASE WHEN s>1 THEN c ELSE 0 END) rep FROM agg`
-          )
-          .get() as { total?: number; rep?: number };
-        out.repetition.userMessages = num(r?.total);
-        out.repetition.repeatedAcrossSessions = num(r?.rep);
-        out.repetition.rate = out.repetition.userMessages
-          ? out.repetition.repeatedAcrossSessions / out.repetition.userMessages
-          : 0;
+        out.repetition = repetitionCounts(chat, local);
       }
     }
   } catch {

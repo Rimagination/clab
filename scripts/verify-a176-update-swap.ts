@@ -38,6 +38,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs, { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path, { join } from 'node:path';
@@ -153,9 +154,12 @@ function makeSandbox(label: string, healthTimeoutMs: number, lockTimeoutMs: numb
       {
         parentPid: 0,
         version: '1.0.9',
+        build: 2,
+        nonce: 'test-job-' + label,
         targetAsar: target,
         stagedAsar: staged,
         stagedSize: Buffer.byteLength(NEW),
+        stagedSha512: createHash('sha512').update(NEW).digest('base64'),
         backupPath: backup,
         markerPath: marker,
         healthPath: health,
@@ -209,7 +213,7 @@ function startHelper(sb: Sandbox): { child: ChildProcess; dummy: ChildProcess } 
   return { child, dummy };
 }
 
-function readMarker(sb: Sandbox): { state?: string; version?: string; error?: string } {
+function readMarker(sb: Sandbox): { state?: string; version?: string; build?: number; error?: string } {
   try {
     return JSON.parse(readFileSync(sb.marker, 'utf8'));
   } catch {
@@ -241,7 +245,8 @@ function armHealthSentinel(sb: Sandbox): void {
 async function writeHealthWhenReady(sb: Sandbox, timeoutMs = 8_000): Promise<boolean> {
   const cleared = await waitFor(() => !existsSync(sb.health), timeoutMs, 25);
   if (!cleared) return false;
-  writeFileSync(sb.health, JSON.stringify({ version: '1.0.9' }));
+  const { version, build, nonce } = JSON.parse(readFileSync(sb.jobPath, 'utf8'));
+  writeFileSync(sb.health, JSON.stringify({ version, build, nonce }));
   return true;
 }
 
@@ -312,21 +317,39 @@ async function scenarioA(): Promise<void> {
 }
 
 async function scenarioB(): Promise<void> {
-  console.log('\n[B] 新版本不写健康文件 → 必须自动回滚');
+  console.log('\n[B] 新版本没有有效的启动回执 → 必须自动回滚');
   const sb = makeSandbox('B', 2_500, 6_000);
   const checkUserData = checkUserDataAcrossVersions(sb);
+  armHealthSentinel(sb);
   const { child } = startHelper(sb);
   await waitFor(() => readText(sb.target) === NEW, 8_000);
   ok(readText(sb.target) === NEW, '先完成交换再等健康文件');
+  ok(await waitFor(() => readMarker(sb).state === 'unconfirmed' && !existsSync(sb.health), 1_500), '等待新任务清除旧回执');
+  writeFileSync(sb.health, JSON.stringify({ version: '1.0.9', build: 2, nonce: 'stale' }));
   await waitExit(child, 12_000);
 
   const marker = readMarker(sb);
   ok(readText(sb.target) === OLD, '健康超时后恢复旧 asar', readText(sb.target));
   checkUserData();
   ok(marker.state === 'rolled-back', '标记为 rolled-back', JSON.stringify(marker));
+  ok(marker.build === 2, '旧任务的同版本启动回执无效，回滚保留构建号');
   ok(marker.version === '1.0.9', '回滚标记里带版本号（界面要用它解释）', marker.version);
   ok(!existsSync(sb.backup), '回滚后 .bak 已被消费');
   cleanup(sb);
+}
+
+async function verifyStagedDigest(): Promise<void> {
+  const sb = makeSandbox('digest', 2_500, 6_000);
+  try {
+    writeFileSync(sb.staged, NEW.replace('NEW', 'BAD'));
+    const { child } = startHelper(sb);
+    ok(await waitExit(child, 12_000), '篡改暂存包后 helper 及时退出');
+    const marker = readMarker(sb);
+    ok(marker.state === 'failed' && !!marker.error?.includes('摘要不符'), '拒绝同大小的篡改包', JSON.stringify(marker));
+    ok(readText(sb.target) === OLD && !existsSync(sb.backup) && !existsSync(sb.target + '.new'), '拒绝篡改时不移动原包、不遗留新包');
+  } finally {
+    cleanup(sb);
+  }
 }
 
 async function scenarioC(): Promise<void> {
@@ -531,14 +554,11 @@ interface FakeOptions {
 }
 
 /**
- * 造一个「目标 asar 不存在」的假现场：helper 只会走**一次** rename（tmp → target），
- * 这样 attempts / 采样条数完全由 fake 配置决定，不会被备份那一次搅乱。
+ * 保留真实旧包作为回滚基准。放入和恢复各自按同一组假时钟参数独立模拟占用。
  * installDir 默认置空 → 跳过 PowerShell 进程枚举；K 组显式给快照，走真实判据。
  */
 function makeFakeSandbox(label: string, opts: FakeOptions): FakeSandbox {
   const base = mkdtempSync(join(tmpdir(), `clab a176 fake ${label} 空格 `));
-  // 目录要有（copyFileSync 往这里写 .new），但 target 文件**不造**：
-  // 这样 helper 只走一次 rename（tmp → target），attempts 完全由假配置决定
   mkdirSync(join(base, 'resources'), { recursive: true });
   mkdirSync(join(base, 'staging'), { recursive: true });
   const target = join(base, 'resources', 'app.asar');
@@ -550,6 +570,7 @@ function makeFakeSandbox(label: string, opts: FakeOptions): FakeSandbox {
   const backup = target + '.bak';
   const marker = join(base, 'staging', 'apply-state.json');
   const health = join(base, 'staging', 'health.json');
+  writeFileSync(target, OLD);
   writeFileSync(staged, NEW);
   writeFileSync(helper, SWAP_HELPER_SOURCE);
   writeFileSync(cfgPath, JSON.stringify(opts));
@@ -589,7 +610,7 @@ const path = require('node:path');
 const cfg = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 let fakeNow = 1000000;
-let renames = 0;
+const attempts = new Map();
 if (cfg.rollbackWall) {
   // NTP 回拨：墙钟每次读取都倒退 5 秒；单调时钟（hooks.now）不受影响
   let wall = Date.UTC(2026, 10, 4, 12, 0, 0);
@@ -603,7 +624,9 @@ globalThis.__CLAB_SWAP_HOOKS__ = {
   now: () => fakeNow,
   sleep: () => { fakeNow += cfg.stepMs; return Promise.resolve(); },
   rename: (from, to) => {
-    renames += 1;
+    if (to !== job.targetAsar) return fs.renameSync(from, to);
+    const renames = (attempts.get(from) || 0) + 1;
+    attempts.set(from, renames);
     if (renames <= cfg.failCount) { const e = new Error('EBUSY'); e.code = 'EBUSY'; throw e; }
     fs.renameSync(from, to);
   },
@@ -1042,6 +1065,7 @@ async function main(): Promise<void> {
   staticAsserts();
   await scenarioA();
   await scenarioB();
+  await verifyStagedDigest();
   await scenarioC();
   await scenarioG();
   await scenarioH();

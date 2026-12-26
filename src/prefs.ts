@@ -46,6 +46,8 @@ export interface Prefs {
   sidebarCollapsed?: boolean;
   glow?: GlowPrefs;
   defaultModel?: string;
+  keepAwakeWhileWorking?: boolean;
+  resumeInterruptedRuns?: boolean;
   sendWithModifier?: boolean;
   /** 关闭窗口的行为（A154），三档见 `shared/close-behavior.ts` */
   closeBehavior?: CloseBehavior;

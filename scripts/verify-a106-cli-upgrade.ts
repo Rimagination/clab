@@ -114,9 +114,10 @@ try {
     eq(resumedNoModel, ['exec', 'resume', '--skip-git-repo-check', '--json', 'sess-2', 'P'],
       '无模型时不塞 -m');
 
-    // resume 子命令的 --help 里没有 -s/--sandbox：续接会话沿用原沙箱，
-    // 传了只会报错。这条断言钉住「不传」。
-    ok(!resumed.some(a => a === '-s' || a === '--sandbox'), 'resume 不传 sandbox（子命令不支持）');
+    ok(!resumed.includes('-s'), '默认权限遵循本机配置');
+    const readOnly = codexDef.cli!.buildArgs('P', ctx({ resumeToken: 'sess-3', permissionMode: 'plan' }));
+    eq(readOnly, ['exec', '-s', 'read-only', 'resume', '--skip-git-repo-check', '--json', 'sess-3', 'P'],
+      '只读续接在 resume 前向 exec 传递沙箱');
   }
 
   // ── L1-2 argv：claude 续接 + 双向flag位置 ──────────────────────────────
@@ -609,17 +610,17 @@ setInterval(() => {}, 1000);
   // ── A205 / 2026-12-24：Qoder 家族超时默认值 + 引号提示归类 ──────────────
   console.log('\nA106-9 超时默认值与引号提示');
   {
-    eq(findDef('qoder').cli!.timeoutMs, undefined, 'qoder 不设总墙钟覆盖，走默认 60 分钟兜底（有进度就继续跑）');
-    eq(findDef('qoder-cn').cli!.timeoutMs, undefined, 'qoder-cn 不设总墙钟覆盖，走默认 60 分钟兜底');
+    eq(findDef('qoder').cli!.timeoutMs, undefined, 'qoder 不设总墙钟覆盖，走默认 6 小时兜底（有进度就继续跑）');
+    eq(findDef('qoder-cn').cli!.timeoutMs, undefined, 'qoder-cn 不设总墙钟覆盖，走默认 6 小时兜底');
     eq(findDef('qoder').cli!.idleTimeoutMs, undefined, 'qoder 不设静默覆盖，走默认 15 分钟看门狗');
     eq(findDef('qoder-cn').cli!.idleTimeoutMs, undefined, 'qoder-cn 不设静默覆盖，走默认 15 分钟看门狗');
     eq(findDef('zcode').cli!.timeoutMs, undefined, 'zcode 不设总墙钟覆盖，走默认兜底（有进度就继续跑）');
-    eq(DEFAULT_TIMEOUT_MS, 3_600_000, '总墙钟兜底默认 60 分钟（2026-11-20 重定义）');
+    eq(DEFAULT_TIMEOUT_MS, 6 * 60 * 60_000, '总墙钟兜底默认 6 小时（2026-11-20 重定义）');
     eq(DEFAULT_IDLE_TIMEOUT_MS, 900_000, '静默上限默认 15 分钟（2026-11-21 用户拍板放宽，无人值守场景）');
     eq(findDef('pi').cli!.idleTimeoutMs, 1_200_000, 'pi 静默单独放宽到 20 分钟（三层静默叠加）');
     const allCli = AGENT_DEFS.filter(d => d.cli);
     for (const d of allCli) {
-      eq(d.cli!.timeoutMs ?? DEFAULT_TIMEOUT_MS, 3_600_000, `${d.descriptor.id} 总墙钟 = 默认 60 分钟`);
+      eq(d.cli!.timeoutMs ?? DEFAULT_TIMEOUT_MS, 6 * 60 * 60_000, `${d.descriptor.id} 总墙钟 = 默认 6 小时`);
     }
 
     const msg = 'bash: line 1: unexpected EOF looking for matching "';

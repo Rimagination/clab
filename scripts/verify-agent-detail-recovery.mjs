@@ -303,13 +303,13 @@ group('1. WorkBuddy 连接待确认：原因 / 最近调用 / 重新检测 / 登
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => {
     const pageEl = document.querySelector('[data-agent-detail-page]');
-    return !!pageEl && pageEl.textContent.includes('在线');
+    return !!pageEl && pageEl.textContent.includes('可用');
   }, null, { timeout: 15000 }).catch(() => {});
   await page.waitForTimeout(250);
   eq(fixture.state.probeCalls.length, before + 1, '重新检测命中单 Agent /probe 端点');
   ok(fixture.state.probeCalls.at(-1).endsWith('/api/agents/workbuddy/probe'), '只探测当前 Agent');
   eq(fixture.state.fullProbeCalls, 0, '没有触发全量探测');
-  ok((await page.locator('[data-agent-detail-page]').innerText()).includes('在线'), '重新检测后状态更新为在线');
+  ok((await page.locator('[data-agent-detail-page]').innerText()).includes('可用'), '重新检测后状态更新为可用');
   eq(await page.locator('[data-agent-connection-check]').count(), 0, '恢复在线后收起异常诊断区');
   ok(fixture.pageErrors.length === 0, '主流程无页面异常', fixture.pageErrors.join(' | ').slice(0, 160));
   ok(fixture.consoleErrors.length === 0, '主流程无控制台错误', fixture.consoleErrors.join(' | ').slice(0, 160));
@@ -355,7 +355,7 @@ group('2. WorkBuddy 应用内登录流');
   await page.waitForSelector('[data-agent-login-state="succeeded"]', { timeout: 10000 }).catch(() => {});
   await page.waitForFunction(() => {
     const pageEl = document.querySelector('[data-agent-detail-page]');
-    return !!pageEl && pageEl.textContent.includes('在线');
+    return !!pageEl && pageEl.textContent.includes('可用');
   }, null, { timeout: 15000 }).catch(() => {});
   ok(fixture.state.probeCalls.length > probeBefore, '登录成功后自动重新检测当前 Agent');
   eq(fixture.state.fullProbeCalls, 0, '登录闭环不触发全量探测');

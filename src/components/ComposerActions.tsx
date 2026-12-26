@@ -4,6 +4,7 @@ import { MessagePlugin } from 'tdesign-react';
 import { v4 as uuidv4 } from 'uuid';
 import type { PullRequestSummary } from '../../shared/worktree-review';
 import { api } from '../api';
+import { writeDraftItem } from '../draftStorage';
 import { composerTrigger, composerUsage, readSavedDrafts, savedDraftsKey, type ComposerTrigger, type SavedDraft } from '../composerActions';
 import { runQuickAction, type QuickAction } from '../quickActions';
 import { exampleTemplates, readPromptTemplates, type PromptTemplate } from '../promptTemplates';
@@ -163,8 +164,7 @@ export function useComposerActions(options: Options) {
   }
 
   function save(list: SavedDraft[]) {
-    if (list.length) localStorage.setItem(draftKey, JSON.stringify(list));
-    else localStorage.removeItem(draftKey);
+    writeDraftItem(draftKey, list.length ? JSON.stringify(list) : null);
     setDrafts(list);
     setIndex(0);
   }

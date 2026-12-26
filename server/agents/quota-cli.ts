@@ -5,7 +5,7 @@ import { stripVTControlCharacters } from 'node:util';
 import type { QuotaPool, QuotaReading, QuotaWindow } from '../../shared/agent-quota.js';
 import { bundledBinary as claudeSdkBinary } from './adapters/claude-sdk.js';
 import { claudeProfileEnv } from './claudeCredentials.js';
-import { expandPath, findExecutable, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
+import { expandPath, findAgentExecutable, findExecutable, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
 import { resolveVendorComponentBinary } from './vendorComponents.js';
 import { antigravityNetworkEnv, googleLoginUnreachable, withSystemHttpsProxy } from './antigravityNetwork.js';
 import { quotaHttpFailure, quotaJson, quotaNumber, quotaRequest, quotaResult, quotaTime, quotaWindow } from './quota-utils.js';
@@ -195,7 +195,9 @@ function parseQoderTerminal(output: string): QuotaReading {
 }
 
 export async function readQoderCliQuota(cn: boolean): Promise<QuotaReading> {
-  const binary = findExecutable(cn ? 'qoderclicn' : 'qodercli', [expandPath('%APPDATA%\\npm'), ...userAgentBinDirs()]);
+  const command = cn ? 'qoderclicn' : 'qodercli';
+  const dir = cn ? '~/.qoder-cn/bin' : '~/.qoder/bin';
+  const binary = findAgentExecutable({ extraPaths: [dir + '/' + command, dir] }, command);
   if (!binary) return { state: 'missing-cli', detail: '可在对应版本的 Qoder CLI 登录后读取 /usage。' };
   const target = resolveAnyLaunchTarget(binary);
   const status = await runCapture(target, ['status', '--output', 'json'], { cwd: tmpdir(), timeoutMs: 9_000 });

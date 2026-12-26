@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Express } from 'express';
 import db, { getSession } from './db.js';
 import { registry } from './agents/registry.js';
+import { agentAcceptsModel, findDef } from './agents/definitions.js';
+import { resolveStoredModelForAgent } from './model-routing.js';
 import { canEnforce } from './agents/permissions.js';
 import { localManagement } from './local-access.js';
 import { groupReplyOwnerOf } from '../shared/group-reply-owner.js';
@@ -9,6 +11,7 @@ import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
 import { capabilities, type Assignment, type Blueprint, type BlueprintVersion, type FunctionRole, type LabView } from '../shared/team-lab.js';
 
 db.exec('CREATE TABLE IF NOT EXISTS team_blueprints (id TEXT PRIMARY KEY, family TEXT NOT NULL, version INTEGER NOT NULL, spec TEXT NOT NULL, UNIQUE(family,version));' +
+  'CREATE TABLE IF NOT EXISTS team_member_models (session TEXT REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(session,agent));' +
   'CREATE TABLE IF NOT EXISTS team_binding (session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, active TEXT, previous TEXT);' +
   'CREATE TABLE IF NOT EXISTS team_role_choices (session TEXT REFERENCES sessions(id) ON DELETE CASCADE, version TEXT, picks TEXT, PRIMARY KEY(session,version));');
 
@@ -111,6 +114,19 @@ export function groupMembers(sessionId: string): string[] | undefined {
   if (Array.isArray(ids) && ids.every(id => typeof id === 'string')) return [...new Set<string>(ids)];
 }
 
+export function canSetGroupModel(id: string, model: string) {
+  const def = findDef(id);
+  const selectable = def?.modelSelection === 'client' || def?.models?.length ||
+    (def?.descriptor.kind === 'sdk' && (def.sdk?.provider ?? 'tencent') === 'tencent') || agentAcceptsModel(id);
+  return !!selectable && resolveStoredModelForAgent(id, model) === model;
+}
+
+export function groupModelDefaults(session: string, members: string[]): Record<string, string> {
+  const rows = db.prepare('SELECT agent, model FROM team_member_models WHERE session=?').all(session);
+  return Object.fromEntries(rows.filter(row => members.includes(String(row.agent)))
+    .map(row => [String(row.agent), String(row.model)]));
+}
+
 function match(spec: Blueprint, members: string[], available: ReturnType<typeof registry.list>): Assignment[] {
   const used = new Set<string>();
   return spec.roles.map(r => {
@@ -183,6 +199,26 @@ export function blueprintContext(spec: Blueprint, picks: string[] = []) {
 export function registerBlueprints(app: Express) {
   const path = '/api/team-blueprints/:session';
   app.use('/api/team-blueprints', localManagement);
+  app.get(path + '/models', (req,res) => {
+    const members = groupMembers(req.params.session);
+    if (!members) return res.sendStatus(404);
+    return res.json({ defaults: groupModelDefaults(req.params.session, members) });
+  });
+  app.post(path + '/models', (req,res) => {
+    const id = req.params.session, members = groupMembers(id);
+    if (!members) return res.sendStatus(404);
+    const { agent, model, expected } = req.body ?? {};
+    if (!members.includes(agent) || typeof model !== 'string' || model.length > 512 ||
+        model.trim() !== model || /[\x00-\x1F]/.test(model) ||
+        (model && (!registry.get(agent) || !canSetGroupModel(agent, model)))) {
+      return res.status(400).json({ error: '该成员或模型不可用，请重新选择。' });
+    }
+    const current = groupModelDefaults(id, members);
+    if ((current[agent] || '') !== expected) return res.status(409).json({ error: '本群模型已更新，请重新打开后再试。' });
+    if (!model) db.prepare('DELETE FROM team_member_models WHERE session=? AND agent=?').run(id, agent);
+    else db.prepare('INSERT OR REPLACE INTO team_member_models(session,agent,model) VALUES(?,?,?)').run(id, agent, model);
+    return res.json({ defaults: groupModelDefaults(id, members) });
+  });
   function home(id: string, members: string[]) {
     const workers = workersFor(id, members);
     const agents = roster([...new Set([...workers,...registry.list().map(a => a.id).filter(k => !members.includes(k))])]);

@@ -440,6 +440,53 @@ try {
     ok(errors.length === 0, '窄屏控制台与页面无错误', errors.slice(0, 2).join(' | '));
     await ctx.close();
   }
+  // Only a desktop app, an existing but unusable program and a missing runtime
+  // must lead to three different outcomes without downloading real programs.
+  {
+    const fixture = (id, name, evidence = {}) => ({
+      id, name, kind: 'cli', icon: id, capabilities: ['chat'],
+      status: { availability: 'not-installed', installed: false, ...evidence },
+    });
+    AGENTS.push(
+      fixture('antigravity', 'Antigravity CLI', {
+        desktopInstallations: [{ name: 'Antigravity 桌面版', path: 'C:/Programs/Antigravity.exe' }],
+      }),
+      fixture('claude', 'Claude Code', { sdkMissing: true, version: '2.1', binaryPath: 'C:/tools/claude.cmd' }),
+      fixture('opencode', 'OpenCode'),
+      { ...fixture('key-only', 'Key only', { availability:'needs-auth', installed:true }), apiKeyOnly:true },
+    );
+    const { ctx, page, errors } = await newPage({ viewport: { width: 1170, height: 780 } });
+    const calls = [];
+    await page.route('**/api/agent-runtimes**', route => {
+      if (route.request().method() === 'POST') calls.push(new URL(route.request().url()).pathname);
+      return route.fulfill({ json: { runtimes: ['antigravity', 'claude', 'opencode'].map(id =>
+        ({ id, phase: 'idle', source: 'fixture' })) } });
+    });
+    await gotoContacts(page);
+    await page.locator('[data-contacts-get-agents]').click();
+    const tile = page.locator('[data-get-agents-row="antigravity"]');
+    ok((await tile.innerText()).includes('需要安装运行组件'), '添加目录明确提示缺少运行组件');
+    await tile.click();
+    const profile = page.locator('[data-agent-detail-page]');
+    await profile.locator('[data-runtime-action="install"]').waitFor({ timeout: 5000 });
+    ok((await profile.innerText()).includes('已找到桌面应用'), '选中后直接进入名片，识别已有桌面应用');
+    ok(!/CLI|SDK|ACP/.test(await profile.innerText()), '默认状态不展示接入协议');
+    await setFold(page, 'tech', true);
+    ok((await profile.innerText()).includes('Antigravity.exe'), '展开技术信息后展示检测依据');
+    await page.locator('[data-agent-row="claude"]').click();
+    await profile.locator('[data-runtime-id="claude"]').waitFor();
+    ok(!await profile.locator('[data-runtime-action="install"]').count(), '发现本机程序时不重复安装');
+    await page.locator('[data-agent-row="key-only"]').click();
+    ok((await profile.innerText()).includes('需要 API Key'), '密钥接入在名片和列表显示相同的引导');
+    ok(calls.length === 0, '选中和查看详情不会自动安装');
+    await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/api/agent-runtimes/opencode/install')),
+      page.locator('[data-agent-diag-action="opencode"]').click(),
+    ]);
+    ok(calls.length === 1 && calls[0] === '/api/agent-runtimes/opencode/install', '行尾安装只请求目标 Agent 一次');
+    ok(!errors.length, '添加和安装流程无页面异常');
+    await ctx.close();
+  }
 } finally {
   await browser.close();
   server.close();

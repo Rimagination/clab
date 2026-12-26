@@ -1,4 +1,5 @@
 import type { Session } from './types';
+import { readDraftItem } from './draftStorage';
 import type { ComposerDraftExtras } from './components/ChatInput';
 
 export interface ComposerTrigger {
@@ -49,7 +50,7 @@ export interface SavedDraft {
 export const savedDraftsKey = (id?: string) => 'clab.savedDrafts.' + (id ?? 'new');
 
 export function readSavedDrafts(key: string): SavedDraft[] {
-  const drafts = JSON.parse(localStorage.getItem(key) ?? '[]') as SavedDraft[];
+  const drafts = JSON.parse(readDraftItem(key) ?? '[]') as SavedDraft[];
   if (!Array.isArray(drafts) || !drafts.every(draft => typeof draft?.id === 'string' &&
     typeof draft.text === 'string' && Array.isArray(draft.attachments) &&
     draft.attachments.every(file => typeof file?.path === 'string' && typeof file.name === 'string' &&

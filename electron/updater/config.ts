@@ -24,7 +24,7 @@ import { UPDATE_MANIFEST_URL, UPDATE_REPO_SLUG } from '../../shared/update.js';
  * 需要发一份新包（详见 DEVELOPMENT.md 的更新发布一节）。
  */
 export const UPDATE_PUBLIC_KEY_BASE64 =
-  process.env.CLAB_UPDATE_PUBLIC_KEY?.trim() ||
+  (!process.versions.electron && process.env.CLAB_UPDATE_PUBLIC_KEY?.trim()) ||
   'MCowBQYDK2VwAyEAJxYiNj3ZE8y242Pqgj6d74p1CUkI33Qu83d2HnSsdCA=';
 
 /** 固定清单地址；环境变量用于本地/测试仓库，但仍走 HTTPS */

@@ -31,11 +31,10 @@ import {
   type TimingSummary,
 } from '../utils/runTiming';
 import { api } from '../api';
-import { savedDraftsKey } from '../composerActions';
+import { discardDraftItems, draftChanged, draftPrefix, hasFiles, readDraftItem, writeDraftItem } from '../draftStorage';
 import { useTranslation } from '../i18n';
 
 const STORAGE_KEYS = {
-  draftPrefix: 'clab.conversationDraft.',
   /**
    * A207 补充：待确认的「上一轮指令未完成」。
    *
@@ -234,6 +233,7 @@ function persistResumePrompt(prompt: ResumePrompt | null) {
  */
 interface Turn {
   controller: AbortController;
+  controlId?: string;
   runId: string | null;
   stopped: boolean;
   canPause: boolean;
@@ -317,11 +317,16 @@ export function useChat(options: UseChatOptions) {
 
   const draftValues = useRef(new Map<string | null, string>());
   const [, refreshDraft] = useState(0);
+  useEffect(() => {
+    const changed = () => refreshDraft(version => version + 1);
+    window.addEventListener(draftChanged, changed);
+    return () => window.removeEventListener(draftChanged, changed);
+  }, []);
   const readDraft = useCallback((id: string | null) => {
     const fallback = draftValues.current.get(id);
     if (fallback !== undefined) return fallback;
     try {
-      return id ? localStorage.getItem(STORAGE_KEYS.draftPrefix + id) ?? '' : '';
+      return id ? readDraftItem(draftPrefix + id) ?? '' : '';
     } catch {
       return '';
     }
@@ -331,7 +336,7 @@ export function useChat(options: UseChatOptions) {
     if ((expected !== undefined && previous !== expected) || previous === value) return;
     if (id) {
       try {
-        localStorage.setItem(STORAGE_KEYS.draftPrefix + id, value);
+        writeDraftItem(draftPrefix + id, value);
         draftValues.current.delete(id);
       } catch { draftValues.current.set(id, value); }
     } else draftValues.current.set(id, value);
@@ -345,7 +350,7 @@ export function useChat(options: UseChatOptions) {
     if (!pending || pending.regen || pending.newChatOptions?.keepComposerDraft) return;
     try {
       if (localStorage.getItem('draftInput') === pending.messageContent &&
-          localStorage.getItem(STORAGE_KEYS.draftPrefix + pending.sessionId) === null) {
+          readDraftItem(draftPrefix + pending.sessionId) === null) {
         writeDraft(pending.sessionId, pending.messageContent);
       }
     } catch { /* Storage can be unavailable. */ }
@@ -355,7 +360,7 @@ export function useChat(options: UseChatOptions) {
    *
    * 三件事各管一段，缺一件就停不干净：
    *   · controller —— 掐掉本端这条 SSE。不掐的话气泡会一直往下长字。
-   *   · runId —— 让服务端**立刻**中止子进程。只掐 fetch 会落进 20s 断线宽限
+   *   · runId —— 让服务端**立刻**中止子进程。断开 fetch 只取消订阅
    *     （那是给网络抖动准备的），Agent 照旧在改文件、照旧烧额度。
    *   · stopped —— 「用户主动停」和「网络断了」在 catch 里长得一模一样
    *     （都是一个 AbortError / 读流异常）。没有这个标记，断线重连会把刚
@@ -374,8 +379,7 @@ export function useChat(options: UseChatOptions) {
   const discardDraft = useCallback((id: string) => {
     draftValues.current.delete(id);
     try {
-      localStorage.removeItem(STORAGE_KEYS.draftPrefix + id);
-      localStorage.removeItem(savedDraftsKey(id));
+      discardDraftItems(id);
     }
     catch { /* Storage can be unavailable. */ }
   }, []);
@@ -392,11 +396,8 @@ export function useChat(options: UseChatOptions) {
     if (!turn || turn.stopped) return false;
 
     turn.stopped = true;
-    if (turn.runId) {
-      // fire-and-forget：按停止不该被一次网络往返拖住，界面要立刻收。
-      // 失败也不管 —— 最坏退回到「断开宽限后中止」，仍然会停。
-      api.post(`/api/runs/${turn.runId}/stop`).catch(() => {});
-    }
+    const stopId = turn.runId || turn.controlId;
+    if (stopId) api.post('/api/runs/' + stopId + '/stop').catch(() => {});
     turn.controller.abort();
     // 第四段绳：SSE 一断，服务端 finish() 补发的 block_close 就到不了了。
     // 不在这里收口，thinking 块的 spinner 和「已用 Ns」会一直挂着。
@@ -643,6 +644,7 @@ export function useChat(options: UseChatOptions) {
     const turn: Turn = {
       controller,
       runId: watching?.runId ?? null,
+      controlId: watching || imageMode ? undefined : uuidv4(),
       stopped: false,
       canPause: !imageMode && !regen,
       // sessionId 理论上一定有（新对话路径在上面已经造好本地会话），
@@ -760,6 +762,7 @@ export function useChat(options: UseChatOptions) {
         body: JSON.stringify(imageMode ? {
           sessionId,
           clientMessageId: tempUserMessageId,
+          controlId: turn.controlId,
           requireExistingSession: !!currentSession && !currentSession.isLocal,
           // 生图端点的入参叫 prompt（它不是对话消息，是一次生成请求）
           prompt: imagePrompt ?? messageContent,
@@ -777,6 +780,7 @@ export function useChat(options: UseChatOptions) {
         } : {
           sessionId,
           clientMessageId: tempUserMessageId,
+          controlId: turn.controlId,
           requireExistingSession: !!currentSession && !currentSession.isLocal,
           message: messageContent,
           promptSuggestions: !regen && !newChatOptions?.keepComposerDraft,
@@ -998,10 +1002,7 @@ export function useChat(options: UseChatOptions) {
           case 'run_start':
             runId = data.runId ?? null;
             turn.runId = runId;
-            /* 用户在 run_start 到达之前就点了停止：那一刻 `turn.runId` 还是 null，
-               handleStop 里那句 stop 请求根本发不出去，服务端只能等 20s 断线宽限
-               —— 这 20 秒里后台任务胶囊一直显示「1 个运行中」，正是「我明明停了，
-               那边还在跑」的观感。runId 一到就补发一次，把 20 秒压到一次往返。 */
+            // 如果请求级停止和 run_start 交错，再按服务端的运行编号补一次。
             if (turn.stopped && turn.runId) {
               api.post(`/api/runs/${turn.runId}/stop`).catch(() => {});
             }
@@ -1269,7 +1270,7 @@ export function useChat(options: UseChatOptions) {
    * 这里原本只有一句 `setIsLoading(false)`：发送键变回可点，而 Agent 一个字没停 ——
    * SSE 还在读、气泡还在往下长字（A121 的匀速揭示还会继续吐），子进程还在改文件。
    * 用户看到的就是「点了停止，还在进行」。现在三处一起收：
-   *   1. 让服务端**立刻**中止这一 run（不掐的话要等 20s 断线宽限）
+   *   1. 让服务端**立刻**中止这一 run
    *   2. 掐掉本端这条 SSE，并靠 stopped 标记躲过断线重连
    *   3. 关掉这条气泡的流式态，别留一个永久转圈的它
    */
@@ -1319,7 +1320,7 @@ export function useChat(options: UseChatOptions) {
     appendDraftToSession,
     clearInputIfUnchanged,
     discardDraft,
-    hasComposerDraft: (id: string) => Boolean(draftValues.current.get(id)?.trim()),
+    hasComposerDraft: (id: string) => Boolean(readDraft(id).trim() || hasFiles(id)),
     sendMessage,
     regenerate,
     handleStop,

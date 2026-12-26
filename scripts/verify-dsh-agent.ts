@@ -96,9 +96,10 @@ console.log('\n[B] AcpAdapter 消费行为（发现 / 模板 / 环境）');
   const acpSrc = code('server/agents/adapters/acp.ts');
 
   // 安装目录发现：快捷方式根 + 引擎候选目录并入搜索 + 文件兜底
-  ok(acpSrc.includes('shortcutInstallRoot'), 'resolveBin 消费 shortcutInstallRoot（安装根反推）');
-  ok(acpSrc.includes('engineCandidates'), 'resolveBin 把 engineCandidates 目录并入搜索');
-  ok(/engineFiles|isFile\(\)/.test(acpSrc), '引擎候选文件直接命中兜底（目录在但 exe 名不对应时）');
+  const probe = code('server/agents/probe.ts');
+  ok(acpSrc.includes('findAgentExecutable(def,') && probe.includes('map(shortcutInstallRoot)'), 'ACP 通过公共探测器反推安装根');
+  ok(probe.includes('def.engineCandidates') && probe.includes('engines.map(file => path.dirname(file))'), '引擎目录并入搜索');
+  ok(probe.includes('engines.find(isFile)'), '引擎候选文件直接命中兜底');
 
   // {exeDir} 展开：从已解析 binPath 取目录
   ok(/dirname\(binPath\)/.test(acpSrc), '{exeDir} 模板用已解析 binPath 的目录展开');

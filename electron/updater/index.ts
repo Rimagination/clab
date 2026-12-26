@@ -25,22 +25,14 @@
  */
 
 import { app, BrowserWindow } from 'electron';
-import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import {
-  createReadStream,
-  createWriteStream,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { once } from 'node:events';
+import { digestFile as fileDigest, unpackedFingerprint, selectPayload } from '../../shared/update-codec.js';
+import { UpdateFailed, fetchManifest, stageCode, type CodeAsset } from './transfer.js';
 import type { UpdateAsset, UpdateManifest, UpdateReleaseInfo, UpdateState } from '../../shared/update.js';
-import { checkAssetUrl, evaluateManifest, isLegacyPubkeyFailure, parseManifest } from '../../shared/update-manifest.js';
+import { evaluateManifest, isLegacyPubkeyFailure, parseManifest } from '../../shared/update-manifest.js';
 import {
   CHECK_DELAY_MS,
   CHECK_INTERVAL_MS,
@@ -92,12 +84,16 @@ function applyArtifactScope(): { stagingDir: string; backupPath: string } {
 }
 
 interface PendingAsset {
+  manifest: UpdateManifest;
+  choice: CodeAsset;
   version: string;
   asset: UpdateAsset;
   stagedPath: string;
 }
 
 interface ApplyMarker {
+  build?: number;
+  nonce?: string;
   state?: 'pending' | 'unconfirmed' | 'confirmed' | 'rolled-back' | 'failed';
   version?: string;
   error?: string;
@@ -106,13 +102,6 @@ interface ApplyMarker {
   trace?: unknown;
 }
 
-class UpdateFailed extends Error {
-  code: string;
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-  }
-}
 
 function markerPath(): string {
   return join(stagingDir(), 'apply-state.json');
@@ -139,164 +128,20 @@ function writeMarker(patch: ApplyMarker): void {
   }
 }
 
-/* ══════════════ 网络 ══════════════ */
-
-/**
- * 手动跟随重定向，每一跳都重新做 HTTPS + 域名白名单校验。
- *
- * 用 `redirect: 'follow'` 会漏掉中间跳转的域名校验 —— 一个白名单域名
- * 完全可以 302 到任意主机。这里逐跳校验，跳数也有上限。
- */
-async function fetchChecked(url: string, timeoutMs: number): Promise<Response> {
-  let current = url;
-  for (let hop = 0; hop < 6; hop++) {
-    const err = checkAssetUrl(current);
-    if (err) throw new UpdateFailed('manifest-invalid', err);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let res: Response;
-    try {
-      res = await fetch(current, { redirect: 'manual', signal: controller.signal });
-    } catch (e) {
-      throw new UpdateFailed(
-        'network',
-        `网络请求失败：${e instanceof Error ? e.message : String(e)}`
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location');
-      if (!location) throw new UpdateFailed('network', `重定向缺少 Location（HTTP ${res.status}）`);
-      current = new URL(location, current).toString();
-      continue;
-    }
-    if (!res.ok) throw new UpdateFailed('network', `服务端返回 HTTP ${res.status}`);
-    return res;
-  }
-  throw new UpdateFailed('network', '重定向次数过多');
+function installedBuild(): number {
+  if (!app.isPackaged) return 0;
+  const pkg = JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8'));
+  return Number.isSafeInteger(pkg.clabBuild) && pkg.clabBuild > 0 ? pkg.clabBuild : 0;
 }
 
-async function fetchManifest(): Promise<unknown> {
-  const res = await fetchChecked(manifestUrl(), 20_000);
-  const text = await res.text();
+async function compatible(manifest: UpdateManifest): Promise<boolean> {
+  const info = manifest.delivery;
+  if (!info || info.arch !== process.arch || info.platform !== process.platform ||
+      manifest.runtimeVersion !== process.versions.electron) return false;
   try {
-    return JSON.parse(text);
-  } catch {
-    throw new UpdateFailed('manifest-invalid', '清单不是合法 JSON');
-  }
+    return info.unpackedSha512 === await unpackedFingerprint(join(process.resourcesPath, 'app.asar.unpacked'));
+  } catch { return false; }
 }
-
-/* ══════════════ 文件 ══════════════ */
-
-async function fileDigest(path: string): Promise<{ size: number; sha512: string }> {
-  const hash = createHash('sha512');
-  let size = 0;
-  for await (const chunk of createReadStream(path)) {
-    const buf = chunk as Buffer;
-    size += buf.length;
-    hash.update(buf);
-  }
-  return { size, sha512: hash.digest('base64') };
-}
-
-function sameBase64(a: string, b: string): boolean {
-  const x = Buffer.from(a, 'base64');
-  const y = Buffer.from(b, 'base64');
-  return x.length === y.length && x.equals(y);
-}
-
-/**
- * 单次读取的超时包装。
- *
- * `fetchChecked` 的超时只覆盖「拿到响应头」；正文开始后若连接卡住，
- * 进度会永远停在同一个数上、状态机也停在 downloading。这里给每次读取
- * 设 60 秒上限，超时按网络失败处理（fail closed，不继续装）。
- */
-async function readChunk(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  timeoutMs: number
-): Promise<{ done: boolean; value?: Uint8Array }> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      reader.read(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new UpdateFailed('network', '下载超时：长时间没有收到数据')),
-          timeoutMs
-        );
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-/**
- * 下载单个资产到暂存目录。
- *
- * 边下边算 sha512，**不把整个 asar 读进内存**；结束时同时校验字节数与
- * 摘要。中途超过清单声明的大小时立即中止 —— 否则一个被替换的下载源
- * 可以先把磁盘写满再被拒绝。
- */
-async function downloadAsset(
-  asset: UpdateAsset,
-  onProgress: (received: number, total: number) => void
-): Promise<string> {
-  const dir = ensureStagingDir();
-  const staged = stagedFile(dir, asset.name);
-  const part = `${staged}.part`;
-  rmSync(part, { force: true });
-
-  const res = await fetchChecked(asset.url, 10 * 60_000);
-  if (!res.body) throw new UpdateFailed('network', '响应没有内容');
-
-  const hash = createHash('sha512');
-  let received = 0;
-  const stream = createWriteStream(part);
-  const reader = res.body.getReader();
-  try {
-    while (true) {
-      const { done, value } = await readChunk(reader, 60_000);
-      if (done) break;
-      if (!value) continue;
-      received += value.byteLength;
-      if (received > asset.size) {
-        throw new UpdateFailed('digest', '下载体积超过清单声明，已中止');
-      }
-      hash.update(value);
-      if (!stream.write(value)) await once(stream, 'drain');
-      onProgress(received, asset.size);
-    }
-  } catch (e) {
-    stream.destroy();
-    rmSync(part, { force: true });
-    if (e instanceof UpdateFailed) throw e;
-    throw new UpdateFailed('network', `下载中断：${e instanceof Error ? e.message : String(e)}`);
-  }
-
-  await new Promise<void>((resolve, reject) => {
-    stream.end(() => resolve());
-    stream.on('error', reject);
-  });
-
-  const actualDigest = hash.digest('base64');
-  if (received !== asset.size) {
-    rmSync(part, { force: true });
-    throw new UpdateFailed('digest', `体积不符：期望 ${asset.size}，实际 ${received}`);
-  }
-  if (!sameBase64(actualDigest, asset.sha512)) {
-    rmSync(part, { force: true });
-    throw new UpdateFailed('digest', '摘要不符（下载内容与清单不一致）');
-  }
-
-  // 同目录改名：目标文件要么不存在、要么是完整内容，不会出现半截包
-  rmSync(staged, { force: true });
-  renameSync(part, staged);
-  return staged;
-}
-
 /* ══════════════ 控制器 ══════════════ */
 
 /**
@@ -324,6 +169,7 @@ class UpdateController {
     this.state = {
       phase: 'idle',
       currentVersion: app.getVersion(),
+      currentBuild: installedBuild(),
       // 替换链路（swap-helper）目前只支持 Windows：swap-helper-source.ts 里是
       // PowerShell / Win32 进程枚举 / Restart Manager，且换 asar 会使 macOS
       // 签名包失效。macOS 上直接判为不支持，界面会显示「不支持」而不是可点的按钮。
@@ -387,7 +233,7 @@ class UpdateController {
    */
   private reportBootOutcome(): void {
     const marker = readMarker();
-    const outcome = decideBootOutcome(marker, this.state.currentVersion);
+    const outcome = decideBootOutcome(marker, this.state.currentVersion, this.state.currentBuild);
     if (outcome.kind === 'none' || outcome.kind === 'in-progress') return;
 
     if (outcome.kind === 'resolved') {
@@ -469,9 +315,10 @@ class UpdateController {
       legacyManualUpdate: false,
     });
     try {
-      const raw = await fetchManifest();
+      const raw = await fetchManifest(manifestUrl());
       const decision = evaluateManifest(raw, {
         currentVersion: this.state.currentVersion,
+        currentBuild: this.state.currentBuild,
         runtimeVersion: process.versions.electron,
         publicKeyBase64: UPDATE_PUBLIC_KEY_BASE64,
       });
@@ -508,18 +355,28 @@ class UpdateController {
         return this.getState();
       }
 
-      const manifest = raw as UpdateManifest;
+      // Only use fields covered by the verified canonical representation.
+      const manifest = parseManifest(raw).manifest!;
+      if (manifest.channel !== 'stable') throw new UpdateFailed('manifest-invalid', '更新渠道不匹配');
+      const requiresFull = decision.requiresFull || !await compatible(manifest);
+      const info = manifest.delivery;
+      const base = !requiresFull && info?.deltas.length
+        ? await fileDigest(join(process.resourcesPath, 'app.asar')).catch(() => undefined) : undefined;
+      const choice = !requiresFull && info ? selectPayload(info, base) : undefined;
       const release: UpdateReleaseInfo = {
         version: manifest.version,
         releasedAt: manifest.releasedAt,
         notes: manifest.notes,
         channel: manifest.channel,
-        size: manifest.assets.asar.size,
+        build: info?.build,
+        method: !choice ? 'full' : 'base' in choice ? 'delta' : 'compressed',
+        size: choice?.size ?? manifest.assets.full.size,
+        codeSize: manifest.assets.asar.size,
         fullSize: manifest.assets.full.size,
         fullUrl: manifest.assets.full.url,
-        requiresFull: decision.requiresFull,
+        requiresFull,
       };
-      this.pending = { version: manifest.version, asset: manifest.assets.asar, stagedPath: '' };
+      this.pending = choice ? { manifest, choice, version: manifest.version, asset: manifest.assets.asar, stagedPath: '' } : null;
       // 这里同样不清 error：上一次交接失败的提示要和新版本信息一起显示
       this.set({ phase: 'available', release, checkedAt: new Date().toISOString() });
       return this.getState();
@@ -547,7 +404,16 @@ class UpdateController {
 
     try {
       const dir = ensureStagingDir();
-      const staged = await downloadAsset(this.pending.asset, (received, total) => {
+      const pending = this.pending;
+      if (!await compatible(pending.manifest)) throw new UpdateFailed('unsupported', '本机运行文件已变化，请重新检查更新');
+      const staged = stagedFile(dir, pending.asset.name);
+      await stageCode(dir, staged, join(process.resourcesPath, 'app.asar'), pending.manifest, pending.choice, asset => {
+        pending.choice = asset;
+        this.set({
+          release: { ...release, size: asset.size, method: 'base' in asset ? 'delta' : 'compressed' },
+          progress: { received: 0, total: asset.size, percent: 0 },
+        });
+      }, (received, total) => {
         const now = Date.now();
         if (now - this.lastEmit < 100) return;
         this.lastEmit = now;
@@ -609,7 +475,7 @@ class UpdateController {
         `暂存的更新文件读不出来（${e instanceof Error ? e.message : String(e)}），请重新下载`
       );
     }
-    if (digest.size !== asset.size || !sameBase64(digest.sha512, asset.sha512)) {
+    if (digest.size !== asset.size || digest.sha512 !== asset.sha512) {
       return this.abandonStaged('digest', '暂存文件与清单不一致，已删除，请重新下载');
     }
 
@@ -618,6 +484,8 @@ class UpdateController {
       return { ok: false, error: '找不到 resources/app.asar（不是打包形态）' };
     }
 
+    const nonce = randomUUID();
+    const build = this.pending.manifest.delivery!.build;
     const helperPath = join(dir, 'update-swap.cjs');
     const jobPath = join(dir, 'apply-job.json');
     writeFileSync(helperPath, SWAP_HELPER_SOURCE, 'utf8');
@@ -630,6 +498,9 @@ class UpdateController {
           targetAsar,
           stagedAsar: stagedPath,
           stagedSize: asset.size,
+          stagedSha512: asset.sha512,
+          build,
+          nonce,
           backupPath: `${targetAsar}.bak`,
           markerPath: markerPath(),
           healthPath: healthPath(),
@@ -652,7 +523,7 @@ class UpdateController {
       ),
       'utf8'
     );
-    writeMarker({ state: 'pending', version });
+    writeMarker({ state: 'pending', version, build, nonce });
 
     try {
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
@@ -702,16 +573,18 @@ class UpdateController {
     // 也会把已下载好的暂存 asar 一并清掉。
     if (marker?.state !== 'unconfirmed') return;
     const version = this.state.currentVersion;
+    if (marker.version !== version || (marker.build !== undefined && marker.build !== this.state.currentBuild)) return;
     try {
       ensureStagingDir();
       writeFileSync(
         healthPath(),
-        JSON.stringify({ version, at: new Date().toISOString() }, null, 2)
+        JSON.stringify({ version, build: this.state.currentBuild, nonce: marker.nonce, at: new Date().toISOString() }, null, 2)
       );
-      writeMarker({ state: 'confirmed', version });
-      // 成功升级后不留常驻状态：`.bak`、下载包、job、helper、状态文件一并清掉。
-      // health.json 必须留到 helper 读到它（否则会被判成启动失败而回滚）。
-      this.clearApplyResidue({ keepHealth: true });
+      // For a build-aware job only the waiting helper owns the backup.
+      if (!marker.nonce) {
+        writeMarker({ state: 'confirmed', version });
+        this.clearApplyResidue({ keepHealth: true });
+      }
     } catch {
       /* 健康检查写失败不该影响启动 */
     }

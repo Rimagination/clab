@@ -49,7 +49,7 @@ export class TeamScheduler {
   acquire(input: Admission): Promise<Permit> {
     if (input.signal.aborted) return Promise.resolve({ error: '排队已取消' });
     if (this.pending >= this.maxPending) return Promise.resolve({ error: '主机协作队列已满，稍后重试' });
-    const delay = (input.deadline ?? Date.now() + 900_000) - Date.now();
+    const delay = (input.deadline ?? Infinity) - Date.now();
     if (delay <= 0) return Promise.resolve({ error: '本轮时长预算已用完' });
     return new Promise(resolve => {
       const job = { ...input, resolve } as Job;
@@ -66,7 +66,7 @@ export class TeamScheduler {
         job.signal.addEventListener('abort', abort, { once: true });
       }
       group.jobs.add(job);
-      job.timer = setTimeout(() => this.cancel(job, '等候执行超时，本次未调用成员'), Math.min(delay, 2_147_483_647));
+      if (Number.isFinite(delay)) job.timer = setTimeout(() => this.cancel(job, '等候执行超时，本次未调用成员'), Math.min(delay, 2_147_483_647));
       this.schedule();
     });
   }

@@ -16,6 +16,7 @@
  * 所以这里维护一个常驻子进程和一张 sessionId 映射表。
  */
 
+import { ACTIVE_TURN_HARD_CAP_MS, MODEL_IDLE_TIMEOUT_MS } from '../../../shared/timing.js';
 import { activeRuntime } from '../runtimeFiles.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { randomUUID } from 'crypto';
@@ -24,13 +25,10 @@ import path from 'path';
 import { AsyncQueue, linkAbort } from '../channel.js';
 import { loadPrefs } from '../../preferences.js';
 import {
-  findExecutable,
-  userAgentBinDirs,
+  findAgentExecutable,
   resolveAnyLaunchTarget,
   isUnresolvedShim,
   isIdeLauncher,
-  expandPath,
-  shortcutInstallRoot,
   killProcessTree,
 } from '../probe.js';
 import type { AgentDefinition } from '../definitions.js';
@@ -51,6 +49,7 @@ import { hasAgentGrant } from '../../permission-grants.js';
 import { appendFailureAdvice, classifyFailure, recoveryHintFor } from '../recovery.js';
 import { dataDirPath } from '../../paths.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
+import { checkDesktopWriters, reserveDesktopThread } from '../antigravity-desktop-thread.js';
 import { detectAntigravityDesktop } from '../antigravityDesktop.js';
 import { ANTIGRAVITY_GOOGLE_CONNECTION_ERROR, antigravityNetworkEnv, googleLoginUnreachable, loadAntigravityProxySettings } from '../antigravityNetwork.js';
 import type { AntigravityProxySettings } from '../../../shared/antigravity-proxy.js';
@@ -248,11 +247,13 @@ export interface AcpAdapterOptions {
    * 再缺省 90 秒（产品默认值）。
    */
   requestTimeoutMs?: number;
+  /** 单独覆盖等待模型返回进度的时间，不延长连接或创建会话的等待。 */
+  promptIdleTimeoutMs?: number;
   /** initialize 握手超时毫秒数。缺省 60s。 */
   initTimeoutMs?: number;
   /**
    * session/prompt 的绝对上限：即使持续收到 session/update 也最多等这么久。
-   * 缺省 = requestTimeoutMs × 20（产品默认 = 30 分钟，与定时任务 RUN_BUDGET 对齐）。
+   * 与 RPC 空闲窗口独立。定时任务等调用方仍可通过 signal 提前结束。
    * 防止「活动续期」被一个不停产出却永不结束的轮次变成永不超时。
    */
   promptHardCapMs?: number;
@@ -271,9 +272,7 @@ export class AcpPromptHardCapError extends Error {
   }
 }
 
-/** promptHardCapMs 缺省值相对 requestTimeoutMs 的倍数（90s × 20 = 30 分钟）。 */
-const PROMPT_HARD_CAP_FACTOR = 20;
-const ANTIGRAVITY_WORK_IDLE_FACTOR = 3;
+const ACP_WORK_IDLE_FACTOR = 3;
 
 function resolveTimeoutMs(optionValue: number | undefined, fallback: number): number {
   if (typeof optionValue === 'number' && Number.isFinite(optionValue) && optionValue > 0) {
@@ -311,7 +310,7 @@ type Json = Record<string, unknown>;
 class AntigravityProxyPendingError extends Error {}
 
 type PromptActivity =
-  | { type: 'thinking' | 'reply' }
+  | { type: 'thinking' | 'reply' | 'progress' }
   | { type: 'tool'; id: string; running: boolean };
 
 /** 极简 JSON-RPC 2.0 stdio 客户端（换行分隔，非 LSP 的 Content-Length 分帧） */
@@ -427,7 +426,7 @@ export class JsonRpcStdio {
     }
     const detail = work === 'thinking' ? '模型推理' : work === 'tool' ? '工具执行' : undefined;
     p.reject(new AcpRequestTimeoutError(p.method, detail
-      ? `Antigravity CLI 的${detail}长时间未回传进度，已超时停止。继续时可复用已保存的工具结果和文件（session/prompt）。`
+      ? `${detail}长时间未回传进度，已超时停止。继续时可复用已保存的工具结果和文件（session/prompt）。`
       : undefined));
   }
 
@@ -497,7 +496,9 @@ export class JsonRpcStdio {
       const work = renew.workWindowMs ? phase : undefined;
       const remaining = renew.hardDeadline - now;
       const idleWindow = work ? renew.workWindowMs ?? renew.windowMs : renew.windowMs;
-      const window = renew.waitingForPermission ? remaining : idleWindow;
+      // Long-running tools (including delegated agents) need no stdout heartbeat.
+      // The last tool_result starts a fresh model window; the hard deadline never moves.
+      const window = renew.waitingForPermission || renew.runningTools?.size ? remaining : idleWindow;
       p.timer = setTimeout(() => this.expire(id, remaining <= window, work), Math.min(remaining, window));
       p.timer.unref?.();
       touched++;
@@ -562,14 +563,7 @@ export function resolveAcpBin(def: AgentDefinition): string | null {
   const component = def.acp?.managedComponent;
   const managed = component && resolveVendorComponentBinary(component);
   if (managed) return managed;
-  const root = (def.shortcutNames ?? []).map(shortcutInstallRoot).find(Boolean);
-  const engines = (def.engineCandidates ?? []).map(candidate =>
-    path.resolve(expandPath(root ? candidate.replace('{root}', root) : candidate))
-  );
-  const dirs = [...(def.extraPaths ?? []).map(expandPath), ...engines.map(file => path.dirname(file)), ...userAgentBinDirs()];
-  return findExecutable(def.descriptor.command || 'hermes-acp', dirs) ?? engines.find(file => {
-    try { return fs.statSync(file).isFile(); } catch { return false; }
-  }) ?? null;
+  return findAgentExecutable(def, def.descriptor.command || 'hermes-acp');
 }
 
 export class AcpAdapter implements AgentProvider {
@@ -586,6 +580,8 @@ export class AcpAdapter implements AgentProvider {
   private readonly antigravityNetworkChecks = new WeakMap<JsonRpcStdio, Promise<boolean>>();
   private antigravityProxySignature?: string;
   private sendsInProgress = 0;
+  private desktopTurn?: { sessionId: string; adapter: AcpAdapter };
+  private desktopLease?: Awaited<ReturnType<typeof reserveDesktopThread>>;
 
   /** 本应用的会话 ID → ACP 的 sessionId */
   private acpSessions = new Map<string, { id: string; historySearchTool: boolean; clabTools: boolean }>();
@@ -606,6 +602,7 @@ export class AcpAdapter implements AgentProvider {
     { rpcId: unknown; sessionId: string; options: PermissionOption[] }
   >();
   private agentInfo: { name?: string; version?: string } | null = null;
+  private readonly resumable = new WeakSet<JsonRpcStdio>();
   /** session/new 返回的模型清单，供前端选择（Hermes availableModels + DSH configOptions） */
   private models: AcpModelOption[] = [];
   /** 从 ACP configOptions 发现的统一路由，供后续 set_config_option / 路由校验使用 */
@@ -618,6 +615,7 @@ export class AcpAdapter implements AgentProvider {
 
   /** 单个 RPC 请求的超时（可注入；默认 90 秒 = 产品默认值） */
   private readonly requestTimeoutMs: number;
+  private readonly promptIdleTimeoutMs: number;
   /** initialize 握手超时（可注入；默认 60s） */
   private readonly initTimeoutMs: number;
   /** session/prompt 的绝对上限（活动续期也越不过这道墙） */
@@ -637,15 +635,17 @@ export class AcpAdapter implements AgentProvider {
     this.def = def;
     this.descriptor = def.descriptor;
     this.requestTimeoutMs = resolveTimeoutMs(options.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT);
+    this.promptIdleTimeoutMs = resolveTimeoutMs(
+      options.promptIdleTimeoutMs ?? options.requestTimeoutMs,
+      MODEL_IDLE_TIMEOUT_MS,
+    );
     this.initTimeoutMs = resolveTimeoutMs(options.initTimeoutMs, INIT_TIMEOUT);
-    // 显式注入优先；否则按 requestTimeoutMs 倍数派生（产品默认 90s × 20 = 30 分钟）。
-    // 闸门注入 1.5s 短超时时，硬上限自动收窄到 30s，测试不必真等 30 分钟。
     this.promptHardCapMs =
       typeof options.promptHardCapMs === 'number' &&
       Number.isFinite(options.promptHardCapMs) &&
       options.promptHardCapMs > 0
         ? options.promptHardCapMs
-        : this.requestTimeoutMs * PROMPT_HARD_CAP_FACTOR;
+        : ACTIVE_TURN_HARD_CAP_MS;
   }
 
   get availableModels() {
@@ -764,6 +764,7 @@ export class AcpAdapter implements AgentProvider {
     // 藏在 app.asar 内，路径随安装目录变，静态写死必漏。
     const exeDir = path.dirname(binPath);
     const acpArgs = (this.def.acp?.args ?? []).map(a => a.replace('{exeDir}', exeDir));
+    if (this.desktopLease) acpArgs.push('--app-data-dir', 'antigravity');
     // env 叠加次序：process.env → 启动垫片 env → 定义表 acp.env；
     // deleteEnv 最后剔除（DSH：NODE_OPTIONS 会干扰 exe-as-node 启动）。
     const spawnEnv: NodeJS.ProcessEnv = {
@@ -849,6 +850,9 @@ export class AcpAdapter implements AgentProvider {
       )) as Json;
 
       this.agentInfo = (result.agentInfo as { name?: string; version?: string }) ?? null;
+      // A resume capability does not imply support for Clab's stdio MCP mounts.
+      const capabilities = result.agentCapabilities as { sessionCapabilities?: { resume?: unknown } } | undefined;
+      if (this.def.acp?.resumeSessions || capabilities?.sessionCapabilities?.resume) this.resumable.add(rpc);
       this.rpc = rpc;
       return rpc;
     } catch (err) {
@@ -916,14 +920,9 @@ export class AcpAdapter implements AgentProvider {
     const queue = this.streams.get(sessionId);
     if (!queue) return;
 
-    // 活动续期：这条通知证明该会话的 agent 还在产出，把 session/prompt
-    // 的空闲窗口往后推。必须先过上面的归属检查——别的会话的通知不能给我续期。
-    if (this.descriptor.id === 'antigravity') {
-      const activity = antigravityPromptActivity(update);
-      if (activity) this.rpc?.noteActivity('session/prompt', sessionId, undefined, activity);
-    } else {
-      this.rpc?.noteActivity('session/prompt', sessionId);
-    }
+    // 只给当前会话的任务进度续期，额度、配置等通知不足以证明任务还在执行。
+    const activity = promptActivity(update);
+    if (activity) this.rpc?.noteActivity('session/prompt', sessionId, undefined, activity);
 
     const ev = mapUpdate(update);
     if (Array.isArray(ev)) ev.forEach(item => queue.push(item));
@@ -978,7 +977,12 @@ export class AcpAdapter implements AgentProvider {
         return;
       }
 
-      const allowOnce = permissions?.fullAccess && options.find(option => option.kind === 'allow_once');
+      // Display labels can be ambiguous. Automatic approval requires the protocol's
+      // single-use kind, not a guessed translation or a persistent permission.
+      const rawOptions = Array.isArray(params.options) ? params.options : [];
+      const allowOnce = permissions?.fullAccess && options.find(option =>
+        option.kind === 'allow_once' && rawOptions.some(raw =>
+          raw?.kind === 'allow_once' && (raw.optionId ?? raw.id) === option.id));
       if (allowOnce) {
         this.rpc?.respond(msg.id, { outcome: { outcome: 'selected', optionId: allowOnce.id } });
         return;
@@ -1122,16 +1126,15 @@ export class AcpAdapter implements AgentProvider {
   }
 
   private async openSession(rpc: JsonRpcStdio, params: Json, resumeToken?: string | null): Promise<Json> {
-    if (resumeToken && this.def.acp?.resumeSessions) {
-      try {
-        const resumed = await rpc.request('session/resume', { ...params, sessionId: resumeToken }, this.requestTimeoutMs) as Json;
-        return { ...resumed, sessionId: resumeToken };
-      } catch (error) {
-        const stale = error instanceof AcpRpcError && (
-          error.code === -32601 || error.code === -32602 || /session.*(?:not found|does not exist|unknown)|unknown.*session/i.test(error.message)
-        );
-        if (!stale) throw error;
-      }
+    if (this.desktopLease) {
+      if (!resumeToken || !this.resumable.has(rpc) || !this.child?.pid) throw new Error('当前运行组件无法恢复桌面会话。');
+      await this.desktopLease.beforeResume(this.child.pid);
+    }
+    if (resumeToken && this.resumable.has(rpc)) {
+      // Never replay a continuation prompt in an empty session after a failed resume.
+      const resumed = await rpc.request('session/resume', { ...params, sessionId: resumeToken }, this.requestTimeoutMs) as Json;
+      if ((this.desktopLease || resumed?.sessionId) && resumed?.sessionId !== resumeToken) throw new Error('ACP 返回了不同的会话编号，已停止续接。');
+      return { ...resumed, sessionId: resumeToken };
     }
     return await rpc.request('session/new', params, this.requestTimeoutMs) as Json;
   }
@@ -1216,10 +1219,72 @@ export class AcpAdapter implements AgentProvider {
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
     this.sendsInProgress++;
     try {
-      yield* this.sendTurn(ctx);
+      if (ctx.antigravityDesktop) yield* this.sendDesktop(ctx);
+      else yield* this.sendTurn(ctx);
     } finally {
       this.sendsInProgress--;
     }
+  }
+
+  // A desktop connection owns the shared desktop index for this turn only.
+  // Never reuse the CLI process, its session cache or its MCP permissions.
+  private async *sendDesktop(ctx: SendContext): AsyncIterable<AgentEvent> {
+    if (!ctx.resumeToken || !this.def.acp || this.descriptor.id !== 'antigravity') {
+      yield { type: 'error', message: '无法确认桌面会话编号，已停止续接。' };
+      return;
+    }
+    const adapter = new AcpAdapter(this.def);
+    let lease: Awaited<ReturnType<typeof reserveDesktopThread>> | undefined;
+    let monitor: ReturnType<typeof setInterval> | undefined;
+    let interrupted: Error | undefined;
+    let done: AgentEvent | undefined;
+    try {
+      lease = await reserveDesktopThread(ctx.resumeToken, ctx.cwd || '');
+      if (ctx.signal?.aborted) return;
+      this.desktopTurn = { sessionId: ctx.sessionId, adapter };
+      adapter.desktopLease = lease;
+      adapter.retryBudget = 0;
+      let checking = false;
+      monitor = setInterval(async () => {
+        const pid = adapter.child?.pid;
+        if (!pid || checking || interrupted) return;
+        checking = true;
+        try { await checkDesktopWriters(pid); }
+        catch (err) {
+          if (this.desktopTurn?.adapter !== adapter) return;
+          interrupted = err as Error;
+          adapter.abort(ctx.sessionId);
+          adapter.child?.stdin.end();
+        } finally { checking = false; }
+      }, 3000);
+      for await (const event of adapter.sendTurn({ ...ctx, cwd: lease.workspace })) {
+        if (interrupted) break;
+        if (event.type === 'done') done = event;
+        else yield event;
+      }
+    } catch (err) {
+      interrupted ??= err as Error;
+    } finally {
+      clearInterval(monitor);
+      try { await adapter.finishDesktopTurn(); }
+      finally {
+        if (this.desktopTurn?.adapter === adapter) this.desktopTurn = undefined;
+        lease?.release();
+      }
+    }
+    if (interrupted) yield { type: 'error', message: interrupted.message };
+    else if (done) yield done;
+  }
+
+  private async finishDesktopTurn() {
+    const child = this.child;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    // EOF lets agy flush the transcript and finish its SQLite transactions.
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(() => killProcessTree(child.pid), 5000);
+      child.once('close', () => { clearTimeout(timer); resolve(); });
+      child.stdin.end();
+    });
   }
 
   private async *sendTurn(ctx: SendContext): AsyncIterable<AgentEvent> {
@@ -1252,7 +1317,7 @@ export class AcpAdapter implements AgentProvider {
     let selectedModel: string | undefined;
     const resumeToken = ctx.resumeToken === undefined ? acpSessionId : ctx.resumeToken;
     const cwd = ctx.cwd || process.cwd();
-    if (acpSessionId && this.def.acp?.resumeSessions && (resumeToken !== acpSessionId || historySearchTool !== cached?.historySearchTool || clabTools !== cached?.clabTools)) {
+    if (acpSessionId && this.resumable.has(rpc) && (resumeToken !== acpSessionId || historySearchTool !== cached?.historySearchTool || clabTools !== cached?.clabTools)) {
       this.acpSessions.delete(ctx.sessionId);
       await rpc.request('session/close', { sessionId: acpSessionId }, 5_000).catch(() => undefined);
       acpSessionId = undefined;
@@ -1286,6 +1351,9 @@ export class AcpAdapter implements AgentProvider {
       // 一句死板报错，而且越试越糟。
       for (let attempt = 0; ; attempt++) {
         try {
+          if (ctx.requireNativeResume && (!resumeToken || !this.resumable.has(rpc))) {
+            throw new Error('当前 Agent 无法续接原会话，任务仍保留为中断。');
+          }
           const res = await this.openSession(rpc, { cwd, mcpServers }, resumeToken);
           if (typeof res?.sessionId !== 'string' || !res.sessionId) throw new Error('ACP 未返回有效会话 ID');
           acpSessionId = res.sessionId;
@@ -1298,6 +1366,10 @@ export class AcpAdapter implements AgentProvider {
           break;
         } catch (err) {
           const timeout = err instanceof AcpRequestTimeoutError;
+          if (this.desktopLease) {
+            yield { type: 'error', message: '无法恢复 Antigravity 桌面会话，已保留原编号。' + (err as Error).message };
+            return;
+          }
           if (ctx.conversationOnly && timeout) {
             yield { type: 'error', message: `创建 ACP 会话失败：${(err as Error).message}` };
             return;
@@ -1331,7 +1403,7 @@ export class AcpAdapter implements AgentProvider {
           }
           yield {
             type: 'error',
-            message: `创建 ACP 会话失败：${message}`,
+            message: resumeToken && this.resumable.has(rpc) ? `续接 ACP 会话失败：${message}` : `创建 ACP 会话失败：${message}`,
           };
           return;
         }
@@ -1396,6 +1468,7 @@ export class AcpAdapter implements AgentProvider {
       sessionId: ctx.sessionId,
       model: ctx.model,
       resumeToken: acpSessionId,
+      nativeResumeSupported: this.resumable.has(rpc),
       source: 'native',
       receipt,
     };
@@ -1408,7 +1481,7 @@ export class AcpAdapter implements AgentProvider {
     this.streams.set(acpSessionId, queue);
     this.turnPermissions.set(acpSessionId, {
       allowedTools: ctx.allowedTools,
-      fullAccess: this.def.acp?.clientApprovesFullAccess === true && ctx.permissionMode === 'bypassPermissions' && !ctx.conversationOnly,
+      fullAccess: ctx.permissionMode === 'bypassPermissions' && !ctx.conversationOnly,
       clabTools,
     });
 
@@ -1429,13 +1502,11 @@ export class AcpAdapter implements AgentProvider {
         sessionId: acpSession,
         prompt: [{ type: 'text', text: buildPrompt(ctx) }],
       },
-      this.requestTimeoutMs,
+      this.promptIdleTimeoutMs,
       {
-        windowMs: this.requestTimeoutMs,
+        windowMs: this.promptIdleTimeoutMs,
         hardCapMs: this.promptHardCapMs,
-        ...(this.descriptor.id === 'antigravity' && {
-          workWindowMs: this.requestTimeoutMs * ANTIGRAVITY_WORK_IDLE_FACTOR,
-        }),
+        workWindowMs: Math.max(this.promptIdleTimeoutMs, this.requestTimeoutMs * ACP_WORK_IDLE_FACTOR),
       }
     );
     // ACP 的中止方式是发 session/cancel 通知（linkAbort 会处理「信号已中止」）
@@ -1488,6 +1559,7 @@ export class AcpAdapter implements AgentProvider {
   }
 
   abort(sessionId: string): void {
+    if (this.desktopTurn?.sessionId === sessionId) this.desktopTurn.adapter.abort(sessionId);
     const acpSessionId = this.acpSessions.get(sessionId)?.id;
     if (acpSessionId && this.rpc) {
       this.rpc.cancelPrompt(acpSessionId);
@@ -1496,6 +1568,7 @@ export class AcpAdapter implements AgentProvider {
   }
 
   async resetSession(sessionId: string): Promise<void> {
+    if (this.desktopTurn?.sessionId === sessionId) return this.desktopTurn.adapter.resetSession(sessionId);
     const acpSessionId = this.acpSessions.get(sessionId)?.id;
     if (!acpSessionId) return;
     this.acpSessions.delete(sessionId);
@@ -1503,6 +1576,7 @@ export class AcpAdapter implements AgentProvider {
   }
 
   resolvePermission(requestId: string, decision: PermissionDecision): boolean {
+    if (this.desktopTurn?.adapter.resolvePermission(requestId, decision)) return true;
     const pending = this.pendingPerms.get(requestId);
     if (!pending || !this.rpc) return false;
     this.pendingPerms.delete(requestId);
@@ -1523,8 +1597,11 @@ export class AcpAdapter implements AgentProvider {
 
   /** 进程退出时清理，供 registry 在服务关闭时调用 */
   dispose(): void {
+    this.desktopTurn?.adapter.dispose();
     const rpc = this.rpc;
-    if (rpc && !rpc.isClosed) rpc.notify('session/cancel', {});
+    if (rpc && !rpc.isClosed) {
+      for (const sessionId of this.streams.keys()) rpc.cancelPrompt(sessionId);
+    }
     // 复用自愈的清理口：taskkill /T 杀整棵树（hermes-acp 的 python 子进程
     // 一并回收，不留残留），映射清空口径与自愈 / onClose 一致。
     this.destroyConnection();
@@ -1533,7 +1610,7 @@ export class AcpAdapter implements AgentProvider {
 
 // ============= 协议 → 统一事件 映射 =============
 
-function antigravityPromptActivity(update: Json): PromptActivity | undefined {
+function promptActivity(update: Json): PromptActivity | undefined {
   switch (update.sessionUpdate) {
     case 'agent_thought_chunk':
     case 'agent_message_chunk':
@@ -1541,12 +1618,18 @@ function antigravityPromptActivity(update: Json): PromptActivity | undefined {
         return { type: update.sessionUpdate === 'agent_thought_chunk' ? 'thinking' : 'reply' };
       }
       return;
+    case 'plan':
+      return Array.isArray(update.entries) && update.entries.length ? { type: 'progress' } : undefined;
     case 'tool_call':
     case 'tool_call_update': {
       const { status, toolCallId } = update;
-      if (typeof toolCallId === 'string' &&
-          (status === 'in_progress' || status === 'completed' || status === 'failed')) {
-        return { type: 'tool', id: toolCallId, running: status === 'in_progress' };
+      if (typeof toolCallId === 'string' && ['completed', 'failed', 'cancelled', 'canceled'].includes(String(status))) {
+        return { type: 'tool', id: toolCallId, running: false };
+      }
+      // 部分实现只在首次 tool_call 提供状态，之后分段回传输出。
+      if (update.sessionUpdate === 'tool_call' || status === 'in_progress' ||
+          update.rawOutput != null || (Array.isArray(update.content) && update.content.length)) {
+        return typeof toolCallId === 'string' ? { type: 'tool', id: toolCallId, running: true } : { type: 'progress' };
       }
       return;
     }
@@ -1581,12 +1664,12 @@ export function mapUpdate(update: Json): AgentEvent | AgentEvent[] | null {
     }
     case 'tool_call_update': {
       const status = String(update.status ?? '');
-      if (status !== 'completed' && status !== 'failed') return null;
+      if (!['completed', 'failed', 'cancelled', 'canceled'].includes(status)) return null;
       const events: AgentEvent[] = [{
         type: 'tool_result',
         toolId: String(update.toolCallId ?? ''),
         content: stringifyToolOutput(update),
-        isError: status === 'failed',
+        isError: status !== 'completed',
       }];
       if (status === 'completed' && Array.isArray(update.content)) {
         for (const [index, item] of update.content.entries()) {

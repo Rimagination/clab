@@ -18,6 +18,8 @@
 
 import { randomUUID } from 'crypto';
 import * as db from './db.js';
+import { ActiveWork } from './agents/active-work.js';
+import { ACTIVE_TURN_HARD_CAP_MS } from '../shared/timing.js';
 import { RunProjector } from './agents/projector.js';
 import { finishTurnUsage, startTurnUsage } from './turn-records.js';
 import { TeamBudget } from './team-budget.js';
@@ -87,7 +89,7 @@ export interface TurnRunnerDeps {
   teamRound?: boolean;
   /** 从当前用户消息解析。脚本和内部编排阶段均不授予知识库权限。 */
   knowledgeRequest?: KnowledgeRequest | null;
-  /** 中止信号：客户端断开时由调用方 abort */
+  /** 用户停止或所属任务取消。 */
   signal: AbortSignal;
   enforceTeamLimits?: boolean;
   deadline?: number;
@@ -284,12 +286,19 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     // 一棒超过 idleTimeoutMs 没有任何事件（首字、正文、工具都算事件）就中止它。
     // 只杀这一棒（registry.abort 按 agentId+session 定位），不牵连同轮其他成员。
     const idleMs = deps.idleTimeoutMs ?? 0;
-    let lastEventAt = Date.now();
+    const work = new ActiveWork();
+    const startedAt = Date.now();
+    let lastEventAt = startedAt;
     let idleTimer: ReturnType<typeof setInterval> | null = null;
     const armIdleWatch = () => {
       if (!idleMs || idleTimer) return;
       idleTimer = setInterval(() => {
-        if (Date.now() - lastEventAt <= idleMs) return;
+        const now = Date.now();
+        if (work.pending && now - startedAt < ACTIVE_TURN_HARD_CAP_MS) {
+          lastEventAt = now;
+          return;
+        }
+        if (now - lastEventAt <= idleMs) return;
         if (!errorMsg) errorMsg = `空闲超时：${Math.round(idleMs / 60000)} 分钟内没有任何事件，已中止这一棒`;
         console.error(`[Turn] ${agentId} ${errorMsg}`);
         registry.abort(agentId, agentSessionId);
@@ -321,7 +330,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       // A225：群聊隔离时每个成员各用各的检出；未命中回落共享目录
       cwd: deps.cwdFor?.(agentId) || deps.cwd || process.cwd(),
       reasoningEffort: deps.reasoningEffort,
-      permissionMode: crossReadOnly ? 'plan' : deps.permissionMode || 'default',
+      permissionMode: isolatedReview || crossReadOnly ? 'plan' : deps.permissionMode || 'default',
       liveWebSearch: phase === 'research-search' || phase === 'research-source-refresh',
       // 群聊/工作流同样受场景白名单约束：进了群不等于放开
       allowedTools: deps.allowedTools ?? allowedToolsFor(deps.scenarioId || undefined, session.scenario_id),
@@ -353,7 +362,8 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
           performance.accept(ev);
           if (ev.type === 'init' && ev.receipt) providerReceipt = mergeProviderReceipt(providerReceipt, ev.receipt);
           if (ev.type === 'init' && ev.model) reportedModel = ev.model;
-          lastEventAt = Date.now();
+          work.accept(ev);
+          if (ev.type !== 'usage' && ev.type !== 'init' && ev.type !== 'raw') lastEventAt = Date.now();
           if (ev.type === 'done') {
             turnDone = ev;
           }

@@ -18,6 +18,7 @@ import fs from 'fs';
 import http from 'http';
 import net from 'net';
 import { homedir } from 'os';
+import type { AgentDefinition } from './definitions.js';
 import path from 'path';
 import { dataDirPath } from '../paths.js';
 
@@ -107,12 +108,18 @@ function pathExts(extraExts: string[] = []): string[] {
   const raw = isWindows
     ? process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD'
     : '';
-  return [...raw.split(';').filter(Boolean), ...extraExts, ''];
+  const exts = raw.split(';').filter(Boolean);
+  if (isWindows) {
+    for (const ext of ['.EXE', '.CMD', '.BAT']) {
+      if (!exts.some(value => value.toUpperCase() === ext)) exts.push(ext);
+    }
+  }
+  return [...exts, ...extraExts, ''];
 }
 
 function isFile(p: string): boolean {
   try {
-    return fs.statSync(p).isFile();
+    return fs.statSync(p, { throwIfNoEntry: false })?.isFile() === true;
   } catch {
     return false;
   }
@@ -137,7 +144,8 @@ function isFile(p: string): boolean {
 const exeScanCache = new Map<string, string>();
 
 function exeScanCacheKey(cmd: string, extraDirs: string[], extraExts: string[]): string {
-  return `${cmd}\u0000${extraDirs.join('\u0001')}\u0000${extraExts.join('\u0001')}`;
+  return [cmd, process.env.PATH, process.env.PATHEXT, process.env.LOCALAPPDATA,
+    extraDirs.join('\u0001'), extraExts.join('\u0001')].join('\u0000');
 }
 
 function findExecutableCached(
@@ -177,9 +185,10 @@ export function findExecutable(
 }
 
 function findOneExecutable(cmd: string, extraDirs: string[], extraExts: string[]): string | null {
+  const exts = isWindows && /\.(exe|com|cmd|bat|ps1|[cm]?js)$/i.test(cmd) ? [''] : pathExts(extraExts);
   // 已带路径分隔符，直接检查
   if (cmd.includes('/') || cmd.includes('\\')) {
-    for (const ext of pathExts(extraExts)) {
+    for (const ext of exts) {
       const candidate = cmd + ext;
       if (isFile(candidate)) return path.resolve(candidate);
     }
@@ -190,15 +199,33 @@ function findOneExecutable(cmd: string, extraDirs: string[], extraExts: string[]
   const dirs = [
     ...pathEnv.split(isWindows ? ';' : ':'),
     ...extraDirs,
-  ].filter(Boolean);
+  ].filter(Boolean).map(dir => isWindows ? dir.replace(/^"(.+)"$/, '$1') : dir);
 
-  for (const dir of dirs) {
-    for (const ext of pathExts(extraExts)) {
+  for (const dir of new Set(dirs)) {
+    for (const ext of exts) {
       const candidate = path.join(dir, cmd + ext);
       if (isFile(candidate)) return path.resolve(candidate);
     }
   }
-  return null;
+  return windowsPackageBinary(cmd);
+}
+
+// WinGet's package may exist before its link or a new PATH reaches Electron.
+// Only inspect known package roots and the matching executable, never another app's directory.
+const portablePackages: Record<string, string> = {
+  agy: 'Google.AntigravityCLI',
+  claude: 'Anthropic.ClaudeCode',
+  codex: 'OpenAI.Codex',
+  copilot: 'GitHub.Copilot',
+  opencode: 'SST.opencode',
+};
+function windowsPackageBinary(command: string): string | null {
+  if (!isWindows || !process.env.LOCALAPPDATA) return null;
+  const bin = command.toLowerCase().replace(/\.exe$/, '');
+  if (!Object.hasOwn(portablePackages, bin)) return null;
+  const file = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages',
+    portablePackages[bin] + '_Microsoft.Winget.Source_8wekyb3d8bbwe', bin + '.exe');
+  return isFile(file) ? file : null;
 }
 
 /** 展开形如 `%LOCALAPPDATA%\\hermes\\bin` 的路径模板 */
@@ -243,8 +270,9 @@ export function resolveWindowsShortcut(lnkPath: string): string | null {
   }
 
   // 只认「盘符:\」开头的绝对路径，避免把命令行参数或图标路径当目标
-  const RE = /([A-Za-z]:\\[^\u0000"'|<>]*?\.exe)/;
-  for (const decoded of [buf.toString('utf16le'), buf.toString('latin1')]) {
+  const RE = /([A-Za-z]:\\[^\u0000"'|<>]*?\.exe)/i;
+  // A variable-length ANSI field can place the Unicode target at an odd offset.
+  for (const decoded of [buf.toString('utf16le'), buf.toString('utf16le', 1), buf.toString('latin1')]) {
     const m = decoded.match(RE);
     if (m) {
       const target = m[1]!.trim();
@@ -261,16 +289,16 @@ export function resolveWindowsShortcut(lnkPath: string): string | null {
 export function shortcutInstallRoot(shortcutName: string): string | null {
   if (!isWindows) return null;
   const roots = [
-    path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+    process.env.APPDATA && path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
     ...(process.env.ProgramData
       ? [path.join(process.env.ProgramData, 'Microsoft', 'Windows', 'Start Menu', 'Programs')]
       : []),
-    path.join(process.env.USERPROFILE || '', 'Desktop'),
-    path.join(process.env.PUBLIC || '', 'Desktop'),
+    ...['USERPROFILE', 'PUBLIC', 'OneDrive', 'OneDriveConsumer', 'OneDriveCommercial']
+      .map(name => process.env[name]).map(dir => dir && path.join(dir, 'Desktop')),
     // 开始菜单里也可能是「一个目录 + 里面的同名快捷方式」
   ];
-  for (const root of roots) {
-    if (!root) continue;
+  for (const root of new Set(roots)) {
+    if (!root || !path.isAbsolute(root)) continue;
     const direct = path.join(root, shortcutName);
     if (isFile(direct)) {
       const target = resolveWindowsShortcut(direct);
@@ -304,16 +332,61 @@ export function findWindowsDesktopExecutable(folder: string, executable: string,
 
 export function userAgentBinDirs(): string[] {
   const home = homedir();
-  const dirs = [path.join(home, '.local', 'bin'), path.join(home, '.bun', 'bin')];
-  if (isWindows && process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'npm'));
-  if (isWindows && process.env.LOCALAPPDATA) {
-    dirs.push(path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'));
+  const dirs = new Set<string>();
+  function add(base: string | undefined, ...parts: string[]) {
+    if (base && path.isAbsolute(base)) dirs.add(path.join(base, ...parts));
   }
-  // macOS：GUI 启动的 PATH 缺 Homebrew / npm 全局目录，探测需要显式补上
-  if (process.platform === 'darwin') {
-    dirs.push('/opt/homebrew/bin', '/usr/local/bin', path.join(home, '.npm-global', 'bin'));
+  // GUI 进程未必继承了终端的 PATH。只检查指定的工具目录，不递归找同名文件。
+  add(process.env.PNPM_HOME);
+  add(process.env.npm_config_prefix || process.env.NPM_CONFIG_PREFIX, isWindows ? '' : 'bin');
+  add(process.env.VOLTA_HOME, 'bin');
+  add(process.env.BUN_INSTALL, 'bin');
+  add(process.env.CARGO_HOME, 'bin');
+  for (const folder of ['.local', '.bun', '.volta', '.npm-global', '.cargo']) add(home, folder, 'bin');
+  if (isWindows) {
+    add(process.env.NVM_SYMLINK);
+    add(process.env.SCOOP, 'shims');
+    add(home, 'scoop', 'shims');
+    add(home, '.npm-global');
+    add(process.env.APPDATA, 'npm');
+    add(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links');
+    add(process.env.LOCALAPPDATA, 'pnpm');
+  } else {
+    add(process.env.NVM_BIN);
+    add(home, process.platform === 'darwin' ? 'Library' : '.local/share', 'pnpm');
+    if (process.platform === 'darwin') add('/opt/homebrew/bin');
+    add('/usr/local/bin');
+    add('/usr/bin');
   }
-  return dirs;
+  return [...dirs];
+}
+
+/** 探测、登录和实际调用共用同一套候选路径。未解析的模板不能落到工作目录。 */
+export function findAgentExecutable(
+  def: Pick<AgentDefinition, 'extraPaths' | 'engineCandidates' | 'shortcutNames'>,
+  command: string | string[],
+  extraExts: string[] = [],
+): string | null {
+  if (command === 'opencode') return findOpenCodeCli();
+  const absolute = (file: string) => path.isAbsolute(file) && !/%[^%]+%/.test(file);
+  const roots = (def.shortcutNames ?? []).map(shortcutInstallRoot)
+    .filter((root): root is string => !!root && absolute(root));
+  const engines = (def.engineCandidates ?? []).flatMap(template => template.includes('{root}')
+    ? roots.map(root => template.replace('{root}', () => root)) : [template])
+    .map(expandPath).filter(absolute).map(file => path.normalize(file));
+  const dedicated = (def.extraPaths ?? []).map(expandPath).filter(absolute);
+  const dirs = [...dedicated, ...engines.map(file => path.dirname(file)), ...userAgentBinDirs()];
+  const binary = findExecutable(command, dirs, extraExts) ?? engines.find(isFile);
+  if (binary) return binary;
+  // Short aliases can name unrelated programs. Only look inside the vendor's own directory.
+  const aliases = command === 'codebuddy' ? ['codebuddy-code', 'cbc']
+    : command === 'cursor-agent' ? ['agent'] : [];
+  if (!aliases.length) return null;
+  for (const dir of dedicated) {
+    const alias = findExecutable(aliases.map(name => path.join(dir, name)), [], extraExts);
+    if (alias) return alias;
+  }
+  return null;
 }
 
 let windowsProgramDirs: { dirs: string[]; expires: number } | undefined;
@@ -334,17 +407,58 @@ export function alternateWindowsProgramDirs(): string[] {
   return dirs;
 }
 
-export function findOpenCodeCli(): string | null {
-  const local = findExecutable('opencode', [path.join(homedir(), '.opencode', 'bin'), ...userAgentBinDirs()]);
-  if (local || !isWindows) return local;
-  const desktop = findWindowsDesktopExecutable('OpenCode', 'OpenCode.exe', 'OpenCode.lnk');
-  const installDirs = [
-    ...(desktop ? [path.dirname(desktop)] : []),
-    ...alternateWindowsProgramDirs().map(root => path.join(root, 'OpenCode')),
+function openCodeWindowsDirs(): string[] {
+  const local = process.env.LOCALAPPDATA;
+  const roots = [local && path.join(local, 'Programs'), process.env.ProgramFiles, process.env['ProgramFiles(x86)']];
+  // Prefer v2 when both generations are installed: the old CLI cannot read the v2 database.
+  const dirs = [
+    ...roots.map(root => root && path.join(root, 'ai.opencode.desktop')),
+    shortcutInstallRoot('OpenCode.lnk'), shortcutInstallRoot('OpenCode Desktop.lnk'),
+    ...roots.map(root => root && path.join(root, 'OpenCode')),
+    local && path.join(local, 'OpenCode'),
   ];
-  return findExecutable(installDirs.flatMap(dir => [
+  return [...new Set(dirs.filter((dir): dir is string => !!dir))];
+}
+
+export function findOpenCodeDesktop(): string | null {
+  if (!isWindows) return null;
+  return openCodeWindowsDirs().flatMap(dir => [
+    path.join(dir, 'opencode-desktop.exe'), path.join(dir, 'OpenCode.exe'),
+  ]).find(isFile) ?? null;
+}
+
+/** Electron also stages its CLI outside the installation folder. Never launch the GUI to probe it. */
+function stagedOpenCodeCli(): string | null {
+  if (!process.env.APPDATA) return null;
+  const root = path.join(process.env.APPDATA, 'ai.opencode.desktop', 'cli');
+  try {
+    const versions = fs.readdirSync(root, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && /^\d+\.\d+\.\d+(?:-(?:x64|arm64))?$/.test(entry.name))
+      .map(entry => entry.name)
+      .filter(name => !name.includes('-') || name.endsWith('-' + process.arch))
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+    return versions.map(version => path.join(root, version, 'opencode-cli.exe')).find(isFile) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function findOpenCodeCli(): string | null {
+  const local = findExecutable(['opencode', 'opencode-cli'], [path.join(homedir(), '.opencode', 'bin'), ...userAgentBinDirs()]);
+  if (process.platform === 'darwin' && !local) {
+    return ['/Applications', path.join(homedir(), 'Applications')].flatMap(dir => [
+      path.join(dir, 'OpenCode.app', 'Contents', 'Resources', 'opencode-cli'),
+      path.join(dir, 'OpenCode.app', 'Contents', 'MacOS', 'opencode-cli'),
+    ]).find(isFile) ?? null;
+  }
+  if (!isWindows || (local && path.basename(local).toLowerCase() !== 'opencode.exe')) return local;
+  const dirs = openCodeWindowsDirs();
+  if (local && !dirs.some(dir => path.relative(dir, path.dirname(local)) === '')) return local;
+  const bundled = (roots: string[]) => roots.flatMap(dir => [
     path.join(dir, 'opencode-cli.exe'), path.join(dir, 'resources', 'opencode-cli.exe'),
-  ]));
+  ]).find(isFile);
+  return bundled(dirs) ?? stagedOpenCodeCli() ?? bundled(alternateWindowsProgramDirs().flatMap(root =>
+    [path.join(root, 'ai.opencode.desktop'), path.join(root, 'OpenCode')])) ?? null;
 }
 
 /** 垫片里指向 JS 入口的引用 */

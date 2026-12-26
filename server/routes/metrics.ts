@@ -11,6 +11,7 @@ import { computeAgentCardStats, computeMetrics, computeWorkActivity } from '../m
 import { readAgentQuotaGroups } from '../agents/quota-registry.js';
 import { registry } from '../agents/registry.js';
 import { readUsageDashboard } from '../usage-dashboard.js';
+import { beginUsageImport, usageState } from '../library/usage-bootstrap.js';
 import { USAGE_DIMENSIONS, USAGE_WINDOWS } from '../../shared/usage-dashboard.js';
 
 export function registerMetricsRoutes(app: Express): void {
@@ -23,15 +24,22 @@ export function registerMetricsRoutes(app: Express): void {
     }
   });
 
+  app.post('/api/metrics/usage/initialize', (_req, res) => {
+    try {
+      res.status(202).json({ localState: beginUsageImport(true) });
+    } catch { res.status(500).json({ error: 'usage_initialization_failed' }); }
+  });
+
   app.get('/api/metrics/usage', (req, res) => {
     const days = USAGE_WINDOWS.find(value => String(value) === req.query.days) ?? 7;
-    const { model, channel, group } = req.query;
+    const { model, channel, group, scope } = req.query;
     const dimension = USAGE_DIMENSIONS.find(value => value === req.query.dimension) ?? 'model';
     res.set('Cache-Control', 'no-store');
     try {
-      res.json(readUsageDashboard(days, typeof model === 'string' ? model : undefined,
+      const dashboard = readUsageDashboard(days, typeof model === 'string' ? model : undefined,
         typeof channel === 'string' ? channel : undefined, Date.now(), dimension,
-        typeof group === 'string' ? group : undefined));
+        typeof group === 'string' ? group : undefined, scope === 'local' || scope === 'clab' ? scope : 'all');
+      res.json({ ...dashboard, localState: usageState() });
     } catch {
       res.sendStatus(500);
     }

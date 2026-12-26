@@ -40,6 +40,7 @@ import type { ChatFollowups } from '../hooks/useChatFollowups';
 import { ChatFollowupList } from './ChatFollowupList';
 import { useComposerActions } from './ComposerActions';
 import type { Session } from '../types';
+import { rememberDraftSession, saveDraftFiles } from '../draftStorage';
 import { PromptSuggestion, usePromptSuggestion } from './PromptSuggestion';
 import { Model, PermissionMode, RegisteredAgent, AgentModelSource, CliConfiguredModel, groupModeLabel } from '../types';
 import { imagePromptFromMessage } from '../imageOptions';
@@ -471,13 +472,17 @@ export function ChatInput({
 
   /* ── 附件（A35）── */
   const [attachments, setAttachmentState] = useState(draftExtras.attachments);
+  useEffect(() => {
+    rememberDraftSession(session);
+  }, [session, inputValue, attachments]);
   const attachmentsRef = useRef(attachments);
   const setAttachments = useCallback((update: (previous: Attachment[]) => Attachment[]) => {
     const next = update(attachmentsRef.current);
     attachmentsRef.current = next;
     draftExtras.attachments = next;
+    saveDraftFiles(session?.id, next);
     setAttachmentState(next);
-  }, [draftExtras]);
+  }, [draftExtras, session?.id]);
   /**
    * 图片附件的点击预览（2026-11-20 用户拍板做成缩略卡 + 预览）。
    * TDesign ImageViewer 自带遮罩/Esc/缩放，不新造灯箱。
@@ -928,7 +933,7 @@ export function ChatInput({
         </div>}
         {!materialOnly && replyMenu && mentionMembers && <div className="group-composer-menu group-composer-models" data-group-model-menu
           role="dialog" aria-label={en ? 'Choose who replies' : '指定回复成员和模型'}>
-          <GroupComposerMenu members={mentionMembers} defaultLabel={defaultGroupLabel} defaultReplyName={defaultReplyName}
+          <GroupComposerMenu sessionId={session?.id} members={mentionMembers} defaultLabel={defaultGroupLabel} defaultReplyName={defaultReplyName}
             selected={mentionedMembers} selections={replySelections} onToggle={toggleMember} onDone={closeGroupMenu}
             onSelect={(agent, selection) => {
               if (!mentionedMembers.some(item => item.id === agent.id)) toggleMember(agent);

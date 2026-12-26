@@ -1,12 +1,13 @@
 import db from './db.js';
+import { localHistory } from './library/history-metrics.js';
 import { parseProviderReceipt } from './turn-records.js';
 import { attributeUsage } from './usage-attribution.js';
 import { turnUsageDuration, usageValue } from '../shared/turn-usage.js';
 import { isUsageAverage, USAGE_METRICS, type UsageBreakdown, type UsageChannel, type UsageDashboard,
-  type UsageDimension, type UsageMeasures, type UsageMetric, type UsageRequest, type UsageSummary, type UsageWindow } from '../shared/usage-dashboard.js';
+  type UsageDimension, type UsageMeasures, type UsageMetric, type UsageRequest, type UsageSummary, type UsageWindow, type UsageScope } from '../shared/usage-dashboard.js';
 
 const RECENT_LIMIT = 50;
-type Row = { id: string; agent_id: string; model: string | null; status: string; started: number; ended: number | null;
+type Row = { imported?: boolean; estimatedCostUsd?: number; workbuddyCredits?: number; durationKind?: UsageRequest['durationKind']; id: string; agent_id: string; model: string | null; status: string; started: number; ended: number | null;
   duration_ms: number | null; tokens: number | null; first_text_ms: number | null; text_span_ms: number | null;
   output_tokens: number | null; input_tokens: number | null; generated_tokens: number | null; cached_input_tokens: number | null;
   session_kind: string | null; message_model: string | null; native_id: string | null;
@@ -48,7 +49,7 @@ function totals() {
   return {
     samples: samples(), failed: 0, running: 0, matchedInput: 0, matchedCache: 0, cacheSamples: 0,
     inputTokens: null as number | null, outputTokens: null as number | null, cachedTokens: null as number | null,
-    credits: null as number | null,
+    credits: null as number | null, workbuddyCredits: null as number | null, estimatedCostUsd: null as number | null,
   };
 }
 
@@ -60,6 +61,8 @@ function addTotals(total: ReturnType<typeof totals>, row: UsageRequest, cached: 
   if (row.inputTokens !== null) total.inputTokens = (total.inputTokens ?? 0) + row.inputTokens;
   if (row.generatedTokens !== null) total.outputTokens = (total.outputTokens ?? 0) + row.generatedTokens;
   if (cached !== null) total.cachedTokens = (total.cachedTokens ?? 0) + cached;
+  if (row.workbuddyCredits != null) total.workbuddyCredits = (total.workbuddyCredits ?? 0) + row.workbuddyCredits;
+  if (row.estimatedCostUsd != null) total.estimatedCostUsd = (total.estimatedCostUsd ?? 0) + row.estimatedCostUsd;
   if (row.qoderCredits !== null) total.credits = (total.credits ?? 0) + row.qoderCredits;
   const input = row.inputTokens ?? 0;
   if (input > 0 && cached !== null && cached <= input) {
@@ -71,7 +74,8 @@ function addTotals(total: ReturnType<typeof totals>, row: UsageRequest, cached: 
 
 function summary(total: ReturnType<typeof totals>): UsageSummary {
   const { inputTokens, outputTokens, cachedTokens, credits, failed, running, matchedInput, matchedCache, cacheSamples } = total;
-  return { inputTokens, outputTokens, cachedTokens, credits, failed, running, metrics: measures(total.samples),
+  return { inputTokens, outputTokens, cachedTokens, credits, failed, running,
+    workbuddyCredits: total.workbuddyCredits, estimatedCostUsd: total.estimatedCostUsd, metrics: measures(total.samples),
     cacheHitRate: { value: matchedInput ? matchedCache / matchedInput : null, samples: cacheSamples } };
 }
 
@@ -84,30 +88,46 @@ function breakdownKey(dimension: UsageDimension, row: UsageRequest): Omit<UsageB
 }
 
 export function readUsageDashboard(days: UsageWindow, model: string | undefined, channel: string | undefined,
-  now = Date.now(), dimension: UsageDimension = 'model', selectedGroup?: string): UsageDashboard {
+  now = Date.now(), dimension: UsageDimension = 'model', selectedGroup?: string, scope: UsageScope = 'all'): UsageDashboard {
   const start = now - days * 86_400_000;
   const stepMs = (days === 1 ? 1 : days === 7 ? 12 : 24) * 3_600_000;
   const first = Math.floor(start / stepMs) * stepMs;
   const starts = Array.from({ length: Math.floor((now - first) / stepMs) + 1 }, (_, index) => first + index * stepMs);
-  const rows = db.prepare(`SELECT u.id, u.agent_id, u.model, u.status, u.started, u.ended, u.duration_ms, u.tokens,
+  const rows: Row[] = scope === 'local' ? [] : db.prepare(`SELECT u.id, u.agent_id, u.model, u.status, u.started, u.ended, u.duration_ms, u.tokens,
     u.provider_receipt, u.first_text_ms, u.text_span_ms, u.output_tokens, u.input_tokens, u.generated_tokens, u.cached_input_tokens,
     m.model AS message_model, CASE WHEN s.kind='direct' AND s.agent_id=u.agent_id THEN s.sdk_session_id END AS native_id,
     s.kind AS session_kind, COALESCE(u.cost_usd, m.cost) AS cost_usd, u.traffic_bytes, u.qoder_credits, u.qoder_session_credits, u.tokens_omitted
     FROM turn_usage u LEFT JOIN messages m ON m.id=u.message_id AND m.session_id=u.session_id
     LEFT JOIN sessions s ON s.id=u.session_id
     WHERE u.started BETWEEN ? AND ? AND u.status <> 'skipped' ORDER BY u.started DESC, u.id DESC`)
-    .iterate(start, now) as unknown as Iterable<Row>;
+    .all(start, now) as unknown as Row[];
+  if (scope !== 'clab') {
+    for (const t of localHistory(db).turns) {
+      if (t.at == null || t.at < start || t.at > now) continue;
+      rows.push({
+        imported: true, id: t.id, agent_id: t.agent, status: 'replied', session_kind: 'direct', started: t.at, ended: null,
+        model: t.model ?? null, duration_ms: t.durationMs ?? null, tokens: t.tokens ?? null, cost_usd: t.costUsd ?? null,
+        input_tokens: t.input ?? null, generated_tokens: t.output ?? null, cached_input_tokens: t.cached ?? null,
+        traffic_bytes: null, provider_receipt: null, first_text_ms: null, text_span_ms: null, output_tokens: null,
+        estimatedCostUsd: t.estimatedCostUsd, workbuddyCredits: t.workbuddyCredits, durationKind: t.durationKind,
+        native_id: null, message_model: null, qoder_credits: t.qoderCredits ?? null, qoder_session_credits: null, tokens_omitted: 0,
+      });
+    }
+    rows.sort((a, b) => b.started - a.started || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+  }
 
   const models = new Set<string>();
   const groups = new Map<string, { route: UsageChannel; first: number[]; speed: number[] }>();
   const requests: UsageRequest[] = [];
   const overview = totals();
   const breakdown = new Map<string, { key: ReturnType<typeof breakdownKey>; total: ReturnType<typeof totals>; buckets: Map<number, Samples> }>();
-  let total = 0;
+  let total = 0, imported = 0;
   for (const row of rows) {
     const recorded = parseProviderReceipt(row.provider_receipt);
     if (recorded?.notCalled) continue;
-    const receipt = attributeUsage(row, recorded);
+    // A historical reply must not inherit today's model or provider binding.
+    const receipt: ReturnType<typeof attributeUsage> = row.imported
+      ? { reportedModel: row.model ?? undefined } : attributeUsage(row, recorded);
     const provider = receipt?.providerName ?? null;
     const host = receipt?.providerHost ?? null;
     const modelReported = Boolean(receipt?.reportedModel);
@@ -145,7 +165,8 @@ export function readUsageDashboard(days: UsageWindow, model: string | undefined,
       started: row.started, status: row.status, failure,
       durationMs: turnUsageDuration({ status: row.status, started: row.started, ended: row.ended, durationMs: row.duration_ms }),
       firstTextMs, tokensPerSecond, tokens: row.tokens_omitted === 1 ? null : usageValue(row.tokens), costUsd: usageValue(row.cost_usd),
-      trafficBytes: usageValue(row.traffic_bytes),
+      trafficBytes: usageValue(row.traffic_bytes), durationKind: row.durationKind,
+      estimatedCostUsd: usageValue(row.estimatedCostUsd), workbuddyCredits: usageValue(row.workbuddyCredits),
       qoderCredits: usageValue(row.qoder_credits), tokensOmitted: row.tokens_omitted === 1,
       qoderSessionCredits: usageValue(row.qoder_session_credits),
       inputTokens, generatedTokens: usageValue(row.generated_tokens), cacheHitRate,
@@ -153,6 +174,7 @@ export function readUsageDashboard(days: UsageWindow, model: string | undefined,
     const key = breakdownKey(dimension, request);
     if (selectedGroup && key.id !== selectedGroup) continue;
     total++;
+    if (row.imported) imported++;
     if (requests.length < RECENT_LIMIT) requests.push(request);
 
     const values = { tokens: request.tokens, cost: request.costUsd, requests: 1, speed: request.tokensPerSecond,
@@ -184,6 +206,6 @@ export function readUsageDashboard(days: UsageWindow, model: string | undefined,
       return bucket ? measures(bucket) : null;
     }),
   }));
-  return { channels, requests, models: [...models].sort((a, b) => a.localeCompare(b)), total,
+  return { channels, requests, imported, models: [...models].sort((a, b) => a.localeCompare(b)), total,
     analysis: { dimension, summary: summary(overview), groups: segments, starts, stepMs } };
 }

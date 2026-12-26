@@ -33,8 +33,8 @@
 
 ## 开发环境
 
-构建、跑测试、打包的完整说明在 [DEVELOPMENT.md](./DEVELOPMENT.md)。界面相关的约定
-（颜色、字号、间距、控件）在 [DESIGN-SYSTEM.md](./DESIGN-SYSTEM.md)，动手前建议先看。
+开始改动前先读 [产品手册](./PRODUCT.md)。涉及界面时，再查 [设计系统](./DESIGN-SYSTEM.md)里的组件与样式约定。
+构建、跑测试、打包的完整说明在 [DEVELOPMENT.md](./DEVELOPMENT.md)。
 
 clone 之后建议先装一次提交钩子：
 

@@ -16,8 +16,8 @@
  */
 
 import { createHash, timingSafeEqual, verify as cryptoVerify } from 'node:crypto';
-import type { UpdateAsset, UpdateManifest } from './update.js';
-import { UPDATE_SCHEMA_VERSION } from './update.js';
+import type { UpdateAsset, UpdateDelivery, UpdateManifest } from './update.js';
+import { UPDATE_SCHEMA_VERSION, DELTA_SCHEMA_VERSION, MAX_CODE_BYTES, MAX_UPDATE_BASES } from './update.js';
 
 /** 允许的发布资产域名（GitHub release 下载会 302 到 objects.githubusercontent.com） */
 export const UPDATE_URL_HOSTS = [
@@ -215,14 +215,15 @@ function fail(code: string, error: string): ParseManifestResult {
  * 允许：字母数字开头，后续只许字母数字、点、下划线、连字符。
  * 客户端落盘时用这个名字拼路径 —— 这里放行一个 `../x` 就等于允许写任意位置。
  */
-export function checkAssetName(name: unknown, kind: 'asar' | 'full'): string | null {
+type AssetKind = 'asar' | 'full' | 'delta' | 'compressed';
+export function checkAssetName(name: unknown, kind: AssetKind): string | null {
   if (typeof name !== 'string' || !name) return '资产名缺失';
   if (name.length > 200) return '资产名过长';
   if (/[\\/]/.test(name)) return `资产名不允许包含路径分隔符：${name}`;
   if (name.includes('..')) return `资产名不允许包含 ".."：${name}`;
   if (/^[A-Za-z]:/.test(name)) return `资产名不允许包含盘符：${name}`;
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) return `资产名含非法字符：${name}`;
-  const ext = kind === 'asar' ? '.asar' : '.zip';
+  const ext = { asar: '.asar', full: '.zip', compressed: '.asar.br', delta: '.delta.br' }[kind];
   if (!name.toLowerCase().endsWith(ext)) return `${kind} 资产必须以 ${ext} 结尾：${name}`;
   return null;
 }
@@ -237,22 +238,28 @@ export function checkAssetUrl(url: unknown, allowedHosts: UrlHosts = UPDATE_URL_
     return `资产地址不是合法 URL：${url}`;
   }
   if (parsed.protocol !== 'https:') return `资产地址必须是 HTTPS：${url}`;
+  if (parsed.username || parsed.password || parsed.port || parsed.hash) return '资产地址含不允许的凭据、端口或片段';
   const host = parsed.hostname.toLowerCase();
   if (!allowedHosts.includes(host)) return `资产地址域名不在白名单：${host}`;
   return null;
 }
 
-function parseAsset(raw: unknown, kind: 'asar' | 'full', hosts: UrlHosts): UpdateAsset | string {
+function validDigest(s: unknown): s is string {
+  return typeof s === 'string' && /^[A-Za-z0-9+/]{86}==$/.test(s) && Buffer.from(s, 'base64').toString('base64') === s;
+}
+
+function parseAsset(raw: unknown, kind: AssetKind, hosts: UrlHosts): UpdateAsset | string {
   if (!raw || typeof raw !== 'object') return `assets.${kind} 缺失`;
   const a = raw as Partial<UpdateAsset>;
   const nameErr = checkAssetName(a.name, kind);
   if (nameErr) return nameErr;
   const urlErr = checkAssetUrl(a.url, hosts);
   if (urlErr) return urlErr;
-  if (typeof a.sha512 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(a.sha512)) {
+  if (!validDigest(a.sha512)) {
     return `assets.${kind}.sha512 必须是 base64`;
   }
-  if (typeof a.size !== 'number' || !Number.isInteger(a.size) || a.size <= 0) {
+  if (typeof a.size !== 'number' || !Number.isSafeInteger(a.size) || a.size <= 0 ||
+      (kind !== 'full' && a.size > MAX_CODE_BYTES)) {
     return `assets.${kind}.size 必须是正整数`;
   }
   return { name: a.name as string, url: a.url as string, sha512: a.sha512, size: a.size };
@@ -261,6 +268,26 @@ function parseAsset(raw: unknown, kind: 'asar' | 'full', hosts: UrlHosts): Updat
 /**
  * 解析并校验清单字段。**不验签**（验签单独调用，因为测试要能只测字段）。
  */
+function parseDelivery(raw: unknown, hosts: UrlHosts): UpdateDelivery | string {
+  const d = raw as UpdateDelivery;
+  if (!d || !Number.isSafeInteger(d.build) || d.build < 1 || d.arch !== 'x64' || d.platform !== 'win32' ||
+      !validDigest(d.unpackedSha512) || !Array.isArray(d.deltas) || d.deltas.length > MAX_UPDATE_BASES) return '构建信息无效';
+  const compressed = parseAsset(d.compressed, 'compressed', hosts);
+  if (typeof compressed === 'string') return compressed;
+  const deltas: UpdateDelivery['deltas'] = [];
+  for (const rawDelta of d.deltas) {
+    const delta = parseAsset(rawDelta, 'delta', hosts);
+    if (typeof delta === 'string') return delta;
+    const base = rawDelta.base;
+    if (!base || !validDigest(base.sha512) || !Number.isSafeInteger(base.size) || base.size <= 0 ||
+        base.size > MAX_CODE_BYTES || deltas.some(item => item.base.sha512 === base.sha512 || item.name === delta.name)) {
+      return '差分基准无效或重复';
+    }
+    deltas.push({ ...delta, base: { size: base.size, sha512: base.sha512 } });
+  }
+  return { build: d.build, platform: d.platform, arch: d.arch, unpackedSha512: d.unpackedSha512, compressed, deltas };
+}
+
 export function parseManifest(
   raw: unknown,
   allowedHosts: UrlHosts = UPDATE_URL_HOSTS
@@ -268,7 +295,7 @@ export function parseManifest(
   if (!raw || typeof raw !== 'object') return fail('manifest-invalid', '清单不是对象');
   const m = raw as Partial<UpdateManifest>;
 
-  if (m.schemaVersion !== UPDATE_SCHEMA_VERSION) {
+  if (m.schemaVersion !== UPDATE_SCHEMA_VERSION && m.schemaVersion !== DELTA_SCHEMA_VERSION) {
     return fail('manifest-invalid', `清单格式版本不支持：${String(m.schemaVersion)}`);
   }
   if (!isValidVersion(m.version ?? '')) {
@@ -295,11 +322,15 @@ export function parseManifest(
   if (typeof asar === 'string') return fail('manifest-invalid', asar);
   const full = parseAsset((m.assets as Record<string, unknown>).full, 'full', allowedHosts);
   if (typeof full === 'string') return fail('manifest-invalid', full);
+  const delivery = m.schemaVersion === DELTA_SCHEMA_VERSION ? parseDelivery(m.delivery, allowedHosts) : undefined;
+  if (typeof delivery === 'string') return fail('manifest-invalid', delivery);
+  if (!delivery && m.delivery !== undefined) return fail('manifest-invalid', '旧清单不能携带差分指令');
 
   return {
     ok: true,
     manifest: {
-      schemaVersion: UPDATE_SCHEMA_VERSION,
+      schemaVersion: m.schemaVersion,
+      ...(delivery ? { delivery } : {}),
       version: m.version!,
       releasedAt: m.releasedAt,
       notes: m.notes,
@@ -343,6 +374,7 @@ export function verifyAssetDigest(
 /* ══════════════ 综合判定 ══════════════ */
 
 export interface EvaluateOptions {
+  currentBuild?: number;
   currentVersion: string;
   /** 本机 Electron 运行时版本（process.versions.electron） */
   runtimeVersion: string;
@@ -377,7 +409,8 @@ export function evaluateManifest(raw: unknown, opts: EvaluateOptions): UpdateDec
   if (!isValidVersion(opts.currentVersion)) {
     return { status: 'invalid', code: 'version', message: `本机版本号不合法：${opts.currentVersion}` };
   }
-  if (compareVersions(manifest.version, opts.currentVersion) <= 0) {
+  const order = compareVersions(manifest.version, opts.currentVersion);
+  if (order < 0 || (order === 0 && (manifest.delivery?.build ?? 0) <= (opts.currentBuild ?? 0))) {
     return { status: 'latest', version: manifest.version };
   }
 

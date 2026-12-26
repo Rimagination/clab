@@ -25,7 +25,7 @@ import { randomUUID } from 'node:crypto';
 import { dataDirPath } from '../paths.js';
 import type { AgentDefinition } from './definitions.js';
 import type { AgentDescriptor } from './types.js';
-import { expandPath, findExecutable } from './probe.js';
+import { expandPath, findExecutable, userAgentBinDirs } from './probe.js';
 
 export type AcpRegistryDistributionKind = 'binary' | 'npx' | 'uvx';
 
@@ -249,7 +249,7 @@ export function resolveLocalAcpCommand(command: string): LocalAcpValidation {
       code: 'batch_wrapper',
     };
   }
-  const resolvedPath = findExecutable(expanded);
+  const resolvedPath = findExecutable(expanded, userAgentBinDirs());
   if (!resolvedPath) {
     return {
       ok: false,

@@ -10,6 +10,7 @@ import type { Express, Response } from 'express';
 import { REMOTE_CHAT_LOCAL_ORIGIN, REMOTE_CHAT_PORT, type SshHost } from '../shared/remote-chat.js';
 import { readConfigFile, writeConfigFile } from './config-file.js';
 import { dataDirPath } from './paths.js';
+import { workspacePayload } from './ssh-bundle.js';
 import { createFleetTransport } from './fleet-transport.js';
 
 type Profile = Pick<SshHost, 'id' | 'name' | 'destination' | 'port'> & { scheduleHost?: boolean; schedulePaused?: boolean };
@@ -178,7 +179,7 @@ export async function openManagedSshWorkspace(profile: Profile, launch = startBo
   const build = join(process.env.CLAB_WEB_DIR ? dirname(process.env.CLAB_WEB_DIR) : process.cwd(), 'dist-electron');
   const [bootstrap, payload] = await Promise.all([
     readFile(join(build, 'ssh-workspace-bootstrap.cjs')),
-    readFile(join(build, 'ssh-workspace-runtime.json.gz')),
+    workspacePayload(build),
   ]).catch(() => { throw new SshError('此 Clab 构建缺少 SSH 工作区运行包。'); });
   signal.throwIfAborted();
   const command = `node -e "eval(require('node:zlib').gunzipSync(Buffer.from('${gzipSync(bootstrap).toString('base64')}','base64')).toString('utf8'))"`;

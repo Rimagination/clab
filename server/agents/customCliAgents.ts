@@ -44,7 +44,7 @@ import type { AgentCapability } from './types.js';
 import type { SendContext } from './types.js';
 import type { AgentDefinition } from './definitions.js';
 import type { AgentEvent } from './types.js';
-import { findExecutable } from './probe.js';
+import { findExecutable, userAgentBinDirs } from './probe.js';
 
 /** 一条手动接入 CLI 的定义（不含任何密钥——CLI 用的是用户自己的登录态） */
 export interface CustomCliSpec {
@@ -233,7 +233,7 @@ export function deleteCustomCliSpec(id: string): boolean {
  * 返回 null = 本机找不到（界面上要给「检测不到」而不是存一条必然失败的声明）。
  */
 export function resolveCustomCliCommand(spec: Pick<CustomCliSpec, 'command'>): string | null {
-  return findExecutable(spec.command);
+  return findExecutable(spec.command, userAgentBinDirs());
 }
 
 /** 试跑结论（测试结论，不是服务端故障——失败也用 200 返回） */
@@ -492,7 +492,6 @@ export function customCliSpecToDefinition(spec: CustomCliSpec): AgentDefinition 
           }
         : {}),
       ...(spec.stdin ? { stdinPrompt: true } : {}),
-      timeoutMs: 8 * 60 * 1000,
     },
   };
 }

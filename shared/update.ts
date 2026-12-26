@@ -24,6 +24,22 @@ export const UPDATE_RELEASES_PAGE = `https://github.com/${UPDATE_REPO_SLUG}/rele
 
 /** 清单格式版本。字段口径变了就改它，客户端据此拒绝旧格式 */
 export const UPDATE_SCHEMA_VERSION = 1;
+export const DELTA_SCHEMA_VERSION = 2;
+export const MAX_CODE_BYTES = 256 * 1024 * 1024;
+export const MAX_UPDATE_BASES = 6;
+
+export type CodeDigest = Pick<UpdateAsset, 'size' | 'sha512'>;
+export interface DeltaAsset extends UpdateAsset {
+  base: CodeDigest;
+}
+export interface UpdateDelivery {
+  build: number;
+  platform: 'win32';
+  arch: 'x64';
+  unpackedSha512: string;
+  compressed: UpdateAsset;
+  deltas: DeltaAsset[];
+}
 
 /** 发布资产 */
 export interface UpdateAsset {
@@ -46,6 +62,7 @@ export interface UpdateAsset {
  * 各自写一份的后果是「签出来的东西自己验不过」。
  */
 export interface UpdateManifest {
+  delivery?: UpdateDelivery;
   schemaVersion: number;
   /** 语义化版本，可带预发布后缀（1.2.0-beta.1） */
   version: string;
@@ -81,6 +98,9 @@ export type UpdatePhase =
 
 /** 检查更新得到的新版本信息（给界面用，不含签名） */
 export interface UpdateReleaseInfo {
+  build?: number;
+  method?: 'delta' | 'compressed' | 'full';
+  codeSize?: number;
   version: string;
   releasedAt: string;
   notes: string;
@@ -105,6 +125,7 @@ export interface UpdateError {
 }
 
 export interface UpdateState {
+  currentBuild?: number;
   phase: UpdatePhase;
   currentVersion: string;
   checkedAt?: string;

@@ -130,7 +130,7 @@ function writeMarker(patch) {
     const prev = fs.existsSync(job.markerPath)
       ? JSON.parse(fs.readFileSync(job.markerPath, 'utf8'))
       : {};
-    const next = { ...prev, ...patch, at: new Date().toISOString() };
+    const next = { ...prev, ...patch, build: job.build, nonce: job.nonce, at: new Date().toISOString() };
     let text = JSON.stringify(next, null, 2);
     /* 超大时**截断**而不是写坏：先砍 events / 采样，再退化成摘要。
        用户机器上的 state 是事后取证的唯一凭据，绝不能因为 trace 太大而
@@ -618,11 +618,21 @@ function cleanupFailure() {
 
   // 2) 备份旧 asar，放入新 asar（同目录临时名再 rename，避免半截文件被加载）
   //    两次 rename 都要等锁；预算耗尽时由 catch 写明「谁还持有」。
-  rm(job.backupPath);
-  if (fileExists(job.targetAsar)) await renameWithRetry(job.targetAsar, job.backupPath, LOCK_TIMEOUT_MS, '备份旧包');
   const tmp = job.targetAsar + '.new';
   rm(tmp);
   fs.copyFileSync(job.stagedAsar, tmp);
+  // Check the bytes on the destination volume before moving the working app.
+  if (job.stagedSha512) {
+    const hash = require('node:crypto').createHash('sha512');
+    for await (const chunk of fs.createReadStream(tmp)) hash.update(chunk);
+    if (hash.digest('base64') !== job.stagedSha512) {
+      rm(tmp);
+      throw new Error('交换前应用包摘要不符');
+    }
+  }
+  if (!fileExists(job.targetAsar)) throw new Error('缺少已安装的应用包');
+  rm(job.backupPath);
+  await renameWithRetry(job.targetAsar, job.backupPath, LOCK_TIMEOUT_MS, '备份旧包');
   await renameWithRetry(tmp, job.targetAsar, LOCK_TIMEOUT_MS, '放入新包');
   writeMarker({ state: 'unconfirmed', attempts: 1, version: job.version, trace: snapshotTrace() });
   trace('新 asar 已就位，等待健康文件');
@@ -634,8 +644,12 @@ function cleanupFailure() {
   let healthy = false;
   while (monoNow() - healthStarted < job.healthTimeoutMs) {
     if (fs.existsSync(job.healthPath)) {
-      healthy = true;
-      break;
+      try {
+        const receipt = JSON.parse(fs.readFileSync(job.healthPath, 'utf8'));
+        healthy = receipt.version === job.version && (!job.nonce ||
+          (receipt.nonce === job.nonce && receipt.build === job.build));
+        if (healthy) break;
+      } catch { /* The new process may still be writing its receipt. */ }
     }
     await sleep(500);
   }

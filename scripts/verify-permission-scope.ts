@@ -279,16 +279,18 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   })();
   // 测试注入（TS private 只是编译期）：假 rpc + 已连接的会话队列
   (adapter as unknown as { rpc: unknown }).rpc = {
+    noteActivity: () => 0,
     respond: (id: unknown, result: unknown) => responses.push({ id, result }),
     respondError: () => {},
   };
   const internal = adapter as unknown as {
     streams: Map<string, AsyncQueue<AgentEvent>>;
-    allowlists: Map<string, unknown>;
+    turnPermissions: Map<string, { allowedTools?: string[]; fullAccess: boolean; clabTools: boolean }>;
     handleServerRequest: (msg: Record<string, unknown>) => void;
   };
   internal.streams.set('acp-s', queue);
-  internal.allowlists.set('acp-s', undefined);
+  const manual = { fullAccess: false, clabTools: false };
+  internal.turnPermissions.set('acp-s', manual);
 
   const ask = (id: number, toolTitle: string, options: unknown) =>
     internal.handleServerRequest({
@@ -326,13 +328,13 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   ok(!!note?.text?.includes('acp-agent：执行命令'), `轨迹叙述写明 agent 与工具：${note?.text ?? '(无)'}`);
 
   // D3 白名单仍在授权之前：空场景白名单拦下一切，授权翻不了
-  internal.allowlists.set('acp-s', []);
+  internal.turnPermissions.set('acp-s', { ...manual, allowedTools: [] });
   ask(3, '执行命令', ACP_OPTIONS);
   await Promise.resolve();
   const blocked = (responses[responses.length - 1]?.result as { outcome?: { optionId?: string } })?.outcome;
   eq(blocked?.optionId, 'o3', '场景白名单拦截优先于持久授权（回选的是 reject 档）');
   eq(countOf(events, 'note'), 1, '被白名单拦截时不留放行叙述');
-  internal.allowlists.set('acp-s', undefined);
+  internal.turnPermissions.set('acp-s', manual);
 
   // D4 诚实边界：授权命中但目录里没有 allow 档可回选 → 照旧弹卡
   addGrant('acp-agent', '只读工具');
@@ -345,6 +347,15 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   ask(5, '网络请求', ACP_OPTIONS);
   await flush();
   ok(countOf(events, 'permission_request') === 3, '没授权的工具（即便别的 agent 有）→ 照常弹卡');
+
+  internal.turnPermissions.set('acp-s', { ...manual, fullAccess: true });
+  ask(6, '临时工具', ACP_OPTIONS.filter(o => o.kind !== 'allow_once'));
+  await flush();
+  eq(countOf(events, 'permission_request'), 4, '全放行没有单次允许选项时不能选择永久授权');
+  ask(7, '未知协议', [{ optionId: 'other', name: 'Allow for workspace' }]);
+  await flush();
+  eq(countOf(events, 'permission_request'), 5, '无法确认单次授权语义时不根据按钮文字自动同意');
+  eq(responses.length, 2, '等待用户手动确认，不替用户选永久授权');
 }
 
 // ============= [E] 投影器：note 块 + 落库元数据 =============
