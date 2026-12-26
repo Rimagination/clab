@@ -2,7 +2,8 @@ const releaseBase = 'https://github.com/Rimagination/clab/releases/download';
 const downloads = new Map([
   ['/download/Clab-0.2.0-x64-setup.exe', {
     installer: 'Clab-0.2.0-x64-setup.exe',
-    installerSize: '174710126',
+    installerSize: '174630306',
+    build: '55b00e77',
     releaseTag: 'v0.2.0',
     contentType: 'application/octet-stream',
   }],
@@ -28,6 +29,7 @@ export default {
     }
     const { installer, installerSize, releaseTag, contentType } = download;
     const releaseUrl = `${releaseBase}/${releaseTag}/${installer}`;
+    const source = download.build ? `${releaseUrl}?build=${download.build}` : releaseUrl;
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
     }
@@ -40,7 +42,7 @@ export default {
 
     let upstream;
     try {
-      upstream = await fetch(releaseUrl, { method: request.method, headers: requestHeaders, redirect: 'follow' });
+      upstream = await fetch(source, { method: request.method, headers: requestHeaders, redirect: 'follow' });
     } catch {
       return new Response('Installation package is temporarily unavailable.', { status: 502 });
     }
@@ -58,7 +60,7 @@ export default {
     const headers = new Headers({
       'Content-Type': contentType,
       'Content-Disposition': `attachment; filename="${installer}"`,
-      'Cache-Control': 'public, max-age=3600',
+      'Cache-Control': download.build ? 'public, max-age=0, must-revalidate' : 'public, max-age=3600',
       'X-Content-Type-Options': 'nosniff',
       'Accept-Ranges': 'bytes',
     });
