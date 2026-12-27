@@ -15,11 +15,14 @@ import { useTranslation } from '../i18n';
 import { openOrganizer, useOrganizer } from '../sessionOrganizer';
 import { openGuest } from './GuestSharing';
 import { guestEligible } from '../../shared/guest';
+import type { ChildNode } from '../../shared/child-chats';
+import { changeChildRecord, readChildDetail, type ChildHub } from './ChildChats';
+import { buildSessionMarkdown, downloadSessionMarkdown, safeFileName } from '../utils/exportSession';
 
 export type ConversationMenuTrigger = (
   id: string,
   event: MouseEvent<HTMLElement> | KeyboardEvent<HTMLElement>,
-  local?: LocalConversation,
+  source?: LocalConversation | ChildNode,
 ) => void;
 
 export interface LocalConversation {
@@ -37,9 +40,10 @@ export interface LocalConversation {
 }
 
 export type LocalConversationPatch = { title?: string; archived?: boolean; pinned?: boolean };
-export type ConversationMenuTarget = { id: string; x: number; y: number; local?: LocalConversation };
+export type ConversationMenuTarget = { id: string; x: number; y: number; local?: LocalConversation; child?: ChildNode };
 
 interface Props {
+  childHub: ChildHub;
   unreadReplies: Map<string, UnreadReply>;
   markRead: (reply: UnreadReply) => void;
   menu: ConversationMenuTarget | null;
@@ -66,12 +70,12 @@ interface Props {
   onDeleteLocal: (key: string, nativeTarget?: string) => Promise<boolean>;
 }
 
-type Prompt = { id: string; kind: 'title' | 'section' | 'remark' | 'delete'; local?: LocalConversation };
+type Prompt = { id: string; kind: 'title' | 'section' | 'remark' | 'delete'; local?: LocalConversation; child?: ChildNode };
 
 export function ConversationActions({
   unreadReplies, markRead, menu, onClose, sessions, selectedId, runningIds, getAgent, projects, projectsLoading, loadProjects,
   onRename, onTogglePin, onMoveProject, onSetSection, onFork, onForward, onCopyMarkdown, onExport, onOpenWindow, onArchive, onDelete,
-  onUpdateLocal, onDeleteLocal,
+  onUpdateLocal, onDeleteLocal, childHub,
 }: Props) {
   const { t } = useTranslation();
   const [prompt, setPrompt] = useState<Prompt | null>(null);
@@ -80,9 +84,13 @@ export function ConversationActions({
   const remarks = useAgentRemarks();
   const isMac = (window as unknown as { clab?: { platform?: string } }).clab?.platform === 'darwin';
 
-  const target = sessions.find(session => session.id === menu?.id);
-  const prompted = sessions.find(session => session.id === prompt?.id);
-  const canManage = (session: Session) => !runningIds.includes(session.id);
+  const record = menu?.child && menu.child.kind !== 'delegated' ? menu.child : undefined;
+  const target = !record && sessions.find(session => session.id === menu?.id);
+  const prompted = prompt?.child ? undefined : sessions.find(session => session.id === prompt?.id);
+  const canManage = (session: Session) => {
+    const child = childHub.byId.get(session.id);
+    return !runningIds.includes(session.id) && child?.status !== 'starting' && child?.status !== 'running';
+  };
   const unreadOf = (session: Session) => !!flags[session.id]?.unread || unreadReplies.has(session.id);
   const toggleUnread = (session: Session) => {
     const unread = unreadOf(session);
@@ -97,8 +105,8 @@ export function ConversationActions({
       const element = event.target;
       if (!(element instanceof HTMLElement) || element.closest('input, textarea, [contenteditable="true"], [role="dialog"]')
         || event.composedPath().some(node => node instanceof HTMLElement && node.isContentEditable)) return;
-      const row = element.closest<HTMLElement>('[data-conversation-item], [data-project-session-row]:not([data-project-archive-row])');
-      const id = menu?.id ?? row?.dataset.conversationItem ?? row?.dataset.projectSessionRow ?? selectedId;
+      const row = element.closest<HTMLElement>('[data-child-row], [data-conversation-item], [data-project-session-row]:not([data-project-archive-row])');
+      const id = menu?.id ?? row?.dataset.childRow ?? row?.dataset.conversationItem ?? row?.dataset.projectSessionRow ?? selectedId;
       const session = sessions.find(item => item.id === id);
       if (!session) return;
       // Option+R/P changes event.key on macOS (®/π); KeyboardEvent.code keeps the physical key.
@@ -121,6 +129,60 @@ export function ConversationActions({
   const copy = async (value: string, label: string) => {
     if (await copyText(value)) MessagePlugin.success(t('chat.actions.copied', { label }));
     else MessagePlugin.error(t('chat.review.editor.copyFailed'));
+  };
+
+  const changeRecord = async (node: ChildNode, change: Parameters<typeof changeChildRecord>[1]) => {
+    try {
+      await changeChildRecord(node, change);
+      if ('remove' in change) MessagePlugin.success(t('chat.actions.childDeleted'));
+      return true;
+    } catch (error) {
+      MessagePlugin.error(error instanceof Error ? error.message : t('chat.actions.saveFailed'));
+      return false;
+    } finally {
+      await childHub.refresh();
+    }
+  };
+
+  const shareRecord = async (id: string, download: boolean) => {
+    try {
+      const { node, entries } = await readChildDetail(id);
+      const markdown = buildSessionMarkdown({
+        id, title: node.title, agent_id: node.agentId, model: '', created_at: entries[0]?.time ?? node.updated,
+      }, entries.map(entry => ({
+        id: entry.id, role: entry.role, content: entry.text, created_at: entry.time,
+        author_agent_id: entry.agent ?? node.agentId,
+        tool_calls: entry.steps?.map(step => ({ name: step.name, status: step.status, result: step.output })),
+      })), agent => getAgent(agent)?.name ?? agent);
+      if (download) downloadSessionMarkdown({ fileName: safeFileName(node.title) + '.md', markdown });
+      else if (await copyText(markdown)) MessagePlugin.success(t('chat.actions.copiedMarkdown'));
+      else MessagePlugin.error(t('chat.review.editor.copyFailed'));
+    } catch (error) {
+      MessagePlugin.error(t('chat.actions.exportFailed', { error: String(error) }));
+    }
+  };
+
+  // These rows share a transcript with the parent. Never pass their sessionId
+  // to a session-level action such as delete, archive or share.
+  const recordItems = (child: ChildNode): ContextMenuItem[] => {
+    const { id, pinned, title } = child;
+    return [
+      { key: 'rename', label: t('chat.rename'), icon: <PencilLine size={14} />,
+        onSelect: () => setPrompt({ id, child, kind: 'title' }) },
+      { key: 'pin', label: pinned ? t('chat.actions.unpin') : t('chat.actions.pin'), icon: pinned ? <PinOff size={14} /> : <Pin size={14} />,
+        onSelect: () => void changeRecord(child, { pinned: !pinned }) },
+      { key: 'share', label: t('chat.actions.share'), icon: <Share2 size={14} />, divider: true, children: [
+        { key: 'copy-markdown', label: t('chat.actions.copyMarkdown'), icon: <FileCode2 size={14} />, onSelect: () => void shareRecord(id, false) },
+        { key: 'export', label: t('chat.actions.exportMarkdown'), icon: <Download size={14} />, onSelect: () => void shareRecord(id, true) },
+      ] },
+      { key: 'copy', label: t('chat.edit.copy'), icon: <Copy size={14} />, children: [
+        { key: 'copy-title', label: t('chat.actions.copyTitle'), onSelect: () => void copy(title, t('chat.actions.conversationTitle')) },
+        { key: 'copy-id', label: t('chat.actions.copyId'), onSelect: () => void copy(id, t('chat.actions.conversationId')) },
+      ] },
+      { key: 'delete', label: t('chat.actions.deleteChild'), icon: <Trash2 size={14} />, divider: true, danger: true,
+        disabled: child.busy || child.status === 'running' || runningIds.includes(child.sessionId),
+        onSelect: () => setPrompt({ id, child, kind: 'delete' }) },
+    ];
   };
 
   const excludeFromKb = async (session: Session) => {
@@ -243,9 +305,9 @@ export function ConversationActions({
   const agentId = prompted?.kind !== 'group' ? prompted?.agentId : undefined;
   const displayName = getAgent(agentId)?.name || prompted?.title || '';
   const remark = agentId ? remarks[agentId] : prompted ? flags[prompted.id]?.remark : undefined;
-  const promptTitle = prompt?.local?.title || prompted?.title || t('chat.history.untitled');
-  const hasPromptedConversation = !!(prompted || prompt?.local);
-  const menuItems = menu?.local ? localItems(menu.local) : target ? itemsOf(target) : null;
+  const promptTitle = prompt?.child?.title || prompt?.local?.title || prompted?.title || t('chat.history.untitled');
+  const hasPromptedConversation = !!(prompted || prompt?.local || prompt?.child);
+  const menuItems = menu?.local ? localItems(menu.local) : record ? recordItems(record) : target ? itemsOf(target) : null;
 
   return (
     <>
@@ -258,7 +320,8 @@ export function ConversationActions({
         onCancel={cancel}
         onSave={value => {
           if (!prompt) return;
-          if (prompt.local) onUpdateLocal(prompt.id, { title: value });
+          if (prompt.child) void changeRecord(prompt.child, { title: value });
+          else if (prompt.local) onUpdateLocal(prompt.id, { title: value });
           else if (!prompted) return;
           else if (prompt.kind === 'title') onRename(prompted.id, value);
           else if (prompt.kind === 'section') onSetSection(prompted.id, value);
@@ -268,15 +331,17 @@ export function ConversationActions({
         }}
       />
       {hasPromptedConversation && prompt?.kind === 'delete' && <DeleteConversationDialog key={prompt.id}
-        endpoint={prompt.local ? `/api/library/conversations/${encodeURIComponent(prompt.id)}`
+        endpoint={prompt.child ? undefined : prompt.local ? `/api/library/conversations/${encodeURIComponent(prompt.id)}`
           : prompted?.kind === 'group' || prompted?.isLocal ? undefined : `/api/sessions/${encodeURIComponent(prompt.id)}`}
-        title={t('chat.actions.deleteTitle')} confirmText={t('chat.actions.deletePermanently')}
-        detail={prompt.local ? t('chat.actions.deleteLocalBody', {
+        title={t(prompt.child ? 'chat.actions.deleteChild' : 'chat.actions.deleteTitle')}
+        confirmText={t(prompt.child ? 'chat.actions.deleteChild' : 'chat.actions.deletePermanently')}
+        detail={prompt.child ? t('chat.actions.deleteChildBody', { title: promptTitle }) : prompt.local ? t('chat.actions.deleteLocalBody', {
           title: promptTitle,
           source: getAgent(prompt.local.agent ?? undefined)?.name ?? prompt.local.agent ?? t('chat.actions.sourceAgent'),
         }) : t('chat.actions.deleteBody', { title: promptTitle })}
         agentName={id => getAgent(id)?.name ?? id ?? t('chat.actions.sourceAgent')}
-        onDelete={nativeTarget => prompt.local ? onDeleteLocal(prompt.id, nativeTarget) : onDelete(prompt.id, nativeTarget)} onClose={cancel} />}
+        onDelete={nativeTarget => prompt.child ? changeRecord(prompt.child, { remove: true })
+          : prompt.local ? onDeleteLocal(prompt.id, nativeTarget) : onDelete(prompt.id, nativeTarget)} onClose={cancel} />}
     </>
   );
 }

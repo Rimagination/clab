@@ -186,11 +186,7 @@ export function useSidebarActivity() {
   return { runs: status === 'error' ? NO_BACKGROUND_TASKS : runs, unread, markRead };
 }
 
-// A selected chat may be behind another page, minimized, or still loading.
-// Never clear a reply until that message is actually in the foreground chat.
-export function useReadVisibleReply(session: Session | undefined, reply: UnreadReply | undefined,
-  busy: boolean, loaded: boolean, refresh: (id: string, force: boolean) => Promise<unknown>,
-  markRead: (reply: UnreadReply) => void) {
+export function useForegroundWindow() {
   const [focused, setFocused] = useState(() => !document.hidden && document.hasFocus());
   useEffect(() => {
     const update = () => setFocused(!document.hidden && document.hasFocus());
@@ -203,6 +199,15 @@ export function useReadVisibleReply(session: Session | undefined, reply: UnreadR
       document.removeEventListener('visibilitychange', update);
     };
   }, []);
+  return focused;
+}
+
+// A selected chat may be behind another page, minimized, or still loading.
+// Never clear a reply until that message is actually in the foreground chat.
+export function useReadVisibleReply(session: Session | undefined, reply: UnreadReply | undefined,
+  busy: boolean, loaded: boolean, refresh: (id: string, force: boolean) => Promise<unknown>,
+  markRead: (reply: UnreadReply) => void) {
+  const focused = useForegroundWindow();
   const seen = !!reply && session?.messages.some(m => m.id === reply.messageId && !m.isStreaming);
   const id = session?.id;
   useEffect(() => {

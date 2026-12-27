@@ -1,6 +1,6 @@
 import type { Express } from 'express';
 import { createHash } from 'node:crypto';
-import db, { getMessage, getMessagesBySession, getSession, type DbMessage } from './db.js';
+import db, { getMessage, getMessagesBySession, getSession, withTransaction, type DbMessage } from './db.js';
 import { localManagement } from './local-access.js';
 import { registry } from './agents/registry.js';
 import { assistantTaskSnapshot } from './assistant/task-tree.js';
@@ -116,8 +116,17 @@ function list(detailId?:string) {
       kind:'native',agentId:row.agent,title:row.label,updated:row.created_at,version:row.id,
       status:row.state==='interrupted' && busy(row.session_id)?'running':row.state,count:1,readonly:true,pinned:pins.has(row.id)});
   }
+  // Apply display changes after resolving relationships. Removing one entry
+  // must not hide its descendants or change the group's dependency graph.
+  for (const row of db.prepare('SELECT id,title,removed FROM child_display').iterate()) {
+    const node = nodes.get(String(row.id));
+    if (!node || node.kind === 'delegated') continue;
+    if (row.removed) nodes.delete(node.id);
+    else if (row.title) node.title = String(row.title);
+  }
   const names = new Map<string,string>();
   for (const node of nodes.values()) {
+    if (node.kind === 'native' && !nodes.has(node.parentId)) node.parentId = node.sessionId;
     if (!names.has(node.agentId)) names.set(node.agentId,registry.get(node.agentId)?.name || node.agentId);
     node.memberName = names.get(node.agentId);
   }
@@ -157,9 +166,12 @@ function resolveChild(id:string) {
       }
     }
     item.acceptance = track.criteria;
-    const related = ({id,title}:Track)=>({id,title});
-    item.dependencies = family.filter(t=>JSON.parse(track.dependencies).includes(t.task)).map(related);
-    item.affected = downstream(track,family).map(related);
+    const related = ({id}:Track) => {
+      const row = data.nodes.get(id);
+      return row ? [{id,title:row.title}] : [];
+    };
+    item.dependencies = family.filter(t=>JSON.parse(track.dependencies).includes(t.task)).flatMap(related);
+    item.affected = downstream(track,family).flatMap(related);
     item.agents = JSON.parse(parent.agent_ids || '[]').filter((agent:string)=>eligibleMember(parent,agent,track))
       .map((agent:string)=>({id:agent,name:registry.get(agent)?.name ?? agent}));
     item.canAdopt = !node.readonly && !!source && !busy && !node.blocked && node.status==='pending';
@@ -222,6 +234,19 @@ export function registerChildChats(app: Express) {
     const {node}=item;
     if (node.version !== req.body?.version || req.body?.parentId!==node.parentId)
       return res.status(409).json({error:'记录已经更新，请重新核对。'});
+    const message = ref?.message ?? track?.origin;
+    if (message && node.kind !== 'delegated' && ['rename','delete'].includes(req.params.action)) {
+      const remove = req.params.action === 'delete';
+      const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+      if (!remove && (!title || title.length > 120)) return res.status(400).json({error:'子对话名称应为 1 至 120 个字符。'});
+      if (remove && isSessionWorkActive(parent.id)) return res.status(409).json({error:'请先等待当前任务结束。'});
+      withTransaction(() => {
+        db.prepare('INSERT OR REPLACE INTO child_display(id,message,title,removed) VALUES(?,?,?,?)')
+          .run(node.id,message,remove ? null : title,Number(remove));
+        if (remove) db.prepare('DELETE FROM child_pins WHERE id=?').run(node.id);
+      });
+      return res.json({ok:true});
+    }
     if (req.params.action==='pin' && node.kind!=='delegated' && typeof req.body.pinned==='boolean') {
       if (req.body.pinned) db.prepare('INSERT OR REPLACE INTO child_pins(id,session,message) VALUES(?,?,?)')
         .run(node.id,parent.id,ref?.message ?? track?.origin ?? null);

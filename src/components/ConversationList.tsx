@@ -152,7 +152,7 @@ export function ConversationList({
   unreadReplies,
   assistantInbox,
   assistantPresence,
-  childHub,
+  childHub: childTree,
   sessions,
   currentSessionId,
   authRequired = false,
@@ -298,6 +298,26 @@ export function ConversationList({
   /** 「+」的下拉菜单是否打开（发起群聊 / 重新探测） */
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const flags = useSessionFlags();
+  const childUnread = useMemo(() => {
+    const counts = new Map<string, number>();
+    const totals = new Map<string, number>();
+    for (const node of childTree.nodes) {
+      if (node.kind !== 'delegated') continue;
+      const count = unreadReplies.get(node.id)?.count ?? (flags[node.id]?.unread ? 1 : 0);
+      if (!count) continue;
+      counts.set(node.id, count);
+      // A pinned session has its own top-level row, outside the parent's tree.
+      const seen = new Set<string>();
+      let child = childTree.byId.get(node.id);
+      while (child && !child.pinned && !seen.has(child.id)) {
+        seen.add(child.id);
+        totals.set(child.parentId, (totals.get(child.parentId) ?? 0) + count);
+        child = childTree.byId.get(child.parentId);
+      }
+    }
+    return { counts, totals };
+  }, [childTree.nodes, childTree.byId, unreadReplies, flags]);
+  const childHub = { ...childTree, onMenu: onConversationMenu, unread: childUnread };
   const { t, locale } = useTranslation();
   const permissionItems = usePermissionSnapshot().items;
   const finished = useFinishedTurns();

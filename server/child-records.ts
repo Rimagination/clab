@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS child_pins (
  id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
  message TEXT REFERENCES messages(id) ON DELETE CASCADE
 );
+-- Group and native subchats share the original message. Keep their sidebar
+-- changes separate from the task instructions and the source transcript.
+CREATE TABLE IF NOT EXISTS child_display (
+ id TEXT PRIMARY KEY, message TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+ title TEXT, removed INTEGER NOT NULL DEFAULT 0
+);
 `);
 if (!db.prepare("PRAGMA table_info(child_tracks)").all().some(column=>column.name==='required')) {
   db.exec("ALTER TABLE child_tracks ADD COLUMN required TEXT NOT NULL DEFAULT '[]'");
@@ -128,6 +134,7 @@ export function eligibleMember(session: DbSession, agent: string, track: Track) 
 }
 
 export function prepareRevision(session: DbSession, id: string, version: string, agent: string, message: string) {
+  if (db.prepare('SELECT 1 FROM child_display WHERE id=? AND removed=1').get(id)) return;
   const track = db.prepare('SELECT * FROM child_tracks WHERE id=? AND session=?').get(id,session.id) as unknown as Track;
   if (!track || !eligibleMember(session,agent,track) || isSessionWorkActive(session.id,true)) return;
   const family = groupTasks(track.origin);

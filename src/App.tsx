@@ -482,13 +482,16 @@ function AppContent() {
   const [libraryChange, setLibraryChange] = useState<{ revision: number; change?: LibraryChange }>({ revision: 0 });
   const libraryChannel = useRef<BroadcastChannel | null>(null);
   const closeConversationMenu = useCallback(() => setConversationMenu(null), []);
-  const openConversationMenu = useCallback<ConversationMenuTrigger>((id, event, local) => {
+  const openConversationMenu = useCallback<ConversationMenuTrigger>((id, event, source) => {
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
     const rect = event.currentTarget.getBoundingClientRect();
     const pointer = 'clientX' in event && (event.clientX !== 0 || event.clientY !== 0);
-    setConversationMenu({ id, x: pointer ? event.clientX : rect.left + 12, y: pointer ? event.clientY : rect.bottom, local });
-  }, []);
+    const local = source && 'conv_key' in source ? source : undefined;
+    const child = source && 'kind' in source ? source : undefined;
+    if (child?.kind === 'delegated' && !sessions.some(session => session.id === id)) void fetchSessions();
+    setConversationMenu({ id, x: pointer ? event.clientX : rect.left + 12, y: pointer ? event.clientY : rect.bottom, local, child });
+  }, [sessions, fetchSessions]);
 
   const applyLibraryChange = useCallback((change: LibraryChange) => {
     setLibraryChange(current => ({ revision: current.revision + 1, change }));
@@ -622,6 +625,7 @@ function AppContent() {
     return [...ids];
   }, [runningIds, runningGroups, activeRuns]);
   const childHub = useChildChats(sessions,currentSessionId,activeSessionIds);
+  const refreshChildren = childHub.refresh;
 
   const localChatKey = chatArchiveKey && !returnMemoryView && !/^(app|own|paper):/.test(chatArchiveKey)
     ? chatArchiveKey : null;
@@ -1216,12 +1220,13 @@ function AppContent() {
   const updateConversation = useCallback(async (...args: Parameters<typeof saveConversation>) => {
     try {
       await saveConversation(...args);
+      if (args[2] !== undefined || args[1].pinned !== undefined || args[1].title !== undefined) void refreshChildren();
       return true;
     } catch (error) {
       MessagePlugin.error(error instanceof Error ? error.message : t('chat.actions.saveFailed'));
       return false;
     }
-  }, [saveConversation]);
+  }, [saveConversation, refreshChildren]);
 
   const handlePinConversation = useCallback((id: string, pinned: boolean) => updateConversation(id, { pinned }), [updateConversation]);
 
@@ -2112,7 +2117,7 @@ function AppContent() {
     !isSettingsPage && workChat && isMessagesLoaded(workChat.id) && (!compact || showContent) ? workChat.id : undefined);
   const assistantPresence = useAssistantPresence(workInbox, childHub.nodes, activeSessionIds.length,
     !!personalAssistant && !personalAssistant.archivedAt, workChat?.id === ASSISTANT_SESSION_ID);
-  const visibleReply = !isSettingsPage && workChat ? incoming.get(workChat.id) : undefined;
+  const visibleReply = !isSettingsPage && !childHub.selected && workChat ? incoming.get(workChat.id) : undefined;
   const seeingReply = useReadVisibleReply(workChat, visibleReply, !!workChat && activeSessionIds.includes(workChat.id),
     isMessagesLoaded(workChat?.id), loadSessionMessages, markRead);
   const unreadReplies = useMemo(() => {
@@ -2506,11 +2511,13 @@ function AppContent() {
     <div className="flex h-screen w-screen flex-col overflow-hidden">
       <OrganizerHost sessions={sessions} getAgent={registry.getAgent} />
       {childHub.selected && <ChildDialog key={childHub.selected} hub={childHub} sessions={sessions}
+        unread={incoming.get(childHub.selected)} markRead={markRead} manuallyUnread={!!sessionFlags[childHub.selected]?.unread}
         go={openWorkSession} pin={handlePinConversation} draft={appendDraftToSession}
         update={id=>void loadSessionMessages(id,true)}/>}
       <GuestController title={id => sessions.find(s => s.id === id)?.title ?? ''}
         onUpdated={id => { void loadSessionMessages(id, true); }} />
       <ConversationActions
+        childHub={childHub}
         unreadReplies={unreadReplies}
         markRead={markRead}
         menu={conversationMenu}

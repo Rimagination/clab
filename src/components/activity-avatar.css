@@ -60,6 +60,7 @@
   box-shadow: 0 0 0 1.5px var(--tc-surface-chrome);
 }
 .tc-unread-count[data-rail-count] { right: 1px; top: 1px; }
+.tc-unread-count[data-child-unread] { position: static; flex-shrink: 0; }
 [data-group-avatar-cell] { position: relative; }
 .tc-handoff-light {
   position: absolute;

@@ -1,6 +1,7 @@
 // Real Clab server, disposable directory, scripted providers and an optional loopback-only browser.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { collaborationHost } from './lib/collaboration-host.mjs';
 import { ASSISTANT_SESSION_ID as root } from '../shared/assistant-session.ts';
 
@@ -48,10 +49,11 @@ let browser;
 try {
   await request('sessions');
   assert.ok(db.getSession(root));
-  for (const [id,parent] of [['first',root],['nested','first'],['unrelated',root]]) {
+  for (const [id,parent] of [['first',root],['nested','first'],['sibling','first'],['unrelated',root]]) {
     db.createSession({id,kind:'direct',agent_id:'pi',title:'任务 '+id,model:'',created_at:now,updated_at:now});
     setDelegationLink(id,parent,id==='unrelated'?undefined:'run-'+id);
-    for(const role of ['user','assistant']) db.createMessage({id:id+role,session_id:id,role,created_at:now,content:role+' '+id});
+    for(const role of ['user','assistant']) db.createMessage({id:id+role,session_id:id,role,created_at:now,content:role+' '+id},
+      {unread: role==='assistant' && id==='nested'});
     db.markRunStarted('run-'+id,id,'pi');
     db.markRunFinished('run-'+id,'finished');
   }
@@ -72,6 +74,7 @@ try {
     INSERT INTO turn_file_changes (id,session_id,round_id,path) VALUES ('file','first','round','docs/notes.md');
   `);
   const first=await get('first');
+  await act(first.node,'delete',{},409);
   assert.deepEqual(first.entries.map(e=>e.text),['user first','assistant first']);
   assert.deepEqual(first.entries.at(-1).files,['docs/notes.md']);
   assert.ok(first.canAdopt);
@@ -100,6 +103,8 @@ try {
   await act(read,'pin',{pinned:true});
   assert.equal((await get(read.id)).node.pinned,true);
   await act(read,'pin',{pinned:false});
+  await act(read,'delete',{parentId:'other'},409);
+  await act(read,'rename',{title:'   '},400);
   console.log('PASS native tree, read-only boundary, scoped tools, pin and unpin');
 
   db.createSession({id:group,title:'小组验证',kind:'group',model:'',agent_id:null,agent_ids:JSON.stringify(agents),
@@ -226,16 +231,63 @@ try {
     const treeButton=id=>page.locator('[data-child-tree="'+id+'"] > button');
     const row=id=>page.locator('[data-child-row="'+id+'"] > button');
     const dialog=page.locator('[data-child-dialog]');
+    const menuItem=key=>page.locator('[data-menu-item="'+key+'"]');
+    const confirmation=page.locator('[data-confirm-dialog]');
+    const rightClick=id=>row(id).click({button:'right'});
+    const rename=async title=>{
+      await menuItem('rename').click();
+      await page.locator('[data-remark-input]').fill(title);
+      await page.locator('[data-remark-save]').click();
+    };
     await treeButton(root).waitFor();
     assert.equal(await treeButton(root).getAttribute('aria-expanded'),'false');
+    await treeButton(root).locator('[data-child-unread="1"]').waitFor();
     assert.equal(await page.locator('[data-conversation-item="first"]').count(),0);
     await treeButton(root).click();
+    await treeButton('first').locator('[data-child-unread="1"]').waitFor();
     await treeButton('first').click();
+    await row('nested').locator('[data-child-unread="1"]').waitFor();
+    await row('sibling').click({button:'right',position:{x:190,y:20}});
+    assert.equal(await dialog.count(),0);
+    for(const key of ['rename','pin','unread','project','section','forward','fork','share','copy','new-window','archive','delete'])
+      assert.equal(await menuItem(key).count(),1,key);
+    if(process.env.CLAB_CHILD_MENU_CAPTURE) await page.screenshot({path:process.env.CLAB_CHILD_MENU_CAPTURE,animations:'disabled'});
+    await rename('独立委派改名');
+    await row('sibling').getByText('独立委派改名').waitFor();
+    await row('sibling').press('Shift+F10');
+    await menuItem('unread').click();
+    await row('sibling').locator('[data-child-unread="1"]').waitFor();
+    await row('sibling').click();
+    await dialog.locator('[data-child-entry="siblingassistant"]').waitFor();
+    await row('sibling').locator('[data-child-unread]').waitFor({state:'detached'});
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    assert.ok(db.unreadReplies().some(r=>r.sessionId==='nested'));
+    await rightClick('sibling');
+    await menuItem('delete').click();
+    await confirmation.getByText(/独立委派改名/).waitFor();
+    await confirmation.getByRole('button',{name:'取消'}).click();
+    assert.ok(db.getSession('sibling'));
+    await rightClick('sibling');
+    await menuItem('delete').click();
+    await confirmation.getByRole('button',{name:'永久删除',exact:true}).click();
+    await row('sibling').waitFor({state:'detached'});
+    assert.ok(!db.getSession('sibling') && db.getSession('first') && db.getSession('nested'));
+    assert.equal((await get('first')).entries.length,2);
+    console.log('PASS delegated context menu, keyboard, rename, unread, cancel and isolated deletion');
+    const rail=page.locator('[data-rail-count="messages"]');
+    const beforeRead=Number(await rail.textContent());
     await row('nested').click();
+    await dialog.locator('[data-child-entry="nestedassistant"]').waitFor();
+    await row('nested').locator('[data-child-unread]').waitFor({state:'detached'});
+    assert.ok(!db.unreadReplies().some(r=>r.sessionId==='nested'));
+    await page.waitForFunction(expected => Number(document.querySelector('[data-rail-count="messages"]')?.textContent ?? 0)===expected, beforeRead-1);
+    console.log('PASS folded and nested badges, foreground dialog clears only its own loaded reply, rail count updated');
     await dialog.locator('[data-child-open]').click();
     await page.locator('[data-child-links]').waitFor();
     await page.goto(local+'/chat/'+group);
     await row('nested').waitFor();
+    assert.equal(await row('nested').locator('[data-child-unread]').count(),0);
     const search=page.locator('[data-conversation-panel] .tc-sidebar-search input');
     await search.fill('生成初稿');
     await page.locator('[data-child-matches] [data-child-row="'+b.id+'"] > button').click();
@@ -285,6 +337,23 @@ try {
     assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+2 && el.getBoundingClientRect().right<=innerWidth+1));
     await page.setViewportSize({width:1240,height:820});
     await page.goto(local+'/chat/shared');
+    await rightClick(d.id);
+    await menuItem('pin').click();
+    await page.locator('[data-child-pinned] [data-child-row="'+d.id+'"]').waitFor({state:'detached'});
+    await search.fill('独立测试');
+    await rightClick(c.id);
+    await rename('独立测试改名');
+    await row(c.id).getByText('独立测试改名').waitFor();
+    const originalIds=db.getMessagesBySession(group).map(m=>m.id);
+    await rightClick(c.id);
+    await menuItem('delete').click();
+    await confirmation.getByText(/上级会话中的原始消息/).waitFor();
+    await confirmation.getByRole('button',{name:'删除子对话'}).click();
+    await row(c.id).waitFor({state:'detached'});
+    await request('child-chats/'+c.id,undefined,404);
+    assert.deepEqual(db.getMessagesBySession(group).map(m=>m.id),originalIds);
+    assert.ok((await get(b.id)).node);
+    await search.fill('');
     await treeButton('shared').click();
     await row(read.id).click();
     await dialog.locator('[data-child-correct]').click();
@@ -303,6 +372,28 @@ try {
     assert.equal(calls.length,callCount+1);
     assert.ok(db.getMessagesBySession('nested').some(m=>m.content==='只补充二级任务'));
     assert.ok(!db.getMessagesBySession('first').some(m=>m.content==='只补充二级任务'));
+    await page.goto(local+'/chat/shared');
+    await rightClick(read.id);
+    await menuItem('share').click();
+    const downloading = page.waitForEvent('download');
+    await menuItem('export').click();
+    const download = await downloading;
+    const markdown = await readFile(await download.path(),'utf8');
+    assert.match(markdown,/核对完成/);
+    assert.doesNotMatch(markdown,/parent-only|never-return-this|other-only|key-only/);
+    await rightClick(read.id);
+    await menuItem('pin').click();
+    await page.locator('[data-child-pinned] [data-child-row="'+read.id+'"]').waitFor();
+    await rightClick(read.id);
+    await menuItem('delete').click();
+    await confirmation.getByRole('button',{name:'删除子对话'}).click();
+    await row(read.id).waitFor({state:'detached'});
+    await page.reload();
+    await row(native.find(n=>n.parentId===read.id).id).waitFor();
+    assert.equal(await row(read.id).count(),0);
+    assert.ok(db.getMessage('tools'));
+    assert.equal(db.default.prepare('SELECT id FROM child_pins WHERE id=?').get(read.id),undefined);
+    console.log('PASS group and native menus, search, pinned deletion, descendants and original transcripts');
     assert.deepEqual(errors,[]);
     console.log('PASS desktop tree, expansion, targeted correction, adoption, comparison, both searches, dependencies, pin, narrow layout and draft only');
   }

@@ -5,6 +5,9 @@ import { useTranslation } from '../i18n';
 import { AnswerMarkdown } from './AnswerMarkdown';
 import { CompactButton } from './CompactButton';
 import { ConversationHoverRow } from './ConversationHoverRow';
+import type { ConversationMenuTrigger } from './ConversationActions';
+import { useForegroundWindow, type UnreadReply } from '../hooks/useBackgroundTasks';
+import { setManuallyUnread } from '../sessionFlags';
 import { EnumSelect } from './EnumSelect';
 import { FeatureDialog } from './FeatureDialog';
 import { childAttention, type ChildNode, type ChildDetail } from '../../shared/child-chats';
@@ -98,8 +101,28 @@ export function useChildChats(sessions:Session[], current:string|null, running:s
   return {...graph,nodes,selected,open,expanded,toggle,refresh,offline,sessionMap};
 }
 export type ChildHub = ReturnType<typeof useChildChats>;
+type SidebarHub = ChildHub & {
+  onMenu: ConversationMenuTrigger;
+  unread: { counts: Map<string, number>; totals: Map<string, number> };
+};
 
-function ChildRow({node,hub,depth,flat}:{node:ChildNode;hub:ChildHub;depth:number;flat?:boolean}) {
+function ChildUnread({ count }: { count?: number }) {
+  const { t } = useTranslation();
+  return count ? <span className="tc-unread-count text-caption tabular-nums" data-child-unread={count}
+    role="img" aria-label={t('chat.history.unreadCount', { count })}>{count > 99 ? '99+' : count}</span> : null;
+}
+
+export async function changeChildRecord(node: ChildNode, change: { pinned: boolean } | { title: string } | { remove: true }) {
+  const action = 'pinned' in change ? 'pin' : 'title' in change ? 'rename' : 'delete';
+  await result(await api.post(endpoint + '/' + encodeURIComponent(node.id) + '/' + action,
+    json({ version: node.version, parentId: node.parentId, ...change })));
+}
+
+export async function readChildDetail(id: string, signal?: AbortSignal): Promise<ChildDetail> {
+  return result(await api.get(endpoint + '/' + encodeURIComponent(id), { cache: 'no-store', signal }));
+}
+
+function ChildRow({node,hub,depth,flat}:{node:ChildNode;hub:SidebarHub;depth:number;flat?:boolean}) {
   const en=useTranslation().locale==='en';
   const label = node.title || node.memberName || node.agentId;
   const session = hub.sessionMap.get(node.sessionId);
@@ -110,10 +133,17 @@ function ChildRow({node,hub,depth,flat}:{node:ChildNode;hub:ChildHub;depth:numbe
       fallback: [node.memberName || node.agentId, childStatusLabel(node, en)].filter(Boolean).join('  '),
     }}>
     <button type="button" className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-left hover:bg-[var(--tc-fill-hover)]"
-      aria-pressed={hub.selected===node.id} onClick={()=>hub.open(node.id)}>
+      aria-pressed={hub.selected===node.id} onClick={()=>hub.open(node.id)} aria-haspopup="menu"
+      onContextMenu={event => hub.onMenu(node.id, event, node)}
+      onKeyDown={event => {
+        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) hub.onMenu(node.id, event, node);
+      }}>
       {node.readonly ? <LockKeyhole className="shrink-0" size={14}/> : <GitBranch className="shrink-0" size={14}/>}
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-body">{label}</span>
+        <span className="flex items-center gap-1.5 text-body">
+          <span className="truncate">{label}</span>
+          <ChildUnread count={hub.unread.counts.get(node.id)} />
+        </span>
         <span className="flex min-w-0 gap-2 text-secondary text-[var(--td-text-color-secondary)]">
           <span className="truncate">{node.memberName || node.agentId || (en?'Unassigned':'待分配')}</span>
           <span className={childAttention(node)?'shrink-0 text-[var(--td-warning-color)]':'shrink-0'}>{childStatusLabel(node,en)}</span>
@@ -124,7 +154,7 @@ function ChildRow({node,hub,depth,flat}:{node:ChildNode;hub:ChildHub;depth:numbe
     {!flat && depth<40 && <ChildBranches parent={node.id} hub={hub} depth={depth+1}/>}
   </>;
 }
-export function ChildBranches({parent,hub,depth=0}:{parent:string;hub:ChildHub;depth?:number}) {
+export function ChildBranches({parent,hub,depth=0}:{parent:string;hub:SidebarHub;depth?:number}) {
   const en=useTranslation().locale==='en';
   const list=hub.children.get(parent);
   const [limit,setLimit]=useState(12);
@@ -137,6 +167,7 @@ export function ChildBranches({parent,hub,depth=0}:{parent:string;hub:ChildHub;d
       onClick={()=>hub.toggle(parent)} aria-expanded={expanded}>
       <ChevronRight size={14} className={expanded?'rotate-90':''} aria-hidden="true"/>
       {en?'Subchats':'子对话'} {list.length}
+      {!expanded && <ChildUnread count={hub.unread.totals.get(parent)} />}
       {!!working && <span className="text-[var(--td-text-color-secondary)]">{working} {en?'running':'执行中'}</span>}
       {!!attention && <span className="text-[var(--td-warning-color)]">{attention} {en?'need attention':'待处理'}</span>}
       {hub.offline && <span>{en?'Offline':'刷新失败'}</span>}
@@ -147,7 +178,7 @@ export function ChildBranches({parent,hub,depth=0}:{parent:string;hub:ChildHub;d
     </div>}
   </div>;
 }
-export function PinnedChildren({hub}:{hub:ChildHub}) {
+export function PinnedChildren({hub}:{hub:SidebarHub}) {
   const en=useTranslation().locale==='en';
   return hub.pinned.length ? <div data-child-pinned="">
     <h2 className="tc-task-section">{en?'Pinned subchats':'置顶的子对话'}</h2>
@@ -155,7 +186,7 @@ export function PinnedChildren({hub}:{hub:ChildHub}) {
   </div>:null;
 }
 
-export function ChildMatches({hub,items}:{hub:ChildHub;items:ChildNode[]}) {
+export function ChildMatches({hub,items}:{hub:SidebarHub;items:ChildNode[]}) {
   const en=useTranslation().locale==='en';
   const [limit,setLimit]=useState(12);
   if (!items.length) return null;
@@ -183,6 +214,9 @@ export function ParentLink({hub,id,go}:{hub:ChildHub;id:string;go:(id:string)=>v
 }
 
 interface DialogProps {
+  unread?: UnreadReply;
+  manuallyUnread: boolean;
+  markRead: (reply: UnreadReply) => void;
   hub:ChildHub;
   sessions:Session[];
   go:(id:string,message?:string)=>void;
@@ -190,7 +224,7 @@ interface DialogProps {
   update:(id:string)=>void;
   draft:(id:string,text:string)=>void;
 }
-export function ChildDialog({hub,go,pin,sessions,update,draft}:DialogProps) {
+export function ChildDialog({hub,go,pin,sessions,update,draft,unread,manuallyUnread,markRead}:DialogProps) {
   const en=useTranslation().locale==='en';
   const id=hub.selected;
   const url=endpoint+'/'+encodeURIComponent(id);
@@ -211,13 +245,13 @@ export function ChildDialog({hub,go,pin,sessions,update,draft}:DialogProps) {
     const controller=new AbortController();
     request.current=controller;
     try {
-      const record:ChildDetail=await result(await api.get(url,{cache:'no-store',signal:controller.signal}));
+      const record = await readChildDetail(id, controller.signal);
       if(!controller.signal.aborted) {
         setDetail(record);
         setConfirm(undefined);
       }
     } catch(e) { if(!controller.signal.aborted) {setDetail(undefined);setError((e as Error).message);} }
-  },[url]);
+  },[id]);
   const changed=!!detail && latest?.version!==detail.node.version;
   useEffect(()=>{
     if (!editing && !busy && !confirm) void load();
@@ -239,7 +273,7 @@ export function ChildDialog({hub,go,pin,sessions,update,draft}:DialogProps) {
         if(task) {
           if (await pin(node.id,!node.pinned)===false) throw new Error(en?'Could not update pin':'无法更改置顶状态，请刷新。');
         }
-        else await result(await api.post(url+'/pin',json({version:node.version,parentId:node.parentId,pinned:!node.pinned})));
+        else await changeChildRecord(node, {pinned:!node.pinned});
       } else if(action==='adopt') {
         await result(await api.post(url+'/adopt',json({version:node.version,parentId:node.parentId})));
         update(node.parentId);
@@ -273,6 +307,14 @@ export function ChildDialog({hub,go,pin,sessions,update,draft}:DialogProps) {
   const compareWith=node?.adopted && node.adopted!==node.count ? node.adopted : (node?.count || 0)-1;
   const matches=(detail?.entries || []).filter(row=>!compare || row.revision===node?.count || row.revision===compareWith).filter(row=>!filter.trim() ||
     [row.text,...(row.steps||[]).flatMap(s=>[s.name,s.input,s.output]),...row.files||[]].join(' ').toLowerCase().includes(filter.trim().toLowerCase()));
+  const focused = useForegroundWindow();
+  const showingSession = focused && node?.kind === 'delegated' && node.id === id;
+  const showingReply = !!unread && matches.some(entry => entry.id === unread.messageId);
+  useEffect(() => {
+    if (!showingSession) return;
+    if (manuallyUnread) setManuallyUnread(id, false);
+    if (showingReply && unread?.sessionId === id) markRead(unread);
+  }, [showingSession, showingReply, id, manuallyUnread, unread, markRead]);
   const title=node?.title || (en?'Subchat':'子对话');
   const reload=()=>{setError('');void hub.refresh();void load();};
   const pinText=node?.pinned?(en?'Unpin':'取消置顶'):(en?'Pin':'置顶');
