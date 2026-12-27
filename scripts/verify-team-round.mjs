@@ -37,6 +37,25 @@ const b = task('b', 'bob');
 const dependent = task('b', 'bob', { dependsOn: ['a'] });
 const supervised = { mode: 'supervisor' };
 try {
+  const pair = { members: ['lead','alice'] };
+  const shared = await run([task('mine','lead'),a], id => id + ' output', {}, pair);
+  assert.deepEqual(shared.work.map(c => c.id), ['lead','alice']);
+  assert.equal(shared.calls.at(-1).phase,'converge');
+  assert.equal(shared.calls.at(-1).id,'lead');
+  const role = { title:'分析', duty:'整理依据', capability:'chat', assigned:'lead' };
+  const skills = { capabilities: () => ['chat'] };
+  const denied = await run([], assert.fail, { ...skills, canWork: id => id !== 'lead' }, { ...pair, fixedRoles:[role] });
+  assert.ok(denied.incomplete && !denied.calls.length);
+  const separate = await run([], (id, _, phase) => phase === 'team-review'
+    ? report([grade('r0','evidence')]) : 'evidence', skills, { ...pair, ...supervised, fixedRoles:[role] });
+  assert.ok(!separate.incomplete);
+  assert.deepEqual(separate.calls.map(c => [c.id,c.phase]), [['lead','work'],['alice','team-review']]);
+  const noReviewer = await run([], assert.fail, skills, { ...pair, ...supervised,
+    fixedRoles:[role,{ ...role, title:'质询', assigned:'alice' }] });
+  assert.ok(noReviewer.incomplete && !noReviewer.calls.length);
+  assert.match(noReviewer.notes,/缺少独立/);
+  console.log('PASS coordinator work and summary, permission boundaries, separate reviewer and no self-review');
+
   const consult = await run([a], (id, prompt, phase) => phase === 'team-consult' ? 'metres' :
     prompt.includes('metres') ? 'result' : ask('bob'));
   assert.deepEqual(consult.calls.map(c => c.id), ['lead','alice','bob','alice']);
@@ -64,6 +83,15 @@ try {
   assert.match(failed.notes, /前置任务 a/);
   const fallback = await run([a], id => id === 'alice' ? failure : 'recovered', { retryReadOnlyWork: true });
   assert.deepEqual(fallback.work.map(c => c.id), ['alice','bob']);
+  const search = { retryReadOnlyWork:true, canSearch:id=>id==='lead' };
+  const fact = await run([a],id=>id==='alice'?'缺少证据':'查阅了 https://example.org/docs',search);
+  assert.deepEqual(fact.work.map(c=>c.id),['alice','lead']);
+  assert.equal(fact.incomplete,false);
+  const openGap = await run([a,dependent],id=>id==='alice'?'待核实':'未取得原始记录',search);
+  assert.deepEqual(openGap.work.map(c=>c.id),['alice','lead']);
+  assert.equal(openGap.incomplete,true);
+  const offline = await run([a],()=> '缺少证据',search,{prompt:'不要联网，只讨论已有材料'});
+  assert.deepEqual(offline.work.map(c=>c.id),['alice']);
   const cycle = await run([{ ...a, dependsOn: ['b'] }, dependent], assert.fail);
   assert.equal(cycle.calls.length, 2);
   assert.match(cycle.notes, /循环依赖/);
@@ -82,6 +110,8 @@ try {
   const auto = { ...a, agentId: 'auto' };
   const choose = async history => (await run([auto], id => id, { history: id => history[id] })).work[0].id;
   const neutral = { successes: 4, failures: 1 };
+  assert.equal(await choose({ alice:{...neutral,medianFirstTextMs:15000},bob:{...neutral,medianFirstTextMs:1200} }), 'bob');
+  assert.equal(await choose({ alice:{...neutral,medianFirstTextMs:15000},bob:neutral }), 'alice');
   assert.equal(await choose({ alice: { successes: 0, failures: 4 }, bob: neutral }), 'bob');
   assert.equal(await choose({ alice: { ...neutral, medianUSD: 1 }, bob: { ...neutral, medianUSD: 0.1 } }), 'bob');
   assert.equal(await choose({ alice: { ...neutral, medianUSD: 1 }, bob: neutral }), 'alice');
@@ -212,6 +242,23 @@ try {
   const audit = records.filter(r => JSON.parse(r.payload).team);
   assert.deepEqual(audit.map(r => r.intent), ['propose','report','reject','confirm']);
   assert.equal(audit[1].correlation_id, audit[0].id);
+  const timeline = async () => {
+    const url = local + '/api/agent-messages/timeline?sessionId=' + sessionId;
+    const res = await fetch(url, { headers });
+    assert.equal(res.status, 200);
+    const { revision, events } = await res.json();
+    assert.equal((await fetch(url + '&revision=' + encodeURIComponent(revision), { headers })).status, 204);
+    return events;
+  };
+  const events = await timeline();
+  assert.equal(events[0].kind, 'start');
+  assert.equal(events.at(-1).kind, 'done');
+  assert.equal(events.find(e => e.kind === 'dispatch').text, 'Deliver check');
+  assert.deepEqual(events.filter(e => ['question','answer'].includes(e.kind)).map(e => [e.from, e.to, e.text]), [
+    ['workbuddy','gemini','Which unit?'], ['gemini','workbuddy','unit help: metres'],
+  ]);
+  assert.deepEqual(events.filter(e => e.score).map(e => [e.kind, e.score]), [['reject',50],['confirm',92]]);
+  assert.doesNotMatch(JSON.stringify(events), /CLAB_TEAM|verdicts|assignments|PRIOR_CONTEXT_PRIVATE|本次只负责/);
   const history = teamHistory(sessionId,'another').get('workbuddy');
   assert.equal(history.quality, 71);
   assert.equal(history.medianUSD, 0.03);
@@ -285,6 +332,9 @@ try {
   assert.equal(git('rev-parse','HEAD').toString(), head);
   await assert.rejects(readFile(join(project, 'unexpected.txt')), { code: 'ENOENT' });
   console.log('PASS unexpected cross-worktree overlap prevents partial merge even after positive agent verdicts');
+  db.deleteMessagesBySession(sessionId);
+  assert.deepEqual(await timeline(), []);
+  console.log('PASS group timeline shows public assignments, questions and reviews, and respects cleared history');
 } finally {
   await close();
 }

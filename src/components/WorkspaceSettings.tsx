@@ -3,13 +3,9 @@ import { ArrowUpRight, CalendarClock, Puzzle } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from '../i18n';
 import { SIDEBAR_MIN, SIDEBAR_MAX, WORKSPACE_MIN, WORKSPACE_MAX, currentWorkspaceWidth, saveSidebarWidth, saveWorkspaceWidth } from '../uiPrefs';
-import type { Session } from '../types';
-import { SettingDisclosure } from './SettingDisclosure';
 import { OrganizerSettings } from './OrganizerSettings';
 
 export interface WorkspaceSettingsProps {
-  sessions: Session[];
-  onRestore: (id: string) => Promise<void>;
   onSchedules: () => void;
 }
 
@@ -27,12 +23,9 @@ function PaneWidth({ title, initial, min, max, save }: {
   </label>;
 }
 
-export function WorkspaceSettings({ sessions, onRestore, onSchedules }: WorkspaceSettingsProps) {
+export function WorkspaceSettings({ onSchedules }: WorkspaceSettingsProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const [restoring, setRestoring] = useState<string>();
-  const archived = sessions.filter(s => s.archivedAt && !s.isLocal)
-    .sort((a, b) => b.archivedAt!.localeCompare(a.archivedAt!));
   return <>
     <section data-pane-widths>
       <h2 className="tc-section-title">{t('settings.panes')}</h2>
@@ -57,17 +50,6 @@ export function WorkspaceSettings({ sessions, onRestore, onSchedules }: Workspac
     <section>
       <h2 className="tc-section-title">{t('settings.conversations')}</h2>
       <OrganizerSettings />
-      <SettingDisclosure className="clab-setting-surface" data-archived-chats
-        label={t('settings.archived', { count: archived.length })}>
-        {archived.length === 0 && <p className="tc-hint px-2 py-1">{t('chat.history.archivedEmpty')}</p>}
-        {archived.map(s => <div key={s.id} className="clab-setting-row">
-          <span className="clab-setting-row__text">{s.title || t('chat.kb.untitled')}</span>
-          <button type="button" className="tc-btn-secondary" disabled={!!restoring} onClick={async () => {
-            setRestoring(s.id);
-            try { await onRestore(s.id); } finally { setRestoring(undefined); }
-          }}>{t('chat.actions.restore')}</button>
-        </div>)}
-      </SettingDisclosure>
     </section>
   </>;
 }

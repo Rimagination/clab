@@ -356,7 +356,9 @@ export async function cleanupWorktrees(batch: WorktreeBatch, keep: Set<string> =
   }
   if (keep.size === 0) {
     try {
-      await fsPromises.rm(batch.root, { recursive: true, force: true });
+      // Earlier interrupted rounds may still own worktrees under this group.
+      // Only remove an empty parent, even if this batch has no retained slots.
+      await fsPromises.rmdir(batch.root);
     } catch {
       /* 非关键路径：留着也只是个空目录 */
     }

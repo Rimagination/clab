@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { MessagePlugin } from 'tdesign-react';
 import {
   ChevronLeft,
@@ -10,6 +10,9 @@ import {
   FolderOpen,
   GitCompareArrows,
   Globe,
+  LayoutGrid,
+  PanelRightClose,
+  Plus,
   Maximize2,
   Minus,
   Minimize2,
@@ -22,9 +25,11 @@ import { PanelHeader } from './PanelHeader';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { keepWorkspaceOpen } from '../sessionOrganizer';
 import { closeBrowserPage, hasBrowserView, openPreviewLink, selectBrowserWorkspace } from '../browserPanel';
+import { useAttachmentMenu } from './AttachmentMenu';
+import { ChatImageGallery } from './ChatImageGallery';
 import { ProjectWorkspaceEditor, hasWorkspaceDraft } from './ProjectWorkspaceEditor';
 import { WorktreeReview } from './WorktreeReview';
-import { takePendingWorkspaceUrl, WORKSPACE_OPEN_URL_EVENT } from '../answer/linkRouter';
+import { takePendingWorkspaceRequest, WORKSPACE_OPEN_URL_EVENT } from '../answer/linkRouter';
 import { WorkspaceResizer } from './WorkspaceResizer';
 import { WorkspaceGit } from './WorkspaceGit';
 import { api } from '../api';
@@ -279,8 +284,12 @@ function WorkspaceMarkdown({ sessionId, path, content }: { sessionId: string; pa
 
 interface WorkspacePanelProps {
   browserOnly?: boolean;
+  startPage?: ReactNode;
+  onHome?: () => void;
   sessionId: string;
   requestedFile?: FsEntry;
+  requestGit?: boolean;
+  onGitOpened?: () => void;
   onFileOpened?: () => void;
   projectTaskId?: string;
   requestedReview?: { workspaceId?: string; number: number; repository: string };
@@ -320,7 +329,7 @@ function formatSize(bytes: number | undefined): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, requestedReview, requestedFile, onFileOpened, onPullRequestFeedback, onCreateWorktree,
+export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHome, projectTaskId, requestedReview, requestGit, onGitOpened, requestedFile, onFileOpened, onPullRequestFeedback, onCreateWorktree,
   taskRunning, cwd, onClose, drawer = false, focused = false, onToggleFocus, onSendFeedback, onInsertFeedback }: WorkspacePanelProps) {
   const { t } = useTranslation();
   const paneRef = useRef<HTMLElement>(null);
@@ -339,7 +348,11 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
       return 'files';
     }
   });
-  const browserPreview = tab === 'browser' && hasBrowserView();
+  const browserPreview = !startPage && tab === 'browser' && hasBrowserView();
+  const closePreviewBrowser = () => {
+    closeBrowserPage(true);
+    onClose();
+  };
   useEffect(() => {
     if (browserPreview) keepWorkspaceOpen(sessionId);
   }, [sessionId, browserPreview]);
@@ -359,6 +372,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
   const [notice, setNotice] = useState<string | null>(null);
   /** A86：面板内预览。null = 正在看目录树 */
   const [preview, setPreview] = useState<PreviewState | null>(null);
+  const fileMenu = useAttachmentMenu();
   const [editPath, setEditPath] = useState<string>();
   /** 每次请求的序号：慢请求回来时如果已经不是最新一次，直接丢弃 */
   const requestSeq = useRef(0);
@@ -369,8 +383,9 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
   }, [sessionId]);
 
   useEffect(() => {
-    if (requestedReview) setTab('git');
-  }, [requestedReview]);
+    if (requestedReview || requestGit) setTab('git');
+    if (requestGit) onGitOpened?.();
+  }, [requestedReview, requestGit]);
 
   /**
    * A174：正文外链「在应用内打开」的落地端。
@@ -384,12 +399,13 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
    */
   useEffect(() => {
     const consume = () => {
-      const url = takePendingWorkspaceUrl();
-      if (!url) return;
+      const request = takePendingWorkspaceRequest();
+      if (!request) return;
       setTab('browser');
       previewSeq.current++;
       setPreview(null);
-      void openPreviewLink(url).then(ok => { if (!ok) MessagePlugin.info('无法打开链接，请检查地址或关闭不用的标签页。'); });
+      if ('openFile' in request) return request.openFile();
+      void openPreviewLink(request.url).then(ok => { if (!ok) MessagePlugin.info('无法打开链接，请检查地址或关闭不用的标签页。'); });
     };
     window.addEventListener(WORKSPACE_OPEN_URL_EVENT, consume);
     consume();
@@ -566,14 +582,18 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
         // A95：工作区用专用面（比对话区差一档）。此前这里写的是
         // --tc-surface-content，和中间对话区完全同色，两侧只靠 1px 线分开 ——
         // 「在读」和「在写」两块分不清，扫一眼找不到光标在哪半边。
-        backgroundColor: 'var(--tc-surface-aside)',
+        // 浮在聊天上时，不能让正文透过地址栏和标签页。
+        backgroundColor: (browserPreview || startPage) && (drawer || focused) && CSS.supports('color', 'rgb(from red r g b / 1)')
+          ? 'rgb(from var(--tc-surface-aside) r g b / 1)' : 'var(--tc-surface-aside)',
         borderRadius: drawer ? 'var(--tc-radius-float)' : 'var(--tc-column-radius)',
         // C2：抽屉浮在内容之上，需要投影把「层」讲清楚（与遮罩配套）。
         boxShadow: drawer ? 'var(--tc-shadow-drawer)' : undefined,
       }}
-      aria-label={t(browserOnly ? 'chat.browserPreview' : 'chat.workspaceLabel')}
+      aria-label={t(startPage ? 'groupSidebar.newTab' : browserOnly ? 'chat.browserPreview' : 'chat.workspaceLabel')}
       onKeyDown={event => {
-        if (event.key !== 'Escape' || event.defaultPrevented || (!focused && !drawer)) return;
+        if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return;
+        if (startPage && !focused) { event.preventDefault(); onClose(); return; }
+        if (!focused && !drawer) return;
         if ((event.target as HTMLElement).closest('input, textarea, [contenteditable="true"], .xterm')) return;
         event.preventDefault();
         if (focused) onToggleFocus?.();
@@ -584,6 +604,24 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
           左侧 SidebarResizer 同一条理由（占位会让面板和聊天区多一条缝）。
           C2：抽屉模式没有可拖的列宽，手柄一并去掉。 */}
       {!drawer && !focused && <WorkspaceResizer />}
+      {startPage ? <>
+        <div className="flex shrink-0 items-center gap-1 px-2 py-2">
+          <div className="mr-auto flex min-w-0 max-w-60 flex-1 items-center gap-1 rounded-lg bg-[var(--tc-hover-chrome)] pl-2 text-secondary">
+            <Plus size={16} aria-hidden="true" />
+            <span className="flex-1 truncate">{t('groupSidebar.newTab')}</span>
+            <button type="button" className="tc-pane-button" onClick={onClose}
+              title={t('groupSidebar.closeTab')} aria-label={t('groupSidebar.closeTab')}>
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+          {focusAction}
+          <button type="button" className="tc-pane-button" onClick={onClose}
+            title={t('groupSidebar.hide')} aria-label={t('groupSidebar.hide')}>
+            <PanelRightClose size={16} aria-hidden="true" />
+          </button>
+        </div>
+        {startPage}
+      </> : <>
       <PanelHeader
         compact
         level="column"
@@ -612,6 +650,12 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
                 <RefreshCw size={15} strokeWidth={1.75} aria-hidden="true" className={refreshing ? 'motion-safe:animate-spin' : undefined} />
               </button>
             )}
+            {onHome && (
+              <button type="button" className="tc-pane-button" onClick={onHome}
+                title={t('groupSidebar.home')} aria-label={t('groupSidebar.home')}>
+                <LayoutGrid size={16} aria-hidden="true" />
+              </button>
+            )}
             {browserPreview && (
               <button type="button" onClick={onClose} className="tc-pane-button"
                 title={t('chat.browserMinimize')} aria-label={t('chat.browserMinimize')}>
@@ -622,7 +666,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
             {browserPreview && (
               <button ref={closeRef} type="button" className="tc-pane-button"
                 aria-label={t('chat.browserClose')} title={t('chat.browserClose')}
-                onClick={() => { closeBrowserPage(true); onClose(); }}>
+                onClick={closePreviewBrowser}>
                 <X size={16} strokeWidth={1.75} aria-hidden="true" />
               </button>
             )}
@@ -685,9 +729,11 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
         </button>
       </div>}
 
+      {fileMenu.popup}
       {tab === 'browser' ? (
         <WorkspaceBrowser
           isolated
+          onCloseLastTab={closePreviewBrowser}
           onSendFeedback={onSendFeedback}
           onInsertFeedback={onInsertFeedback}
         />
@@ -797,6 +843,10 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
                 return (
                   <div
                     key={entry.path}
+                    onContextMenu={event => fileMenu.context(event, {
+                      name: entry.name, path: entry.abs, sessionId: isDir ? undefined : sessionId,
+                      open: () => isDir ? setRel(entry.path) : void openPreview(entry),
+                    })}
                     className="group flex items-center gap-1 rounded-md pr-1 hover:bg-[var(--tc-hover-chrome)]"
                     style={{ marginLeft: 4, marginRight: 4 }}
                   >
@@ -861,6 +911,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, projectTaskId, 
           )}
         </>
       )}
+      </>}
     </aside>
   );
 }
@@ -920,6 +971,7 @@ function FilePreview({
   onEdit?: () => void;
 }) {
   const { entry, data, loading, error } = state;
+  const menu = useAttachmentMenu();
   const lines = data?.kind === 'text' && typeof data.content === 'string' ? data.content.split('\n') : [];
   const shown = lines.slice(0, MAX_PREVIEW_LINES);
   const hidden = lines.length - shown.length;
@@ -977,7 +1029,12 @@ function FilePreview({
   } as const;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-file-preview>
+    <div className="flex min-h-0 flex-1 flex-col" data-file-preview onContextMenu={event => {
+      if (window.getSelection()?.toString()) return;
+      menu.context(event, { name: entry.name, path: entry.abs, sessionId,
+        url: data?.kind === 'image' ? data.url : undefined, open: onOpenExternal });
+    }}>
+      {menu.popup}
       <div
         className="flex h-9 shrink-0 items-center gap-1 px-2"
         style={{ borderBottom: '1px solid var(--tc-hairline)' }}
@@ -1151,13 +1208,10 @@ function FilePreview({
       ) : data.kind === 'office' && data.office ? (
         <OfficeFilePreview key={state.revision} office={data.office} />
       ) : data.kind === 'image' ? (
-        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
-          <img
-            key={state.revision}
-            src={data.url}
-            alt={entry.name}
-            style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
-          />
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-3" data-answer-image>
+          <ChatImageGallery key={state.revision} standalone images={[{
+            request: data.url, alt: entry.name, name: entry.name, path: entry.abs, sessionId,
+          }]} />
         </div>
       ) : (
         <div

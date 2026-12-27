@@ -17,6 +17,7 @@ import type {
 import { EXT_MOUNT_LABEL, EXT_NORMALIZE_RULE_LABEL, agentStatusViewOf } from '../types';
 import { useExtensionNormalize } from '../hooks/useExtensions';
 import { ConfirmDialog } from './ConfirmDialog';
+import { SkillManagerDialog } from './SkillManagerDialog';
 import { DetailEmptyState } from './DetailEmptyState';
 import { ExtensionLogoTile } from './ExtensionLogoTile';
 import { InfoHint } from './InfoHint';
@@ -149,6 +150,7 @@ export function ExtensionDetail({
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [manage, setManage] = useState(false);
   /* 分组折叠：默认只收起「不支持」。折叠时组头仍在（计数 + 灰点），
      行留在 DOM 里（`hidden`）—— 既有验证锚点不因折叠而消失。 */
   const [collapsed, setCollapsed] = useState<Set<MatrixState>>(
@@ -366,6 +368,7 @@ export function ExtensionDetail({
 
   /* ── 空态 ─────────────────────────────────────────────────────────── */
 
+  const back = onBack && <button type="button" className="tc-btn-secondary" onClick={onBack}>返回扩展</button>;
   if (loading && !item) {
     return (
       <Shell>
@@ -379,6 +382,7 @@ export function ExtensionDetail({
   if (error && !item) {
     return (
       <Shell>
+        {back}
         <p className="text-body" style={{ color: 'var(--td-error-color)' }}>{error}</p>
       </Shell>
     );
@@ -387,9 +391,10 @@ export function ExtensionDetail({
   if (!item) {
     return (
       <Shell dataAttr="data-ext-detail-empty">
+        {back}
         <DetailEmptyState
-          message={hasItems ? '选一个扩展' : '导入后，点一条扩展，这里会显示它的来源、能力矩阵与正文'}
-          description={hasItems ? '左侧点一条，这里会显示它的来源、能力矩阵与正文' : undefined}
+          message={hasItems ? '未找到这项扩展' : '导入后，点一条扩展，这里会显示它的来源、能力矩阵与正文'}
+
         />
       </Shell>
     );
@@ -747,12 +752,13 @@ export function ExtensionDetail({
         {/* ── 来源 ───────────────────────────────────────────────────── */}
         <Section
           title="来源"
-          subtitle={`从 ${item.sourceCount} 个 Agent 目录里读到同一份${
-            item.sourceCount > 1 ? '，已按内容去重为一条' : ''
-          }`}
+          subtitle={`共 ${item.sourceCount} 个来源`}
           attr="data-ext-sources"
           action={
             item.sources.length > 0 ? (
+              <div className="flex items-center gap-2 flex-wrap">
+              {!isMcp && !item.name.includes('/') && <button className="tc-btn-secondary" data-ext-manage-skill
+                type="button" onClick={() => setManage(true)}>更新与卸载</button>}
               <button
                 type="button"
                 onClick={async () => {
@@ -768,6 +774,7 @@ export function ExtensionDetail({
                 <Copy size={14} />
                 复制路径
               </button>
+              </div>
             ) : undefined
           }
         >
@@ -1005,6 +1012,8 @@ export function ExtensionDetail({
         </Section>
       </div>
 
+      {manage && <SkillManagerDialog key={item.name} name={item.name} agents={agents ?? []}
+        onClose={() => setManage(false)} onRefresh={() => { onReload(); onSaved(); }} />}
       <ConfirmDialog
         open={confirmDelete}
         title={`移除「${item.title || item.name}」？`}

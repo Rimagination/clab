@@ -27,6 +27,7 @@ import {
   codexSandboxFor,
   permissionSupportFor,
   canEnforce,
+  modeUnavailable,
   describeEnforcementGap,
 } from '../server/agents/permissions.js';
 import { SCENARIOS, enforcementGap, restrictsDangerousTools, isModeGap, supportLimitation, PERMISSION_MODE_LABEL } from '../src/scenarios.js';
@@ -117,10 +118,9 @@ function sdkApprovalContract(sdkSrc: string, approvalSrc: string): boolean {
 
 /** CLI 双向通道必须遵守同一条顺序（两家适配器分叉 = 换个 Agent 就能绕过白名单）。 */
 function cliApprovalContract(cliSrc: string): boolean {
-  const code = stripComments(cliSrc);
-  const gateAt = code.search(/decideToolAccess\s*\(\s*ctx\.allowedTools\s*,/);
-  const bypassAt = code.search(/ctx\.permissionMode\s*===\s*['"]bypassPermissions['"]/);
-  return gateAt >= 0 && bypassAt >= 0 && gateAt < bypassAt;
+  const code = stripComments(cliSrc).split('const gate = decideToolAccess(ctx.allowedTools, ask.toolName);');
+  if (code.length !== 2) return false;
+  return code[1].includes("ctx.permissionMode === 'bypassPermissions'") && code[1].includes('!gate.allowed');
 }
 
 /**
@@ -130,11 +130,11 @@ function cliApprovalContract(cliSrc: string): boolean {
  */
 function acpPermissionContract(acpSrc: string): boolean {
   const code = stripComments(acpSrc);
-  const stored = /turnPermissions\.set\s*\(\s*acpSessionId\s*,\s*\{[\s\S]*?allowedTools:\s*ctx\.allowedTools[\s\S]*?fullAccess:\s*ctx\.permissionMode\s*===\s*['"]bypassPermissions['"]\s*&&\s*!ctx\.conversationOnly/.test(code);
+  const stored = /turnPermissions\.set\s*\(\s*acpSessionId\s*,\s*\{[\s\S]*?allowedTools:\s*ctx\.conversationOnly\s*\?\s*\[\]\s*:\s*ctx\.allowedTools[\s\S]*?fullAccess:\s*ctx\.permissionMode\s*===\s*['"]bypassPermissions['"]\s*&&\s*!ctx\.conversationOnly/.test(code);
   const readBack = /const\s+permissions\s*=\s*this\.turnPermissions\.get\s*\(\s*acpSessionId\s*\)/.test(code);
-  const gate = /const\s+gate\s*=\s*decideAcpToolAccess\s*\(\s*permissions\?\.allowedTools\s*,/.test(code);
-  const denied = /if\s*\(\s*!gate\.allowed\s*\)[\s\S]{0,260}?behavior:\s*['"]deny['"]/.test(code);
-  const fullAccessAllow = /const\s+allowOnce\s*=\s*permissions\?\.fullAccess\s*&&/.test(code);
+  const gate = code.includes('decideAcpToolAccess(') && /decideAcpToolAccess\(\s*permissions\?\.allowedTools,/.test(code);
+  const denied = /if \(!allowed\) \{[\s\S]{0,250}reply\(once\('reject_once'\)\)/.test(code);
+  const fullAccessAllow = code.includes("const allow = once('allow_once')") && code.includes('if (permissions?.fullAccess ||') && code.indexOf('if (!allowed)') < code.indexOf('if (permissions?.fullAccess ||');
   return stored && readBack && gate && denied && fullAccessAllow;
 }
 
@@ -184,6 +184,7 @@ const ZH_SRC = readFileSync(new URL('../src/i18n/zh.ts', import.meta.url), 'utf8
 const KB_IDS = kbAllowedIds();
 
 /** 取某个 CLI Agent 的 buildArgs 结果 */
+import { advertisesAutoApproval, openCodeMode } from '../server/agents/native-modes.js';
 function argsOf(agentId: string, mode: PermissionMode | undefined, extra: Record<string, unknown> = {}) {
   const def = findDef(agentId);
   if (!def?.cli) throw new Error(`找不到 ${agentId} 的 cli 定义`);
@@ -326,9 +327,8 @@ for (const id of ['opencode', 'hermes']) {
 ok(!!permissionSupportFor('claude').toolWhitelist?.limitation, 'claude 的工具白名单有 limitation 说明');
 eq(permissionSupportFor('__nope__').enforced, [], '未知 Agent 安全兜底为不支持');
 
-eq(permissionSupportFor('deepseek-harness').enforced, ['bypassPermissions'], 'DeepSeek Harness 仅声明支持全放行');
 for (const def of AGENT_DEFS.filter(d => d.descriptor.kind === 'acp')) {
-  ok(canEnforce(def.descriptor.id, 'bypassPermissions'), def.descriptor.id + ' 支持本轮单次审批');
+  eq(permissionSupportFor(def.descriptor.id).enforced, ['default','acceptEdits','bypassPermissions'], def.descriptor.id + ' 使用逐轮审批桥接');
   ok(permissionSupportFor(def.descriptor.id).toolWhitelist?.enforced === true, def.descriptor.id + ' 保留场景限制');
 }
 ok(argsOf('opencode', 'bypassPermissions').includes('--auto'), 'OpenCode 全放行传 --auto');
@@ -349,10 +349,27 @@ ok(!argsOf('opencode', 'bypassPermissions', { conversationOnly: true }).includes
   ok(support.toolWhitelist?.enforced === true, 'Antigravity 复用 ACP 请求的工具白名单');
 }
 
-// pi 与 kimicli 明确「不声称」任何权限档位（pi 没有只读沙箱；kimi -p 与 --plan/--yolo 冲突）
-for (const id of ['pi', 'kimicli']) {
-  eq(permissionSupportFor(id).enforced, [], `${id} 不声称能强制任何权限档位`);
-  ok(!!permissionSupportFor(id).limitation, `${id} 有 limitation 说明`);
+eq(permissionSupportFor('kimicli').enforced,['bypassPermissions'],'Kimi 仅在明确全放行时用非交互执行');
+eq(permissionSupportFor('pi','1.11.0').enforced,MODES,'Pi 支持按工具裁剪');
+for (const mode of ['plan','acceptEdits'] as const) {
+  const args = argsOf('pi', mode);
+  ok(['--no-mcp','--no-approve','--no-extensions'].every(flag => args.includes(flag)), 'Pi '+mode+' 隔离额外工具');
+  eq(args[args.indexOf('--tools')+1], mode==='plan' ? 'read,grep,find,ls' : 'read,grep,find,ls,edit,write', 'Pi '+mode+' 工具范围');
+}
+ok(!advertisesAutoApproval('  --auto-update  auto-approve upgrades') &&
+  advertisesAutoApproval('  --auto   auto-approve permission requests'), 'DevEco 根据帮助识别本机自动审批能力');
+ok(!permissionSupportFor('deveco').enforced.includes('bypassPermissions') &&
+  permissionSupportFor('deveco',undefined,true).enforced.includes('bypassPermissions'), 'DevEco 只声明本机已确认的能力');
+for (const def of AGENT_DEFS) {
+  const { id, kind } = def.descriptor;
+  const versions: Record<string, string> = {pi:'1.11.0', qoder:'1.2.6', 'qoder-cn':'1.2.6', zcode:'0.18.4', opencode:'2.6.7'};
+  const support = permissionSupportFor(id, versions[id], true, kind);
+  if (['cli','sdk','acp'].includes(kind)) ok(support.enforced.includes('bypassPermissions'), id+' 完全访问有执行路径');
+  for (const mode of MODES) {
+    const reason = modeUnavailable(def.descriptor, {permissionMode:mode},versions[id],true);
+    eq(!!reason, kind !== 'mock' && mode !== 'default' ? isModeGap(mode,support) : id==='kimicli' && mode==='default',
+      id+' '+mode+' 实际调用与名册一致');
+  }
 }
 // 反证：kimi 在 -p 模式下绝不能带这些参数，否则 CLI 直接拒绝启动
 {
@@ -372,7 +389,7 @@ section('E. canEnforce');
 
 ok(canEnforce('codex', 'plan'), 'canEnforce(codex, plan)');
 {
-  eq(permissionSupportFor('zcode').enforced, ['plan', 'bypassPermissions'], 'ZCode 可按计划或全放行执行');
+  eq(permissionSupportFor('zcode','0.18.4').enforced, MODES, '新版 ZCode 四档可用');
   const plan = argsOf('zcode', 'plan');
   eq(plan[plan.indexOf('--mode') + 1], 'plan', 'ZCode 使用原生计划模式');
   eq(plan[plan.indexOf('--disallowed-tools') + 1], 'ExitPlanMode', '只读轮次禁止自行退出计划模式');
@@ -383,7 +400,7 @@ ok(canEnforce('codex', 'plan'), 'canEnforce(codex, plan)');
 for (const [agent, option] of [
   ['codex', 'approval_policy="never"'], ['zcode', 'yolo'], ['cursor', '-f'],
   ['qoder', 'bypass_permissions'], ['qoder-cn', 'bypass_permissions'],
-  ['gemini', 'yolo'], ['grok-build', 'bypassPermissions'], ['trae', '-y'],
+  ['gemini', 'yolo'], ['grok-build', 'bypassPermissions'], ['trae', '-y'], ['deveco', '--auto'], ['opencode', '--auto'],
 ] as const) {
   for (const mode of MODES) {
     for (const resumeToken of [undefined, 'fixture']) {
@@ -394,6 +411,26 @@ for (const [agent, option] of [
 }
 ok(canEnforce('cursor', 'bypassPermissions'), 'Cursor 使用 -f 执行全放行');
 ok(!canEnforce('opencode', 'plan'), 'canEnforce(opencode, plan) 为 false');
+for (const mode of ['plan','acceptEdits'] as const) {
+  ok(canEnforce('opencode',mode,'2.6.7') && !canEnforce('opencode',mode,'1.19.5'), 'OpenCode 根据版本开放 '+mode);
+  const env:NodeJS.ProcessEnv={OPENCODE_CONFIG_CONTENT:'{"agents":{"existing":{}}}'};
+  const args=argsOf('opencode',mode);
+  args.splice(1,0,'--standalone');
+  openCodeMode(env,args,mode);
+  const agents=JSON.parse(env.OPENCODE_CONFIG_CONTENT!).agents;
+  const rules=agents[args[args.indexOf('--agent')+1]].permissions;
+  eq(rules[0],{action:'*',resource:'*',effect:'deny'},'OpenCode 限制模式先禁用工具');
+  eq(rules.filter((r:{effect:string})=>r.effect==='allow').map((r:{action:string})=>r.action),
+    mode==='plan'?['read','glob','grep']:['read','glob','grep','edit'],'OpenCode '+mode+' 只放行对应工具');
+  ok(!!agents.existing && !args.includes('--auto'),'保留原配置且不自动批准');
+}
+for (const id of ['qoder', 'qoder-cn']) {
+  ok(canEnforce(id,'plan','1.2.6') && !canEnforce(id,'plan','1.2.5') && !canEnforce(id,'plan'),
+    id+' 只在兼容版本开放只读');
+  const args = argsOf(id,'plan',{historySearchTool:true});
+  eq(args.slice(-7), ['--strict-mcp-config','--tools','Read','Glob','Grep','--','PROMPT'],id+' 只读仅允许读取和搜索');
+  ok(!args.includes('--mcp-config') && !args.includes('--plugin-dir'),id+' 只读不加载额外 MCP 或技能');
+}
 ok(!canEnforce('hermes', 'plan'), 'canEnforce(hermes, plan) 为 false');
 ok(!canEnforce('__nope__', 'plan'), '未知 Agent 一律 false');
 
@@ -405,10 +442,7 @@ const gapOpencode = describeEnforcementGap('opencode', 'qa');
 ok(!!gapOpencode, 'opencode + 问答 → 有提示');
 ok(!!gapOpencode && gapOpencode.includes('只读'), '提示里点明「只读」', String(gapOpencode));
 const gapDev = describeEnforcementGap('opencode', 'dev');
-// acceptEdits 落不了地**不提示**：opencode 的默认行为本来就是放行（能写文件、能执行），
-// 「开发」场景承诺的正是这两件事，承诺已被满足；只有 plan（只读）落不了地才是安全缺口。
-// （这条断言曾期望有提示，与 enforcementGap 的设计注释自相矛盾，是过期断言。）
-eq(gapDev, null, 'opencode + 开发 → 不提示（acceptEdits 默认行为已满足承诺，提示属噪音）');
+ok(!!gapDev, '旧版 OpenCode 缺少自动编辑能力，开发场景需要提示');
 eq(describeEnforcementGap('codex', undefined), null, '没有场景时不提示');
 
 // ============= G. 只有一份判据（共享层） =============
@@ -656,7 +690,7 @@ for (const id of ['codex', 'opencode', 'gemini']) {
     "if (ctx.permissionMode === 'bypassPermissions') { return { behavior: 'allow', updatedInput: input }; }\n    const gate = decideToolAccess(ctx.allowedTools, toolName);"
   );
   const brokenPairs: Array<[string, string, string]> = [
-    ['SDK 不 import 审批桥', SDK_SRC.replace(/import \{ createCanUseToolBridge \} from '\.\/sdkApproval\.js';/, ''), APPROVAL_SRC],
+    ['SDK 不 import 审批桥', SDK_SRC.replace(/import \{[^}]*createCanUseToolBridge[^}]*\} from '\.\/sdkApproval\.js';/, ''), APPROVAL_SRC],
     ['SDK 没把 ctx 传进桥', SDK_SRC.replace(/^\s*ctx,\s*$/m, ''), APPROVAL_SRC],
     ['桥里删掉白名单 gate', SDK_SRC, APPROVAL_SRC.replace('const gate = decideToolAccess(ctx.allowedTools, toolName);', '// 故意删掉白名单')],
     ['白名单被拒时不 deny（只打日志）', SDK_SRC, APPROVAL_SRC.replace('if (!gate.allowed) {', 'if (false) {')],
@@ -671,13 +705,13 @@ for (const id of ['codex', 'opencode', 'gemini']) {
     '反向探针：CLI 双向通道删掉白名单 → CLI 契约必须变红'
   );
 
-  const acpSrc = readFileSync(new URL('../server/agents/adapters/acp.ts', import.meta.url), 'utf8');
+  const acpSrc = readFileSync(new URL('../server/agents/adapters/acp.ts', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   ok(acpPermissionContract(acpSrc), 'ACP 声称与实现一致：按会话存本轮权限、授权时读回并过白名单 gate / fullAccess');
   for (const [label, broken] of [
-    ['turnPermissions 不存 allowedTools', acpSrc.replace('allowedTools: ctx.allowedTools,', '')],
+    ['turnPermissions 不存 allowedTools', acpSrc.replace('allowedTools: ctx.conversationOnly ? [] : ctx.allowedTools,', '')],
     ['授权时不读 turnPermissions', acpSrc.replace('this.turnPermissions.get(acpSessionId)', 'undefined')],
     ['白名单 gate 不读读回的白名单', acpSrc.replace('decideAcpToolAccess(\n        permissions?.allowedTools,', 'decideAcpToolAccess(\n        undefined,')],
-    ['fullAccess 自动放行失效', acpSrc.replace('permissions?.fullAccess &&', 'false &&')] as [string, string],
+    ['fullAccess 自动放行失效', acpSrc.replace('permissions?.fullAccess ||', 'false ||')] as [string, string],
   ]) {
     ok(!acpPermissionContract(broken), `反向探针：${label} → ACP 契约必须变红`);
   }
@@ -694,7 +728,7 @@ ok(restrictsDangerousTools(['image']), '生图场景（只有 image）算限制�
 for (const s of SCENARIOS) {
   const rec = s.recommendedAgentId;
   if (!rec) continue;
-  const gap = enforcementGap(s, permissionSupportFor(rec));
+  const gap = enforcementGap(s, permissionSupportFor(rec, rec === 'opencode' ? '2.6.7' : undefined));
   ok(gap === null, `${s.label}场景 + 推荐 Agent（${rec}）→ 无警告`, String(gap ?? ''));
 }
 
@@ -708,20 +742,17 @@ for (const id of ['workbuddy', 'gemini', 'codex', 'claude']) {
   }
 }
 
-// J-2 支持 default 与全放行的 Agent（opencode/hermes）：
-//   plan 落不了地 = 安全缺口，必须提示；
-//   acceptEdits / bypassPermissions 落不了地 = 默认行为本就放行，提示属噪音；
-//   default 是 enforced 里有的，不算缺口。
+// J-2 缺少自动编辑时提前提示，支持时不误报。
 for (const id of ['opencode', 'hermes']) {
   ok(isModeGap('plan', permissionSupportFor(id)), `${id} + plan → 缺口（必须提示）`);
   ok(!isModeGap('default', permissionSupportFor(id)), `${id} + default → 不缺口（enforced 含 default）`);
-  ok(!isModeGap('acceptEdits', permissionSupportFor(id)), `${id} + acceptEdits → 不缺口（默认行为已放行，提示属噪音）`);
+  eq(isModeGap('acceptEdits', permissionSupportFor(id)), id==='opencode', id+' 按实际能力提示自动编辑缺口');
   ok(!isModeGap('bypassPermissions', permissionSupportFor(id)), `${id} + bypassPermissions → 不缺口（同上）`);
 }
 
-// J-3 未知 Agent / 未声明能力：只读仍然是安全缺口，其余不提示
+// J-3 已知不支持与名册仍在加载的状态分开处理
 ok(isModeGap('plan', permissionSupportFor('__nope__')), '未知 Agent + plan → 缺口');
-ok(!isModeGap('default', permissionSupportFor('__nope__')), '未知 Agent + default → 不缺口');
+ok(isModeGap('default', permissionSupportFor('__nope__')), '未知 Agent 不承诺执行默认审批');
 ok(isModeGap('plan', undefined), 'support 缺失 + plan → 缺口');
 ok(!isModeGap('acceptEdits', undefined), 'support 缺失 + acceptEdits → 不缺口');
 

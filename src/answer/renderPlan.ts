@@ -1,9 +1,9 @@
 /**
  * 回答内容分级渲染（A174）—— 纯计划层。
  *
- * 这一层**不做 Markdown 解析**：它只按「整行」这种最粗的边界把答案切成
- * 正文、资源、证据、表格和代码改动等片段。`md` 片段仍然
- * 原样交给 ChatMarkdown（Cherry），所以语法、代码块这些能力一个都没丢；
+ * planAnswer 只按「整行」这种最粗的边界把答案切成
+ * 正文、资源、证据、表格和代码改动等片段。`md` 片段在显示时
+ * 经 normalizeAnswerMarkdown 兼容处理后交给 ChatMarkdown（Cherry）；
  * 卡片把本来就自成一块的内容换成更紧凑的呈现。
  *
  * 表格是唯一的例外 —— 它必须被解析成行列才能做吸顶、对齐与折叠，因此
@@ -24,13 +24,19 @@
  * 非链接行），否则保持 markdown —— 避免流到一半突然从句子变成卡片。
  */
 
+import { Lexer } from 'marked';
 import { RESEARCH_CITATION_ID } from '../../shared/research-experiment';
-import { chatAudioLink, chatDocumentLink } from '../../shared/chat-media';
+import { chatAudioLink, chatDocumentLink, answerFileReferences, isCodeFile, isFenceLine, isClosingFence } from '../../shared/chat-media';
+import { chatFilePath } from '../../shared/chat-files';
 
 export interface AnswerLinkItem {
   /** 网络链接已规范化。本地文件仅用原始路径向会话接口申请下载。 */
   url: string;
   localFile?: string;
+  /** Explicit Markdown link, as distinct from a filename mentioned in prose. */
+  linkedFile?: boolean;
+  fileIndex?: number;
+  lineNumber?: number;
   mediaType?: string;
   /** 卡片标题；纯链接行没有标题时退化成 URL 本身 */
   label: string;
@@ -53,7 +59,7 @@ export type AnswerTableSegment = {
   note?: string;
 };
 
-import { localImageReferences, MARKDOWN_IMAGE_LINE } from '../../shared/markdown-image';
+import { chatImageFile, localImageReferences, manuscriptImageFile, MARKDOWN_IMAGE_LINE } from '../../shared/markdown-image';
 import { chatVideoLink } from '../../shared/chat-video';
 
 export type AnswerSegment =
@@ -342,19 +348,6 @@ export function chartOf(table: AnswerTableSegment): AnswerChartData | null {
 
 const EVIDENCE_INFO = new Set(['evidence', 'console', 'shell', 'bash', 'sh']);
 
-function isFenceLine(line: string): { marker: string; size: number; info: string } | null {
-  const m = /^\s*(`{3,}|~{3,})([^\s`]*)\s*$/.exec(line);
-  if (!m) return null;
-  return { marker: m[1][0].repeat(m[1].length), size: m[1].length, info: m[2].toLowerCase() };
-}
-
-function isClosingFence(line: string, marker: string, size: number): boolean {
-  // 收尾围栏至少与开头等长（CommonMark），且不能带 info
-  const m = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
-  if (!m) return false;
-  return m[1][0] === marker[0] && m[1].length >= size;
-}
-
 function padInlineCodeClosers(line: string): string {
   if (!line.includes('\\`')) return line;
   const runs = [...line.matchAll(/`+/g)];
@@ -381,11 +374,40 @@ function padInlineCodeClosers(line: string): string {
   return result + line.slice(start);
 }
 
+// Cherry 会把 ***期刊*（出版信息）** 里的三个星号拆错。只对已经配对的
+// 嵌套强调换用等价的下划线，跳过行内代码、转义、链接地址和未闭合的流式片段。
+function separateNestedEmphasis(line: string): string {
+  if (!/(?:^|[^*])\*{3}(?!\*)/.test(line) || /\$[^$]*\$/.test(line)) return line;
+  return Lexer.lexInline(line).map(token => {
+    const { raw } = token;
+    if (token.type !== 'strong' && token.type !== 'em') return raw;
+    const { tokens } = token;
+    if (!tokens || tokens.length < 2) return raw;
+    const innerType = token.type === 'strong' ? 'em' : 'strong';
+    const first = tokens[0];
+    const last = tokens[tokens.length - 1];
+    const atStart = raw.startsWith('***') && first.type === innerType;
+    const atEnd = raw.endsWith('***') && last.type === innerType;
+    if (!atStart && !atEnd) return raw;
+    // 下划线紧挨中英文正文时不会生效。优先改内层，内层与正文连写时改外层。
+    const outer = token.type === 'strong' ? '**' : '*';
+    const inner = innerType === 'strong' ? '__' : '_';
+    const body = raw.slice(outer.length, -outer.length);
+    const rest = body.slice(atStart ? first.raw.length : 0, atEnd ? -last.raw.length : undefined);
+    if ((atStart && /^[\p{L}\p{N}]/u.test(rest)) || (atEnd && /[\p{L}\p{N}]$/u.test(rest))) {
+      const marker = '_'.repeat(outer.length);
+      return marker + body + marker;
+    }
+    const wrap = (value: string) => inner + value.slice(inner.length, -inner.length) + inner;
+    return outer + (atStart ? wrap(first.raw) : '') + rest + (atEnd ? wrap(last.raw) : '') + outer;
+  }).join('');
+}
+
 /** Normalize Markdown for Cherry while preserving the original message. */
 export function normalizeAnswerMarkdown(text: string): string {
-  if (!text.includes('\\`') && !/\\[(\[]/.test(text)) return text;
+  if (!text.includes('***') && !text.includes('\\`') && !/\\[(\[]/.test(text)) return text;
   let fence: { marker: string; size: number; quoted: boolean } | null = null;
-  let display = false;
+  let display: 'bracket' | 'dollar' | null = null;
   return text.split('\n').map(line => {
     const unquoted = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
     const quoted = line !== unquoted;
@@ -395,8 +417,12 @@ export function normalizeAnswerMarkdown(text: string): string {
     }
     fence = null;
     if (display) {
+      if (display === 'dollar') {
+        if (unquoted.trim() === '$$') display = null;
+        return line;
+      }
       if (!/^[ \t]*\\\][ \t\r]*$/.test(line)) return line;
-      display = false;
+      display = null;
       return '$$';
     }
     const opening = isFenceLine(unquoted);
@@ -405,14 +431,19 @@ export function normalizeAnswerMarkdown(text: string): string {
       return line;
     }
     if (/^(?: {4}|\t)/.test(unquoted)) return line;
+    if (unquoted.trim() === '$$') {
+      display = 'dollar';
+      return line;
+    }
     if (/^[ \t]*\\\[[ \t\r]*$/.test(line)) {
-      display = true;
+      display = 'bracket';
       return '$$';
     }
     const oneLine = /^[ \t]*\\\[([^\r\n]+?)\\\][ \t\r]*$/.exec(line);
     if (oneLine) return `$$\n${oneLine[1]}\n$$`;
-    return padInlineCodeClosers(line.replace(/(`+)(.*?)\1|(^|[^\\])\\\(([^\n]+?)\\\)/g,
+    const normalized = padInlineCodeClosers(line.replace(/(`+)(.*?)\1|(^|[^\\])\\\(([^\n]+?)\\\)/g,
       (whole, ticks, _code, before, latex) => ticks ? whole : `${before}$${latex}$`));
+    return separateNestedEmphasis(normalized);
   }).join('\n');
 }
 
@@ -439,17 +470,14 @@ export function readAnswerDocument(text: string): { text: string; document: bool
 
 /** Book drafts keep image links relative to their drafts directory. */
 export function answerImagePath(source: string, manuscript: boolean): string | null {
-  let relative: string;
-  try { relative = decodeURIComponent(source).replace(/\\/g, '/'); } catch { return null; }
-  if (manuscript && relative.startsWith('../visuals/')) relative = relative.slice(3);
-  if (relative.startsWith('/') || /[:\u0000-\u001f]/.test(relative) || relative.split('/').includes('..')) return null;
-  return /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(relative) ? relative.replace(/^\.\//, '') : null;
+  const file = manuscript ? manuscriptImageFile(source) : chatImageFile(source);
+  return file && !/^(?:[A-Za-z]:)?\//.test(file) ? file : null;
 }
 
 const FIGURE_CAPTION = /^\*(图\s*[\d一二三四五六七八九十]|Figure\s+\d).*\*$/i;
 
 function galleryLine(line: string) {
-  const links = localImageReferences(line);
+  const links = localImageReferences(line).filter(link => link.embed);
   if (!links.length) return;
   const prefix = line.slice(0, links[0].from).replace(/^\s*(?:[-+*]|\d{1,3}[.)])\s+/, '').trim();
   const named = /^(.{1,120})[:：]$/.exec(prefix);
@@ -477,15 +505,30 @@ function countLines(body: string): number {
   return body.split('\n').length;
 }
 
-export function planAnswer(text: string, opts: { streaming?: boolean; figures?: boolean; videos?: boolean; imageLinks?: boolean; localFiles?: boolean } = {}): AnswerSegment[] {
+export function planAnswer(text: string, opts: { streaming?: boolean; figures?: boolean; videos?: boolean; imageLinks?: boolean; localFiles?: boolean;
+  includeMention?: (source: string) => boolean } = {}): AnswerSegment[] {
   const streaming = !!opts.streaming;
   const lines = text.split('\n');
+  const files = new Map<string, AnswerLinkItem>();
+  const rendered = new Set<string>();
+  function fileItem(source: string, file: string, label: string, explicit: boolean): AnswerLinkItem {
+    const key = file.replace(/^(?:\.\/)+/, '');
+    let item = files.get(key);
+    if (!item) {
+      item = { url: source, label, host: '', localFile: file, fileIndex: files.size };
+      files.set(key, item);
+    }
+    if (explicit) item.linkedFile = true;
+    return item;
+  }
   function resource(line: string): AnswerLinkItem | null {
     if (/^(?: {4}|\t)/.test(line)) return null;
     const link = parseLinkLine(line);
     if (link) return isCitationLabel(link.label) ? null : link;
-    const doc = opts.localFiles && !streaming && chatDocumentLink(line);
-    return doc ? { url: doc.source, label: doc.label, host: '', localFile: doc.file } : null;
+    const doc = opts.localFiles && !streaming && !line.includes('![') && chatDocumentLink(line);
+    // A Markdown link to an image stays in its sentence, even on a line of its own.
+    // Only explicit ![] embeds should request pixels before the reader clicks.
+    return doc ? fileItem(doc.source, doc.file, doc.label, true) : null;
   }
   const out: AnswerSegment[] = [];
   let md: string[] = [];
@@ -592,7 +635,37 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
       continue;
     }
 
-    const gallery = opts.imageLinks && !streaming && galleryLine(line);
+    // A change summary already has its own card. Don't register its path a second time.
+    const ref = parseCodeRefLine(line);
+    if (ref) {
+      flushMd();
+      out.push(ref);
+      i++;
+      continue;
+    }
+
+    // Keep the prose in place. Only an opaque index, never a file URL, reaches the Markdown host.
+    const head = resource(line);
+    let body = line;
+    if (!head && opts.localFiles && !streaming) {
+      const refs = answerFileReferences(line, chatFilePath)
+        .filter(ref => ref.explicit || !opts.includeMention || opts.includeMention(ref.source));
+      let start = 0;
+      if (refs.length) {
+        body = '';
+        for (const ref of refs) {
+          const item = fileItem(ref.source, ref.file, ref.alt, ref.explicit);
+          const format = isCodeFile(ref.file) ? 'code' : ref.file.split('.').at(-1)!.toLowerCase();
+          const position = ref.line ? '-L' + ref.line : '';
+          if (ref.line && !item.lineNumber) item.lineNumber = ref.line;
+          const label = ref.alt.replace(/\\/g, '/').replace(/[\[\]]/g, '\\$&');
+          body += line.slice(start, ref.from) + '[' + label + '](#clab-file-' + item.fileIndex + '-' + format + position + ')';
+          start = ref.to;
+        }
+        body += line.slice(start);
+      }
+    }
+    const gallery = opts.imageLinks && !streaming && galleryLine(body);
     if (gallery) {
       if (gallery.text) md.push(gallery.text);
       flushMd();
@@ -602,7 +675,6 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
     }
 
     // ③ 连续整行链接
-    const head = resource(line);
     if (head) {
       let j = i + 1;
       const items: AnswerLinkItem[] = [head];
@@ -616,7 +688,13 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
       const terminated = j < lines.length;
       if (terminated || !streaming) {
         flushMd();
-        out.push({ kind: 'links', items });
+        const unique = items.filter(item => {
+          if (!item.localFile) return true;
+          if (rendered.has(item.localFile)) return false;
+          rendered.add(item.localFile);
+          return true;
+        });
+        if (unique.length) out.push({ kind: 'links', items: unique });
         i = j;
         continue;
       }
@@ -626,20 +704,13 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
       continue;
     }
 
-    // ④ 代码改动卡
-    const ref = parseCodeRefLine(line);
-    if (ref) {
-      flushMd();
-      out.push(ref);
-      i++;
-      continue;
-    }
-
-    md.push(line);
+    md.push(body);
     i++;
   }
 
   flushMd();
+  const attachments = [...files.values()].filter(item => !rendered.has(item.localFile!));
+  if (attachments.length) out.push({ kind: 'links', items: attachments });
   return out;
 }
 

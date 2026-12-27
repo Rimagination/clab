@@ -1,3 +1,4 @@
+import { modelName } from '../modelPresentation';
 import { useEffect, useRef, useState } from 'react';
 import { Check, GitBranch, RefreshCw } from 'lucide-react';
 import type { SolutionBatch, SolutionCatalog, SolutionStatus, SolutionVariant } from '../../shared/solution-comparison';
@@ -253,7 +254,7 @@ function Comparison({ sessionId, initialPrompt, onClose, onAdopt, onOpenSession,
                 <span className="ml-auto text-secondary" role="status">{status[item.status][en ? 1 : 0]}</span>
               </header>
               {(item.model || item.branch || item.durationMs != null) && <div className="flex flex-wrap gap-2 break-all text-secondary">
-                {item.model && <span>{item.model}</span>}{item.branch && <code>{item.branch}</code>}
+                {item.model && <span title={item.model}>{modelName(item.model)}</span>}{item.branch && <code>{item.branch}</code>}
                 {item.durationMs != null && <span>{(item.durationMs / 1000).toFixed(1)} s</span>}
               </div>}
               {item.error && <p className="break-words text-[var(--td-error-color)]">{item.error}</p>}

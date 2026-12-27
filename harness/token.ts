@@ -13,7 +13,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { CLAB_TOKEN_FILE } from '../shared/harness-protocol.js';
 
@@ -23,6 +23,8 @@ export interface HarnessTokenFile {
   /** 持有它的 harness 进程 pid（审计用；崩溃后残留文件可看出是哪一代） */
   pid: number;
   startedAt: string;
+  port?: number;
+  controlPort?: number;
 }
 
 export function generateToken(): string {
@@ -34,7 +36,14 @@ export function tokenFilePath(dataDir: string): string {
 }
 
 export function writeTokenFile(dataDir: string, payload: HarnessTokenFile): void {
-  writeFileSync(tokenFilePath(dataDir), JSON.stringify(payload, null, 2), { mode: 0o600 });
+  const file = tokenFilePath(dataDir);
+  const temporary = file + '.' + randomBytes(8).toString('hex');
+  try {
+    writeFileSync(temporary, JSON.stringify(payload, null, 2), { mode: 0o600, flag: 'wx' });
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }
 
 export function readTokenFile(dataDir: string): HarnessTokenFile | null {
@@ -47,8 +56,9 @@ export function readTokenFile(dataDir: string): HarnessTokenFile | null {
   }
 }
 
-export function removeTokenFile(dataDir: string): void {
+export function removeTokenFile(dataDir: string, expectedToken?: string): void {
   try {
+    if (expectedToken && readTokenFile(dataDir)?.token !== expectedToken) return;
     if (existsSync(tokenFilePath(dataDir))) rmSync(tokenFilePath(dataDir));
   } catch {
     // 删不掉只影响下一次启动前的一小段窗口（反正会被覆盖），不值得打断退出

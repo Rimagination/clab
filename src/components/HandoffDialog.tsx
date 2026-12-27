@@ -1,3 +1,4 @@
+import { modelName } from '../modelPresentation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bot, Check, ChevronDown, Folder, Forward, Loader2, MessagesSquare, Search } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
@@ -44,7 +45,7 @@ export function HandoffDialog({ source, messageId, sessions, agents, onClose, on
         if (controller.signal.aborted) return;
         setCatalog({ agentId: selectedAgentId,
           models: data.selectable === false || !Array.isArray(data.models) ? [] :
-            (data.models as Model[]).filter(model => model.enabled !== false),
+            (data.models as Model[]).filter(model => model.enabled !== false).map(m => ({ ...m, name: modelName(m.modelId, m.name) })),
           defaultModel: data.defaultModel,
         });
       }).catch(() => undefined);

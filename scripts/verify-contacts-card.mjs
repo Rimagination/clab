@@ -24,7 +24,7 @@ import { chromium } from 'playwright-core';
 import { resolveChromePath } from './lib/chrome.mjs';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = join(ROOT, process.env.CLAB_CONTACTS_DIST || 'dist');
 const OUT = join(ROOT, '.render-check', 'contacts-card');
 const CHROME = resolveChromePath();
 
@@ -56,7 +56,7 @@ const AGENTS = [
     color: '#0EC8A9', description: '通用编码助手', capabilities: ['chat'],
     familyName: 'WorkBuddy',
     skills: [{ id: 'sk-review', name: '代码审查', description: '审查改动并给出建议' }],
-    status: { availability: 'ready', version: '1' },
+    status: { availability: 'ready', installed: true, version: '1' },
   },
   {
     id: 'zcode', name: 'ZCode', vendor: 'v', kind: 'cli', icon: 'zcode',
@@ -173,6 +173,65 @@ async function gotoContacts(page) {
 }
 
 try {
+  {
+    const { ctx, page, errors } = await newPage();
+    const tests = [], components = [];
+    await page.route('**/api/agent-runtimes**', route => {
+      if (route.request().method() === 'POST') components.push(new URL(route.request().url()).pathname);
+      return route.fulfill({ json: { runtimes: [
+        { id: 'zcode', phase: 'idle', managed: '1', checkedAt: components.length ? Date.now() : undefined },
+      ] } });
+    });
+    let scans = 0;
+    await page.route('**/api/agents/probe', route => {
+      scans++;
+      return route.fulfill({ json: { agents: [
+        ...AGENTS,
+        { ...AGENTS[0], id: 'mimo-desktop', name: 'MiMo', kind: 'mcp',
+          diagnostic: { class: 'ok', source: 'runtime', at: new Date().toISOString() } },
+        { ...AGENTS[1], id: 'customcli-test', custom: true, name: 'My agent' },
+        { ...AGENTS[1], id: 'uninstalled', status: { installed: false, availability: 'not-installed' } },
+      ] } });
+    });
+    let release;
+    const hold = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/agents/canary', async route => {
+      tests.push(route.request().postDataJSON());
+      await hold;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await gotoContacts(page);
+    ok(await page.locator('[data-agent-status="ready"]').first().innerText() === '可用', '可直接聊天，不显示待办式提示');
+    await page.getByRole('button', { name: '检查组件更新' }).click();
+    await page.getByText('组件已是最新版本').waitFor({ timeout: 5000 });
+    ok(components.join() === '/api/agent-runtimes/zcode/check' && !tests.length, '检查组件版本不发测试消息');
+    const batch = page.locator('[data-batch-connection-test]');
+    await page.getByPlaceholder('搜索 Agent').fill('WorkBuddy');
+    const before = await page.getByRole('dialog').count();
+    await batch.click();
+    await page.getByText('测试中 0/4').waitFor({ timeout: 5000 });
+    await batch.evaluate(button => button.click());
+    await page.screenshot({ path: join(OUT, 'batch-connections.png') });
+    const after = await page.getByRole('dialog').count();
+    ok(scans === 1 && after === before, '单击直接检查完整通讯录，不弹窗，测试中防重复点击',
+      `探测 ${scans} 次，新增弹窗 ${after-before} 个`);
+    ok(tests.length === 2, '同时只测试两位助手');
+    release();
+    await page.getByText(/连接测试完成/).waitFor({ timeout: 5000 });
+    ok(tests.every(item => item.wait && item.batch) &&
+      tests.map(item => item.agentId).sort().join() === 'customcli-test,mimo-desktop,workbuddy,zcode',
+      '忽略搜索过滤，包括已验证、MiMo 和自建助手，跳过未安装和未登录助手');
+    const handoff = page.locator('[data-assistant-handoff="contacts"]');
+    ok(!await handoff.count(), '全部通过时不显示交接');
+    await page.route('**/api/agents/canary', route => route.fulfill({ json: {
+      ok: route.request().postDataJSON().agentId !== 'workbuddy',
+    } }));
+    await batch.click();
+    await handoff.waitFor();
+    ok((await handoff.innerText()).includes('（1）'), '批量连接测试仅交接失败项');
+    ok(!errors.length, '批量测试页面无错误', errors.join(' | '));
+    await ctx.close();
+  }
   // ══════════ [1] 空态与行点击：打开名片，不跳历史会话 ══════════
   console.log('\n[1] 通讯录空态与行点击打开名片');
   {
@@ -194,6 +253,7 @@ try {
     await page.locator('[data-agent-row="workbuddy"]').click();
     await page.waitForURL(u => u.pathname === '/contacts' && u.searchParams.get('agent') === 'workbuddy', { timeout: 10000 });
     await page.locator('[data-agent-detail-page]').waitFor();
+    ok(!await page.locator('[data-assistant-handoff="agent"]').count(), '可用的 Agent 名片不增加按钮');
     ok(!/\/chat\//.test(page.url()), '点 WorkBuddy 行进入名片而非历史会话 /chat/s-hist-wb', new URL(page.url()).pathname + new URL(page.url()).search);
 
     const rowBtn = page.locator('[data-agent-row="workbuddy"]');
@@ -292,6 +352,7 @@ try {
 
     // 未就绪 Agent：conn 默认展开且「派发任务」禁用并给原因
     await page.locator('[data-agent-row="gemini"]').click();
+    await page.locator('[data-assistant-handoff="agent"]').waitFor();
     await page.waitForURL(u => u.searchParams.get('agent') === 'gemini', { timeout: 10000 });
     ok(await page.locator('[data-profile-fold="conn"]').evaluate(el => el.open) &&
       await page.locator('[data-agent-connection]').isVisible(),
@@ -336,6 +397,13 @@ try {
     await setFold(page, 'conn', true);
     ok(await page.locator('[data-agent-connection]').isVisible(), '深色下展开「连接与凭据」后连接区可见');
     await page.screenshot({ path: join(OUT, '02-dark-contact-card.png') });
+    await page.route('**/api/agents/canary', route => route.fulfill({ json: { ok: true } }));
+    const [request] = await Promise.all([
+      page.waitForRequest(r => r.url().endsWith('/api/agents/canary') && r.method() === 'POST'),
+      page.locator('[data-agent-connection-test] button').click(),
+    ]);
+    const payload = request.postDataJSON();
+    ok(payload?.agentId === 'workbuddy' && payload.wait === true, '名片连接测试只请求当前 Agent 并等待结果');
     ok(errors.length === 0, '深色名片控制台与页面无错误', errors.slice(0, 2).join(' | '));
     await ctx.close();
   }
@@ -476,6 +544,20 @@ try {
     await page.locator('[data-agent-row="claude"]').click();
     await profile.locator('[data-runtime-id="claude"]').waitFor();
     ok(!await profile.locator('[data-runtime-action="install"]').count(), '发现本机程序时不重复安装');
+    const claude = AGENTS.find(a => a.id === 'claude');
+    claude.status = { availability:'not-installed', installed:false, sdkMissing:true,
+      desktopInstallations:[{name:'Claude Desktop',path:'C:/Apps/Claude/Claude.exe'}] };
+    await page.reload();
+    await profile.locator('[data-runtime-id="claude"]').waitFor();
+    ok((await profile.innerText()).includes('请在桌面版打开 Code') &&
+      (await page.locator('[data-agent-row="claude"]').innerText()).includes('已装桌面版'), '只装 Claude Desktop 时引导初始化 Code');
+    await profile.screenshot({path:join(OUT, 'claude-desktop-only.png')});
+    claude.status = { availability:'not-installed', installed:false, sdkBinaryMissing:true };
+    await page.reload();
+    await page.locator('[data-agent-row="claude"]').click();
+    await profile.locator('[data-runtime-id="claude"]').waitFor();
+    ok((await profile.innerText()).includes('已找到 Claude Agent SDK') &&
+      (await page.locator('[data-agent-row="claude"]').innerText()).includes('已识别 SDK'), '检测到 SDK 后仅提示缺少运行文件');
     await page.locator('[data-agent-row="key-only"]').click();
     ok((await profile.innerText()).includes('需要 API Key'), '密钥接入在名片和列表显示相同的引导');
     ok(calls.length === 0, '选中和查看详情不会自动安装');
@@ -485,6 +567,52 @@ try {
     ]);
     ok(calls.length === 1 && calls[0] === '/api/agent-runtimes/opencode/install', '行尾安装只请求目标 Agent 一次');
     ok(!errors.length, '添加和安装流程无页面异常');
+    await ctx.close();
+  }
+  {
+    const agent = AGENTS.find(a => a.id === 'opencode');
+    agent.login = { command: 'opencode', args: ['auth', 'login'] };
+    const { ctx, page, errors } = await newPage({ viewport: { width: 1170, height: 780 } });
+    const requests = [];
+    let phase = 'idle';
+    await page.route('**/api/agent-runtimes**', route => {
+      const endpoint = new URL(route.request().url()).pathname;
+      if (endpoint.endsWith('/install')) phase = 'installing';
+      if (endpoint.endsWith('/cancel')) phase = 'cancelled';
+      return route.fulfill({ json: { runtimes: [{ id: agent.id, source: 'fixture', phase }] } });
+    });
+    await page.route('**/api/agents/login-terminal/**', route => {
+      const req = route.request();
+      if (req.method() === 'POST') requests.push({ url: req.url(), body: req.postDataJSON() });
+      return route.fulfill({ json: { agentId: agent.id, running: true, pty: true, output: 'Choose provider' } });
+    });
+    await gotoContacts(page);
+    const install = page.locator('[data-agent-diag-action="opencode"]');
+    await install.click();
+    await page.locator('[data-runtime-action="cancel"]').click();
+    await page.locator('[data-runtime-action="install"]').waitFor();
+    ok(!requests.length, '取消安装不会发起登录');
+    await page.locator('[data-runtime-action="install"]').click();
+    await page.locator('[data-runtime-action="cancel"]').waitFor();
+    await page.locator('[data-agent-row="workbuddy"]').click();
+    phase = 'idle';
+    await page.waitForResponse(r => r.url().endsWith('/api/agent-runtimes'), { timeout: 6000 });
+    ok(!requests.length, '切换名片后，后台任务完成不拉起授权');
+    await install.click();
+    await page.locator('[data-runtime-action="cancel"]').waitFor();
+    agent.status = { installed: true, availability: 'needs-auth' };
+    phase = 'idle';
+    const dialog = page.locator('[data-login-terminal]');
+    await dialog.getByText('Choose provider').waitFor({ timeout: 8000 });
+    ok(requests.length === 1 && requests[0].body.agentId === agent.id, '安装后仅为当前仍需登录的 Agent 发起一次授权');
+    await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/login-terminal/write')),
+      dialog.getByRole('button', { name: '下一项' }).click(),
+    ]);
+    ok(requests[1]?.body.key === 'down' && requests[1].body.attemptId === requests[0].body.attemptId,
+      '不需要输入命令，菜单按键绑定本次登录');
+    await page.screenshot({ path: join(OUT, 'runtime-login.png') });
+    ok(!errors.length, '安装和授权衔接无页面异常');
     await ctx.close();
   }
 } finally {

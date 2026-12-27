@@ -299,6 +299,10 @@ let loginTarget = null;
 await ctx.route('**/api/**', async route => {
   const url = route.request().url();
   const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
+  if (url.endsWith('/api/agent-credentials')) return json({ credentials: [{
+    agentId:'gemini', name:'Gemini', keyEnv:'GEMINI_API_KEY', keyEnvs:['GEMINI_API_KEY','GOOGLE_API_KEY'],
+    baseUrlEnv:'GOOGLE_GEMINI_BASE_URL', configured:false, masked:'', baseUrl:'', fromEnv:false,
+  }] });
   if (url.endsWith('/api/agents/login-terminal/start')) {
     loginTarget = route.request().postDataJSON().agentId;
     return json({ started: true });
@@ -348,6 +352,19 @@ async function shot(name) {
   await page.screenshot({ path: join(OUT, `${name}.png`) });
 }
 
+if (process.argv.includes('--google')) {
+  try {
+    await verifyGoogleAccess();
+    ok(!errors.length, '无控制台错误', errors.join(' | '));
+    if (failures.length) throw Error(failures.join('\n'));
+    console.log(`${checks.total}/${checks.total} 通过`);
+  } finally {
+    await browser.close();
+    server.close();
+  }
+  process.exit(0);
+}
+
 // ============= [1] 聊天头部（一对一）=============
 console.log('\n[1] 一对一聊天头部：52px 单行 / 无 logo / ⋯ 菜单');
 await go('/chat/s1');
@@ -359,7 +376,7 @@ ok(!!headerBox && headerBox.height >= 46 && headerBox.height <= 58, '头部高�
 ok((await header.locator('img').count()) === 0, '头部没有头像/logo（不要 logo）');
 ok((await header.getByTitle('切换模型').count()) === 0, '头部没有模型选择按钮（已移到输入框底部）');
 ok((await header.getByText('WorkBuddy', { exact: true }).count()) >= 1, '标题是 Agent 名');
-ok((await header.getByText('在线', { exact: false }).count()) >= 1, '状态在位（· 在线）');
+ok(await header.locator('[data-chat-status]').innerText() === '已验证', '单聊标题旁显示已验证的助手状态');
 ok((await page.locator('[data-chat-more] summary').count()) === 1, '有「⋯」更多按钮');
 
 // 顶栏菜单随会话能力变化。整段会话从列表右键转发，单条消息从悬停操作栏转发。
@@ -453,6 +470,22 @@ await forwardDialog.waitFor({ state: 'hidden' });
   ok(text.includes('Claude Sonnet 4.5'), '触发器上显示的是当前模型', `text=${text || '(空)'}`);
 }
 
+const desktop = page.viewportSize();
+await page.setViewportSize({ width: 320, height: 740 });
+await header.locator('[aria-label="返回消息列表"]').waitFor({ timeout: 5000 });
+ok(await header.locator('h1').evaluate(el => el.getBoundingClientRect().width >= 40),
+  '窄窗保留单聊标题');
+const directDetails = header.locator('[data-thread-panel-toggle]');
+await directDetails.click();
+const directMenu = page.locator('#conversation-details');
+await directMenu.getByRole('searchbox').waitFor();
+ok(await directMenu.evaluate(el => {
+  const r = el.getBoundingClientRect();
+  return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+}), '窄窗能完整看到详情');
+await page.keyboard.press('Escape');
+await page.setViewportSize(desktop);
+
 // ============= [2] 群聊头部 ==============
 console.log('\n[2] 群聊头部：同一 compact 规格');
 await go('/chat/g1');
@@ -460,12 +493,8 @@ const gHeader = page.locator('main header').first();
 const gBox = await gHeader.boundingBox();
 ok(!!gBox && gBox.height >= 46 && gBox.height <= 58, '群聊头部同样约 52px', gBox ? `h=${Math.round(gBox.height)}` : '无 box');
 ok((await gHeader.locator('img').count()) >= 2, '成员头像堆叠在位（群聊的识别信息）');
-// 群名旁的状态同时显示总人数和在线人数。
-{
-  const status = gHeader.locator('[data-chat-status]');
-  const text = await status.innerText();
-  ok(/2\s*人\s*2\s*在线/.test(text) && await status.getAttribute('data-online') === 'true', '群名后的状态显示总人数和在线人数', text.replace(/\n/g, ' '));
-}
+ok(await gHeader.locator('.group-chat-name').isVisible() && !await gHeader.locator('[data-chat-status]').count(),
+  '群聊保留可编辑群名，移除人数和在线数按钮');
 const settingsTrigger = page.locator('[data-titlebar] [data-right-panel-toggle]');
 ok((await settingsTrigger.count()) === 1, '群聊设置使用标题栏右侧面板开关');
 await settingsTrigger.click();
@@ -474,11 +503,22 @@ await groupPanel.waitFor();
 ok(await groupPanel.isVisible() && await settingsTrigger.getAttribute('aria-expanded') === 'true', '右栏显示群聊设置');
 await settingsTrigger.click();
 await groupPanel.waitFor({ state: 'hidden' });
-await gHeader.getByRole('button', { name: '智能体协作', exact: true }).click();
-const modePicker = page.getByRole('dialog', { name: '智能体协作' }).getByRole('combobox', { name: '协作模式' });
+ok(await gHeader.locator('[data-thread-panel-toggle]').isVisible() &&
+  !await gHeader.getByRole('button', { name: '智能体协作', exact: true }).count(), '群聊头部提供详情，协作入口移至输入框');
+await page.locator('[data-group-mode-link]').click();
+const modePicker = page.getByRole('dialog', { name: '智能体协作' }).getByRole('combobox', { name: '协作方式' });
 ok(await modePicker.getAttribute('data-value') === 'dispatch' && !!(await modePicker.innerText()).trim(), '智能体协作显示当前工作模式');
 await page.keyboard.press('Escape');
 await shot('verify-group-header');
+
+if (process.argv.includes('--headers')) {
+  await browser.close();
+  server.close();
+  ok(!errors.length, '无控制台错误', errors.join(' | '));
+  if (failures.length) throw Error(failures.join('\n'));
+  console.log(`${checks.total}/${checks.total} 通过`);
+  process.exit(0);
+}
 
 // ============= [3] 通讯录（QQ 式）=============
 console.log('\n[3] 通讯录：Agent 搜索和添加');
@@ -633,6 +673,8 @@ await page.waitForTimeout(1200);
 await shot('verify-contacts-family');
 
 // ============= [3d] Google 的 API Key 与个人账号入口 =============
+await verifyGoogleAccess();
+async function verifyGoogleAccess() {
 console.log('\n[3d] Google API Key 与个人账号');
 const GEMINI_PAIR = [
   {
@@ -665,7 +707,7 @@ await page.waitForTimeout(1200);
 {
   ok((await page.locator('[data-family-group="google"]').count()) === 1, 'Google 两条成组');
   const g = await page.locator('[data-family-group="google"]').innerText();
-  ok(g.includes('Antigravity CLI'), '组标题下的两个成员都在', g.replace(/\n/g, ' ').slice(0, 40));
+  ok(g.includes('Antigravity') && g.includes('Gemini'), '组标题下的两个成员都在', g.replace(/\n/g, ' ').slice(0, 80));
   const googleToggle = page.locator('[data-family-group="google"] button').first();
   await googleToggle.click();
   ok(await page.locator('[data-agent-row="gemini"]').count() === 0, '收起同族 Agent');
@@ -674,12 +716,27 @@ await page.waitForTimeout(1200);
 
   await page.locator('[data-agent-profile="antigravity"]').click();
   await page.waitForTimeout(700);
+  await page.locator('[data-profile-fold="ident"] summary').first().click();
   const t = await page.locator('[data-agent-identity]').innerText();
   ok(/不互通/.test(t), 'Google 账号与 AI Studio API Key 分开计费', t.replace(/\n/g, ' ').slice(0, 90));
   ok(t.includes('Gemini'), '点名对方是谁', t.replace(/\n/g, ' ').slice(0, 70));
 
-  await page.locator('[data-agent-diag-action="gemini"]').filter({ hasText: '填写 API Key' }).click();
-  ok(await page.locator('[data-agent-credential-inline]').isVisible(), 'Gemini 打开资料页的 API Key 编辑器');
+  await page.locator('[data-agent-diag-action="gemini"]').filter({ hasText: '接入方式' }).click();
+  const access = page.locator('[data-gemini-access]');
+  await access.waitFor();
+  await page.locator('[data-credential-key="gemini"]').waitFor();
+  await shot('verify-gemini-access');
+  ok((await access.innerText()).includes('免费额度'), 'Gemini 名片说明 CLI 密钥和个人账号方式');
+  await page.evaluate(() => {
+    window.open = (...args) => { window.geminiLink = args; return null; };
+  });
+  await access.getByRole('button',{name:'打开 Gemini 网页版'}).click();
+  const link = await page.evaluate(() => window.geminiLink);
+  ok(link[0] === 'https://gemini.google.com/app' && link[2] === 'noopener,noreferrer', '只打开 Gemini 官网，不传入会话信息');
+  await access.getByRole('button',{name:'填写 API Key'}).click();
+  await page.locator('[data-agent-credential-inline] input[type="password"]:focus').waitFor({timeout:3000});
+  ok(await page.locator('[data-agent-credential-inline] input[type="password"]').evaluate(el => el === document.activeElement),
+    'Gemini 定位到本机 API Key 输入框');
   const start = page.waitForResponse(r => r.url().endsWith('/api/agents/login-terminal/start'));
   await page.getByRole('button', { name: '用 Google 个人账号登录 Antigravity' }).click();
   await start;
@@ -689,6 +746,14 @@ await page.waitForTimeout(1200);
   ok(await page.locator('[data-agent-credential-inline]').isVisible(), 'Claude Code 打开资料页的 API Key 编辑器');
 }
 await shot('verify-contacts-family-google');
+CURRENT_AGENTS = GEMINI_PAIR.map(a => a.id === 'antigravity' ? { ...a, status:{ ...a.status, availability:'ready' } } : a);
+await go('/contacts?agent=gemini');
+loginTarget = null;
+await page.locator('[data-gemini-access]').getByRole('button',{name:'用 Antigravity 新建对话'}).click();
+await page.waitForURL('**/chat/*');
+await page.locator('main').getByText(/Antigravity/).first().waitFor();
+ok(!loginTarget, '已就绪的 Antigravity 直接新建对话，不再发起登录');
+}
 
 // ============= [3e] 同厂其他版本 + 上次请求（A69 / PLAN P2 + P1 剩余）=============
 // 这一段的夹具是**受控**的：本机装没装 Qoder CN / 国际版不影响结论，

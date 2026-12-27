@@ -118,7 +118,7 @@ async function collect(
   ok(args.includes('-p'), 'qoder buildArgs 带 headless 开关 -p', args.join(' '));
   ok(
     args.join(' ').includes('--permission-mode dont_ask'),
-    'qoder 的 plan 档映射为 dont_ask（不询问即拒绝，近似只读）',
+    'qoder 的只读模式拒绝需要审批的操作',
     args.join(' ')
   );
   ok(args[args.length - 1] === 'PROMPT', '提示词作为位置参数放在最后（-p 是开关，不是「-p 提示词」）');
@@ -138,8 +138,7 @@ async function collect(
   ok(p instanceof CliAdapter, 'createProvider(qoder) 产出 CliAdapter', p?.constructor.name);
   ok(p?.descriptor.id === 'qoder', '适配器的 descriptor 没被换掉');
 
-  // plan 不再强制：CLI 没有只读沙箱，不能记为可强制
-  ok(!canEnforce('qoder', 'plan'), 'qoder 的 plan 档不再记为可强制（CLI 无沙箱）');
+  ok(!canEnforce('qoder', 'plan'), '未确认 CLI 版本时不开放只读');
   ok(canEnforce('qoder', 'bypassPermissions'), 'qoder 的 bypassPermissions 档仍记为可强制');
 
   // 国内版：独立条目、独立账号体系、独立 CLI 名
@@ -155,8 +154,7 @@ async function collect(
     'qoder 与 qoder-cn 的 authScope 不同（否则界面会以为额度互通）'
   );
 
-  // 两个条目的 CLI 参数**必须同构**：CN 没有账号可测，一旦复制成两份，
-  // 「改了国际版忘了国内版」这种偏差永远发现不了。
+  // 同时校验参数一致性和业务约束，避免两边同时漏掉限制仍通过测试。
   const probeCtx = {
     sessionId: 's', prompt: 'P', cwd: 'C:/tmp', permissionMode: 'plan',
   } as any;
@@ -168,6 +166,21 @@ async function collect(
   const normalize = (args: string[]) =>
     args.map(a => a.replace(/mcp-kb-[a-z0-9-]+\.json/i, 'mcp-kb-<id>.json'));
   eq(normalize(cnArgs), normalize(intlArgs), 'qoder-cn 与 qoder 的 argv 一致（归一化 kb 文件名后）');
+  for (const def of [qoder, cn]) {
+    const label = def!.descriptor.id;
+    const argsFor = (overrides: object) => def!.cli!.buildArgs('P', { ...probeCtx, ...overrides });
+    const direct = argsFor({ permissionMode: 'default', chatKind: 'direct' });
+    ok(!direct.includes('--no-session-persistence') && !direct.includes('--strict-mcp-config') &&
+      !direct.includes('--tools'), label + ' 普通聊天保留会话和原工具');
+    const group = { chatKind: 'group', permissionMode: 'default' };
+    const temporary = argsFor(group);
+    ok(temporary.includes('--no-session-persistence') && !temporary.includes('-r'), label + ' 群内临时步骤不写历史');
+    const member = argsFor({ ...group, groupMember: { fullPrompt: 'P' } });
+    ok(!member.includes('--no-session-persistence'), label + ' 正常群成员首轮允许保存');
+    const resumed = argsFor({ ...group, resumeToken: 'saved', model: 'fast' });
+    ok(!resumed.includes('--no-session-persistence') && resumed[resumed.indexOf('-r') + 1] === 'saved' &&
+      resumed[resumed.indexOf('-m') + 1] === 'fast', label + ' 续接原会话并保留所选模型');
+  }
 }
 
 {
@@ -308,7 +321,11 @@ async function collect(
     eq(bad, [], `${d.descriptor.id} 是模型直连，capabilities 只能是 chat/write`);
     ok(!!d.authEnvs?.length, `${d.descriptor.id} 必须声明 authEnvs（否则永远 needs-auth）`);
     ok(!!d.http?.host, `${d.descriptor.id} 必须声明 host（可达性探测要用）`);
-    ok(!!d.http?.defaultModel, `${d.descriptor.id} 应给一个默认模型（否则每次都得手填）`);
+    if (d.descriptor.id === 'doubao' || d.descriptor.id === 'kimicode') {
+      ok(!d.http?.defaultModel, `${d.descriptor.id} 使用账号模型列表，用户选择前不预选付费模型`);
+    } else {
+      ok(!!d.http?.defaultModel, `${d.descriptor.id} 应给一个默认模型（否则每次都得手填）`);
+    }
   }
 
   for (const id of ['doubao', 'kimicode']) {

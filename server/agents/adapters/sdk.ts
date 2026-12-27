@@ -6,6 +6,7 @@
  * 任务分派）只面对一种接口，不必区分「这个 Agent 走 SDK 还是走子进程」。
  */
 
+import { nativeEffort } from '../../../shared/model-effort.js';
 import { randomUUID } from 'crypto';
 import {
   query,
@@ -21,7 +22,7 @@ import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
 import { SDK_PERMISSION_OPTIONS } from '../../../shared/permissions.js';
 import { makeProvenance, type Provenance } from '../../../shared/provenance.js';
-import { createCanUseToolBridge } from './sdkApproval.js';
+import { createCanUseToolBridge, SessionApprovals } from './sdkApproval.js';
 import { sdkGeneratedImages, sdkToolResults, unlinkedSdkImages } from './sdkToolResults.js';
 import {
   createStreamTextState,
@@ -257,7 +258,7 @@ export function configKeyOf(ctx: SendContext, agentId?: string): string {
   // 否则要等下一个结构变更（表现是「改了设置，旧会话还按老语言答」）。
   const sys = ctx.pureMode
     ? base
-    : withAnswerLanguage(agentId ? withExtensionsContext(base, agentId) : base, ctx.answerLanguage);
+    : withAnswerLanguage(agentId && !ctx.textOnlyRequest ? withExtensionsContext(base, agentId) : base, ctx.answerLanguage);
   return [
     ctx.cwd || process.cwd(),
     ctx.model ?? '',
@@ -266,6 +267,7 @@ export function configKeyOf(ctx: SendContext, agentId?: string): string {
     String(sys.length) + ':' + Array.from(sys).reduce((h, c) => ((h << 5) - h + c.codePointAt(0)!) | 0, 5381).toString(36),
     // 放在固定下标 4：configDiff 比较 a[4]，history / clab 任一开关变化都要判为 structural
     ctx.clabTools ? (ctx.historySearchTool ? 'history+clab' : 'clab') : ctx.historySearchTool ? 'history' : '',
+    nativeEffort('workbuddy', ctx.reasoningEffort) ?? '',
   ].join('\n');
 }
 
@@ -275,7 +277,7 @@ export function configDiff(oldKey: string, newKey: string): 'same' | 'mode-only'
   const a = oldKey.split('\n');
   const b = newKey.split('\n');
   // 只有 model / permissionMode 变 → 热更新；cwd / systemPrompt 变 → 重建
-  return a[0] === b[0] && a[3] === b[3] && a[4] === b[4] ? 'mode-only' : 'structural';
+  return a[0] === b[0] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] ? 'mode-only' : 'structural';
 }
 
 /**
@@ -342,10 +344,7 @@ export class SdkAdapter implements AgentProvider {
    * 记忆不能跳过门禁：`rm -rf /` 这类高危检查在白名单与记忆**之前**，
    * 所以「始终允许」也不可能放行危险操作。
    */
-  private approvalMemory = new Map<
-    string,
-    { allow: Set<string>; deny: Set<string> }
-  >();
+  private approvalMemory = new SessionApprovals();
   /** 探测缓存（避免每次刷新名册都跑一次鉴权） */
   private status: AgentStatus | null = null;
   /**
@@ -685,7 +684,7 @@ export class SdkAdapter implements AgentProvider {
     const canUseTool: CanUseTool = createCanUseToolBridge({
       queue,
       replies: this.replies,
-      memory: this.memoryFor(sessionId),
+      memory: this.approvalMemory.forTurn(sessionId, ctx.permissionMode),
       ctx,
       sessionId,
       // 持久授权的键之一（2026-11-12）：一个适配器实例只对应一个 Agent
@@ -700,7 +699,8 @@ export class SdkAdapter implements AgentProvider {
     // 两条路共用一套消息映射（mapSdkMessage），差别只在「进程复用与否」。
     // 注意：轮次挂在槽位的 promise 链上排队，但**不能** await 它再抽队列 ——
     // 队列必须与轮次并发抽干，否则 SSE 要等整轮结束才吐字，流式就白做了。
-    if (poolEnabledFor(this.descriptor.id) && typeof unstable_v2_createSession === 'function') {
+    if (!(ctx.chatKind === 'group' && !ctx.groupMember) &&
+        poolEnabledFor(this.descriptor.id) && typeof unstable_v2_createSession === 'function') {
       const slot = this.slotFor(sessionId);
       // 排队这一刻就算「在用」：清扫与 LRU 都不许在这期间把条目关掉，
       // 否则排队中的轮次醒来会撞上一个已关闭的会话（A109）
@@ -749,15 +749,6 @@ export class SdkAdapter implements AgentProvider {
 
   resolvePermission(requestId: string, decision: PermissionDecision): boolean {
     return this.replies.settle(requestId, decision);
-  }
-
-  private memoryFor(sessionId: string): { allow: Set<string>; deny: Set<string> } {
-    let entry = this.approvalMemory.get(sessionId);
-    if (!entry) {
-      entry = { allow: new Set(), deny: new Set() };
-      this.approvalMemory.set(sessionId, entry);
-    }
-    return entry;
   }
 
   /**
@@ -853,6 +844,10 @@ export class SdkAdapter implements AgentProvider {
     const existing = slot.entry;
 
     if (existing) {
+      if (ctx.chatKind === 'group' && (!ctx.resumeToken || ctx.resumeToken !== existing.cliSessionId)) {
+        this.dropEntry(slot, existing);
+        return this.createEntry(slot, ctx, ctx.resumeToken ?? null);
+      }
       const diff = configDiff(existing.configKey, cfg);
       if (diff === 'same') return existing;
       if (diff === 'mode-only') {
@@ -891,6 +886,7 @@ export class SdkAdapter implements AgentProvider {
       ...(clabMcp ? { env: { ...this.runtime.env, ...clabControlChildEnv(ctx.sessionId) } } : {}),
       cwd: ctx.cwd || process.cwd(),
       model: resolvedSdkModel(this.descriptor.id, ctx.model),
+      effort: nativeEffort('workbuddy', ctx.reasoningEffort),
       ...(fallback ? { fallbackModel: fallback } : {}),
       maxTurns: clabMcp ? 20 : 10,
       // P1：正文/思考要逐块到达，不能等整条 assistant 消息。
@@ -898,11 +894,11 @@ export class SdkAdapter implements AgentProvider {
       // A38/A98：提示词装配与 one-shot 路径完全一致（记忆层在这里注入）
       // A209：回答语言追加在最末，用户人设与项目记忆保持在前
       systemPrompt: ctx.pureMode
-        ? (ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT)
+        ? ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT
         : withAnswerLanguage(
             withExtensionsContext(
               withMemoryContext(ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT, ctx.memoryCwd),
-              this.descriptor.id
+              ctx.textOnlyRequest ? null : this.descriptor.id
             ),
             ctx.answerLanguage
           ),
@@ -925,7 +921,10 @@ export class SdkAdapter implements AgentProvider {
       session = resumeFrom
         ? unstable_v2_resumeSession(resumeFrom, options)
         : unstable_v2_createSession(options);
-    } catch {
+    } catch (err) {
+      // A group continuation contains only the delta. Do not send it into a
+      // fresh, empty conversation if constructing the resume client failed.
+      if (ctx.groupMember && resumeFrom) throw err;
       // resume 构造失败（构造阶段不连网，正常不该抛；防的是 SDK 升级
       // 改了签名）。退回全新会话 —— 丢上下文也比不可用强。
       resumeRequested = false;
@@ -1089,7 +1088,8 @@ export class SdkAdapter implements AgentProvider {
       model: ctx.model,
       guardSeconds,
       sessionId: ctx.sessionId,
-      wroteResumeToken: true,
+      // A failed connection cannot invalidate a previously confirmed group ID.
+      wroteResumeToken: !(ctx.groupMember && ctx.resumeToken),
     });
     try {
       entry = this.ensureEntry(slot, ctx);
@@ -1182,7 +1182,7 @@ export class SdkAdapter implements AgentProvider {
         if (shouldAbort()) break;
         const m = step.value as Record<string, unknown>;
         // CLI 回报的 session id 若与 SDK 侧不一致，以 CLI 为准
-        if (m.type === 'system' && m.subtype === 'init' && typeof m.session_id === 'string') {
+        if (m.type === 'system' && m.subtype === 'init' && !m.parent_tool_use_id && typeof m.session_id === 'string') {
           entry.cliSessionId = m.session_id;
         }
         const outcome = mapSdkMessage(m, ctx, queue, st);
@@ -1283,15 +1283,16 @@ export class SdkAdapter implements AgentProvider {
           ...(clabMcp ? { env: { ...this.runtime.env, ...clabControlChildEnv(ctx.sessionId) } } : {}),
           cwd: ctx.cwd || process.cwd(),
           model: resolvedSdkModel(this.descriptor.id, ctx.model),
+          effort: nativeEffort('workbuddy', ctx.reasoningEffort),
           ...(fallback ? { fallbackModel: fallback } : {}),
           maxTurns: clabMcp ? 20 : 10,
           includePartialMessages: true,
           systemPrompt: ctx.pureMode
-            ? (ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT)
+            ? ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT
             : withAnswerLanguage(
                 withExtensionsContext(
                   withMemoryContext(ctx.systemPrompt || DEFAULT_SYSTEM_PROMPT, ctx.memoryCwd),
-                  this.descriptor.id
+                  ctx.textOnlyRequest ? null : this.descriptor.id
                 ),
                 ctx.answerLanguage
               ),
@@ -1304,6 +1305,7 @@ export class SdkAdapter implements AgentProvider {
           },
           ...(cliOverride() ? { pathToCodebuddyCode: cliOverride() } : {}),
           ...(ctx.resumeToken ? { resume: ctx.resumeToken } : {}),
+          ...(ctx.chatKind === 'group' && !ctx.groupMember && !ctx.resumeToken ? { persistSession: false } : {}),
         },
       });
 
@@ -1521,6 +1523,7 @@ export function mapSdkMessage(
   }
 
   if (m.type === 'system' && m.subtype === 'init') {
+    if (isSubAgent) return 'continue';
     queue.push({
       type: 'init',
       sessionId: ctx.sessionId,

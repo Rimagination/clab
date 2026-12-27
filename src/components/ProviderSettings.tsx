@@ -1,4 +1,5 @@
 import { CompactButton } from './CompactButton';
+import { AssistantHandoffButton, connectionFailure } from './AssistantHandoff';
 import { ModelAvatar } from './ModelAvatar';
 import { useMemo, useState } from 'react';
 import { Button, Checkbox, Input, MessagePlugin, Tag } from 'tdesign-react';
@@ -126,6 +127,7 @@ export function ProviderSettings({ item, onChanged, onCancel }: ProviderSettings
   const [fetched, setFetched] = useState<string[]>([]);
   const [fetchNote, setFetchNote] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
+  const [testFailure, setTestFailure] = useState<string>();
 
   const patch = (next: Partial<Draft>) => {
     if (next.baseUrl !== undefined && next.baseUrl !== draft.baseUrl) next.apiKey = '';
@@ -135,6 +137,7 @@ export function ProviderSettings({ item, onChanged, onCancel }: ProviderSettings
       setFetched([]);
       setFetchNote(null);
       setTestResult(null);
+      setTestFailure(undefined);
     }
   };
 
@@ -210,6 +213,8 @@ export function ProviderSettings({ item, onChanged, onCancel }: ProviderSettings
     setBusy('test');
     setError(null);
     setTestResult(null);
+    setTestFailure(undefined);
+    const diagnostic = [draft.name, draft.dialect, draft.models[0]].join('  ');
     try {
       const res = await api.post('/api/agents/custom/test', {
         headers: { 'Content-Type': 'application/json' },
@@ -218,8 +223,10 @@ export function ProviderSettings({ item, onChanged, onCancel }: ProviderSettings
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
       setTestResult(data as TestResult);
+      if (!data.ok) setTestFailure(diagnostic + '  ' + connectionFailure(data.steps?.find((step: TestStep) => !step.ok)?.detail));
     } catch (err) {
       setError((err as Error).message || t('settings.provider.testFailed'));
+      setTestFailure(diagnostic + '  ' + connectionFailure((err as Error).message));
     } finally {
       setBusy(null);
     }
@@ -480,6 +487,7 @@ export function ProviderSettings({ item, onChanged, onCancel }: ProviderSettings
             </div>
           </div>
 
+          {testFailure && <AssistantHandoffButton kind="model" items={[testFailure]} disabled={!!busy} warnOnLeave />}
           {testResult && (
             <div className="space-y-1" data-provider-result={testResult.ok ? 'ok' : 'fail'}>
               {testResult.steps.map((s, i) => (

@@ -25,6 +25,7 @@
  * 的情况相反。`CLAB_CLAUDE_SDK_BIN` 只用于验收脚本指向桩二进制。
  */
 
+import { nativeEffort } from '../../../shared/model-effort.js';
 import { activeRuntime } from '../runtimeFiles.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -58,6 +59,7 @@ import { CLAB_MCP_SERVER_NAME } from '../../../shared/assistant-control.js';
  */
 type ClaudeSdkModule = typeof import('@anthropic-ai/claude-agent-sdk');
 let sdkPromise: Promise<ClaudeSdkModule> | null = null;
+let sdkUrl: string | undefined;
 
 /** SDK 本体未安装时抛这个，供上层转成清晰的中文引导（message 自带安装命令） */
 export class ClaudeSdkMissingError extends Error {
@@ -68,33 +70,31 @@ export class ClaudeSdkMissingError extends Error {
 }
 
 export function loadSdk(): Promise<ClaudeSdkModule> {
-  if (!sdkPromise) {
-    const located = locateClaudeSdk();
-    if (!located) {
-      // 不缓存失败：用户装好 SDK 后无需重启，下一次 send 会重新探测。
-      return Promise.reject(new ClaudeSdkMissingError());
-    }
+  const located = locateClaudeSdk();
+  if (!located) return Promise.reject(new ClaudeSdkMissingError());
+  if (!sdkPromise || sdkUrl !== located.url) {
+    sdkUrl = located.url;
     sdkPromise = import(/* @vite-ignore */ located.url) as Promise<ClaudeSdkModule>;
     // import 失败（装了但版本不兼容）也不缓存，给用户重试机会
-    sdkPromise.catch(() => { sdkPromise = null; });
+    sdkPromise.catch(() => { if (sdkUrl === located.url) sdkPromise = null; });
   }
   return sdkPromise;
 }
 import { AsyncQueue, PendingReplies, linkAbort } from '../channel.js';
 import { toUnpackedPath } from '../sdkRuntime.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
-import { locateClaudeSdk, CLAUDE_SDK_INSTALL_HINT } from '../claudeSdkLocator.js';
-import { findExecutable, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from '../probe.js';
+import { locateClaudeSdk, refreshClaudeSdkRoot, CLAUDE_SDK_INSTALL_HINT } from '../claudeSdkLocator.js';
+import { alternateWindowsProgramDirs, findAgentExecutable, findClaudeDesktop, findExecutable, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget, resolveLaunchTarget, runCapture } from '../probe.js';
 import { CliAdapter } from './cli.js';
-import { CLAUDE_STDIO_APPROVAL_ARGS } from './claude-control.js';
+import { CLAUDE_STDIO_APPROVAL_ARGS, claudeStdioMode } from './claude-control.js';
 import { claudeProfileEnv, effectiveClaudeCredential } from '../claudeCredentials.js';
 import { claudeMessageReceipt } from '../provider-receipt.js';
-import { boundProvider } from '../../shared-providers.js';
+import { providerForTurn } from '../../shared-providers.js';
 import { withMemoryContext } from '../../memory.js';
 import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
 import { SDK_PERMISSION_OPTIONS } from '../../../shared/permissions.js';
-import { createCanUseToolBridge } from './sdkApproval.js';
+import { createCanUseToolBridge, SessionApprovals } from './sdkApproval.js';
 import {
   createStreamTextState,
   isDuplicateWholeMessage,
@@ -150,6 +150,7 @@ const CLAUDE_PREWARM_TIMEOUT = 60 * 1000;
 const CLAUDE_PREWARM_IDLE_MS = 5 * 60 * 1000;
 
 interface ClaudeWarmEntry {
+  steering: ClaudeSteering;
   key: string;
   /** 预热结果；null = 失败/超时/不支持，调用方直接走普通路径 */
   ready: Promise<WarmQuery | null>;
@@ -166,11 +167,40 @@ interface ClaudeWarmEntry {
   idleTimer: ReturnType<typeof setTimeout> | null;
 }
 
+// Deliver to the parent query at its next tool result. If it is already
+// finishing, the Stop hook lets that same query handle the new instruction.
+class ClaudeSteering {
+  private pending: string[] = [];
+  private channel?: SendContext['steering'];
+  bind(channel: SendContext['steering']) {
+    this.channel = channel;
+    if (channel) channel.submit = async text => { this.pending.push(text); };
+  }
+  close() {
+    if (this.channel) this.channel.submit = undefined;
+  }
+  private take() {
+    return '用户刚刚在本轮补充了要求，请按新要求接着处理，保留已有权限限制。\n' + this.pending.splice(0).join('\n\n');
+  }
+  readonly hooks: ClaudeOptions['hooks'] = {
+    PostToolUse: [{ hooks: [async input => {
+      if (input.agent_id || !this.pending.length) return {};
+      return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: this.take() } };
+    }] }],
+    Stop: [{ hooks: [async input => {
+      if (input.agent_id) return {};
+      if (this.pending.length) return { decision: 'block', reason: this.take() };
+      this.close();
+      return {};
+    }] }],
+  };
+}
+
 
 function findStandaloneClaude(): string | null {
   const managed = activeRuntime('claude');
   if (managed) return managed.binary;
-  return findExecutable('claude', userAgentBinDirs());
+  return findAgentExecutable({}, 'claude');
 }
 
 function wantsSuggestions(ctx: SendContext) {
@@ -178,10 +208,16 @@ function wantsSuggestions(ctx: SendContext) {
   return !!ctx.promptSuggestion || (!ctx.prompt && loadPrefs().promptSuggestionsEnabled !== false);
 }
 
-const CLAUDE_CLI_PROBE_ARGS = [
-  '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'manual',
-  ...CLAUDE_STDIO_APPROVAL_ARGS,
-];
+function withGitBash(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (process.platform !== 'win32' || env.CLAUDE_CODE_GIT_BASH_PATH) return env;
+  const git = findExecutable('git.exe') ?? findExecutable('git.exe', [
+    ...alternateWindowsProgramDirs().map(root => path.join(root, 'Git/cmd')),
+    ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, 'Programs/Git/cmd')] : []),
+  ]);
+  if (!git) return env;
+  const bash = findExecutable(path.resolve(path.dirname(git), '..', 'bin', 'bash.exe'));
+  return bash ? { ...env, CLAUDE_CODE_GIT_BASH_PATH: bash } : env;
+}
 
 /** 从已定位的 SDK 查它实际使用的可执行文件，再查 Clab 组件和本机原生 CLI。 */
 function bundledBinary(): string | null {
@@ -189,17 +225,21 @@ function bundledBinary(): string | null {
   if (override) {
     // 用户给的覆盖路径同样可能是 asar 内的：统一走 toUnpackedPath（见该函数注释）
     const p = toUnpackedPath(override);
-    return fs.existsSync(p) ? p : null;
+    return findExecutable(p) && !resolveLaunchTarget(p).problem ? p : null;
   }
 
   const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
   const sdk = locateClaudeSdk();
   if (sdk) {
     const sdkDir = path.dirname(sdk.entry);
+    const dirs = new Set([sdkDir]);
+    try { dirs.add(fs.realpathSync(sdkDir)); } catch { /* The package may have moved during a refresh. */ }
     const platform = `claude-agent-sdk-${process.platform}-${process.arch}`;
-    for (const vendorDir of [path.dirname(sdkDir), path.join(sdkDir, 'node_modules', '@anthropic-ai')]) {
-      const candidate = findExecutable(toUnpackedPath(path.join(vendorDir, platform, exe)));
-      if (candidate) return candidate;
+    for (const dir of dirs) {
+      for (const vendorDir of [path.dirname(dir), path.join(dir, 'node_modules', '@anthropic-ai')]) {
+        const candidate = findExecutable(toUnpackedPath(path.join(vendorDir, platform, exe)));
+        if (candidate && !resolveLaunchTarget(candidate).problem) return candidate;
+      }
     }
   }
   const component = resolveVendorComponentBinary('claude');
@@ -253,7 +293,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
    * 「本会话始终允许 / 始终拒绝」的记忆。
    * 作用域与 WorkBuddy 通道一致：本会话 + 本次应用运行。
    */
-  private approvalMemory = new Map<string, { allow: Set<string>; deny: Set<string> }>();
+  private approvalMemory = new SessionApprovals();
   /** 当前的预热 spare（只留一个：同时打开多个会话时以最后一次为准） */
   private warm: ClaudeWarmEntry | null = null;
 
@@ -283,15 +323,21 @@ export class ClaudeSdkAdapter implements AgentProvider {
     };
     if (target.problem || isUnresolvedShim(target, binary) || isIdeLauncher(target)) return null;
     const requestId = 'clab-runtime-probe';
-    const [status, handshake, auth] = await Promise.all([
+    const env = withGitBash(process.env);
+    const [status, auth] = await Promise.all([
       this.localCli.probe(),
-      runCapture(target, CLAUDE_CLI_PROBE_ARGS, { timeoutMs: 6_000, input: JSON.stringify({
-        type: 'control_request', request_id: requestId, request: { subtype: 'initialize' },
-      }) + '\n' }),
-      runCapture(target, ['auth', 'status', '--json'], { timeoutMs: 4_000 }),
+      runCapture(target, ['auth', 'status', '--json'], { env, timeoutMs: 4_000 }),
     ]);
+    const handshake = await runCapture(target, [
+      '-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', claudeStdioMode(status.version),
+      ...CLAUDE_STDIO_APPROVAL_ARGS,
+    ], { env, timeoutMs: 6_000, input: JSON.stringify({
+        type: 'control_request', request_id: requestId, request: { subtype: 'initialize' },
+      }) + '\n' });
     this.localIssue.version = status.version;
-    if (handshake.timedOut || status.probeState === 'timeout') {
+    if (/CLAUDE_CODE_GIT_BASH_PATH|requires git[- ]bash/i.test(handshake.stderr)) {
+      this.localIssue.message = '已找到 Claude Code。请检查 Git for Windows 中的 Git Bash，完成后重新检测。';
+    } else if (handshake.timedOut || status.probeState === 'timeout') {
       this.localIssue.message = '已找到 Claude Code，本次连接检查超时。请稍后重新检测。';
     }
     // A valid protocol reply proves compatibility even on a slow --version probe.
@@ -325,11 +371,24 @@ export class ClaudeSdkAdapter implements AgentProvider {
   }
 
   async probe(): Promise<AgentStatus> {
+    const [status, desktop] = await Promise.all([this.probeRuntime(), findClaudeDesktop().catch(() => null)]);
+    if (desktop) {
+      status.desktopInstallations = [{ name: 'Claude Desktop', path: desktop }];
+      if (status.sdkMissing) {
+        status.statusSummary = '已找到 Claude Desktop';
+        status.message = status.statusDetail = '尚未找到可供 Clab 调用的 Claude Code。可先在桌面版打开 Code，完成初始化后重新检测。';
+      }
+    }
+    return status;
+  }
+
+  private async probeRuntime(): Promise<AgentStatus> {
     const now = new Date().toISOString();
     const local = await this.resolveLocalCli(true);
     if (local) return (this.status = local);
 
     // Keep an existing command's connection failure distinct from missing software.
+    if (!process.env.CLAB_CLAUDE_SDK_PATH || !locateClaudeSdk()) await refreshClaudeSdkRoot();
     if (!locateClaudeSdk()) {
       if (this.localIssue) return (this.status = this.localIssue);
       return (this.status = {
@@ -345,7 +404,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
       this.status = {
         availability: 'not-installed',
         installed: false,
-        message: '运行组件未下载（约 320MB）。在 Agent 详情里下载后即可使用',
+        sdkBinaryMissing: true,
+        message: '已找到 Claude Agent SDK，但缺少可用的 Claude Code 程序。请安装运行组件或补装 SDK 的平台依赖。',
         probedAt: now,
       };
       return this.status;
@@ -384,7 +444,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
   }
 
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
-    const profile = effectiveClaudeCredential(ctx.sharedProviderFallbackId);
+    const shared = providerForTurn('claude', ctx.sharedProviderFallbackId, ctx.model);
+    const profile = effectiveClaudeCredential(shared);
+    if (shared && ctx.promptSuggestion) ctx.promptSuggestion.shared = shared;
     const model = profile.shared ? profile.model : ctx.model || profile.model;
     const applyProfile = (env: NodeJS.ProcessEnv) => claudeProfileEnv(env, model, profile);
     const configured = applyProfile(process.env);
@@ -411,8 +473,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
       if (ctx.signal?.aborted) return;
       const systemPrompt = ctx.pureMode
         ? (ctx.systemPrompt ?? '')
-        : withExtensionsContext(withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd), this.descriptor.id);
-      yield* this.localCli.send({ ...ctx, systemPrompt }, applyProfile);
+        : withExtensionsContext(withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd), ctx.textOnlyRequest ? null : this.descriptor.id);
+      yield* this.localCli.send({ ...ctx, systemPrompt }, env => withGitBash(applyProfile(env)));
       return;
     }
     const apiKey = configured.ANTHROPIC_API_KEY?.trim() ||
@@ -442,7 +504,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
     const canUseTool = createCanUseToolBridge({
       queue,
       replies: this.replies,
-      memory: this.memoryFor(sessionId),
+      memory: this.approvalMemory.forTurn(sessionId, ctx.permissionMode),
       ctx,
       sessionId,
       // 持久授权的键之一（2026-11-12）：一个适配器实例只对应一个 Agent
@@ -460,11 +522,11 @@ export class ClaudeSdkAdapter implements AgentProvider {
     // A167：技能清单叠在记忆之后（P3，只对 prompt 态 Agent 生效）。
     // A209：回答语言追加在最末；`append` 语义天然不覆盖 preset 自带的工具规范。
     const extraPrompt = ctx.pureMode
-      ? (ctx.systemPrompt ?? '')
+      ? ctx.systemPrompt ?? ''
       : withAnswerLanguage(
           withExtensionsContext(
             withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd),
-            this.descriptor.id
+            ctx.textOnlyRequest ? null : this.descriptor.id
           ),
           ctx.answerLanguage
         );
@@ -474,6 +536,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
       let tokens = 0;
       let cost: number | undefined;
       let claimed: ClaudeWarmEntry | null = null;
+      let steering = new ClaudeSteering();
       // P5 修2：看门狗声明在 try 外（finally 也要够得着）
       const waitNote = armWaitNote(
         ev => queue.push(ev),
@@ -490,14 +553,17 @@ export class ClaudeSdkAdapter implements AgentProvider {
             warmEntry.bridge.current = canUseTool;
             warmController = warmEntry.controller;
             claimed = warmEntry;
+            steering = warmEntry.steering;
+            steering.bind(ctx.steering);
             q = spare.query(ctx.prompt);
           }
         }
 
         if (!q) {
+          steering.bind(ctx.steering);
           q = sdk.query({
             prompt: ctx.prompt,
-            options: this.claudeOptions(ctx, extraPrompt, binary, configured, controller, canUseTool, data => {
+            options: this.claudeOptions(ctx, extraPrompt, binary, configured, controller, canUseTool, steering, data => {
               // 只留最后几行：CLI 的诊断经常带整段堆栈，全存会把日志撑爆
               stderrLines.push(data);
               if (stderrLines.length > 30) stderrLines.shift();
@@ -518,6 +584,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
           if (msg.type === 'assistant' || msg.type === 'stream_event') waitNote.markContent();
           const mapped = mapClaudeSdkMessage(msg, ctx, queue, streamState);
           if (mapped === 'result') {
+            steering.close();
             const r = msg as {
               subtype?: string;
               is_error?: boolean;
@@ -585,6 +652,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
           });
         }
       } finally {
+        steering.close();
         waitNote.dispose();
         ctx.promptSuggestion?.publish(null);
         queue.close();
@@ -612,9 +680,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
   prewarm(ctx: SendContext): void {
     if (this.localStatus || (this.localStatus === undefined && this.localCli && findStandaloneClaude())) return;
     try {
-      const shared = boundProvider('claude');
+      const shared = providerForTurn('claude', ctx.sharedProviderFallbackId, ctx.model);
       if (shared) ctx = { ...ctx, model: shared.model };
-      const configured = claudeProfileEnv(process.env, ctx.model);
+      const configured = claudeProfileEnv(process.env, ctx.model, effectiveClaudeCredential(shared));
       const apiKey = configured.ANTHROPIC_API_KEY?.trim();
       if (!apiKey) {
         this.closeWarm();
@@ -623,11 +691,11 @@ export class ClaudeSdkAdapter implements AgentProvider {
       const binary = bundledBinary();
       if (!binary) return;
       const extraPrompt = ctx.pureMode
-        ? (ctx.systemPrompt ?? '')
+        ? ctx.systemPrompt ?? ''
         : withAnswerLanguage(
             withExtensionsContext(
               withMemoryContext(ctx.systemPrompt ?? '', ctx.memoryCwd),
-              this.descriptor.id
+              ctx.textOnlyRequest ? null : this.descriptor.id
             ),
             ctx.answerLanguage
           );
@@ -639,6 +707,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
       const bridge: { current: CanUseTool | null } = { current: null };
       const stderrLines: string[] = [];
       const entry: ClaudeWarmEntry = {
+        steering: new ClaudeSteering(),
         key,
         ready: Promise.resolve(null),
         controller,
@@ -670,7 +739,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
         .then(sdk => {
           if (typeof sdk.startup !== 'function') return null;
           return sdk.startup({
-            options: this.claudeOptions(ctx, extraPrompt, binary, configured, controller, proxy, data => {
+            options: this.claudeOptions(ctx, extraPrompt, binary, configured, controller, proxy, entry.steering, data => {
               stderrLines.push(data);
               if (stderrLines.length > 30) stderrLines.shift();
             }),
@@ -735,7 +804,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
       binary,
       ctx.cwd || '',
       ctx.model || '',
+      nativeEffort('claude', ctx.reasoningEffort) || '',
       ctx.resumeToken || '',
+      ctx.chatKind === 'group' && !ctx.groupMember ? 'temporary' : '',
       ctx.permissionMode || 'default',
       ...(ctx.historySearchTool ? ['history'] : []),
       ...(ctx.clabTools ? ['clab'] : []),
@@ -756,6 +827,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
     configured: NodeJS.ProcessEnv,
     abortController: AbortController,
     canUseTool: CanUseTool,
+    steering: ClaudeSteering,
     stderr: (data: string) => void
   ): ClaudeOptions {
     // SDK receives the Console key through the child environment, never through argv.
@@ -771,11 +843,14 @@ export class ClaudeSdkAdapter implements AgentProvider {
       env,
       cwd: ctx.cwd || process.cwd(),
       ...(ctx.model ? { model: ctx.model } : {}),
+      effort: nativeEffort('claude', ctx.reasoningEffort),
       ...(ctx.resumeToken ? { resume: ctx.resumeToken } : {}),
+      ...(ctx.chatKind === 'group' && !ctx.groupMember && !ctx.resumeToken ? { persistSession: false } : {}),
       ...claudePermissionMode(ctx),
       ...(binary ? { pathToClaudeCodeExecutable: binary } : {}),
       abortController,
       canUseTool,
+      hooks: steering.hooks,
       // P1：0.3.316 的 Options 已支持该字段；打开后才会收到 `stream_event`
       // （SDKPartialAssistantMessage），正文才能逐块而不是整条到达。
       includePartialMessages: true,
@@ -810,13 +885,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
     this.approvalMemory.clear();
   }
 
-  private memoryFor(sessionId: string): { allow: Set<string>; deny: Set<string> } {
-    let entry = this.approvalMemory.get(sessionId);
-    if (!entry) {
-      entry = { allow: new Set(), deny: new Set() };
-      this.approvalMemory.set(sessionId, entry);
-    }
-    return entry;
+  resetSession(sessionId: string): void {
+    this.approvalMemory.delete(sessionId);
   }
 }
 
@@ -878,6 +948,7 @@ export function mapClaudeSdkMessage(
   };
 
   if (m.type === 'system' && m.subtype === 'init') {
+    if (m.parent_tool_use_id) return 'continue';
     queue.push({
       type: 'init',
       sessionId: ctx.sessionId,

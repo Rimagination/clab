@@ -9,6 +9,7 @@
  */
 
 import fs from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
 import { v4 as uuidv4, validate as isUuid } from 'uuid';
@@ -24,11 +25,13 @@ import { isolateSession } from '../worktree-review.js';
 import { isProjectTaskSessionReserved } from '../project-task-runs.js';
 import { activeResearchSessionIds, resumeArchivedResearch } from '../research-queue.js';
 import { deleteLibraryConversation } from '../library/store.js';
-import { resolveModelForAgent, SDK_DEFAULT_MODEL } from '../model-routing.js';
+import { boundModelForAgent, resolveModelForAgent, SDK_DEFAULT_MODEL } from '../model-routing.js';
 import { AUTO_SESSION_TITLE } from '../../shared/session-title.js';
 import { GROUP_MEMORY_LIMIT } from '../../shared/group-memory.js';
 import { isGroupReplyOwner } from '../../shared/group-reply-owner.js';
-import { parseOrchestrationMode } from '../../shared/orchestration.js';
+import { parseOrchestrationMode, usesGroupModelDefaults } from '../../shared/orchestration.js';
+import { validMemberModel, validMemberEffort, saveGroupModel } from '../team-blueprints.js';
+import { localManagement } from '../local-access.js';
 import { PERMISSION_MODE_LABEL } from '../../shared/scenarios.js';
 import { validateDirectory } from '../workspaceDir.js';
 import { dismissedCount, dismiss, restoreAllDismissed } from '../dismissed-dirs.js';
@@ -36,16 +39,18 @@ import { dataDirPath } from '../paths.js';
 import { ensureAssistantSession } from '../assistant-session.js';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
 import { ensureStarterGroup } from '../starter-group.js';
-import { CHAT_VIDEO_PATH, chatVideoFile, chatVideoLink, chatVideoMime } from '../../shared/chat-video.js';
-import { CHAT_DOCUMENT_PATH, chatDocumentFile, chatDocumentLink, documentExtension } from '../../shared/chat-media.js';
-import { CHAT_AUDIO_PATH, chatAudioFile, chatAudioLink, chatAudioMime } from '../../shared/chat-media.js';
+import { chatVideoMime } from '../../shared/chat-video.js';
+import { LIBRARY_FILE_PREFIX, chatAudioMime, chatProseLines, citesChatDocument, documentExtension, localFileReferences } from '../../shared/chat-media.js';
+import { getConversation } from '../library/store.js';
+import { localDraftId } from '../library/continuation.js';
+import { chatFileEndpoints, chatFileTarget, chatFilePath, type ChatFileTarget } from '../../shared/chat-files.js';
 import { VIDEO_PREVIEW_PATH, validVideoId } from '../../shared/video-preview.js';
 import { videoPreview } from '../video-preview.js';
-import { CHAT_IMAGE_PATH, chatImageFile } from '../../shared/markdown-image.js';
+import { citesChatImage } from '../../shared/markdown-image.js';
 import { FS_ERROR_TEXT, listDir, readFileInside, resolveInside, type FsErrorCode } from '../fs.js';
-import { resolveMessageImage } from '../library/images.js';
+import { resolveLibraryImage, resolveMessageImage } from '../library/images.js';
 import { readOfficePreview } from '../office-preview.js';
-import { messageProviderReceipts } from '../turn-records.js';
+import { messageProviderReceipts, messageSpeeds } from '../turn-records.js';
 import { deleteNativeConversation, NativeDeletionError, nativeDeletionInProgress, nativeDeletionOptions, sessionNativeIdentity } from '../native-conversation-delete.js';
 
 /** 见 index.ts 迁出前的注释：坏 JSON 列退化成 null，不让一条坏消息拖垮整个会话。 */
@@ -58,11 +63,141 @@ function parseJsonColumn(raw: string | null | undefined): unknown {
   }
 }
 
+// Some ACP clients keep using their initial working directory in conversations without a project.
+// Match only the actual author's directory. Never promote the parent profile to a file root.
+function messageFileRoot(message: db.DbMessage, session: db.DbSession, file?: string) {
+  if (session.cwd) return session.cwd;
+  const author = message.author_agent_id ?? session.agent_id;
+  if (message.role === 'assistant' && author && /^[\w-]+$/.test(author) && file && path.isAbsolute(file)) {
+    const subdir = path.join('acp-probe', author);
+    const root = path.join(dataDirPath, subdir);
+    const rel = path.relative(root, file);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      const dir = resolveInside(dataDirPath, subdir);
+      if (!('error' in dir) && path.relative(dir.rootReal, dir.abs) === subdir) return dir.abs;
+    }
+  }
+  return process.cwd();
+}
+
+function replyTexts(content: string, blocks: unknown): string[] {
+  const texts = new Set([content]);
+  if (Array.isArray(blocks)) {
+    for (const block of blocks) {
+      if (block?.type === 'text' && typeof block.text === 'string') texts.add(block.text);
+    }
+  }
+  return [...texts];
+}
+
+function replyCitesFile(texts: string[], blocks: unknown, target: ChatFileTarget) {
+  if (Array.isArray(blocks) && blocks.some(block => block?.type === 'artifact' &&
+      typeof block.uri === 'string' && target.resolve(block.uri) === target.file)) return true;
+  return texts.some(text => target.kind === 'image'
+    ? citesChatImage(text, target.source)
+    : citesChatDocument(text, target.source, target.resolve, target.kind === 'audio' || target.kind === 'video'));
+}
+
+// A projectless assistant may deliver a new image to the desktop. The path
+// alone is not a grant. Both this reply and the successful turn that created
+// the file must cite it, even when another member later repeats the link.
+function desktopDelivery(message: db.DbMessage, target: ChatFileTarget) {
+  const { file } = target;
+  if (message.role !== 'assistant' || target.kind !== 'image' || !path.isAbsolute(file) ||
+      !/\.(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(file)) return null;
+  const home = homedir();
+  const relative = path.relative(home, file);
+  const parts = relative.split(path.sep);
+  if (parts[0] !== 'Desktop' || parts.some(part => !part || part.startsWith('.'))) return null;
+
+  const checked = resolveInside(home, relative);
+  if ('error' in checked || path.relative(path.join(checked.rootReal, relative), checked.abs)) return null;
+  const stat = fs.statSync(checked.abs, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.nlink !== 1 || !stat.birthtimeMs) return null;
+  const turns = db.default.prepare(`SELECT m.content, m.blocks FROM turn_usage u
+    JOIN messages m ON m.session_id=u.session_id AND m.id=u.message_id
+    WHERE u.session_id=? AND m.role='assistant' AND m.created_at<=? AND u.status='ok'
+      AND u.started<=? AND u.ended>=?`).all(message.session_id, message.created_at,
+    Math.floor(stat.birthtimeMs), Math.floor(Math.max(stat.birthtimeMs, stat.mtimeMs))) as Pick<db.DbMessage, 'content' | 'blocks'>[];
+  if (!turns.some(turn => {
+    const blocks = parseJsonColumn(turn.blocks);
+    return replyCitesFile(replyTexts(turn.content, blocks), blocks, target);
+  })) return null;
+  const image = readFileInside(home, relative);
+  if ('error' in image || image.kind !== 'image' || image.abs !== checked.abs) return null;
+  return image;
+}
+
+// A reply may link the main deliverable but only name its accompanying screenshots.
+// Only try siblings of existing links from that reply, inside the same authorized root.
+function messageFileDirectory(root: string, texts: string[], file: string) {
+  if (file.includes('/') || !texts.some(text => text.includes(']('))) return root;
+  const direct = resolveInside(root, file);
+  if (!('error' in direct) || direct.error !== 'not-found') return root;
+  const dirs = new Set<string>();
+  for (const text of texts) for (const line of chatProseLines(text)) {
+    for (const link of localFileReferences(line, chatFilePath)) {
+      if (!link.file.includes('/')) continue;
+      const rel = path.isAbsolute(link.file) ? path.relative(root, link.file) : link.file;
+      const anchor = resolveInside(root, rel);
+      if ('error' in anchor || !fs.statSync(anchor.abs, { throwIfNoEntry: false })?.isFile()) continue;
+      const dir = path.dirname(anchor.abs);
+      if (dirs.has(dir)) continue;
+      const candidate = resolveInside(dir, file);
+      if ('error' in candidate || !fs.statSync(candidate.abs, { throwIfNoEntry: false })?.isFile()) continue;
+      dirs.add(dir);
+      if (dirs.size > 1) return root;
+    }
+  }
+  return dirs.values().next().value ?? root;
+}
+
+function chatFileLocation(root: string | null, abs: string, message: Pick<db.DbMessage, 'session_id'>) {
+  const relative = root ? path.relative(root, abs) : null;
+  return {
+    path: abs, sessionId: message.session_id, size: fs.statSync(abs).size,
+    relative: !relative || path.isAbsolute(relative) || relative.split(path.sep)[0] === '..' ? null : relative.replace(/\\/g, '/'),
+  };
+}
+
 function chatMessageBlocks(message: db.DbMessage, session: db.DbSession): unknown {
   const blocks = parseJsonColumn(message.blocks);
   return message.role === 'assistant' && (message.author_agent_id ?? session.agent_id) === 'workbuddy'
     ? restoreSdkImages(blocks, message.content)
     : blocks;
+}
+
+// The renderer supplies only a reference. Re-read the original row and directory for every
+// operation, even when the user has chosen a different working directory for continuation.
+function fileContext(messageId: string, file?: string) {
+  if (messageId.startsWith(LIBRARY_FILE_PREFIX)) {
+    const ref = /^(\d+):(.+)$/.exec(messageId.slice(LIBRARY_FILE_PREFIX.length));
+    if (!ref || !Number.isSafeInteger(Number(ref[1]))) return;
+    const seq = Number(ref[1]);
+    const { conv, messages: [row] } = getConversation(ref[2], { from: seq, limit: 1 });
+    if (!conv || row?.seq !== seq || (row.role !== 'assistant' && row.role !== 'user')) return;
+    const project = conv.project_dir;
+    const root = project && path.isAbsolute(project) && !/^[\\/]{2}/.test(project) ? project : null;
+    const text = row.segments?.flatMap(s => s.kind === 'text' ? [s.text] : []).join('\n\n').trim();
+    const message = { role: row.role, content: text || row.content, session_id: localDraftId(conv.conv_key) } as const;
+    return { message, root, blocks: null, archive: conv };
+  }
+  const message = db.getMessage(messageId);
+  const session = message && db.getSession(message.session_id);
+  if (!message || !session) return;
+  const author = message.author_agent_id ?? session.agent_id;
+  const ownsAntigravityThread = author === 'antigravity' ? (id: string) => {
+    if (session.kind === 'group') {
+      return !!db.default.prepare(`SELECT 1 FROM group_member_sessions
+        WHERE session_id=? AND agent_id='antigravity' AND token=?`).get(session.id, id);
+    }
+    return (session.agent_id === 'antigravity' && session.sdk_session_id === id) ||
+      !!db.default.prepare('SELECT 1 FROM local_conversation_links WHERE session_id=? AND native_key=?')
+        .get(session.id, 'antigravity:' + id);
+  } : undefined;
+  return { message, root: messageFileRoot(message, session, file), blocks: chatMessageBlocks(message, session),
+    projectless: !session.cwd,
+    codex: author === 'codex', ownsAntigravityThread, archive: null };
 }
 
 /**
@@ -73,8 +208,7 @@ function chatMessageBlocks(message: db.DbMessage, session: db.DbSession): unknow
  * 预热把这段与「用户正在打字」重叠起来，首条消息只付模型推理。
  *
  * 三条约束：
- * 1. **只对一对一会话做**。群聊会同时起多个 Agent，替用户决定「先热哪一个」
- *    收益不确定，还会白占内存（每个 ≈24MB）。
+ * 1. 群聊仅预热明确指定为群协调人的 Codex，不批量启动群成员。
  * 2. **fire-and-forget**：不 await、不影响响应，失败在适配器里已静默。
  * 3. **配置只用会话行里的值**（cwd / model / systemPrompt / resumeToken）——
  *    与 /api/chat 的取值口径一致，否则首条消息会判成「结构性不符」而重建，
@@ -84,6 +218,9 @@ function prewarmForSession(session: {
   id: string;
   kind?: string | null;
   agent_id?: string | null;
+  group_reply_owner?: string | null;
+  orchestration?: string | null;
+  archived_at?: string | null;
   cwd?: string | null;
   model?: string | null;
   system_prompt?: string | null;
@@ -91,11 +228,15 @@ function prewarmForSession(session: {
   permission_mode?: string | null;
 }): void {
   try {
-    if (nativeDeletionInProgress(session.id)) return;
-    if ((session.kind ?? 'direct') !== 'direct') return;
-    if (!session.agent_id) return;
-    registry.prewarm(session.agent_id, {
+    if (session.archived_at || nativeDeletionInProgress(session.id)) return;
+    const kind = session.kind ?? 'direct';
+    if (kind !== 'direct' && kind !== 'group') return;
+    const agent = kind === 'direct' ? session.agent_id
+      : session.orchestration === 'dispatch' ? session.group_reply_owner : null;
+    if (!agent) return;
+    registry.prewarm(agent, {
       sessionId: session.id,
+      chatKind: kind,
       // 预热不发送任何内容，prompt 只是结构占位
       prompt: '',
       systemPrompt: session.system_prompt ?? undefined,
@@ -150,12 +291,25 @@ export function registerSessionRoutes(app: Express): void {
       let discussionPending = false;
       try { discussionPending = ensureStarterGroup(isRunning); }
       catch (error) { console.warn('[Sessions] 讨论群初始化失败', error); }
-      res.json({ sessions: db.getSessionsWithMessageCounts(req.query.includeArchived === '1'),
+      const includePreview = req.query.includePreview === '1';
+      if (includePreview) res.set('Cache-Control', 'no-store');
+      res.json({ sessions: db.getSessionsWithMessageCounts(req.query.includeArchived === '1', includePreview),
         ...(discussionPending && { discussionPending }) });
     } catch (error: any) {
       console.error("[Sessions] Error:", error);
       res.status(500).json({ error: error?.message || "获取会话失败" });
     }
+  });
+
+  app.post('/api/sessions/:sessionId/read', (req, res) => {
+    const through = req.body?.through;
+    if (!Number.isSafeInteger(through) || through < 1) return res.sendStatus(400);
+    db.markRepliesRead(req.params.sessionId, through);
+    res.sendStatus(204);
+  });
+
+  app.get('/api/sessions/:sessionId/preview', (req, res) => {
+    res.set('Cache-Control', 'no-store').json(db.getSessionPreview(req.params.sessionId) ?? { text: '' });
   });
 
   // 获取单个会话及其消息
@@ -169,12 +323,14 @@ export function registerSessionRoutes(app: Express): void {
       }
 
       const messages = db.getMessagesBySession(sessionId);
+      const speeds = messageSpeeds(sessionId);
       const receipts = session.kind === 'group' ? messageProviderReceipts(sessionId) : undefined;
 
       // 解析 tool_calls / images / blocks 的 JSON。
       // 坏值（历史遗留、手改过库）不能让整个会话打不开，所以逐条兜住。
       const parsedMessages = messages.map(({ kb_refs, ...msg }) => ({
         ...msg,
+        tokensPerSecond: speeds.get(msg.id),
         providerReceipt: receipts?.get(msg.id),
         kbRefs: kb_refs ? parseJsonColumn(kb_refs) : undefined,
         tool_calls: parseJsonColumn(msg.tool_calls),
@@ -250,6 +406,9 @@ export function registerSessionRoutes(app: Express): void {
       if ('expectedAgentId' in (req.body ?? {}) && req.body.expectedAgentId !== (session.agent_id ?? null)) {
         return res.status(409).json({ error: '会话的 Agent 已变更，请重新打开会话。' });
       }
+      if (session.agent_id && boundModelForAgent(session.agent_id, model) === '') {
+        return res.status(409).json({ error: '模型已不可用，请刷新模型列表后重新选择。' });
+      }
       if ((session.model ?? '') === model) {
         return res.json({ success: true, model, switchEvent: null });
       }
@@ -273,7 +432,11 @@ export function registerSessionRoutes(app: Express): void {
   });
 
   // 创建新会话
-  app.post("/api/sessions", (req, res) => {
+  app.post("/api/sessions", (req, res, next) => {
+    // Keep the same access boundary as editing defaults in an existing group.
+    if (req.body?.groupModels !== undefined) return localManagement(req, res, next);
+    next();
+  }, (req, res) => {
     try {
       const {
         model,
@@ -287,6 +450,8 @@ export function registerSessionRoutes(app: Express): void {
         agentIds = null,
         orchestration = null,
         groupReplyOwner = null,
+        groupAutoReview,
+        groupModels,
         // P4：工作目录 + 场景绑定（均可选）
         cwd = null,
         // A62：思考强度档位（可选）。只在该模型真有档位表时才由前端下发，
@@ -329,8 +494,27 @@ export function registerSessionRoutes(app: Express): void {
         ? JSON.stringify(agentIds.filter((v: unknown) => typeof v === 'string'))
         : (typeof agentIds === 'string' ? agentIds : null);
       const groupMembers = parseJsonColumn(agentIdsJson);
+      const defaults: [string, string, string][] = [];
+      if (groupModels !== undefined) {
+        if (kind !== 'group' || !usesGroupModelDefaults(groupMode ?? 'dispatch') || !Array.isArray(groupMembers)
+            || !groupModels || typeof groupModels !== 'object' || Array.isArray(groupModels)) {
+          return res.status(400).json({error:'当前协作方式不支持设置成员默认模型。'});
+        }
+        for (const [agent, selection] of Object.entries(groupModels)) {
+          const selected = selection && typeof selection === 'object' && 'model' in selection ? selection.model : selection;
+          const effort = selection && typeof selection === 'object' && 'reasoningEffort' in selection ? selection.reasoningEffort : '';
+          if (!validMemberModel(groupMembers, agent, selected) || !validMemberEffort(effort)) {
+            const name = groupMembers.includes(agent) && registry.get(agent)?.name;
+            return res.status(400).json({error:name ? name + ' 的模型不可用，请重新选择或跟随助手。' : '请选择本群成员的模型。'});
+          }
+          if (selected || effort) defaults.push([agent, selected, effort]);
+        }
+      }
+      if (groupAutoReview !== undefined && (kind !== 'group' || typeof groupAutoReview !== 'boolean')) {
+        return res.status(400).json({error:'独立验收仅支持群聊中的开关设置。'});
+      }
       if (groupReplyOwner !== null && (kind !== 'group' || !isGroupReplyOwner(groupReplyOwner, Array.isArray(groupMembers) ? groupMembers : []))) {
-        return res.status(400).json({ error: '请选择我的助理或本群成员作为默认回复人。' });
+        return res.status(400).json({ error: '请选择我的助理或本群成员作为群协调人。' });
       }
 
       // A98：按工作目录关联项目。同一个目录的多个会话共用一个项目，
@@ -339,7 +523,7 @@ export function registerSessionRoutes(app: Express): void {
       // 硬塞一个「进程当前目录」会让它的记忆错误地共享到一个假项目里。
       const project = typeof cwd === 'string' && cwd ? getOrCreateProject(cwd) : undefined;
 
-      const session = db.createSession({
+      const create = () => db.createSession({
         id: id ?? uuidv4(),
         archived_at: archived ? now : null,
         sidebar_section: sidebarSection?.trim() || null,
@@ -354,6 +538,7 @@ export function registerSessionRoutes(app: Express): void {
         agent_ids: kind === 'group' ? agentIdsJson : null,
         orchestration: groupMode ?? null,
         group_reply_owner: kind === 'group' ? groupReplyOwner : null,
+        group_auto_review: groupAutoReview ? 1 : 0,
         // P4：工作目录与场景绑定随会话一起落库，刷新后仍在
         cwd: typeof cwd === 'string' && cwd ? cwd : null,
         reasoning_effort: typeof reasoningEffort === 'string' && reasoningEffort ? reasoningEffort : null,
@@ -365,6 +550,12 @@ export function registerSessionRoutes(app: Express): void {
         created_at: now,
         updated_at: now
       });
+
+      const session = defaults.length ? db.withTransaction(() => {
+        const group = create();
+        for (const [agent, selected, effort] of defaults) saveGroupModel(group.id, agent, selected, effort);
+        return group;
+      }) : create();
 
       res.json({ session });
 
@@ -407,6 +598,12 @@ export function registerSessionRoutes(app: Express): void {
       if (modeCheck.error) return res.status(400).json({ error: modeCheck.error });
 
       const updates: Parameters<typeof db.updateSession>[1] = { title, model };
+      if (req.body.groupAutoReview !== undefined) {
+        if (typeof req.body.groupAutoReview !== 'boolean' || db.getSession(sessionId)?.kind !== 'group') {
+          return res.status(400).json({error:'独立验收仅支持群聊中的开关设置。'});
+        }
+        updates.group_auto_review = req.body.groupAutoReview ? 1 : 0;
+      }
       if (sidebarSection !== undefined) {
         if (sidebarSection !== null && (typeof sidebarSection !== 'string' || sidebarSection.trim().length > 40)) {
           return res.status(400).json({ error: '分区名称最多 40 个字符' });
@@ -449,13 +646,13 @@ export function registerSessionRoutes(app: Express): void {
       if (groupReplyOwner !== undefined || updates.agent_ids !== undefined) {
         const session = db.getSession(sessionId);
         if (groupReplyOwner !== undefined && session?.kind !== 'group') {
-          return res.status(400).json({ error: '只有群聊可以设置默认回复人。' });
+          return res.status(400).json({ error: '只有群聊可以设置群协调人。' });
         }
         const parsed = parseJsonColumn(updates.agent_ids ?? session?.agent_ids);
         const members = Array.isArray(parsed) ? parsed : [];
         if (groupReplyOwner !== undefined) {
           if (groupReplyOwner !== null && !isGroupReplyOwner(groupReplyOwner, members)) {
-            return res.status(400).json({ error: '请选择我的助理或本群成员作为默认回复人。' });
+            return res.status(400).json({ error: '请选择我的助理或本群成员作为群协调人。' });
           }
           updates.group_reply_owner = groupReplyOwner;
         } else if (session?.group_reply_owner && !isGroupReplyOwner(session.group_reply_owner, members)) {
@@ -705,30 +902,6 @@ export function registerSessionRoutes(app: Express): void {
     }
   });
 
-  app.get(CHAT_IMAGE_PATH, (req, res) => {
-    const messageId = typeof req.query.messageId === 'string' ? req.query.messageId : '';
-    const source = typeof req.query.source === 'string' ? req.query.source : '';
-    if (!messageId || !chatImageFile(source)) return res.sendStatus(400);
-    const message = db.getMessage(messageId);
-    if (!message) return res.sendStatus(404);
-    const session = db.getSession(message.session_id);
-    if (!session) return res.sendStatus(404);
-
-    const blocks = chatMessageBlocks(message, session);
-    const artifact = message.role === 'assistant' && Array.isArray(blocks) && blocks.some(block =>
-      block?.type === 'artifact' && block.uri === source && typeof block.mediaType === 'string' && block.mediaType.startsWith('image/'));
-    const image = resolveMessageImage(session.cwd || process.cwd(),
-      (message.author_agent_id ?? session.agent_id) === 'codex', message, source, artifact);
-    if (!image?.mime) return res.sendStatus(404);
-    res.set({
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
-      'Cross-Origin-Resource-Policy': 'same-origin',
-    });
-    res.type(image.mime).sendFile(image.abs);
-  });
-
   app.get(VIDEO_PREVIEW_PATH, async (req, res) => {
     const { provider, id } = req.query;
     if (typeof provider !== 'string' || typeof id !== 'string' || !validVideoId(provider, id)) return res.sendStatus(400);
@@ -736,41 +909,49 @@ export function registerSessionRoutes(app: Express): void {
     res.set('Cache-Control', 'private, max-age=600').json(preview);
   });
 
-  app.get([CHAT_VIDEO_PATH, CHAT_AUDIO_PATH, CHAT_DOCUMENT_PATH], (req, res) => {
-    const document = req.path === CHAT_DOCUMENT_PATH;
-    const audio = req.path === CHAT_AUDIO_PATH;
+  // The same original message, type and path checks apply to both locate and read.
+  app.get(chatFileEndpoints, (req, res) => {
     const messageId = typeof req.query.messageId === 'string' ? req.query.messageId : '';
     const source = typeof req.query.source === 'string' ? req.query.source : '';
-    const file = document ? chatDocumentFile(source) : audio ? chatAudioFile(source) : chatVideoFile(source);
-    if (!messageId || !file) return res.sendStatus(400);
-
-    const message = db.getMessage(messageId);
-    if (!message || message.role !== 'assistant') return res.sendStatus(404);
-    const session = db.getSession(message.session_id);
-    if (!session) return res.sendStatus(404);
-
-    // Serve files cited by the saved message, including in chats using the default tool directory.
-    const parseLink = document ? chatDocumentLink : audio ? chatAudioLink : chatVideoLink;
-    const citesFile = (text: string) => text.split('\n').some(line => parseLink(line)?.source === source);
-    if (!citesFile(message.content)) {
-      const blocks = parseJsonColumn(message.blocks);
-      const linked = Array.isArray(blocks) && blocks.some(block => {
-        if (block?.type === 'text' && typeof block.text === 'string') return citesFile(block.text);
-        // An agent can omit its MIME type. The requested and resolved extensions are checked separately.
-        return block?.type === 'artifact' && block.uri === source;
+    const target = chatFileTarget(source);
+    if (!messageId || !target || target.endpoint !== req.path) return res.sendStatus(400);
+    const { file, kind } = target;
+    const context = fileContext(messageId, file);
+    if (!context) return res.sendStatus(404);
+    const { message, root, blocks } = context;
+    const texts = replyTexts(message.content, blocks);
+    const cited = (message.role === 'assistant' || !!context.archive) && replyCitesFile(texts, blocks, target);
+    const dir = root && message.role === 'assistant' ? messageFileDirectory(root, texts, file) : root;
+    if (kind === 'image') {
+      const image = context.archive ? resolveLibraryImage(context.archive, message, source, dir)
+        : resolveMessageImage(dir, context.codex, message, source, cited, context.ownsAntigravityThread)
+          ?? (context.projectless && cited ? desktopDelivery(context.message, target) : null);
+      if (!image?.mime) return res.sendStatus(404);
+      if (req.query.locate === '1') return res.set('Cache-Control', 'no-store').json(chatFileLocation(root, image.abs, message));
+      res.set({
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+        'Cross-Origin-Resource-Policy': 'same-origin',
       });
-      if (!linked) return res.sendStatus(404);
+      return res.type(image.mime).sendFile(image.abs);
     }
 
-    const root = session.cwd || process.cwd();
+    if (!dir || !cited) return res.sendStatus(404);
+    const document = kind === 'document';
+    const audio = kind === 'audio';
     if (/^[A-Za-z]:\//.test(file) && !path.isAbsolute(file)) return res.sendStatus(403);
-    const resolved = resolveInside(root, path.isAbsolute(file) ? path.relative(root, file) : file);
+    const resolved = resolveInside(dir, path.isAbsolute(file) ? path.relative(dir, file) : file);
     if ('error' in resolved) return res.sendStatus(FS_STATUS[resolved.error]);
     const stat = fs.statSync(resolved.abs, { throwIfNoEntry: false });
     if (!stat?.isFile()) return res.sendStatus(404);
     const mime = document ? 'application/octet-stream' : audio ? chatAudioMime(resolved.abs) : chatVideoMime(resolved.abs);
     if (!mime || (document && documentExtension(resolved.abs) !== documentExtension(file))) return res.sendStatus(404);
 
+    if (document && stat.size > 64 * 1024 * 1024) return res.sendStatus(413);
+    if (req.query.locate === '1') {
+      return res.set('Cache-Control', 'no-store').json(chatFileLocation(root, resolved.abs, message));
+    }
     // Express handles byte ranges so the player can start and seek without loading the entire file.
     res.set({
       'Content-Type': mime,
@@ -780,7 +961,6 @@ export function registerSessionRoutes(app: Express): void {
       'Cross-Origin-Resource-Policy': 'same-origin',
     });
     if (document) {
-      if (stat.size > 64 * 1024 * 1024) return res.sendStatus(413);
       res.attachment(path.basename(resolved.abs)).type(mime);
     }
     res.sendFile(resolved.abs);

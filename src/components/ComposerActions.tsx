@@ -98,7 +98,7 @@ function useSource(kind: ComposerTrigger['kind'] | undefined, session: Session |
     async function load(): Promise<Source> {
       if (kind === '$') return { skills: await read<SkillLabel[]>('/api/composer/skills', signal) };
       const info = base && await read<{ github?: string }>(base + '/status', signal);
-      if (!info || !info.github) return { error: en ? 'Bind this chat to a GitHub repository first.' : '请先将会话绑定到 GitHub 仓库。' };
+      if (!info || !info.github) return { error: en ? 'Bind this chat to a GitHub repository first.' : '请先为当前会话绑定 GitHub 仓库。' };
       return { repo: info.github, prs: await read<PullRequestSummary[]>(base + '/pull-requests', signal) };
     }
     // Skip network work when the user immediately completes a Markdown heading.
@@ -348,7 +348,7 @@ export function useComposerActions(options: Options) {
         {items.map((item, i) => <div key={i} className="flex items-center">
           <button type="button" role="option" className="group-composer-option min-w-0" title={item.title || item.label}
             aria-selected={index === i} onPointerDown={event => event.preventDefault()} onClick={item.choose}>
-            {item.model && <ModelAvatar id={item.model.modelId} name={item.model.name} provider={item.model.providerName} size={18} />}
+            {item.model && <ModelAvatar agentId={session?.agentId} id={item.model.modelId} name={item.model.name} provider={item.model.providerName} size={18} />}
             <span>{item.label}</span>
             {item.note && <small>{item.note}</small>}
           </button>

@@ -209,8 +209,8 @@ const log = (o) => { if (LOG) fs.appendFileSync(LOG, JSON.stringify(o) + '\\n');
 
 const argv = process.argv.slice(2);
 const argOf = (f) => { const i = argv.indexOf(f); return i >= 0 ? argv[i+1] : undefined; };
-const sessionId = argOf('--session-id') || ('stub-' + process.pid);
 const resumeId = argOf('--resume');
+const sessionId = resumeId || argOf('--session-id') || ('stub-' + process.pid);
 const permMode = argOf('--permission-mode');
 const model = argOf('--model');
 
@@ -271,6 +271,9 @@ rl.on('line', (line) => {
 });
 
 async function respond(text, n, delayed) {
+  if (text === 'with-child') {
+    send({ type: 'system', subtype: 'init', parent_tool_use_id: 'tool-1', session_id: 'child-session' });
+  }
   if (cfg.emitError) {
     send({ type: 'error', error: 'stub-boom' });
     return;
@@ -501,11 +504,31 @@ async function l2() {
     `starts=${starts(readLog()).length}`
   );
 
+  clearLog();
+  const member = { ...ctx({ sessionId: 'group-member', cwd: root, prompt: 'with-child' }), chatKind: 'group' as const,
+    groupMember: { fullPrompt: 'full' } };
+  const first = await drain(adapter.send(member));
+  const nativeId = first.find(e => e.type === 'init' && e.resumeToken)?.resumeToken as string;
+  say('2-16 子任务不能覆盖群成员编号', !first.some(e => e.resumeToken === 'child-session'));
+  await drain(adapter.send({ ...member, groupMember: undefined, prompt: 'internal' }));
+  const next = { ...member, prompt: 'follow-up', resumeToken: nativeId, model: 'fast-model' };
+  const continued = await drain(adapter.send(next));
+  const groupStarts = starts(readLog());
+  say('2-16 内部任务不保存记录，不挤掉群成员进程', !!nativeId && groupStarts.length === 2 &&
+    (groupStarts[1].argv as string[]).includes('--no-session-persistence') &&
+    continued.some(e => e.type === 'text' && String(e.content).includes('stub-reply-2')));
+  adapter.resetSession(member.sessionId);
+  const resumed = await drain(adapter.send(next));
+  say('2-16 进程重启后沿用群成员编号', starts(readLog()).at(-1)?.resumeId === nativeId &&
+    resumed.some(e => e.type === 'init' && e.resumeToken === nativeId) && resumed.some(e => e.type === 'text'));
+  adapter.resetSession(member.sessionId);
+
   // ---- 2-12 dispose() 回收常驻进程 ----
   console.log('[A107] → 2-12 退出回收');
   clearLog();
   const ev12 = await drain(adapter.send(ctx({ sessionId: 'l2-12', prompt: 'alive' })));
-  say('2-12 前置：这条有回复', ev12.some((e) => e.type === 'text'));
+  say('2-12 前置：这条有回复', ev12.some((e) => e.type === 'text'),
+    ev12.filter(e => e.type === 'error').map(e => String(e.message)).join(','));
   const alivePids = starts(readLog()).map((l) => Number(l.pid)).filter((n) => Number.isFinite(n));
   const isAlive = (pid: number) => {
     try {

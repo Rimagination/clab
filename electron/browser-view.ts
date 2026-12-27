@@ -42,16 +42,18 @@ import path from 'node:path';
 import { clampCaptureRect, type DesignElementPick } from '../shared/design-mode.js';
 import { LEGACY_PASTED_IMAGE_DIRECTORY } from '../shared/pasted-image.js';
 import { refreshCdpDescriptor } from './cdp.js';
+import { createChatPreviewSession, type ChatPreview } from './chat-file.js';
 import { randomUUID } from 'node:crypto';
 import { PREVIEW_TAB_LIMIT, type PreviewFrame, type PreviewTab } from '../shared/browser-tabs.js';
 
 /** 预览视图的 session 分区名。改名字等于丢掉用户已存的站点登录态。 */
 export const BROWSER_PARTITION = 'persist:browser';
 
-/** 只放行这两种协议。`file:` 不放行 —— 预览本地文件用系统打开更合适。 */
+/** 地址栏只接受网页地址。聊天文件单独校验并隔离加载。 */
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 
 export interface BrowserNavState {
+  localFile?: string;
   tabs?: PreviewTab[];
   activeTab?: string;
   url: string;
@@ -315,7 +317,7 @@ export function normalizeBrowserUrl(input: string): string | null {
   return ALLOWED_PROTOCOLS.has(parsed.protocol) && !parsed.username && !parsed.password ? parsed.toString() : null;
 }
 
-type DesktopTab = PreviewTab & { view?: WebContentsView };
+type DesktopTab = PreviewTab & { view?: WebContentsView; file?: ChatPreview; ready?: Promise<boolean> };
 const blank = (): DesktopTab => ({ id: randomUUID(), title: '', url: '' });
 
 export class BrowserPanel {
@@ -338,7 +340,9 @@ export class BrowserPanel {
     if (this.workspace === id) return;
     // Keep live documents within one conversation. Suspend other conversations without saving URLs to disk.
     this.saved.delete(this.workspace);
-    this.saved.set(this.workspace, { tabs: this.snapshot(), active: this.active.id });
+    // File tabs are in-memory snapshots. Never restore them as addresses in a regular web session.
+    const tabs = this.snapshot(this.tabs.filter(t => !t.file));
+    if (tabs.length) this.saved.set(this.workspace, { tabs, active: this.active.id });
     if (this.saved.size > 65) this.saved.delete(this.saved.keys().next().value);
     const restored = this.saved.get(id);
     this.destroy();
@@ -350,8 +354,8 @@ export class BrowserPanel {
     if (this.wantVisible) this.setVisible(true);
   }
 
-  private snapshot(): PreviewTab[] {
-    return this.tabs.map(({ id, url, title }) => ({ id, url, title }));
+  private snapshot(tabs = this.tabs): PreviewTab[] {
+    return tabs.map(({ id, url, title }) => ({ id, url, title }));
   }
 
   private activate(tab: DesktopTab) {
@@ -366,7 +370,31 @@ export class BrowserPanel {
     this.ensureView();
     if (this.wantVisible) this.setVisible(true);
     this.pushState();
-    void refreshCdpDescriptor(tab.url);
+    void refreshCdpDescriptor(tab.view?.webContents.getURL() || tab.url);
+  }
+
+  get workspaceId() { return this.workspace; }
+
+  async openFile(file: ChatPreview, workspace?: string): Promise<boolean> {
+    if (workspace !== this.workspace || !this.win || this.win.isDestroyed()) return false;
+    // A second click reuses the tab, unless the agent has rewritten the file.
+    const previous = this.tabs.find(t => t.file?.key === file.key);
+    if (previous?.file && previous.view && !previous.view.webContents.isDestroyed()
+      && Buffer.compare(previous.file.data, file.data) === 0) {
+      this.activate(previous);
+      return previous.ready ?? false;
+    }
+    const replace = previous ?? (!this.active.file && !this.active.url && !this.view?.webContents.isLoading()
+      ? this.active : undefined);
+    if (!replace && this.tabs.length >= PREVIEW_TAB_LIMIT) return false;
+    const tab: DesktopTab = { ...blank(), title: file.name, file };
+    if (replace) this.tabs[this.tabs.indexOf(replace)] = tab;
+    else this.tabs.push(tab);
+    this.activate(tab);
+    this.disposeView(replace?.view);
+    const loaded = await tab.ready;
+    if (!loaded && this.tabs.includes(tab)) this.tab('close', tab.id);
+    return !!loaded;
   }
 
   tab(action: unknown, id: unknown, input?: unknown): boolean {
@@ -375,7 +403,7 @@ export class BrowserPanel {
       if (!url) return false;
       const old = this.tabs.find(t => t.url === url);
       if (old) { this.activate(old); return true; }
-      if (!this.active.url && !this.view?.webContents.isLoading()) return this.load(url);
+      if (!this.active.file && !this.active.url && !this.view?.webContents.isLoading()) return this.load(url);
       if (!this.tab('new', this.active.id)) return false;
       return this.load(url);
     }
@@ -398,7 +426,7 @@ export class BrowserPanel {
 
   record(id: unknown, enabled: unknown) {
     if (id !== this.active.id || typeof enabled !== 'boolean') return false;
-    if (enabled && !this.active.url) return false;
+    if (enabled && !this.active.url && !this.active.file) return false;
     this.recording = enabled ? { id: this.active.id } : undefined;
     return true;
   }
@@ -441,10 +469,12 @@ export class BrowserPanel {
     if (this.view && !this.view.webContents.isDestroyed()) return this.view;
     if (!this.win || this.win.isDestroyed()) return null;
 
+    const tab = this.active;
+    const preview = tab.file && createChatPreviewSession(tab.file);
     const view = new WebContentsView({
       webPreferences: {
         // 独立分区：与主 session 的 cookie / 缓存 / 登录态隔离
-        session: session.fromPartition(BROWSER_PARTITION),
+        session: preview?.isolated ?? session.fromPartition(BROWSER_PARTITION),
         nodeIntegration: false,
         contextIsolation: true,
         sandbox: true,
@@ -453,7 +483,10 @@ export class BrowserPanel {
     });
 
     const wc = view.webContents;
-    const tab = this.active;
+    if (preview) {
+      wc.once('destroyed', preview.dispose);
+      wc.on('will-attach-webview', event => event.preventDefault());
+    }
     tab.view = view;
     wc.on('before-mouse-event', (_e, mouse) => {
       if (this.recording?.id !== tab.id || mouse.type !== 'mouseDown') return;
@@ -480,7 +513,7 @@ export class BrowserPanel {
 
     // 原网站不能创建窗口。仅在当前可见页面接收新标签链接。
     wc.setWindowOpenHandler(({ url, disposition }) => {
-      if (tab === this.active && this.visible && normalizeBrowserUrl(url)) {
+      if (!preview && tab === this.active && this.visible && normalizeBrowserUrl(url)) {
         if (disposition === 'foreground-tab' || disposition === 'background-tab') this.tab('link',tab.id,url);
         else if (disposition === 'new-window') void shell.openExternal(url);
       }
@@ -495,16 +528,18 @@ export class BrowserPanel {
     // 顶层导航只允许 http/https。站点内的跳转大多会走这里，
     // 放行 file: / javascript: 之类等于给预览视图开一条不该有的路。
     wc.on('will-navigate', (event, url) => {
-      if (!normalizeBrowserUrl(url)) event.preventDefault();
+      if (preview || !normalizeBrowserUrl(url)) event.preventDefault();
     });
     wc.on('will-redirect', (event, url) => {
-      if (!normalizeBrowserUrl(url)) event.preventDefault();
+      if (preview || !normalizeBrowserUrl(url)) event.preventDefault();
     });
 
     const push = () => {
       if (tab.view !== view || wc.isDestroyed()) return;
-      tab.url = normalizeBrowserUrl(wc.getURL()) || tab.url;
-      tab.title = wc.getTitle().slice(0,200);
+      if (!preview) tab.url = normalizeBrowserUrl(wc.getURL()) || tab.url;
+      const title = wc.getTitle().slice(0, 200);
+      tab.title = tab.file && (tab.file.type.startsWith('image/') || !title || title.startsWith('clab-preview:'))
+        ? tab.file.name : title;
       this.pushState();
     };
     wc.on('did-navigate', () => {
@@ -534,7 +569,8 @@ export class BrowserPanel {
     // P3：视图一建出来就把它的 target 解析给 Agent —— 这时还是 about:blank，
     // 靠「排除应用自己的窗口」认；导航之后 did-navigate 会再刷一次。
     void refreshCdpDescriptor(view.webContents.getURL());
-    if (tab.url) void wc.loadURL(tab.url).catch(() => {});
+    if (preview) tab.ready = wc.loadURL(preview.url).then(() => true, () => false);
+    else if (tab.url) void wc.loadURL(tab.url).catch(() => {});
     return view;
   }
 
@@ -559,9 +595,7 @@ export class BrowserPanel {
     // （React 的两个 effect 顺序 + 异步 IPC），那时视图还没显示过。
     // 只认 visible 的话，这个顺序下视图永远不会被显示出来。
     if (this.view && this.wantVisible && clean.width > 0 && clean.height > 0) {
-      this.view.setBounds(clean);
-      this.view.setVisible(true);
-      this.visible = true;
+      this.setVisible(true);
     }
   }
 
@@ -578,6 +612,8 @@ export class BrowserPanel {
     if (this.bounds.width > 0 && this.bounds.height > 0) {
       view.setBounds(this.bounds);
       view.setVisible(true);
+      // A minimized tab may have stopped submitting frames while hidden.
+      if (!this.visible && this.active.file) view.webContents.invalidate();
       this.visible = true;
     }
   }
@@ -590,6 +626,7 @@ export class BrowserPanel {
   load(input: string): boolean {
     const url = normalizeBrowserUrl(input);
     if (!url) return false;
+    if (this.active.file) return this.tab('link', this.active.id, url);
     const view = this.ensureView();
     if (!view) return false;
     this.active.url = url;
@@ -704,8 +741,9 @@ export class BrowserPanel {
     const wc = this.view.webContents;
     const next: BrowserNavState = {
       ...tabs,
-      url: wc.getURL(),
-      title: wc.getTitle(),
+      localFile: this.active.file?.name,
+      url: this.active.file ? '' : wc.getURL(),
+      title: this.active.file ? this.active.title : wc.getTitle(),
       canGoBack: wc.navigationHistory.canGoBack(),
       canGoForward: wc.navigationHistory.canGoForward(),
       loading: wc.isLoading(),

@@ -283,10 +283,11 @@ function scanClaude(home: string, add: AddFn): void {
 }
 
 // ── Codex（保守的正则逐行解析，不引入 TOML 依赖）────────────────────────────
-function scanCodex(home: string, add: AddFn): void {
-  const raw = readText(path.join(home, '.codex', 'config.toml'));
+function scanCodex(home: string, env: NodeJS.ProcessEnv, add: AddFn): void {
+  // Match the runtime and readCodexDefaultModel, including isolated Codex profiles.
+  const raw = readText(path.join(env.CODEX_HOME || path.join(home, '.codex'), 'config.toml'));
   if (raw === null) return;
-  const source = '~/.codex/config.toml';
+  const source = env.CODEX_HOME ? '$CODEX_HOME/config.toml' : '~/.codex/config.toml';
   const agentIds = CLI_CONFIG_AGENT_MAP.codex;
   const lines = raw.split(/\r?\n/);
   // 预扫一遍：model_provider 是 provider 选择器，**不是模型名** —— 只看它在不在，
@@ -343,11 +344,17 @@ function scanOpenCode(home: string, add: AddFn): void {
     for (const pname of Object.keys(provider)) {
       const p = provider[pname];
       if (!isObj(p)) continue;
-      if (hasOwn(p, 'model')) add(p.model, `${source} provider.${pname}.model`, agentIds);
+      // OpenCode addresses a model by provider/model. The same local key may
+      // exist at another endpoint, so never collapse it to the bare model name.
+      const addScoped = (value: unknown, field: string) => {
+        const id = cleanModelId(value);
+        if (id) add(id.startsWith(pname + '/') ? id : pname + '/' + id, `${source} provider.${pname}.${field}`, agentIds);
+      };
+      if (hasOwn(p, 'model')) addScoped(p.model, 'model');
       const models = isObj(p.models) ? p.models : null;
       if (!models) continue;
       for (const mid of Object.keys(models)) {
-        add(mid, `${source} provider.${pname}.models`, agentIds);
+        addScoped(mid, 'models');
       }
     }
   }
@@ -387,7 +394,7 @@ export function listCliConfiguredModels(
     const collector = makeCollector();
     // 顺序即「先命中」的顺序：claude → codex → opencode → env
     scanClaude(home, collector.add);
-    scanCodex(home, collector.add);
+    scanCodex(home, env, collector.add);
     scanOpenCode(home, collector.add);
     scanEnv(env, collector.add);
     return collector.finish();

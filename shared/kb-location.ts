@@ -31,6 +31,8 @@ export function citationPageLabel(
 ): string | undefined {
   const pdf = citationPdfLocation(ref);
   if (pdf) return locale === 'en' ? `PDF page ${pdf.page}` : `PDF 第 ${pdf.page} 页`;
+  const physical = ref.sourceType === 'native' && ref.locator?.match(/^PDF 第 ([1-9]\d{0,6}) 页$/);
+  if (physical) return locale === 'en' ? `PDF page ${physical[1]}` : ref.locator;
   const printed = ref.sourceType === 'native' && ref.locator?.match(/ · 页 ([^·\r\n]{1,24})(?= · |$)/u);
   if (!printed) return undefined;
   const page = printed[1].trim();

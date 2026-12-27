@@ -15,7 +15,7 @@
  *   会话文件由厂商写（每次 canary 会多一个微小会话，TTL 30 分钟限制了量级）；
  * - **工具全拒**：ping 不需要工具，`allowedTools: []` 全部拒绝（SendContext
  *   的排他语义），杜绝「检测时顺手改了用户文件」；
- * - **首段正文即中止**：拿到可用性证据后立刻 abort；
+ * - **收到正文并正常完成**：部分回复后又报错不能判为成功；
  * - **frequency**：自动触发每 Agent 每 TTL 至多一次；手动「重新检测」不受限；
  * - **不假装实时**：两次 canary 之间名册显示的是上次结果，UI 会带时间。
  */
@@ -105,6 +105,7 @@ export async function runCanary(
       return { class: 'binary_broken', at: new Date().toISOString(), source: 'canary', detail: '本机形态无法无头调用' };
     }
 
+    if (registry.isSending(agentId)) return failure('unknown', '助手正在执行任务，请稍后测试。');
     const kind = info.kind;
     const wasReady = info.status.availability === 'ready' || info.diagnostic?.class === 'auth_expired';
     registry.recordCanary(agentId, { state: 'checking', at: new Date().toISOString() });
@@ -120,7 +121,9 @@ export async function runCanary(
       const stream = registry.stream(agentId, {
         sessionId,
         prompt: 'Reply with only the word PONG.',
-        permissionMode: 'default',
+        permissionMode: 'plan',
+        pureMode: true,
+        conversationOnly: true,
         // ping 不需要任何工具：[] = 全部拒绝（SendContext 的排他语义）
         allowedTools: [],
         answerLanguage: 'auto',
@@ -129,6 +132,7 @@ export async function runCanary(
       if (!stream) {
         return finish(agentId, failure('binary_broken', '通道不可用（provider 未注册或已下架）'));
       }
+      let answered = false;
       for await (const ev of stream) {
         if (ev.type === 'error') {
           const cls = classifyErrorMessage(ev.message);
@@ -139,8 +143,8 @@ export async function runCanary(
           return finish(agentId, failure(diagClass, ev.message));
         }
         // 握手、思考和工具事件可能在模型拒绝请求之前到达。
-        if (ev.type === 'text' && ev.content.trim()) {
-          ac.abort();
+        if (ev.type === 'text' && ev.content.trim()) answered = true;
+        if (ev.type === 'done' && answered && !ac.signal.aborted) {
           return finish(agentId, { class: 'ok', at: new Date().toISOString(), source: 'canary' });
         }
         // init / usage / raw 等继续等
@@ -195,6 +199,8 @@ export function scheduleAutoCanaries(agentIds: string[]): void {
   if (loadPrefs().canaryEnabled !== true) return;
   const now = Date.now();
   const runnable = agentIds.filter(id => {
+    // MiMo 的真实调用会写入用户可见的桌面会话。
+    if (id === 'mimo-desktop') return false;
     if (inflight.has(id)) return false;
     const info = registry.get(id);
     if (!info) return false;

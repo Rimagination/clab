@@ -28,24 +28,10 @@ export default defineConfig({
     }
   },
   build: {
-    /**
-     * 原先全站打成单 chunk，产物 3.9 MB。
-     *
-     * 三个实际问题：
-     *   1. V8 解析一个 3.9 MB 的脚本是几百毫秒的阻塞，首屏白屏时间被拉长；
-     *   2. 改一行业务代码，整个 vendor 的 hash 就变，缓存全部失效；
-     *   3. Rollup 每次构建都警告 chunk > 500 kB。
-     *
-     * 真正的解法不是「把 vendor 切碎」，而是**让首屏不需要的东西别进首屏**：
-     * 消息渲染链（chat 组件 + cherry-markdown + mermaid + katex）约 2 MB，
-     * 只在真的看消息时才用得到。配合 App.tsx 里对 ChatPage 的懒加载，
-     * 这部分才被真正推迟。
-     *
-     * 注意：打包态 Electron 是通过 `http://127.0.0.1:<port>` 托管 dist 的
-     * （见 electron/main.ts），不是 file:// —— 所以多 chunk 的 ES module
-     * 加载不会被 CORS 拦。这一点是分包能成立的前提，别改成 loadFile。
-     */
+    // 聊天与扩展审阅在同一入口加载，避免运行中的窗口在更新后请求旧聊天脚本。
+    // 远程页面和 PDF 等独立功能仍按需加载。
     rollupOptions: {
+      input: { index: 'index.html', monitor: 'monitor.html' },
       output: {
         /**
          * 只把 React 运行时单独拆出来，其余全部交给 Rollup 自动决定。

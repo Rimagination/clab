@@ -98,8 +98,9 @@ function decide(expiresAt: number | null, hasRefresh: boolean): CredentialVerdic
  * Codex：`~/.codex/auth.json`。
  * 结构（本机实测）：`tokens.id_token` / `tokens.refresh_token` / `OPENAI_API_KEY`。
  */
-export function inspectCodexCredentials(home = os.homedir()): CredentialVerdict {
-  const file = path.join(home, '.codex', 'auth.json');
+export function inspectCodexCredentials(home?: string): CredentialVerdict {
+  const root = home === undefined && process.env.CODEX_HOME?.trim() || path.join(home ?? os.homedir(), '.codex');
+  const file = path.join(root, 'auth.json');
   if (!quietStat(file)) return { state: 'absent' };
   try {
     const raw = readJson(file) as {

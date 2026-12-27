@@ -1,6 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate, useNavigationType } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, CircleArrowUp, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ChevronDown, CircleArrowUp, PanelLeftClose, PanelLeftOpen, PictureInPicture2 } from 'lucide-react';
+import { CloseWindowDialog } from './CloseWindowDialog';
+import { ContextMenu } from './ContextMenu';
+import { desktopMonitor } from '../monitor/bridge';
 import { useUpdateNotice } from '../hooks/useAppUpdate';
 import { useTranslation } from '../i18n';
 import { APP_CONFIG } from '../config';
@@ -119,6 +122,31 @@ function CaptionButton({
   );
 }
 
+function ProductMenu() {
+  const { t } = useTranslation();
+  const [accent] = useAccentPreset();
+  const [menu, setMenu] = useState<{ x: number; y: number; anchor: HTMLElement }>();
+  const product = <>
+    <img src={accentLogoFor(accent)} alt="" width={22} height={22} draggable={false} className="shrink-0" data-brand-logo={accent} />
+    <span>{APP_CONFIG.name}</span>
+  </>;
+  const label = t('settings.monitor');
+  return <span data-titlebar-product className="tc-type-item flex h-8 shrink-0 items-center px-1"
+    style={{ marginLeft: 'var(--tc-column-gap)' }}>
+    {desktopMonitor?.fold ? <button type="button" className="tc-pane-button gap-2 px-2" data-monitor-menu
+      aria-label={APP_CONFIG.name + ' ' + label} aria-haspopup="menu" aria-expanded={!!menu} title={label}
+      onClick={event => {
+        const bounds = event.currentTarget.getBoundingClientRect();
+        setMenu(menu ? undefined : { x: bounds.left, y: bounds.bottom + 5, anchor: event.currentTarget });
+      }}>
+      {product}<ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+    </button> : <span className="flex items-center gap-2 px-2">{product}</span>}
+    {menu && <ContextMenu {...menu} label={label} onClose={() => setMenu(undefined)} items={[
+      { key: 'fold-auto', label: t('settings.fold.auto'), icon: <PictureInPicture2 size={16}/>, onSelect: () => desktopMonitor?.fold?.() },
+    ]} />}
+  </span>;
+}
+
 function UpdateNotice() {
   const { phase, label, open } = useUpdateNotice();
   return (
@@ -151,7 +179,6 @@ export function TitleBar({
   onToggleSidebar?: () => void;
 }) {
   const { t } = useTranslation();
-  const [accent] = useAccentPreset();
   const navigate = useNavigate();
   const { key: locationKey } = useLocation();
   const navigationType = useNavigationType();
@@ -221,14 +248,8 @@ export function TitleBar({
         borderBottom: '1px solid var(--tc-divider)',
       }}
     >
-      <span
-        data-titlebar-product
-        className="tc-type-item flex h-8 shrink-0 items-center gap-2 px-3"
-        style={{ marginLeft: 'var(--tc-column-gap)' }}
-      >
-        <img src={accentLogoFor(accent)} alt="" width={22} height={22} draggable={false} className="shrink-0" data-brand-logo={accent} />
-        <span>{APP_CONFIG.name}</span>
-      </span>
+      <CloseWindowDialog />
+      <ProductMenu />
       <div className="flex shrink-0 items-center" role="group" aria-label={t('titleBar.navigation')}>
         <button type="button" className="tc-pane-button" data-titlebar-history="back"
           disabled={!canGoBack} onClick={() => navigate(-1)}

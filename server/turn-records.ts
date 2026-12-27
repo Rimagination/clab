@@ -1,6 +1,7 @@
+import { measuredTps } from '../shared/output-speed.js';
 import type { Express } from 'express';
 import db, { getSession, type DbMessage } from './db.js';
-import { captureTurnWorkspace, readTurnChange, revertTurnChange, setTurnReviewMark, turnChangeEditorTarget, turnFiles, turnWorkspaceForMessage } from './turn-files.js';
+import { captureTurnWorkspace, readTurnChange, revertTurnChange, revertTurnEdits, setTurnReviewMark, turnChangeEditorTarget, turnEditSummary, turnFiles, turnWorkspaceForMessage } from './turn-files.js';
 import { readFormulaEvidence } from '../shared/formula-review.js';
 import { sumTurnUsage, usageValue, type GroupTurnUsage, type TurnUsageEntry, type TurnUsageReport } from '../shared/turn-usage.js';
 import type { TurnProviderReceipt } from '../shared/turn-provider-receipt.js';
@@ -98,6 +99,13 @@ export function parseProviderReceipt(raw: string | null): TurnProviderReceipt | 
   } catch { return undefined; }
 }
 
+export function messageSpeeds(sessionId: string) {
+  const rows = db.prepare(`SELECT message_id, output_tokens, text_span_ms FROM turn_usage
+    WHERE session_id=? AND message_id IS NOT NULL AND status='ok' AND output_tokens>0 AND text_span_ms>=1`)
+    .all(sessionId) as unknown as { message_id: string; output_tokens: number; text_span_ms: number }[];
+  return new Map(rows.map(row => [row.message_id, measuredTps('ok', row.output_tokens, row.text_span_ms)]));
+}
+
 export function messageProviderReceipts(sessionId: string) {
   const rows = db.prepare(`SELECT message_id, provider_receipt FROM turn_usage
     WHERE session_id=? AND message_id IS NOT NULL AND provider_receipt IS NOT NULL`).all(sessionId) as
@@ -117,7 +125,9 @@ type UsageMessage = Pick<DbMessage, 'id' | 'role' | 'created_at' | 'author_agent
 
 export function startGroupTurnTiming(sessionId: string, roundId: string, started: number) {
   try {
-    db.prepare("INSERT INTO group_turn_timing (id, session_id, started, status) VALUES (?, ?, ?, 'running')")
+    db.prepare(`INSERT INTO group_turn_timing (id, session_id, started, status) VALUES (?, ?, ?, 'running')
+      ON CONFLICT(id) DO UPDATE SET status='running', ended=NULL
+      WHERE group_turn_timing.session_id=excluded.session_id AND group_turn_timing.status<>'running'`)
       .run(roundId, sessionId, started);
   } catch { /* Usage history must not interrupt a run. */ }
 }
@@ -126,10 +136,11 @@ export function startGroupTurnTiming(sessionId: string, roundId: string, started
  * Only this group's completed work calls count. Skip cancellations and tool-only phases. */
 export function teamHistory(sessionId: string, roundId: string) {
   const history = new Map<string, MemberHistory>();
-  const rows = db.prepare(`SELECT agent_id, status, cost_usd FROM turn_usage
+  const rows = db.prepare(`SELECT agent_id, status, cost_usd, first_text_ms FROM turn_usage
     WHERE session_id=? AND round_id<>? AND phase='work' AND status IN ('ok','error')
     ORDER BY ended DESC, rowid DESC LIMIT 240`).all(sessionId, roundId);
   const prices = new Map<string, number[]>();
+  const timings = new Map<string, number[]>();
   for (const row of rows) {
     const id = String(row.agent_id);
     const record = history.get(id) ?? { successes: 0, failures: 0 };
@@ -137,11 +148,21 @@ export function teamHistory(sessionId: string, roundId: string) {
     if (row.status === 'ok') record.successes++;
     else record.failures++;
     history.set(id, record);
+    if (row.status === 'ok' && typeof row.first_text_ms === 'number' && Number.isFinite(row.first_text_ms) && row.first_text_ms > 0) {
+      const values = timings.get(id) ?? [];
+      values.push(row.first_text_ms);
+      timings.set(id,values);
+    }
     if (row.status === 'ok' && typeof row.cost_usd === 'number' && Number.isFinite(row.cost_usd) && row.cost_usd >= 0) {
       const list = prices.get(id) ?? [];
       list.push(row.cost_usd);
       prices.set(id, list);
     }
+  }
+  for (const [id, values] of timings) {
+    if (values.length < 3) continue;
+    values.sort((a,b) => a-b);
+    history.get(id)!.medianFirstTextMs = (values[Math.floor((values.length - 1)/2)] + values[Math.floor(values.length/2)]) / 2;
   }
   for (const [id, values] of prices) {
     values.sort((a,b) => a-b);
@@ -203,6 +224,7 @@ export function finishTurnUsage(id: string, status: string, usage?: TurnUsageRep
         status === 'ok' && tokens === null && usage?.tokensOmitted ? 1 : 0, usageValue(usage?.qoderCredits),
         usageValue(usage?.qoderSessionCredits), usageValue(usage?.trafficBytes), id);
   } catch { /* Usage history must not interrupt a run. */ }
+  return measuredTps(status, usageValue(usage?.outputTokens), usageValue(usage?.textSpanMs) ?? usageValue(timing?.textSpanMs));
 }
 
 export function reconcileTurnUsage() {
@@ -283,17 +305,43 @@ function groupTurnUsage(sessionId: string): GroupTurnUsage[] {
   });
 }
 
-export function getReviewableMessageIds(sessionId: string): string[] {
-  const rows = db.prepare(`SELECT DISTINCT usage.message_id AS id
+export function getTurnReviewTargets(sessionId: string) {
+  const rows = db.prepare(`SELECT usage.message_id AS id, usage.round_id AS roundId
     FROM turn_usage AS usage JOIN messages ON messages.id=usage.message_id AND messages.session_id=usage.session_id
-    WHERE usage.session_id=? AND usage.message_id IS NOT NULL AND EXISTS (
+    WHERE usage.session_id=? AND messages.role='assistant' AND usage.phase IS NOT 'prompt-suggestion' AND EXISTS (
       SELECT 1 FROM turn_file_changes WHERE session_id=usage.session_id AND round_id=usage.round_id
-    )`).all(sessionId) as { id: string }[];
-  return rows.map(row => row.id);
+    ) ORDER BY messages.created_at DESC, messages.rowid DESC, usage.started DESC`).all(sessionId) as { id: string; roundId: string }[];
+  // A group turn can have many speakers but has just one workspace snapshot.
+  const seen = new Set<string>();
+  const reviewRounds = rows.filter(row => {
+    if (seen.has(row.roundId)) return false;
+    seen.add(row.roundId);
+    return true;
+  });
+  return { reviewableMessageIds: [...new Set(rows.map(row => row.id))], reviewRounds };
+}
+
+export function getReviewableMessageIds(sessionId: string): string[] {
+  return getTurnReviewTargets(sessionId).reviewableMessageIds;
 }
 
 export function registerTurnRecordRoutes(app: Express) {
   const base = '/api/sessions/:sessionId/turn-records';
+  app.get(base + '/edits/:roundId', (req, res) => {
+    const summary = turnEditSummary(req.params.sessionId, req.params.roundId);
+    if (!summary.files.length) return res.sendStatus(404);
+    res.set('Cache-Control', 'no-store').json(summary);
+  });
+  app.post(base + '/edits/:roundId/revert', (req, res) => {
+    const ids = req.body?.confirmation;
+    if (!Array.isArray(ids) || !ids.length || !ids.every(id => typeof id === 'string')) return res.sendStatus(400);
+    try {
+      revertTurnEdits(req.params.sessionId, req.params.roundId, ids);
+      res.json({ ok: true });
+    } catch {
+      res.status(409).json({ error: '未能撤销全部改动，请重新核对文件。' });
+    }
+  });
   app.get(base + '/usage', (req, res) => {
     const session = getSession(req.params.sessionId);
     if (session?.kind !== 'group') return res.sendStatus(404);

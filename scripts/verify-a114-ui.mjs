@@ -20,7 +20,7 @@ import { extname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_TEST_WEB_DIR || join(ROOT, 'dist');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
 const OUT = join(ROOT, '.render-check');
@@ -358,7 +358,7 @@ try {
   await page.locator('button[aria-label="通讯录"]').click();
   await page.waitForTimeout(900);
   // 展开右上角「+」菜单
-  await page.locator('button[aria-label="添加"]').click();
+  await page.locator('[data-contacts-get-agents]').click();
   await page.waitForTimeout(250);
   const menuItem = page.locator('[data-contacts-add-provider]');
   const hasItem = (await menuItem.count()) > 0;
@@ -385,7 +385,22 @@ try {
   await section.locator('[data-service-back]').click();
   await section.locator('[data-service-back]').click();
   await section.locator('[data-provider-add]').click();
-  await section.locator('[data-add-direct]').click();
+  // 新建服务已迁至服务选择器，旧版直连厂商使用「编辑」进入同一张连接表单。
+  const legacyAdd = await section.locator('[data-add-direct]').count();
+  if (legacyAdd) await section.locator('[data-add-direct]').click();
+  else {
+    await section.locator('[data-service-picker] [data-service-brand="custom"]').waitFor();
+    await section.locator('[data-service-back]').click();
+    await row.click();
+    await page.route('**/api/agents/custom/test', route => route.fulfill({ json: { ok: false,
+      error: 'HTTP 401 fixture-error' } }), { times: 1 });
+    await section.locator('[data-test-service]').click();
+    await section.locator('[data-assistant-handoff="model"]').waitFor();
+    await section.locator('[data-test-service]').click();
+    await section.locator('[data-shared-provider-test="ok"]').waitFor();
+    if (await section.locator('[data-assistant-handoff="model"]').count()) failures.push('重试成功后仍显示助理入口');
+    await section.locator('[data-edit-service]').click();
+  }
   const editor = page.locator('[data-provider-editor]');
   await page.waitForTimeout(400);
   const opened = (await editor.count()) === 1;
@@ -397,6 +412,7 @@ try {
     if (fieldCount !== 5) failures.push(`编辑器字段数 = ${fieldCount}（期望 5：名称/格式/地址/Key/模型）`);
     console.log(fieldCount === 5 ? '  ✓ 五个字段齐全' : `  ❌ 字段数 = ${fieldCount}`);
 
+    if (legacyAdd) {
     // 预设只填地址与格式，不写死模型
     await page.locator('[data-provider-preset="deepseek"]').click();
     await page.waitForTimeout(250);
@@ -429,6 +445,11 @@ try {
     if (!gemOk) failures.push(`切到 Gemini 后名称/最终地址没跟上：${gemName} / ${gemText.slice(0, 160)}`);
     console.log(gemOk ? '  ✓ 换方言后最终地址跟着变（模型名进路径）' : `  ❌ Gemini 地址 [${gemText.slice(0, 160)}]`);
 
+    } else {
+      const url = await editor.locator('[data-provider-final-url]').innerText();
+      if (!url.includes('https://api.deepseek.com/v1/chat/completions')) failures.push('已有服务的对话地址未正确显示');
+      await editor.getByRole('button', { name: '清空', exact: true }).click();
+    }
     // 拉清单 → 默认全选
     await page.locator('[data-provider-fetch-models]').click();
     await page.waitForTimeout(500);
@@ -455,6 +476,14 @@ try {
     const steps = await page.locator('[data-provider-step]').count();
     if (!resultOk || steps !== 2) failures.push(`测试连接结果不对：ok=${resultOk} steps=${steps}`);
     console.log(resultOk && steps === 2 ? '  ✓ 测试连接展示两步结果' : `  ❌ 测试结果 [ok=${resultOk} steps=${steps}]`);
+
+    const handoff = editor.locator('[data-assistant-handoff="model"]');
+    if (await handoff.count()) failures.push('连接正常时不应显示助理排查入口');
+    await page.route('**/api/agents/custom/test', route => route.fulfill({ status: 401,
+      json: { error: 'HTTP 401 mock-auth-error' } }), { times: 1 });
+    await page.locator('[data-provider-test]').click();
+    await handoff.waitFor({ timeout: 6000 });
+    console.log('  ✓ 模型连接失败后可交给助理处理');
 
     // 保存失败 → 后端 400 的文案必须显示出来（不能静默）
     await page.locator('[data-provider-save]').click();

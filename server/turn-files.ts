@@ -4,7 +4,7 @@ import path from 'node:path';
 import db from './db.js';
 import { resolveInside } from './fs.js';
 import { git } from './worktree.js';
-import { compareTurnFiles, textWithRevertedHunks } from '../shared/turn-review-diff.js';
+import { compareTurnFiles, textWithRevertedHunks, turnLineCounts, type TurnEditSummary } from '../shared/turn-review-diff.js';
 
 const MAX_FILE = 512 * 1024;
 const MAX_TOTAL = 24 * 1024 * 1024;
@@ -106,32 +106,33 @@ async function scan(root: string, recordOutputs = false): Promise<FileScan> {
   }
   // Incomplete enumeration cannot establish whether a newly listed file already existed.
   if (paths.length > MAX_ENTRIES) throw new Error('scan-limit');
-  for (const rel of paths) {
+  // 小批量并发读取，按原路径顺序入账。先完成安全检查再读取内容，保留所有大小限制。
+  async function readEntry(rel: string) {
     const absolute = path.join(root, rel);
     try {
       const stats = await io.lstat(absolute);
-      if (!stats.isFile() || stats.nlink > 1 || await io.realpath(absolute) !== absolute) {
-        files.set(rel, null);
-        partial = true;
-        continue;
-      }
+      if (!stats.isFile() || stats.nlink > 1 || await io.realpath(absolute) !== absolute) return null;
       outputs?.set(rel, { size: stats.size, modified: stats.mtimeMs, changed: stats.ctimeMs });
-      if (stats.size > MAX_FILE) {
-        files.set(rel, null);
-        partial = true;
-        continue;
-      }
+      if (stats.size > MAX_FILE) return null;
       const bytes = await io.readFile(absolute);
       total += bytes.length;
       if (total > MAX_TOTAL || bytes.length > MAX_FILE) throw new Error('scan-limit');
-      if (bytes.includes(0)) throw new Error('binary');
-      files.set(rel, { text: utf8.decode(bytes), mode: stats.mode & 0o777, modified: stats.mtimeMs, changed: stats.ctimeMs });
+      if (bytes.includes(0)) return null;
+      return { text: utf8.decode(bytes), mode: stats.mode & 0o777, modified: stats.mtimeMs, changed: stats.ctimeMs };
     } catch (error) {
       if ((error as Error).message === 'scan-limit') throw error;
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      files.set(rel, null);
-      partial = true;
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : null;
     }
+  }
+  const batchSize = 8;
+  for (let i = 0; i < paths.length; i += batchSize) {
+    const batch = paths.slice(i, i + batchSize);
+    const entries = await Promise.all(batch.map(readEntry));
+    entries.forEach((entry, index) => {
+      if (entry === undefined) return;
+      if (entry === null) partial = true;
+      files.set(batch[index], entry);
+    });
   }
   return { files, outputs, partial };
 }
@@ -307,7 +308,32 @@ export function turnChangeEditorTarget(session: string, id: string, side: 'befor
   } catch { return null; }
 }
 
-export function revertTurnChange(session: string, id: string, key?: string) {
+/** A chat preview never needs the workspace root, file bodies or tool logs. */
+export function turnEditSummary(session: string, round: string): TurnEditSummary {
+  const { status, changes } = turnFiles(session, round);
+  const deadline = performance.now() + 160;
+  const files = changes.map(change => {
+    const snapshot = performance.now() < deadline && readTurnChange(session, change.id);
+    const counts = snapshot ? turnLineCounts(snapshot.before, snapshot.after) : { added: null, removed: null };
+    return { id: change.id, path: change.path, ...counts, reverted: !!change.revertedAt,
+      partiallyReverted: !change.revertedAt && change.revertedHunks.length > 0 };
+  });
+  return { partial: status === 'partial', files };
+}
+
+/** Check the entire selection before writing, then recheck each file immediately before replacing it. */
+export function revertTurnEdits(session: string, round: string, confirmed: string[]) {
+  const { status, changes } = turnFiles(session, round);
+  const remaining = changes.filter(change => !change.revertedAt);
+  if (!['ready', 'partial'].includes(status) || !remaining.length || remaining.length !== confirmed.length ||
+      remaining.some((change, index) => change.id !== confirmed[index])) {
+    throw new Error('改动清单已更新，请重新核对。');
+  }
+  for (const change of remaining) revertTurnChange(session, change.id, undefined, true);
+  for (const change of remaining) revertTurnChange(session, change.id);
+}
+
+export function revertTurnChange(session: string, id: string, key?: string, checkOnly = false) {
   const change = changeOf(session, id);
   if (!change) throw new Error('找不到这次改动。');
   if (change.reverted_at) {
@@ -341,6 +367,7 @@ export function revertTurnChange(session: string, id: string, key?: string) {
   if (!matches(expected) && (key === undefined || !matches(replacement))) {
     throw new Error('文件在这轮之后又有改动，请重新核对。');
   }
+  if (checkOnly) return;
   if (!matches(replacement) && replacement === null) fs.unlinkSync(file);
   if (!matches(replacement) && replacement !== null) {
     const temp = path.join(parent.abs, '.' + randomUUID() + '.clab-revert');

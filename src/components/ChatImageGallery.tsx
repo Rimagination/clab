@@ -1,33 +1,23 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ImageOff, Maximize2 } from 'lucide-react';
-import { ImageViewer } from 'tdesign-react';
+import { AttachmentViewer, useAttachmentMenu, type AttachmentTarget } from './AttachmentMenu';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
 import '../answer/reading.css';
 
-export type ChatImage = {
+export type ChatImage = Pick<AttachmentTarget, 'path' | 'sessionId' | 'citation'> & {
   alt: string;
+  name?: string;
   src?: string;
   request?: string;
   note?: string;
 };
 
-export function ChatImageGallery({ images, title, caption, standalone = false, errorLabel, errorAction }: {
-  images: readonly ChatImage[];
-  title?: string;
-  caption?: ReactNode;
-  standalone?: boolean;
-  errorLabel?: string;
-  errorAction?: ReactNode;
-}) {
-  const { t } = useTranslation();
+export function useChatImageAssets(images: readonly ChatImage[], attempt = 0) {
   const frame = useRef<HTMLElement>(null);
-  const focusReturn = useRef<HTMLButtonElement | null>(null);
   const [visible, setVisible] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const [viewed, setViewed] = useState<number>();
-  const [invalid, setInvalid] = useState<ReadonlySet<string>>(new Set());
-  const [assets, setAssets] = useState<{ key: string; attempt: number; urls: Record<string, string | null> }>();
+  type Asset = { url: string; blob: Blob };
+  const [assets, setAssets] = useState<{ key: string; attempt: number; urls: Record<string, Asset | null> }>();
   const requests = JSON.stringify([...new Set(images.flatMap(image => image.request ? [image.request] : []))]);
 
   useEffect(() => {
@@ -46,11 +36,11 @@ export function ChatImageGallery({ images, title, caption, standalone = false, e
     if (!visible) return;
     const controller = new AbortController();
     const objectUrls: string[] = [];
-    const update = (path: string, url: string | null) => {
+    const update = (path: string, asset: Asset | null) => {
       if (controller.signal.aborted) return;
       setAssets(previous => ({
         key: requests, attempt,
-        urls: { ...(previous?.key === requests && previous.attempt === attempt ? previous.urls : {}), [path]: url },
+        urls: { ...(previous?.key === requests && previous.attempt === attempt ? previous.urls : {}), [path]: asset },
       }));
     };
     for (const path of JSON.parse(requests) as string[]) {
@@ -60,7 +50,7 @@ export function ChatImageGallery({ images, title, caption, standalone = false, e
         if (controller.signal.aborted) return;
         const url = URL.createObjectURL(blob);
         objectUrls.push(url);
-        update(path, url);
+        update(path, { url, blob });
       }).catch(() => update(path, null));
     }
     return () => {
@@ -70,10 +60,31 @@ export function ChatImageGallery({ images, title, caption, standalone = false, e
   }, [visible, requests, attempt]);
 
   const tiles = images.map(image => {
-    const url = image.request
-      ? assets?.key === requests && assets.attempt === attempt ? assets.urls[image.request] : undefined
-      : image.src ?? null;
-    return { ...image, url: visible ? url : undefined };
+    const asset = image.request && assets?.key === requests && assets.attempt === attempt
+      ? assets.urls[image.request] : undefined;
+    const url = image.request ? (asset === null ? null : asset?.url) : image.src ?? null;
+    return { ...image, blob: asset?.blob, url: visible ? url : undefined };
+  });
+  return { frame, visible, tiles };
+}
+
+export function ChatImageGallery({ images, title, caption, standalone = false, errorLabel, errorAction }: {
+  images: readonly ChatImage[];
+  title?: string;
+  caption?: ReactNode;
+  standalone?: boolean;
+  errorLabel?: string;
+  errorAction?: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const focusReturn = useRef<HTMLButtonElement | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const [viewed, setViewed] = useState<number>();
+  const [invalid, setInvalid] = useState<ReadonlySet<string>>(new Set());
+  const { frame, visible, tiles } = useChatImageAssets(images, attempt);
+  const menu = useAttachmentMenu();
+  const target = (image: ChatImage, url: string) => ({
+    ...image, url, name: image.name || image.alt || t('chat.answer.figure'),
   });
   const available = tiles.flatMap((image, item) =>
     image.url && !invalid.has(image.url) ? [{ ...image, url: image.url, item }] : []);
@@ -95,6 +106,7 @@ export function ChatImageGallery({ images, title, caption, standalone = false, e
           return (
             <div key={item} className="tc-chat-image-tile">
               {url && !failed ? <button type="button" className="tc-answer-figure-open"
+                onContextMenu={event => menu.context(event, target(image, url))}
                 onClick={event => { focusReturn.current = event.currentTarget; setViewed(item); }}
                 aria-label={t('chat.answer.enlargeFigure', { name })}>
                 <img key={attempt} src={url} alt={name} loading="lazy" decoding="async" draggable={false} referrerPolicy="no-referrer"
@@ -116,10 +128,10 @@ export function ChatImageGallery({ images, title, caption, standalone = false, e
         })}
       </div>
       {caption && <figcaption>{caption}</figcaption>}
-      {index >= 0 && <ImageViewer key="preview" visible index={index} onIndexChange={setIndex} onClose={close}
-        trigger={() => null} title={available[index].note || available[index].alt} images={available.map(image => image.url)}
-        closeOnOverlay closeOnEscKeydown imageReferrerpolicy="no-referrer"
-        className="tc-chat-image-lightbox" innerClassName="tc-chat-image-preview" />}
+      {menu.popup}
+      {index >= 0 && <AttachmentViewer key={available[index].item} index={index}
+        file={target(available[index], available[index].url)} onIndexChange={setIndex} onClose={close}
+        title={available[index].note || available[index].alt} images={available.map(image => image.url)} />}
     </figure>
   );
 }

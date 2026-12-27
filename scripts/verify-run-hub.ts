@@ -12,7 +12,8 @@
 // 必须先于所有 server/** import：把 CLAB_DATA_DIR 指向临时目录，绝不触碰真实 data/
 import './lib/temp-data-dir.js';
 import { readFileSync } from 'node:fs';
-import { runHub, publishRunEvent } from '../server/run-hub.js';
+import { runHub, publishRunEvent, hasActiveWork, withSessionWork } from '../server/run-hub.js';
+import type { Request, Response } from 'express';
 import { RunProjector, type RunMeta } from '../server/agents/projector.js';
 import { applyRunEvent, textOfBlocks, type Block } from '../shared/blocks.js';
 import type { AgentEvent } from '../server/agents/types.js';
@@ -31,6 +32,12 @@ function eq<T>(actual: T, expected: T, label: string) {
   const e = JSON.stringify(expected);
   if (a !== e) failures.push(`${label}\n      实际: ${a}\n      期望: ${e}`);
 }
+
+const starting = withSessionWork(async () => {
+  ok(hasActiveWork(), '首次请求还未分配会话编号时保持服务运行');
+});
+await starting({body:{}} as Request, {} as Response, error => { throw error; });
+ok(!hasActiveWork(), '首次请求结束后释放后台服务');
 
 const meta: RunMeta = {
   runId: 'run-h',

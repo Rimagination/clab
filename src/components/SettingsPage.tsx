@@ -1,6 +1,9 @@
-import { useState, useEffect, useLayoutEffect, useCallback, type CSSProperties } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, type CSSProperties, type ReactNode } from 'react';
 import { SettingsNavigation, sections, type SettingsSectionKey } from './SettingsNavigation';
+import { desktopMonitor } from '../monitor/bridge';
+import type { StartupMode, MonitorPreferences, MinimizeBehavior } from '../../shared/desktop-monitor';
 import { WorkspaceSettings, type WorkspaceSettingsProps } from './WorkspaceSettings';
+import { TeamLab } from './TeamLab';
 import { bootPref, pushPrefs, modifierRequiredForSend, saveSendWithModifier } from '../prefs';
 import './settings-page.css';
 import { useSearchParams } from 'react-router-dom';
@@ -15,14 +18,14 @@ import {
   Tag,
   Switch
 } from 'tdesign-react';
-import { AppWindow, Globe, Monitor, Sun, Moon, Trash2, Check, CircleCheck, CircleX, RefreshCw, Power, Minimize2, HelpCircle } from 'lucide-react';
+import { AppWindow, PanelsTopLeft, PanelTop, Globe, Monitor, Sun, Moon, Trash2, Check, CircleCheck, CircleX, RefreshCw, Minimize2 } from 'lucide-react';
 import { EnumSelect } from './EnumSelect';
+import { TypographySettings } from './TypographySettings';
 import { SettingDisclosure } from './SettingDisclosure';
 import { ImageSettings } from './ImageSettings';
 import { InfoHint } from './InfoHint';
 import { AgentCredentialSettings } from './AgentCredentialSettings';
 import { WorkbuddyProfileSettings } from './WorkbuddyProfileSettings';
-import { type CloseBehavior, readCloseBehavior, saveCloseBehavior } from '../closeBehavior';
 import { type LinkOpenMode, readLinkOpenMode, saveLinkOpenMode } from '../answer/linkRouter';
 import { type AnswerLanguage, readAnswerLanguage, saveAnswerLanguage } from '../answerLanguage';
 import {
@@ -45,7 +48,7 @@ import { CollaborationPanel } from './CollaborationPanel';
 import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { WechatBinding } from './WechatBinding';
 import AboutPanel from './AboutPanel';
-import { ThemePreference, RegisteredAgent } from '../types';
+import { ThemePreference, RegisteredAgent, type Session } from '../types';
 import {
   TRANSPARENCY_DEFAULT,
   TRANSPARENCY_MAX,
@@ -67,10 +70,12 @@ import { api } from '../api';
 import { ACCENT_PRESET_OPTIONS, useAccentPreset } from '../accentPreset';
 
 interface SettingsPageProps extends WorkspaceSettingsProps {
+  sessions: Session[];
+  archivedChats: ReactNode;
   registeredAgents: RegisteredAgent[];
   hiddenAgents: RegisteredAgent[];
-  onViewAgent: (agentId: string) => void;
-  remoteChatSessionId?: string;
+  onViewAgent: (agentId: string, section?: 'login') => void;
+  currentSessionId?: string;
   /** 当前主题偏好（跟随系统 / 浅色 / 深色） */
   themePreference: ThemePreference;
   onThemePreferenceChange: (next: ThemePreference) => void;
@@ -183,11 +188,11 @@ function GroupDivider() {
 }
 
 export function SettingsPage({
-  sessions, onSchedules, onRestore,
+  sessions, onSchedules, archivedChats,
   registeredAgents,
   hiddenAgents,
   onViewAgent,
-  remoteChatSessionId,
+  currentSessionId,
   themePreference,
   onThemePreferenceChange,
   onCredentialsSaved,
@@ -359,6 +364,15 @@ export function SettingsPage({
     const reveal = () => {
       const row = panelScrollEl.querySelector<HTMLElement>(target.selector);
       if (!row) return false;
+      const hiddenPage = row.closest<HTMLElement>('[data-kb-view][hidden]');
+      if (hiddenPage) {
+        panelScrollEl.querySelector<HTMLButtonElement>(`[data-kb-page="${hiddenPage.dataset.kbView}"]`)?.click();
+        return false;
+      }
+      if (row.closest('.kb-source-home[hidden]')) {
+        panelScrollEl.querySelector<HTMLButtonElement>('.kb-source-back')?.click();
+        return false;
+      }
       const details = row.closest('details');
       if (details) details.open = true;
       row.querySelector<HTMLButtonElement>('[data-credential-toggle][aria-expanded="false"]')?.click();
@@ -374,7 +388,7 @@ export function SettingsPage({
     };
     if (reveal()) return;
     const observer = new MutationObserver(() => { if (reveal()) observer.disconnect(); });
-    observer.observe(panelScrollEl, { childList: true, subtree: true });
+    observer.observe(panelScrollEl, { childList: true, subtree: true, attributeFilter: ['hidden'] });
     return () => observer.disconnect();
   }, [panelScrollEl, section, target]);
 
@@ -630,6 +644,10 @@ export function SettingsPage({
             <h2 className="tc-section-title">{t('settings.appearance.groupWindow')}</h2>
             <div className="clab-setting-surface settings-enums">
               <CloseBehaviorSetting />
+              {desktopMonitor?.preferences && <FoldSettings />}
+              {desktopMonitor?.startupMode && <StartupSetting />}
+              {desktopMonitor && <MonitorSetting />}
+              {desktopMonitor?.createShortcut && <LightweightShortcut create={desktopMonitor.createShortcut} />}
               <LinkOpenModeSetting />
               <TaskPreference name="keepAwakeWhileWorking" />
               <TaskPreference name="resumeInterruptedRuns" />
@@ -663,7 +681,8 @@ export function SettingsPage({
           <PromptSuggestionSetting />
           <PureModeSetting />
         </>}
-        {section === 'workspace' && <WorkspaceSettings sessions={sessions} onSchedules={onSchedules} onRestore={onRestore} />}
+        {section === 'workspace' && <WorkspaceSettings onSchedules={onSchedules} />}
+        {section === 'archived' && archivedChats}
         {section === 'memory' && <MemoryPanel />}
         {section === 'knowledge' && <KbSettingsPanel />}
 
@@ -716,6 +735,7 @@ export function SettingsPage({
               ))}
             </div>
           </section>
+          <TypographySettings />
           <section>
             <h2 className="tc-section-title">{t('settings.section.language')}</h2>
             <div className="clab-setting-surface settings-enums">
@@ -730,7 +750,7 @@ export function SettingsPage({
         </>}
 
         {section === 'providers' && (
-          <SharedProviderSettings key={providerView} onSaved={onCredentialsSaved}
+          <SharedProviderSettings key={providerView} onSaved={onCredentialsSaved} onLogin={id => onViewAgent(id, 'login')}
             targetId={settingsParams.get('provider')} />
         )}
 
@@ -759,14 +779,15 @@ export function SettingsPage({
             T1-1：内容区大标题取消；原挂在标题旁的 ⓘ 说明降为表格下方一行小字。 */}
         {section === 'models' && (
         <div className="space-y-8">
-          <ModelCatalogSettings onRefreshed={onModelsRefreshed} />
+          <ModelCatalogSettings agents={registeredAgents} onRefreshed={onModelsRefreshed} />
           {/* 用户登记的自定义 provider/model 路由。保存/删除走事件总线
               让聊天模型菜单立即重取。 */}
           <ModelRouteSettings />
         </div>
         )}
 
-        {section === 'collab' && <RemoteAccessPanel sessionId={remoteChatSessionId} />}
+        {section === 'collab' && <RemoteAccessPanel sessionId={currentSessionId} />}
+        {section === 'labs' && <TeamLab sessions={sessions} currentSessionId={currentSessionId} agents={registeredAgents} />}
         {section === 'channels' && <>
           <div className="clab-setting-surface settings-wechat"><WechatBinding /></div>
           <SettingDisclosure data-interop className="clab-setting-surface" label={t('settings.collab.interop')}>
@@ -782,40 +803,131 @@ export function SettingsPage({
   );
 }
 
-/**
- * 关闭窗口的行为（A154）。
- *
- * 三档与用户看到的现象一一对应，**默认直接退出** —— A154 之前这就是唯一
- * 行为，加设置不该顺带改老用户的习惯（见 `src/closeBehavior.ts`）。
- *
- * 值只写服务端偏好：主进程与 Express 同进程，下一次关窗口读到的就是新值，
- * 不需要额外 IPC（理由写在 `src/closeBehavior.ts` 顶部）。
- */
-const CLOSE_BEHAVIOR_OPTIONS: Array<{
-  value: CloseBehavior;
-  labelKey: MessageKey;
-  hintKey: MessageKey;
-  Icon: typeof Monitor;
-}> = [
-  {
-    value: 'quit',
-    labelKey: 'settings.closeBehavior.quit',
-    hintKey: 'settings.closeBehavior.quitHint',
-    Icon: Power,
-  },
-  {
-    value: 'tray',
-    labelKey: 'settings.closeBehavior.tray',
-    hintKey: 'settings.closeBehavior.trayHint',
-    Icon: Minimize2,
-  },
-  {
-    value: 'ask',
-    labelKey: 'settings.closeBehavior.ask',
-    hintKey: 'settings.closeBehavior.askHint',
-    Icon: HelpCircle,
-  },
-];
+function FoldSettings() {
+  const { t } = useTranslation();
+  const [prefs, setPrefs] = useState<MonitorPreferences>();
+  const [busy, setBusy] = useState(false);
+  async function configure(patch?: Partial<MonitorPreferences>) {
+    setBusy(true);
+    try {
+      const next = await desktopMonitor?.preferences(patch);
+      if (!next) throw new Error();
+      setPrefs(next);
+    } catch { MessagePlugin.error(t('settings.fold.error')); }
+    finally { setBusy(false); }
+  }
+  useEffect(() => { void configure(); }, []);
+  const options = [
+    { value: 'taskbar', label: t('settings.fold.taskbar'), Icon: AppWindow },
+    { value: 'tray', label: t('settings.closeBehavior.tray'), Icon: Minimize2 },
+    { value: 'auto', label: t('settings.fold.auto'), Icon: PanelTop },
+  ] as const;
+  return <>
+    <div className="clab-enum-setting" data-minimize-setting>
+      <div className="clab-enum-setting__row">
+        <div className="clab-enum-setting__text">
+          <div className="clab-enum-setting__label" id="minimize-label">{t('settings.fold.label')}</div>
+          <div className="mt-1 text-xs text-[var(--td-text-color-secondary)]">{t('settings.fold.hint')}</div>
+        </div>
+        <EnumSelect id="minimize-mode" labelledBy="minimize-label" options={options} disabled={!prefs || busy}
+          value={prefs?.minimize ?? 'auto'} optionAttrs={value => ({ 'data-minimize-mode': value })}
+          onChange={(minimize: MinimizeBehavior) => configure({ minimize })} />
+      </div>
+    </div>
+    <div className="clab-enum-setting" data-edge-setting>
+      <div className="clab-enum-setting__row">
+        <div className="clab-enum-setting__text">
+          <div className="clab-enum-setting__label">{t('settings.fold.edge')}</div>
+          <div className="mt-1 text-xs text-[var(--td-text-color-secondary)]">{t('settings.fold.edgeHint')}</div>
+        </div>
+        <Switch className="tc-switch-hit" aria-label={t('settings.fold.edge')} disabled={!prefs || busy}
+          value={!!prefs?.edgeHide} onChange={value => configure({ edgeHide: !!value })} />
+      </div>
+    </div>
+  </>;
+}
+
+function StartupSetting() {
+  const { t } = useTranslation();
+  const [mode, setMode] = useState<StartupMode>();
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    void desktopMonitor?.startupMode().then(value => {
+      if (value) setMode(value);
+      else MessagePlugin.error(t('settings.launch.error'));
+    }).catch(() => MessagePlugin.error(t('settings.launch.error')));
+  }, [t]);
+  const options = [
+    { value: 'full', label: t('settings.launch.full'), hint: t('settings.launch.fullHint'), Icon: AppWindow },
+    { value: 'combined', label: t('settings.launch.combined'), hint: t('settings.launch.combinedHint'), Icon: PanelsTopLeft },
+    { value: 'lightweight', label: t('settings.launch.lightweight'), hint: t('settings.launch.lightweightHint'), Icon: Minimize2 },
+  ] as const;
+  async function change(next: StartupMode) {
+    if (saving || next === mode) return;
+    setSaving(true);
+    try {
+      const saved = await desktopMonitor?.setStartupMode(next);
+      if (!saved) throw new Error();
+      setMode(saved);
+    } catch { MessagePlugin.error(t('settings.launch.error')); }
+    finally { setSaving(false); }
+  }
+  return <div className="clab-enum-setting" data-startup-setting>
+    <div className="clab-enum-setting__row">
+      <div className="clab-enum-setting__text">
+        <div className="clab-enum-setting__label" id="startup-mode-label">{t('settings.launch.label')}</div>
+        <div className="mt-1 text-xs text-[var(--td-text-color-secondary)]">{t('settings.launch.hint')}</div>
+      </div>
+      <EnumSelect id="startup-mode" labelledBy="startup-mode-label" disabled={!mode || saving}
+        value={mode ?? 'full'} options={options} onChange={change} showHints
+        optionAttrs={value => ({ 'data-startup-mode': value })} />
+    </div>
+  </div>;
+}
+
+function LightweightShortcut({ create }: { create: () => Promise<boolean> }) {
+  const { t } = useTranslation();
+  const [busy, setBusy] = useState(false);
+  async function makeShortcut() {
+    setBusy(true);
+    try {
+      if (!await create()) throw new Error();
+      MessagePlugin.success(t('settings.launch.created'));
+    } catch { MessagePlugin.error(t('settings.launch.createError')); }
+    finally { setBusy(false); }
+  }
+  return <div className="clab-enum-setting" data-lightweight-shortcut>
+    <div className="clab-enum-setting__row">
+      <div className="clab-enum-setting__text">
+        <div className="clab-enum-setting__label">{t('settings.launch.shortcut')}</div>
+        <div className="mt-1 text-xs text-[var(--td-text-color-secondary)]">{t('settings.launch.shortcutHint')}</div>
+      </div>
+      <button type="button" className="tc-btn-secondary" disabled={busy} onClick={makeShortcut}>
+        {t('settings.launch.create')}
+      </button>
+    </div>
+  </div>;
+}
+
+function MonitorSetting() {
+  const { t } = useTranslation();
+  const [enabled, setEnabled] = useState<boolean>();
+  useEffect(() => {
+    void desktopMonitor?.get().then(setEnabled);
+    return desktopMonitor?.subscribe(setEnabled);
+  }, []);
+  return <div className="clab-enum-setting" data-monitor-setting>
+    <div className="clab-enum-setting__row">
+      <div className="clab-enum-setting__text">
+        <div className="clab-enum-setting__label">{t('settings.monitor')}</div>
+        <div className="mt-1 text-xs text-[var(--td-text-color-secondary)]" id="monitor-hint">{t('settings.monitorHint')}</div>
+      </div>
+      <Switch className="tc-switch-hit" aria-label={t('settings.monitor')} aria-describedby="monitor-hint"
+        disabled={enabled === undefined} aria-checked={!!enabled} value={!!enabled}
+        onChange={value => { void desktopMonitor?.set(!!value).then(setEnabled); }} />
+    </div>
+  </div>;
+}
 
 function TaskPreference({ name }: { name: 'keepAwakeWhileWorking' | 'resumeInterruptedRuns' }) {
   const { t } = useTranslation();
@@ -837,50 +949,15 @@ function TaskPreference({ name }: { name: 'keepAwakeWhileWorking' | 'resumeInter
 
 function CloseBehaviorSetting() {
   const { t } = useTranslation();
-  const [behavior, setBehavior] = useState<CloseBehavior>(readCloseBehavior);
-  const options = CLOSE_BEHAVIOR_OPTIONS.map(o => ({
-    ...o,
-    label: t(o.labelKey),
-    hint: t(o.hintKey),
-  }));
-  const current = options.find(option => option.value === behavior) ?? options[0];
-
-  return (
-    <div
-      className="clab-enum-setting"
-      data-close-behavior-setting
-      // T4-1：本行是「窗口行为」组的第一行，组标题下不再画行分隔线（效果图口径）。
-      style={{ borderTop: 'none' }}
-    >
-      {/* 标题与下拉同一行：标题占左侧、下拉用 margin-left:auto 贴该行右边缘，
-          右边缘就是分组内容宽度的右边界，和上面的主题卡、下面的说明文字同一条线。 */}
-      <div className="clab-enum-setting__row">
-        {/* 参考图的左列是「标签 + 说明」两行、整体与右侧控件垂直居中，
-            说明就在标签下 4px —— 所以说明放在左列里，而不是行外另起一段。 */}
-        <div className="clab-enum-setting__text">
-          <div className="clab-enum-setting__title">
-            <label className="clab-enum-setting__label" id="clab-close-behavior-label">
-              {t('settings.closeBehavior.label')}
-            </label>
-          </div>
-          {/* A222：当前选项的说明不再常驻占两行 —— 选项名（直接退出 /
-              最小化到托盘 / 每次询问）已经把意思说完了，需要细节时 info
-              图标里带 note。四处 enum 设置同口径。 */}
-        </div>
-        {/* 自绘下拉：原生 select 的展开菜单由操作系统绘制、边线无法软化，
-            换成自绘面板才能让弹层走设计令牌。键盘与朗读语义见 EnumSelect。 */}
-        <EnumSelect
-          id="clab-close-behavior"
-          labelledBy="clab-close-behavior-label"
-          triggerAttrs={{ 'data-close-behavior-select': '' }}
-          optionAttrs={value => ({ 'data-close-behavior': value })}
-          value={behavior}
-          options={options}
-          onChange={next => setBehavior(saveCloseBehavior(next))}
-        />
+  return <div className="clab-enum-setting" data-close-behavior-setting style={{ borderTop: 'none' }}>
+    <div className="clab-enum-setting__row">
+      <div className="clab-enum-setting__text">
+        <div className="clab-enum-setting__label">{t('settings.closeBehavior.label')}</div>
+        <div className="mt-1 text-xs text-[var(--td-text-color-secondary)]">{t('settings.closeBehavior.askHint')}</div>
       </div>
+      <span className="shrink-0 text-secondary">{t('settings.closeBehavior.ask')}</span>
     </div>
-  );
+  </div>;
 }
 
 /**

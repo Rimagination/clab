@@ -32,6 +32,9 @@ function sync(id?: string, action?: 'install' | 'cancel' | 'check' | 'update') {
       const settled = rows.some(prev => runtimeBusy(prev) && prev.phase !== 'checking' &&
         !runtimeBusy(next.find(r => r.id === prev.id)));
       rows = next;
+      if (id && action === 'install') {
+        window.dispatchEvent(new CustomEvent('clab:agent-install-started', { detail: id }));
+      }
       listeners.forEach(fn => fn());
       if (settled || (id && action !== 'check' && !runtimeBusy(rows.find(r => r.id === id)))) {
         window.dispatchEvent(new Event('clab:agent-runtime-settled'));

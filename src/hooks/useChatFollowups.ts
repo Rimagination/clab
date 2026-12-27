@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { MessagePlugin } from 'tdesign-react';
 import { v4 as uuidv4 } from 'uuid';
-import type { ChatFollowup, FollowupSnapshot } from '../../shared/chat-followups';
+import type { ChatFollowup, FollowupSnapshot, QueuedGroupOptions } from '../../shared/chat-followups';
+import { groupWorktreeState } from '../sessionFlags';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
 
-type Action = { action: 'add'; message: string; id: string; legacy?: boolean }
+type Action = ({ action: 'add'; message: string; id: string; legacy?: boolean } & QueuedGroupOptions)
   | ({ action: 'edit' | 'remove' } & ChatFollowup)
   | { action: 'pause' | 'resume' };
 const empty: FollowupSnapshot = { items: [] };
@@ -14,6 +15,7 @@ export function useChatFollowups(
   sessionId: string | undefined,
   running: boolean,
   onUpdate: (snapshot: FollowupSnapshot) => void,
+  group = false,
 ) {
   const { locale } = useTranslation();
   const [value, setValue] = useState<{ owner: string; queue: FollowupSnapshot }>();
@@ -44,14 +46,14 @@ export function useChatFollowups(
     }
   }, [endpoint, sessionId, fallback]);
   const mutate = useCallback(async (action: Action) => {
-    const ok = await request(action);
+    const ok = await request(group && action.action === 'add' ? { ...action, worktree: groupWorktreeState(sessionId) } : action);
     if (!ok) void request();
     return ok;
-  }, [request]);
+  }, [request, group, sessionId]);
 
   // Old one-message drafts were never automatic. Preserve that intent when upgrading.
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || group) return;
     const key = `clab.queuedGuidance.${sessionId}`;
     try {
       const message = localStorage.getItem(key);
@@ -65,7 +67,7 @@ export function useChatFollowups(
         }
       });
     } catch { /* Storage may be disabled in the browser. */ }
-  }, [sessionId, mutate]);
+  }, [sessionId, mutate, group]);
   useEffect(() => {
     if (!sessionId) return;
     const refresh = () => { void request(); };
@@ -73,6 +75,15 @@ export function useChatFollowups(
     window.addEventListener('focus', refresh);
     return () => { window.removeEventListener('focus', refresh); latest.current++; };
   }, [request, sessionId, running]);
+  // A user can queue a message before the native client has returned a turn ID.
+  // Recheck locally during startup, without sending another model request.
+  const awaitingReceiver = running && !group && !!queue.items.length && !queue.steerRunId;
+  useEffect(() => {
+    if (!sessionId || !awaitingReceiver) return;
+    const timers = [750, 2000, 5000, 12000, 25000].map(delay =>
+      window.setTimeout(() => { if (!document.hidden) void request(); }, delay));
+    return () => timers.forEach(timer => window.clearTimeout(timer));
+  }, [request, sessionId, awaitingReceiver]);
   // Ordinary responses are already streamed. Poll only while handing over to a queued turn.
   useEffect(() => {
     if (running || !sessionId || (!queue.dispatching && (!queue.items.length || queue.paused))) return;

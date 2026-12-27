@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, mkdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.ts';
@@ -26,7 +26,6 @@ const { registry } = await import('../server/agents/registry.ts');
 const { runHub } = await import('../server/run-hub.ts');
 const { setDelegationLink } = await import('../server/assistant/session-links.ts');
 const control = await import('../server/assistant-control.ts');
-const { ensureAssistantSession } = await import('../server/assistant-session.ts');
 const agents = registry.list().filter(a => ['codex', 'antigravity'].includes(a.id))
   .map(a => ({ ...a, status: { ...a.status, availability: 'ready' } }));
 const registryGet = registry.get.bind(registry);
@@ -40,7 +39,7 @@ const calls = [];
 const hold = new Set();
 let fail = false;
 registry.stream = async function* (agentId, ctx) {
-  calls.push({ agentId, session: ctx.sessionId, prompt: ctx.prompt });
+  calls.push({ agentId, session: ctx.sessionId, prompt: ctx.prompt, mode:ctx.permissionMode });
   if (fail) {
     fail = false;
     yield { type: 'error', message: 'fixture failure' };
@@ -91,13 +90,19 @@ const act = (action, entries, extra = {}, status = 200) =>
 let browser;
 let failed = false;
 try {
-  const rootSession = ensureAssistantSession();
-  const other = db.createSession({ ...rootSession, id: 'other', title: '普通会话', agent_id: 'codex' });
+  const assistantInList = async () => (await request('/api/sessions')).sessions.find(s => s.id === ASSISTANT_SESSION_ID);
+  const rootSession = await assistantInList();
+  assert.equal(rootSession?.pinned, 1, '首次加载会话列表时默认置顶我的助理');
+  const other = db.createSession({ ...rootSession, id: 'other', title: '普通会话', agent_id: 'codex', pinned: 0 });
   setDelegationLink(other.id, ASSISTANT_SESSION_ID);
   if (!ui) await request(endpoint, undefined, 401, { [CLAB_CONTROL_TOKEN_HEADER]: master });
   assert.deepEqual((await request(endpoint)).tasks, []);
   const p = await delegate('主分支', '保持运行，检查需求');
+  assert.equal(calls.at(-1).mode,'plan');
+  db.updateSession(ASSISTANT_SESSION_ID,{permission_mode:'bypassPermissions'});
   const c = await delegate('下级成员', '保持运行，修复错误', p);
+  assert.equal(db.getSession(c).permission_mode,'plan','active callers retain the mode they started with');
+  db.updateSession(ASSISTANT_SESSION_ID,{permission_mode:'plan'});
   const parent = await task(p, 'running');
   const child = await task(c, 'running');
   assert.equal(parent.parentId, ASSISTANT_SESSION_ID);
@@ -130,10 +135,13 @@ try {
   assert.ok(calls.at(-1).prompt.includes('执行回归测试'));
   await act('retry', [complete], {}, 409);
   await act('reassign', [complete], { agentId: 'unknown' }, 409);
+  await act('reassign', [complete], { agentId: 'antigravity' },409);
+  db.updateSession(ASSISTANT_SESSION_ID,{permission_mode:'acceptEdits'});
   await act('reassign', [complete], { agentId: 'antigravity' });
   const switched = await task(bad, 'finished');
   assert.equal(switched.agentId, 'antigravity');
   assert.equal(calls.at(-1).agentId, 'antigravity');
+  assert.equal(calls.at(-1).mode, 'acceptEdits');
   assert.ok(calls.at(-1).prompt.includes('执行回归测试'));
   await act('supplement', [switched], { message: '增加测试报告' });
   await task(bad, 'finished');
@@ -164,8 +172,61 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/api/agents/*/models', route => route.fulfill({ json: { models: [], selectable: false } }));
     await page.goto(base + '/chat/' + ASSISTANT_SESSION_ID);
+    const assistantRow = page.locator(`[data-conversation-item="${ASSISTANT_SESSION_ID}"]`);
+    const pinMenu = page.locator('[data-menu-item="pin"]');
+    await assistantRow.locator('[aria-label="已置顶"]').waitFor();
+    await assistantRow.click({ button: 'right' });
+    await pinMenu.filter({ hasText: '取消置顶' }).click();
+    await assistantRow.locator('button[aria-label="置顶"]').waitFor({ state: 'attached' });
+    assert.equal((await assistantInList()).pinned, 0);
+    await page.reload();
+    await page.locator('[data-personal-starters]').waitFor();
+    await assistantRow.hover();
+    const repin = assistantRow.getByRole('button', { name: '置顶', exact: true });
+    await repin.focus();
+    await repin.press('Enter');
+    await assistantRow.locator('[aria-label="已置顶"]').waitFor();
+    assert.equal((await assistantInList()).pinned, 1);
+    console.log('✓ 我的助理首次置顶，右键取消后刷新保留，可重新置顶');
+    const starters = page.locator('[data-personal-starters]');
+    const priorCalls = calls.length;
+    await starters.getByRole('button', { name: '告诉我你的偏好' }).click();
+    const starterDraft = page.locator('t-chat-sender textarea').first();
+    await starters.getByRole('button', { name: '告诉我你的偏好' }).waitFor({ state: 'hidden' });
+    assert.equal(await starterDraft.inputValue(), '以后回答时，请');
+    await starterDraft.fill('');
+    assert.equal(calls.length, priorCalls);
+    await starters.getByRole('button', { name: '设个提醒' }).click();
+    await starters.getByRole('button', { name: '设个提醒' }).waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('t-chat-sender textarea').first().inputValue(), '明天上午九点提醒我准备会议材料。');
+    assert.equal(calls.length, priorCalls, 'starter fills the draft only');
+    assert.equal((await request('/api/assistant/personal')).items.length, 0);
+    const toggle = page.locator('[data-assistant-toggle]');
+    const expandToolbar = async () => {
+      if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+    };
+    await expandToolbar();
     await page.locator('[data-assistant-tree]').getByRole('button', { name: '查看全部' }).click();
     const dialog = page.locator('[data-assistant-tree-dialog]');
+    const follow = dialog.locator('[data-personal-followups]');
+    const button = name => follow.getByRole('button', { name, exact: true });
+    await follow.getByText(/明天上午九点提醒我准备会议材料/).waitFor();
+    await button('新增跟进').click();
+    await page.setViewportSize({ width: 390, height: 740 });
+    const kind = follow.getByRole('combobox', { name: '跟进方式' });
+    await kind.click();
+    await follow.getByRole('option', { name: '跟进会话' }).click();
+    await follow.getByRole('combobox', { name: '选择会话' }).click();
+    await follow.getByRole('option', { name: /普通会话/ }).click();
+    assert.ok(await follow.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'narrow dialog should fit');
+    await button('保存').click();
+    await button('暂停跟进').click();
+    await button('恢复跟进').click();
+    await button('取消跟进').click();
+    await follow.locator('[data-personal-item]').waitFor({ state: 'hidden' });
+    assert.equal((await request('/api/assistant/personal')).items.length, 0);
+    await page.setViewportSize({ width: 1260, height: 800 });
+    console.log('✓ 窄窗选择会话、新增、暂停、恢复、取消跟进');
     const row = id => dialog.locator('[data-assistant-task="' + id + '"]');
     await row(p).locator('[data-assistant-task="' + c + '"]').waitFor();
     await row(independent).getByRole('button', { name: '暂停', exact: true }).click();
@@ -182,6 +243,269 @@ try {
     await page.waitForURL('**/chat/' + c);
     assert.deepEqual(errors, []);
     console.log('✓ 浏览器层级、暂停、停止确认、补充表单和成员会话跳转');
+    process.env.CLAB_AUTO_REFLECT = '1';
+    const { observeTurn } = await import('../server/assistant/learning.ts');
+    const { CodexSdkAdapter } = await import('../server/agents/adapters/codex-sdk.ts');
+    let reviews = 0;
+    CodexSdkAdapter.prototype.sendIsolatedReview = async function* (ctx) {
+      assert.equal(ctx.isolatedReview, true);
+      assert.match(ctx.prompt, /汇报要点/);
+      reviews++;
+      yield { type: 'text', content: JSON.stringify({ findings: [
+        { kind: 'work', label: '每次汇报需要解释周际变化', refs: [1,2] }] }) };
+      yield { type: 'done', tokens: 876 };
+    };
+    for (const agent of ['codex', 'antigravity']) {
+      const session = db.createSession({ ...rootSession, id: 'learn-' + agent, title: '例会材料' + agent, agent_id: agent });
+      const content = '准备项目周报';
+      const message = 'prompt-' + agent;
+      db.createMessage({ id: message, role: 'user', session_id: session.id, content, author_agent_id: null,
+        model: null, tool_calls: null, created_at: new Date().toISOString() });
+      const answer = 'answer-' + agent;
+      db.createMessage({ id: answer, role: 'assistant', session_id: session.id, content: '已整理汇报要点', author_agent_id: agent,
+        model: null, tool_calls: null, created_at: new Date().toISOString() });
+      observeTurn(session.id, message, agent, content, Date.now(), answer);
+    }
+    await page.reload();
+    await page.locator('[data-learning-badge]').waitFor();
+    await page.route('**/api/sessions/' + ASSISTANT_SESSION_ID + '/forwards', route => route.fulfill({
+      json: { forwards: [{ id: 'from-codex', sourceId: 'learn-codex', sourceMessageId: 'prompt-codex',
+        sourceTitle: '例会材料codex', targetId: ASSISTANT_SESSION_ID, status: 'done' }] },
+    }));
+    await page.goto(base + '/chat/' + ASSISTANT_SESSION_ID);
+    const toolbar = page.locator('[data-assistant-tree] .assistant-toolbar');
+    await toolbar.locator('[data-forward-link="origin"]').waitFor();
+    assert.equal(await page.locator('[data-conversation-forwards]').count(), 1);
+    const draft = page.locator('t-chat-sender textarea');
+    await draft.fill('保留原有草稿');
+    const unchanged = calls.length;
+    await toolbar.locator('[data-learning-preview]').getByText('看看建议').click();
+    const learn = dialog.locator('[data-learning]');
+    await learn.getByText(/codex.*例会材料codex/).waitFor();
+    await learn.getByText('稍后再看').click();
+    await dialog.waitFor({ state: 'hidden' });
+    await toolbar.locator('[data-learning-preview]').waitFor({ state: 'hidden' });
+    assert.equal(await draft.inputValue(), '保留原有草稿');
+    assert.equal(calls.length, unchanged);
+    await expandToolbar();
+    await toolbar.getByText('查看全部').click();
+    await learn.getByText('加入草稿').waitFor();
+    await page.setViewportSize({ width: 390, height: 740 });
+    assert.ok(await learn.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await learn.getByText('暂停学习').click();
+    await learn.getByText('恢复学习').click();
+    await learn.getByText('加入草稿').click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.match(await draft.inputValue(), /保留原有草稿[\s\S]*请帮我准备项目周报/);
+    await page.locator('[data-learning-preview]').waitFor({ state: 'hidden' });
+    await expandToolbar();
+    assert.ok(await toolbar.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    assert.equal(await toolbar.locator('[data-forward-link="origin"]').count(), 1);
+    assert.equal(unchanged, calls.length);
+    await page.locator('[data-assistant-tree]').getByText('查看全部').click();
+    await learn.getByText('查看判断与来源').click();
+    const codex = learn.locator('[data-codex-review]');
+    await codex.getByText('开启复盘').click();
+    await learn.getByText('每次汇报需要解释周际变化').waitFor();
+    const sources = learn.locator('details:not([open])').filter({ hasText: '例会材料codex' });
+    await sources.getByText('查看来源').click();
+    assert.equal(await learn.locator('details[open]').filter({ hasText: '例会材料codex' }).last().locator('button').count(), 2);
+    await codex.getByText(/已复盘 2 轮/).waitFor();
+    // TDesign renders disabled controls as a div with a disabled attribute.
+    assert.ok(await codex.getByText('立即复盘').evaluate(el => !!el.closest('[disabled]')));
+    await codex.getByText('纳入复盘').waitFor();
+    await codex.getByText('今日复盘 1 次').waitFor();
+    await codex.getByText('876 tokens').waitFor();
+    const home = process.env.CLAB_EXT_HOME;
+    process.env.HOME = process.env.USERPROFILE = process.env.APPDATA = process.env.LOCALAPPDATA = home;
+    process.env.CODEX_HOME = process.env.CODEX_SQLITE_HOME = join(home, '.codex');
+    process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
+    process.env.QODER_CONFIG_DIR = join(home, '.qoder');
+    process.env.PI_CODING_AGENT_DIR = join(home, '.pi');
+    process.env.CHATMEM_DB_PATH = join(home, 'none.db');
+    assert.equal(homedir(), home);
+    const { upsertConversation } = await import('../server/library/store.ts');
+    const at = Date.now();
+    upsertConversation({ conv_key: 'claude:fixture', source: 'claude', source_id: 'fixture', title: '例会',
+      project_dir: null, agent: 'claude', message_count: 2, created_at: at, updated_at: at },
+      ['以后每次都要核对数字','已核对'].map((content,seq)=>({seq,role:seq?'assistant':'user',content,ts:at,author:null})));
+    await codex.getByText('纳入复盘').click();
+    await codex.getByText(/候选 1 轮，模型已复盘 0 轮/).waitFor({ timeout: 15000 });
+    assert.ok(await codex.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await codex.getByText('移出复盘').click();
+    await codex.getByText('纳入复盘').waitFor();
+    const finding = learn.locator('div.border-t').filter({ hasText: '每次汇报需要解释周际变化' }).last();
+    await finding.getByText('忘记', { exact: true }).click();
+    await finding.getByText('确认忘记').click();
+    await finding.waitFor({ state: 'hidden' });
+    await codex.getByText('关闭复盘').click();
+    await codex.getByText('开启复盘').waitFor();
+    await learn.getByText('更正', { exact: true }).click();
+    await learn.locator('input.tc-input').fill('以后核对清单都要保留顺序');
+    assert.ok(await learn.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await learn.getByText('保存为私有偏好').click();
+    await learn.getByText('还在了解你。', { exact: false }).waitFor();
+    const { personalStyle } = await import('../server/assistant-memory.ts');
+    assert.ok(personalStyle().includes('以后核对清单都要保留顺序'));
+    console.log('✓ 单条忘记、窄窗更正并确认保存私有偏好');
+    assert.equal(reviews, 1);
+    assert.ok(await codex.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    await page.setViewportSize({width:1260,height:800});
+    for (const [label,mode] of [['默认模式','default'],['自动编辑','acceptEdits'],['只读','plan'],['完全访问','bypassPermissions']]) {
+      await page.locator('[data-permission-mode-select]').first().click();
+      await page.locator('.permission-select-popup .t-select-option:visible').filter({hasText:label}).click();
+      await page.waitForFunction(async mode=>{
+        const response=await fetch('/api/assistant/routing');
+        return (await response.json()).mode===mode;
+      },mode,{timeout:5000});
+    }
+    await page.setViewportSize({width:390,height:740});
+    await expandToolbar();
+    await page.locator('[data-assistant-tree]').getByText('用量与授权').click();
+    const routing=page.locator('[data-assistant-routing]');
+    await routing.getByLabel('按任务、能力和剩余额度自动分派').check();
+    await routing.locator('[data-route-agent="codex"] input[type="checkbox"]').check();
+    await routing.getByLabel('每日总次数').fill('17');
+    assert.equal(await routing.getByText('成员权限上限').count(),0);
+    await routing.getByText(/主控为 Codex，当前为完全访问/).waitFor();
+    await routing.getByText(/今日共调用 \d+ 次/).waitFor();
+    await routing.getByText('保存设置').click();
+    await routing.getByText('已保存，下次调用生效').waitFor();
+    assert.equal((await request('/api/assistant/routing')).policy.daily,17);
+    assert.ok(await routing.locator('.clab-feature-body').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'narrow routing dialog should fit');
+    console.log('✓ 四档权限、自动分派与每日上限');
+    // Use the existing refresh signals to simulate new alerts without sending anything.
+    let offer;
+    let items = [];
+    await page.route('**/api/assistant/personal/learning', route => route.fulfill({ json: { offer } }));
+    await page.route('**/api/assistant/tasks', route => route.fulfill({ json: {
+      tasks: [{ id: 'worker', status: 'running' }], personalCount: 2, agents: [],
+    } }));
+    await page.route('**/api/workbench/inbox', route => route.fulfill({ json: { items, approvals: [] } }));
+    const refresh = () => page.evaluate(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('clab:attention-changed'));
+    });
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await toolbar.isVisible(), false, 'ongoing work, future reminders and forwards stay quiet');
+    offer = { id: 'offer-a', label: '整理本周进度' };
+    await refresh();
+    await toolbar.getByText(offer.label).waitFor();
+    await toggle.click();
+    await page.reload({ waitUntil: 'networkidle' });
+    await toolbar.getByText(offer.label).waitFor({ state: 'attached' });
+    assert.equal(await toolbar.isVisible(), false, 'same suggestion stays collapsed across reloads');
+    items = [{ id: 'q1', sessionId: 'worker', kind: 'question', title: '需要回复' }];
+    await refresh();
+    await toolbar.getByText(/需要我/).waitFor();
+    await toggle.click();
+    items = [{ ...items[0], id: 'q2' }];
+    await refresh();
+    await toolbar.getByText(/需要我/).waitFor();
+    items = [];
+    await refresh();
+    await toolbar.waitFor({ state: 'hidden' });
+    offer = { ...offer, id: 'offer-b' };
+    await refresh();
+    await toolbar.waitFor({ state: 'visible' });
+    offer = undefined;
+    await refresh();
+    await toolbar.waitFor({ state: 'hidden' });
+    console.log('✓ 工具栏默认收起，按新建议、待处理请求自动展开，同一条收起后不再打扰，处理完自动收起');
+    await page.setViewportSize({ width: 1260, height: 800 });
+    offer = { id: 'offer-c', label: '整理本周汇报' };
+    items = [
+      { id: 'q3', sessionId: 'worker', kind: 'question', title: '需要回复' },
+      { id: 'due', sessionId: ASSISTANT_SESSION_ID, kind: 'personal', title: '提醒到期' },
+      { id: 'other', sessionId: 'learn-codex', kind: 'question', title: '无关会话' },
+    ];
+    const worker = { id: 'worker', sessionId: 'worker', kind: 'delegated', parentId: ASSISTANT_SESSION_ID,
+      title: '委派成员', agentId: 'codex', status: 'running', updated: new Date().toISOString(), count: 0,
+      waiting: 'question', waitingId: 'q3' };
+    const workers = [worker];
+    await page.route('**/api/child-chats', route => route.fulfill({ json: { nodes: workers } }));
+    await page.route('**/api/assistant/personal/learning?badge=1', route => route.fulfill({
+      json: { available: !!offer, offerId: offer?.id },
+    }));
+    const elsewhere = () => page.goto(base + '/chat/learn-codex', { waitUntil: 'networkidle' });
+    await elsewhere();
+    await assistantRow.locator('[data-learning-badge]').waitFor();
+    await assistantRow.locator('[data-assistant-pending="2"]').waitFor();
+    await assistantRow.locator('.activity-avatar[data-phase="question"]').waitFor();
+    assert.match(await assistantRow.innerText(), /2 件事等你处理/);
+    await assistantRow.click();
+    await toolbar.getByText(offer.label).waitFor();
+    assert.equal(await assistantRow.locator('[data-learning-badge]').count(), 0);
+    await elsewhere();
+    await assistantRow.locator('[data-assistant-pending="2"]').waitFor();
+    assert.equal(await assistantRow.locator('[data-learning-badge]').count(), 0);
+    items = items.slice(2);
+    delete worker.waiting;
+    delete worker.waitingId;
+    workers.push({ ...worker, id: 'worker2', sessionId: 'worker2', agentId: 'antigravity' });
+    await refresh();
+    await assistantRow.getByText('正在协调 2 位成员…').waitFor();
+    assert.ok(await assistantRow.getAttribute('data-assistant-coordinating'));
+    const delegates = page.locator('[data-composer-pickers] [data-assistant-delegates]');
+    assert.equal(await delegates.count(), 0, '普通单聊不显示助理委派');
+    await assistantRow.click();
+    const delegate = delegates.locator('[data-assistant-delegate="antigravity"]');
+    await delegate.locator('[data-activity="working"]').waitFor();
+    assert.equal(await delegates.locator('[data-assistant-delegate]').count(), 1, '不重复显示主控');
+    const model = page.locator('[data-composer-pickers] [data-model-trigger]');
+    const selectedModel = await model.innerText();
+    await draft.fill('委派期间的草稿');
+    const dots = delegates.locator('.assistant-handoff-dots i');
+    const delays = await dots.evaluateAll(nodes => nodes.map(n => getComputedStyle(n).animationDelay));
+    assert.equal(new Set(delays).size, 3);
+    assert.equal(await delegate.locator('.activity-avatar').evaluate(n => getComputedStyle(n, '::before').animationName), 'activity-trace');
+    workers.push({ ...workers[1], id: 'parallel', sessionId: 'parallel', waiting: 'approval' });
+    workers.push({ ...worker, id: 'nested', sessionId: 'nested', parentId: 'worker2', agentId: 'deepseek', status: 'starting' });
+    await refresh();
+    await delegates.locator('[data-assistant-delegate="deepseek"]').waitFor();
+    assert.equal(await delegates.locator('[data-assistant-delegate]').count(), 2, '同一执行者只显示一次');
+    await delegate.locator('[data-activity="working"]').waitFor();
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert.equal(await delegates.evaluate(n => n.getAnimations({subtree: true}).length), 0);
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 740 });
+      await delegates.locator('[data-compact-delegates]').filter({ hasText: '+1' }).waitFor();
+      await page.waitForFunction(() => {
+        const n = document.querySelector('[data-composer-pickers]');
+        return n?.clientWidth > 0 && n.scrollWidth <= n.clientWidth + 1 &&
+          n.querySelector('[data-model-trigger]').clientWidth >= 32;
+      });
+    }
+    await page.setViewportSize({ width: 1260, height: 800 });
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    workers[1].status = 'paused';
+    workers[3].status = 'failed';
+    await refresh();
+    await delegate.locator('[data-phase="approval"]').waitFor();
+    assert.equal(await delegates.getAttribute('data-working'), null);
+    assert.equal(await model.innerText(), selectedModel);
+    assert.equal(await draft.inputValue(), '委派期间的草稿');
+    assert.match(await page.locator('[data-chat-agent-switch]').innerText(), /Codex/);
+    console.log('✓ 输入框委派头像、并行去重、跨级委派、等待反馈、窄窗和减少动态效果');
+    for (const member of workers) {
+      delete member.waiting;
+      member.status = 'finished';
+    }
+    await refresh();
+    await delegates.waitFor({ state: 'detached' });
+    await assistantRow.locator('[data-assistant-preview="finished"]').waitFor();
+    await assistantRow.locator('[data-assistant-preview]').waitFor({ state: 'detached' });
+    await elsewhere();
+    offer = { ...offer, id: 'offer-d' };
+    await refresh();
+    await assistantRow.locator('[data-learning-badge]').waitFor();
+    await assistantRow.locator('[data-assistant-preview="suggestion"]').waitFor();
+    console.log('✓ 侧栏提示新建议和待处理数量，委派去重，排除无关会话，看过的建议消失，未处理项保留');
+    assert.deepEqual(errors, []);
+    console.log('✓ 侧栏建议、跨 Agent 来源、暂停与恢复、窄窗建议和保留草稿');
   } else await act('stop', [await task(independent)]);
 } catch (error) {
   failed = true;

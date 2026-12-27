@@ -12,6 +12,8 @@
 
 /** feature flag：`CLAB_HARNESS=0` 关掉新进程壳，回到主进程内联启动的老路 */
 export const CLAB_HARNESS_ENV = 'CLAB_HARNESS';
+/** Managed desktop service survives its owning window only while work remains. */
+export const CLAB_BACKGROUND_ENV = 'CLAB_HARNESS_BACKGROUND';
 
 /** harness 子进程读这里拿本机 token；经 env 传递，**不进 argv**（token 不进命令行） */
 export const CLAB_LOCAL_TOKEN_ENV = 'CLAB_LOCAL_TOKEN';
@@ -46,6 +48,7 @@ export interface HarnessHandshake {
   type: 'ready';
   port: number;
   pid: number;
+  controlPort?: number;
 }
 
 /** main 侧等握手的最长时间。超过即视为启动失败，交给看门狗重启 */

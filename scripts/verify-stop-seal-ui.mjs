@@ -211,7 +211,7 @@ const SENDER_PROBE = `(() => {
 })()`;
 
 /** 「已经收干净」的复合判据；[1] 反向探针与 [2] 正样本共用同一个函数 */
-async function sealedState(page, sampleGapMs = 1300) {
+async function sealedState(page, sampleGapMs = 2300) {
   const first = (await page.evaluate(FLOW_PROBE))[0];
   if (!first) return { present: false, spinnerGone: false, noLiveLabel: false, clockStopped: false, text: '', bodyLen: 0 };
   await page.waitForTimeout(sampleGapMs);
@@ -248,7 +248,7 @@ async function newStage() {
   page.on('pageerror', e => pageErrors.push(String(e)));
   await page.goto(`${base}/chat/${SESSION_ID}`, { waitUntil: 'domcontentloaded' });
   try {
-    await page.getByText('夹具会话已打开。', { exact: true }).waitFor({ timeout: 10000 });
+    await page.locator('#msg-fixture-history').getByText('夹具会话已打开。', { exact: true }).waitFor({ timeout: 10000 });
   } catch (error) {
     console.error('页面未进入会话:', page.url(), (await page.locator('body').innerText()).slice(0, 450), pageErrors);
     await browser.close();
@@ -269,14 +269,11 @@ async function startTurn(page) {
     server.close();
     throw error;
   }
-  const t0 = Date.now();
-  let seen = false;
-  while (Date.now() - t0 < 15000) {
-    const f = (await page.evaluate(FLOW_PROBE))[0];
-    if (f && f.live && f.pill === 'thinking' && /处理中/.test(f.clock)) { seen = true; break; }
-    await page.waitForTimeout(150);
-  }
-  return seen;
+  const summary = page.locator('[data-flow-pill="thinking"] [data-flow-summary][aria-expanded="false"]');
+  await summary.getByText('正在思考').waitFor({ timeout: 15000 });
+  await summary.click();
+  const f = (await page.evaluate(FLOW_PROBE))[0];
+  return !!(f?.live && f.runningRow && f.pill === 'thinking' && f.clock);
 }
 
 // ── [1] 反向探针：没点停止时，探针必须看得见「正在转」 ─────────────────
@@ -284,7 +281,7 @@ console.log('\n[1] 反向探针（不点停止，判据必须为假）');
 {
   const { ctx, page } = await newStage();
   const started = await startTurn(page);
-  ok(started, '[1] 夹具真的渲染出「处理中 · 深度思考中」');
+  ok(started, '[1] 正在思考的摘要可展开，步骤与计时可见');
   const probe = await sealedState(page);
   console.log(`      现场摘要条：${probe.text || '(没抓到)'}  body=${probe.bodyLen}`);
   ok(probe.present, '[1] 思考块确实在页面上（肯定式前提）');
@@ -323,7 +320,7 @@ console.log('\n[2] 用户点停止后的收口');
   ok(sealed.bodyLen >= 40, '[2] 47 字思考正文仍可见（肯定式）', `${sealed.bodyLen} 字`);
   ok(sealed.spinnerGone, '[2] spinner 不再出现');
   ok(sealed.noLiveLabel, '[2] 不再显示「处理中 / 思考中」', sealed.text);
-  ok(sealed.clockStopped, '[2] 秒表停住（1.3s 后文本不变）');
+  ok(sealed.clockStopped, '[2] 秒表停住（跨过两次计时刷新后文本不变）');
   ok(stopCalls === stopBefore + 1, '[2] 停止请求真的发到了服务端', `${stopBefore}→${stopCalls}`);
   const sender = await page.evaluate(SENDER_PROBE);
   ok(sender.hasShadow && !sender.hasStopEl, '[2] 发送键已恢复（停止链路生效）');
@@ -347,16 +344,19 @@ console.log('\n[3] 源码契约');
   const shared = fs.readFileSync(join(ROOT, 'shared/blocks.ts'), 'utf8');
   ok(/export function sealOpenBlocks/.test(shared), '[3] 收口逻辑是 shared 纯函数（前后端同源）');
 
-  // F0-02③：/api/chat 已随聊天区迁 routes/chat.ts，判据跟着搬。
+  // 无可用流时也经过统一的 projector.finish，先关闭步骤再发 run_end。
   const idx = fs.readFileSync(join(ROOT, 'server/routes/chat.ts'), 'utf8');
-  const earlyIdx = idx.slice(idx.indexOf('if (!stream)'), idx.indexOf('if (!stream)') + 900);
-  ok(/writeEvents\(early\.closes\)/.test(earlyIdx), '[3] /api/chat 早退分支补发 closes');
-  ok(!/writeEvent\(projector\.finish\('error'\)\.end\)/.test(earlyIdx), '[3] 早退分支不再只发 .end');
+  const direct = idx.slice(idx.indexOf('const events = registry.stream'), idx.indexOf('followups.finish('));
+  ok(/if \(events\) yield\* events;\s*else \{[^]*?yield \{ type: 'error'/.test(direct), '[3] 单聊无可用流时送出错误事件');
+  ok(/const \{ closes, end \} = projector\.finish\([^]*?writeEvents\(closes\);[^]*?writeEvent\(end\.type === 'run_end'/.test(direct),
+    '[3] 单聊统一发送 closes 和 run_end');
 
   const runner = fs.readFileSync(join(ROOT, 'server/turn-runner.ts'), 'utf8');
-  const earlyRunner = runner.slice(runner.indexOf('if (!stream)'), runner.indexOf('if (!stream)') + 1200);
-  ok(/emit\(\[\.\.\.early\.closes, early\.end\]\)/.test(earlyRunner), '[3] 群聊早退分支补发 closes');
-  ok(!/emit\(\[projector\.finish\('error'\)\.end\]\)/.test(earlyRunner), '[3] 群聊早退分支不再只发 .end');
+  const group = runner.slice(runner.indexOf('if (!stream)'));
+  ok(/if \(!stream\) \{[^]*?emit\(projector\.push\(\{ type: 'error'[^]*?\}\s*else \{/.test(group),
+    '[3] 群聊无可用流时送出错误事件');
+  ok(/const \{ closes, end \} = projector\.finish\([^]*?emit\(\[\.\.\.closes, end\.type === 'run_end'/.test(group),
+    '[3] 群聊统一发送 closes 和 run_end');
 }
 
 ok(chatConnections >= 2, '夹具确实建立过两条挂起的 SSE', String(chatConnections));

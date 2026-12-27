@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import express from 'express';
 import { createMessage, createSession, createVerification } from '../server/db.ts';
 import { beginTurnFiles, captureTurnWorkspace, turnFiles } from '../server/turn-files.ts';
-import { finishGroupTurnTiming, finishTurnUsage, getReviewableMessageIds, registerTurnRecordRoutes, startGroupTurnTiming, startTurnUsage } from '../server/turn-records.ts';
+import { finishGroupTurnTiming, finishTurnUsage, getReviewableMessageIds, getTurnReviewTargets, registerTurnRecordRoutes, startGroupTurnTiming, startTurnUsage } from '../server/turn-records.ts';
 import { hideFormulaEvidence } from '../shared/formula-review.ts';
 import { changedCharacters, compareTurnFiles, textWithRevertedHunks } from '../shared/turn-review-diff.ts';
 
@@ -95,6 +95,24 @@ try {
   assert.equal(review.round.id, roundId);
   assert.deepEqual(review.round.formulaEvidence, [formula]);
   assert.deepEqual(getReviewableMessageIds(sessionId), ['reply-1']);
+  assert.deepEqual(getTurnReviewTargets(sessionId).reviewRounds.map(row => [row.id, row.roundId]), [['reply-1', roundId]]);
+  const edits = async id => (await fetch(base + '/edits/' + id)).json();
+  const undo = (id, confirmation) => fetch(base + '/edits/' + id + '/revert', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirmation }),
+  });
+  const summary = await edits(roundId);
+  assert.deepEqual(summary.files.map(file => [file.path, file.added, file.removed]), [
+    ['draft.md', 1, 1], ['new.md', 1, 0], ['notes.md', 1, 1], ['old.md', 0, 1],
+  ]);
+  assert.ok(!JSON.stringify(summary).includes('原稿') && !('root' in summary));
+  const confirmed = summary.files.map(file => file.id);
+  assert.equal((await undo(roundId, [])).status, 400);
+  assert.equal((await undo(roundId, confirmed.slice(1))).status, 409);
+  assert.equal((await undo('foreign', confirmed)).status, 409);
+  assert.equal((await undo(roundId, confirmed)).status, 409);
+  assert.equal(readFileSync(original, 'utf8'), '本轮编辑\n');
+  assert.equal(readFileSync(editedLater, 'utf8'), '用户后来编辑\n');
+  assert.ok(existsSync(added) && !existsSync(removable));
   const mark = (key, reviewed) => fetch(base + '/files/' + changes['draft.md'] + '/review-mark', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key, reviewed }),
   });
@@ -133,6 +151,19 @@ try {
   assert.equal((await revert(changes['new.md'])).status, 200);
   assert.equal(existsSync(added), false);
   assert.equal((await revert(changes['old.md'])).status, 200);
+  assert.deepEqual((await edits(roundId)).files.map(file => file.reverted), [true, true, false, true]);
+  const done = await beginTurnFiles(sessionId, 'card-undo', root);
+  writeFileSync(original, '改稿\n新行\n');
+  unlinkSync(removable);
+  writeFileSync(added, '新文件');
+  await done();
+  const cardFiles = (await edits('card-undo')).files;
+  assert.deepEqual(cardFiles.map(file => [file.added, file.removed]), [[2, 1], [1, 0], [0, 1]]);
+  assert.equal((await undo('card-undo', cardFiles.map(file => file.id))).status, 200);
+  assert.ok((await edits('card-undo')).files.every(file => file.reverted));
+  assert.equal(readFileSync(original, 'utf8'), '原稿\r\n');
+  assert.equal(readFileSync(removable, 'utf8'), '原稿\r\n');
+  assert.ok(!existsSync(added));
   assert.equal(readFileSync(removable, 'utf8'), '原稿\r\n');
 
   const first = await beginTurnFiles(sessionId, 'parallel-1', root);

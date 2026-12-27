@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Bot, Cpu } from 'lucide-react';
 import { getAgentLogo, fallbackColor } from '../agentLogos';
 import { AVAILABILITY_META, type AgentAvailability } from '../types';
@@ -14,6 +14,8 @@ interface AgentAvatarProps {
   kind?: 'agent' | 'model';
   /** logo 标识，对应 AGENT_LOGOS 的键 */
   icon?: string;
+  /** 未匹配到品牌时在同一头像框内显示的本地图形。 */
+  fallback?: ReactNode;
   /**
    * A160：用户自己上传的 Logo URL。有值时**完全覆盖** icon，
    * cover 铺满 + 主题描边；恢复默认后这个值变空，自动退回 icon。
@@ -25,6 +27,7 @@ interface AgentAvatarProps {
   tileSize?: number;
   /** 传了就在右下角显示在线状态点 */
   availability?: AgentAvailability;
+  statusView?: Pick<(typeof AVAILABILITY_META)[AgentAvailability], 'dot' | 'dotShape' | 'label'>;
   /** 是否显示状态点（默认 true，仅当传了 availability 时生效） */
   showStatus?: boolean;
   /** 有自定义悬停卡片时关闭系统提示。 */
@@ -38,10 +41,12 @@ export function AgentAvatar({
   name,
   kind = 'agent',
   icon,
+  fallback,
   src,
   color,
   tileSize,
   availability,
+  statusView,
   showStatus = true,
   showTooltip = true,
   noTile = false,
@@ -56,7 +61,7 @@ export function AgentAvatar({
 
   // 状态点大小随头像等比缩放，最小 8px 以保证可见
   const dotSize = Math.max(8, Math.round(size * 0.26));
-  const meta = availability ? AVAILABILITY_META[availability] : null;
+  const meta = statusView ?? (availability ? AVAILABILITY_META[availability] : null);
 
   const dotGap = Math.round(dotSize * 0.7);
 
@@ -169,7 +174,7 @@ export function AgentAvatar({
               }}
             />
           )
-        ) : (
+        ) : fallback ?? (
           <span
             className="flex h-full w-full items-center justify-center"
             style={{ color: noTile || neutralFallback ? 'var(--td-text-color-secondary)' : '#fff' }}

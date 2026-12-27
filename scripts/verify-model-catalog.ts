@@ -23,6 +23,7 @@ import {
   parseCliModelRefs,
   parseQoderModels,
   parseCodexModels,
+  parseGeminiModels,
   parseCursorModels,
   parseCursorDefaultModel,
   buildListOptions,
@@ -35,9 +36,12 @@ import {
   type RawProviderModel,
 } from '../server/agents/modelCatalog.js';
 import { parseCredits, mapSdkModels } from '../server/agents/sdk-models.js';
+import { parseModelIds } from '../server/agents/providerTest.js';
 import { qoderRates } from '../server/agents/qoder-rates.js';
 import { qoderModelSettings } from '../server/agents/qoder-models.js';
-import { mergeAcpModelOptions } from '../server/agents/adapters/acp.js';
+import { configuredModelExtras, findListedModel, modelName, modelReasoning, uniqueCatalogModels } from '../src/modelPresentation.js';
+import { httpEffortFields } from '../shared/model-effort.js';
+import { mergeAcpModelOptions, reportedEffort } from '../server/agents/adapters/acp.js';
 import { parseAcpModelConfigOptions, routeToValue } from '../shared/model-route.js';
 import { OPENCODE_CATALOG_SNAPSHOT } from '../server/agents/opencodeCatalogSnapshot.js';
 import { resolveModelForAgent, setCatalogModelLookup } from '../server/model-routing.js';
@@ -326,6 +330,44 @@ function honestEmptySummary(catalogSrc: string): boolean {
   eq(mapSdkModels([{ id: 'a' }], null).models[0].multiplier, undefined,
     'WorkBuddy：官方快照不可用时不伪造倍率');
 
+  for (const id of ['gpt-6.3', 'GPT-6.3-Astra', 'openai/gpt-6.3-astra', '["openai","gpt-6.3"]']) {
+    eq(modelName(id), 'GPT-6.3 Astra', '同一型号跨入口显示一致 ' + id);
+  }
+  eq(modelName('gpt-6.2-sol'), 'GPT-6.2 Sol', '其他系列不会错误合并为 Astra');
+  eq(modelName('gpt-6.3', '我的自选模型'), '我的自选模型', '保留自定义名称');
+  for (const [id, display] of [
+    ['zcode:default-openrouter/anthropic%2Fclaude-sonnet-4.6', 'Claude Sonnet 4.6'],
+    ['zcode:another/openai%2Fgpt-6.2-astra-fast', 'GPT-6.2 Astra Fast'],
+    ['openrouter/auto', 'Auto'], ['openrouter/google/gemini-3.1-flash-lite', 'Gemini 3.1 Flash Lite'],
+    ['deepseek-v4-flash', 'DeepSeek-V4-Flash'], ['mimo-v2.6-pro', 'MiMo-V2.6-Pro'],
+    ['glm-5v-turbo', 'GLM-5V-Turbo'], ['MiniMax-M3.1-Flash', 'MiniMax-M3.1-Flash'],
+    ['grok-4-1-fast-non-reasoning', 'Grok 4.1 Fast Non Reasoning'],
+    ['accounts/fireworks/models/llama-v3p1-8b-instruct', 'Llama 3.1 8B Instruct'],
+    ['mistral-small-latest', 'Mistral Small Latest'], ['sonar-pro', 'Sonar Pro'],
+    ['qwen3.8-flash', 'Qwen3.8-Flash'], ['hy4.1-flash', 'HY4.1-Flash'], ['ernie-5.5-flash-preview', 'ERNIE-5.5-Flash-Preview'],
+  ]) eq(modelName(id), display, '模型名称 ' + id);
+  const same = '["gateway","openai/gpt-4o"]';
+  const entry = { modelId: 'gateway/openai/gpt-4o', name: 'Gateway GPT', multiplier: '0.4x' };
+  const list = uniqueCatalogModels([{ ...entry, modelId: same, verified: false }, entry, entry]);
+  eq(list, [entry], '重复项保留目录元数据和原始 ID');
+  eq(findListedModel(list, same), entry, '旧会话按完整路由匹配模型');
+  const extras = [same, 'different/openai/gpt-4o', 'gateway/openai/GPT-4o', 'new', 'new', 'off']
+    .map(id => ({ id, label: id, source: 'CLI', agentIds: ['opencode'] }));
+  eq(configuredModelExtras([...list, { modelId: 'off', name: 'off', enabled: false }], extras).map(m => m.id),
+    ['different/openai/gpt-4o', 'gateway/openai/GPT-4o', 'new'], '仅去重相同路由，保留不同服务商和大小写敏感的 ID，禁用项不回流');
+  const explicit = mapSdkModels([{ id: 'a', reasoning: { supportedEfforts: ['low', 'xhigh'] } },
+    { id: 'b', supportsReasoning: false }], null).models;
+  eq(modelReasoning('workbuddy', 'a', explicit, false)?.levels.map(l => l.label), ['低', '极高'], 'SDK 档位优先于通用档位');
+  eq(modelReasoning('workbuddy', 'b', explicit, false), undefined, '不支持推理的型号没有滑块');
+  eq(modelReasoning('pi', 'a', [{ modelId: 'a', name: 'A', reasoning: { levels: [] } }], false), undefined, '明确空档位不套用通用档位');
+  eq(modelReasoning('pi', 'a', [], true)?.levels[0].label, 'Off', '未逐项声明时使用 Agent 原生档位');
+  eq(httpEffortFields('openai', 'gpt-6.3', 'high'), { reasoning_effort: 'high' }, '兼容接口传原生值');
+  eq(httpEffortFields('anthropic', 'claude-opus-4-6', undefined), {}, '默认时请求不增加推理参数');
+  eq(httpEffortFields('openai', 'grok-4-1-fast-non-reasoning', 'high'), {}, '不向明确非推理型号发送额外参数');
+  eq(reportedEffort([{ id: 'thought_level', currentValue: 'low', options: [{ value: 'low' }, { value: 'high' }] }])?.levels.map(l => l.value),
+    ['low', 'high'], 'ACP 仅采用运行时可选的原生值');
+  eq(reportedEffort([{ id: 'mode', currentValue: 'low', options: [{ value: 'low' }] }]), undefined, '不把其他 ACP 配置误作推理档位');
+
   const { models, defaultModel } = mapSdkModels([
     {
       id: 'default-model', name: 'Auto', credits: '', isDefault: true,
@@ -491,12 +533,12 @@ function honestEmptySummary(catalogSrc: string): boolean {
     'Codex：官方对档位的说明原样带上');
   eq(withLevels.reasoning?.defaultLevel, 'medium', 'Codex：默认档取 CLI 自己声明的那个');
 
-  // 没给档位的模型必须没有 reasoning —— 前端据此隐藏控件，绝不能有猜的值
+  // 模型没有上报档位时保留缺省值，交给适配器提供可用档位
   const noLevels = parseCodexModels(JSON.stringify({
     models: [{ slug: 'gpt-6-sol', display_name: 'GPT-6-Sol', visibility: 'list', priority: 3 }],
   }))[0];
   eq(noLevels.reasoning, undefined,
-    'Codex：模型没给 supported_reasoning_levels → reasoning 整个缺省（没有 = 不显示控件）');
+    'Codex：模型没给 supported_reasoning_levels → reasoning 整个缺省');
 
   // 默认档声明了但不在 supported 列表里 → 宁可没有默认档，也不让前端预设一个
   // 「看起来设了、实际被 CLI 悄悄忽略」的值。
@@ -800,6 +842,15 @@ function honestEmptySummary(catalogSrc: string): boolean {
   eq(merged.map(m => m.multiplier), ['0.25x', '1.5x', '0x', undefined, '0.7x'],
     'ACP：两种模型清单合并只补缺失倍率，保留零值，不猜速度或单价');
   eq(routes.map(routeToValue), ['alpha', 'beta', 'gamma'], 'ACP：倍率不影响模型路由值');
+  const providerHints = mergeAcpModelOptions([
+    { modelId: 'opaque', _meta: { providerId: 'Qwen' } },
+    { modelId: 'other', providerName: 'DeepSeek', icon: 'https://example.invalid/icon' },
+    { modelId: 'third', providerName: 'https://example.invalid/a' },
+    { modelId: '  ' },
+  ], []);
+  eq(providerHints.map(m => [m.modelId, m.providerName]), [
+    ['opaque', 'Qwen'], ['other', 'DeepSeek'], ['third', undefined],
+  ], 'ACP：仅传入显式的服务商名称，过滤空 ID、URL，保留原始路由');
 }
 
 // ── 10. 源码契约：刷新入口（A59）────────────────────────────────
@@ -1044,12 +1095,12 @@ function honestEmptySummary(catalogSrc: string): boolean {
   // 行为契约：常量挂着不调用等于没做。只数 refreshCatalog 体内的调用次数，
   // 不规定那一行的写法（同上）。
   const refreshBody = catalogSrc.slice(
-    catalogSrc.indexOf('async function refreshCatalog'),
-    catalogSrc.indexOf('export function loadCatalog')
+    catalogSrc.indexOf('async function enumerateSource'),
+    catalogSrc.indexOf('function readSource(')
   );
   ok(
     (refreshBody.match(/mergeQoderVerifiedExtras\(entries\)/g) ?? []).length === 1,
-    'qoder：refreshCatalog 里必须真的调用合并函数（常量挂着不调用等于没做）'
+    'qoder：单成员与整目录共用的枚举逻辑必须调用合并函数'
   );
 }
 
@@ -1129,6 +1180,23 @@ function honestEmptySummary(catalogSrc: string): boolean {
   );
 }
 
+{
+  const models = parseGeminiModels(JSON.stringify([
+    { modelId: 'auto', displayName: 'Auto', description: 'Choose automatically' },
+    { id: 'gemini-3.5-flash', name: 'Flash' }, { modelId: 'auto' }, null, { id: 12 }, {},
+  ]));
+  eq(models.map(m => m.id).join(','), 'auto,gemini-3.5-flash', 'Gemini 枚举保留顺序，兼容 id 并去重');
+  eq(models[0]?.name, 'Auto', 'Gemini 使用 CLI 的显示名称');
+  eq(parseGeminiModels('login required').length, 0, 'Gemini 异常输出不能被当成模型');
+  const response = JSON.stringify({ data: [
+    { id: 'doubao-text', domain: 'VLM', task_type: ['TextGeneration'], modalities: { output_modalities: ['text'] } },
+    { id: 'doubao-text' }, { id: 'kimi-chat' }, { id: 'vector', domain: 'Embedding' },
+    { id: 'image', modalities: { output_modalities: ['image'] } }, { id: 'seedance-2' },
+  ] });
+  eq(parseModelIds(response, 'openai', true).join(','), 'doubao-text,kimi-chat', '内置 HTTP 清单去重，只保留对话模型');
+  eq(parseModelIds(response, 'openai').length, 5, '不改变通用服务商的模型清单');
+}
+
 // ── 6. cursor 枚举（A151）：行尾括号不一定是状态 ──────────────────
 {
   const stdout = [
@@ -1185,16 +1253,15 @@ function honestEmptySummary(catalogSrc: string): boolean {
     [...sourcesBlock.matchAll(/^ {2}'?([a-z][a-z0-9-]*)'?: \{/gm)].map(m => m[1] as string)
   );
   ok(inCatalog.has('cursor'), 'A151：cursor 已接进 CATALOG_SOURCES', [...inCatalog].join(','));
+  ok(inCatalog.has('gemini'), 'Gemini 优先读取 CLI 的 JSON 清单');
   ok(inCatalog.has('pi'), 'pi 已接进 CATALOG_SOURCES（--list-models 实测可用）');
   ok(inCatalog.has('opencode') && inCatalog.has('qoder') && inCatalog.has('codex'), '既有三个来源仍在');
 
   /* 有意不接目录的，必须写明原因。**这张表本身就是文档** ——
-     下次有人问「gemini 为什么没有模型列表」，答案在这里，不在某次对话里。
      P3 之后，凡是「接受 --model 但没有枚举命令」的都在界面上走**手动填名字**
      （见 agentAcceptsModel），所以这里写的是「为什么枚举不出来」，
      不是「为什么界面上什么都没有」。 */
   const NO_ENUMERATION: Record<string, string> = {
-    gemini: 'gemini 有 --list-models / models 子命令，但 2026-11-15 本机实测 45s 无输出（挂起）⇒ 暂不接，走手动填',
     claude: 'claude 无枚举命令；且本机 native binary 缺失，CLI 直接报错 ⇒ 走手动填',
     antigravity: '模型由官方 ACP session/new 的 configOptions 发现，不走静态目录',
     kimicli: 'kimi 只有 -m，无枚举命令；默认模型从 ~/.kimi-code/config.toml 只读（2026-11-15 实测）',
@@ -1208,6 +1275,7 @@ function honestEmptySummary(catalogSrc: string): boolean {
     'grok-build': 'grok 接受 -m，但未找到模型枚举命令（2026-12-01 调研）⇒ 走手动填',
     'devin-cli': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
     'codebuddy-code': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
+    'mimo-desktop': '桌面会话控制模型，MCP 网关不提供模型清单或按轮切换。',
     'mimo-code': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
     'minimax-code': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
     'glm-acp-agent': '模型来自 ACP session/new 的 configOptions 现发现，不走静态目录',
@@ -1370,7 +1438,7 @@ function honestEmptySummary(catalogSrc: string): boolean {
     'A151：浮层对「未验证」行先标定再选中');
   ok(/onSelectUnverified/.test(inputSrc2) && /onSelectUnverified/.test(chatSrc),
     'A151：标定回调要从 ChatPage 透到浮层（少一跳就永远不触发）');
-  ok(/models\/probe/.test(appSrc) && /setModelsEpoch/.test(appSrc),
+  ok(/models\/probe/.test(read('src/agentModels.ts')) && /await probeAgentModel/.test(appSrc) && /if \(result.ok\) setModelsEpoch/.test(appSrc),
     'A151：标定成功后要重取清单（只改本地 state，刷新一次角标又回来）');
 }
 
@@ -1380,7 +1448,7 @@ function honestEmptySummary(catalogSrc: string): boolean {
 // 另一张手写表 —— 那正是 cursor 漏接的成因。这里直接拿两个不同的
 // 模型名各构造一次 argv，看它变不变。
 {
-  ok(agentAcceptsModel('gemini'), 'A151：gemini 接受 --model（走手动填）');
+  ok(agentAcceptsModel('gemini'), 'A151：gemini 接受 --model（枚举失败时保留手填）');
   ok(agentAcceptsModel('claude'), 'A151：claude 接受 --model（走手动填）');
   ok(agentAcceptsModel('pi'), 'A151：pi 接受 --model（走手动填）');
   ok(!agentAcceptsModel('antigravity'), 'A151：Antigravity 由 ACP 提供模型菜单，不使用 CLI 手填');

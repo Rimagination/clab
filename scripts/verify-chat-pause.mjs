@@ -17,6 +17,7 @@ const { startServer } = await import('../server/index.ts');
 const id = 'pause-fixture';
 const acpId = 'pause-acp-fixture';
 const queueId = 'followups-fixture';
+const groupId = 'group-followups-fixture';
 const cwd = join(process.env.CLAB_DATA_DIR, 'project');
 await mkdir(cwd);
 const date = new Date().toISOString();
@@ -28,6 +29,11 @@ for (const sessionId of [id, acpId, queueId]) {
     model: 'gemini-4-neon', author_agent_id: 'antigravity', created_at: date, tool_calls: null });
 }
 
+db.createSession({ id: groupId, kind: 'group', title: 'Antigravity CLI、Codex',
+  agent_ids: JSON.stringify(['antigravity', 'codex']), orchestration: 'dispatch', group_reply_owner: 'antigravity',
+  model: '', permission_mode: 'default', cwd, created_at: date, updated_at: date });
+const groupCalls = [];
+let releaseGroup;
 const calls = [];
 const queueCalls = [];
 let releaseQueue;
@@ -38,13 +44,49 @@ const models = { antigravity: ['gemini-4-neon'], codex: ['gpt-5.4', 'gpt-5.3-cod
 const agents = registry.list().filter(agent => agent.id in models)
   .map(agent => ({ ...agent, status: { ...agent.status, availability: 'ready' } }));
 registry.list = () => agents;
+const getAgent = registry.get.bind(registry);
+registry.get = id => agents.find(a => a.id === id) ?? getAgent(id);
 registry.prewarm = () => {};
 registry.probeAll = async () => agents;
 registry.needsProbe = () => false;
 registry.stream = async function* (agentId, context) {
+  if (context.chatKind === 'group') {
+    // Automatic routing may consult a planner before a visible reply.
+    if (context.prompt.includes('仅判断本轮请求的语义')) {
+      yield { type: 'text', content: '{"mode":"solo"}' };
+      yield { type: 'done', tokens: 4 };
+      return;
+    }
+    const turn = groupCalls.push({ agentId, ...context });
+    const wait = new Promise(resolve => { releaseGroup = resolve; });
+    if (turn <= 2) context.steering.submit = async text => {
+      if (text === '再帮我检查脚注') return 'unavailable';
+      groupCalls[turn - 1].steered = text;
+      if (turn === 2) releaseGroup();
+    };
+    yield { type: 'init', resumeToken: 'group-' + turn };
+    yield { type: 'text', content: '群聊第' + turn + '步。' };
+    if (turn === 1 || turn === 2 || turn === 4) await Promise.race([wait, once(context.signal, 'abort')]);
+    if (turn === 2 && !context.signal.aborted) {
+      yield { type: 'text', content: '已纳入其他错误。' };
+      await Promise.race([new Promise(resolve => { releaseGroup = resolve; }), once(context.signal, 'abort')]);
+    }
+    if (!context.signal.aborted) yield { type: 'done', tokens: 4 };
+    return;
+  }
   if (context.sessionId === queueId) {
     const turn = queueCalls.push(context.prompt);
+    if (turn === 1) context.steering.submit = async () => 'unavailable';
     yield { type: 'init', resumeToken: `queue-${turn}` };
+    if (turn === 7) {
+      yield { type: 'error', message: 'model_not_found' };
+      return;
+    }
+    if (turn === 8) {
+      yield { type: 'text', content: '更正后的结果。' };
+      yield { type: 'done' };
+      return;
+    }
     if (turn === 1 || turn === 2 || turn === 4) {
       const wait = new Promise(resolve => { releaseQueue = resolve; });
       yield { type: 'text', content: `队列联测第${turn}轮。` };
@@ -62,6 +104,7 @@ registry.stream = async function* (agentId, context) {
   const call = { agentId, model: context.model, permission: context.permissionMode,
     prompt: context.prompt, token: context.resumeToken, cwd: context.cwd, aborted: false };
   calls.push(call);
+  if (index === 1) context.steering.submit = async text => { call.steered = text; };
   yield { type: 'init', resumeToken: `fixture-token-${index}` };
   if (context.sessionId === acpId) {
     const attempt = calls.filter(entry => entry.agentId === 'antigravity').length;
@@ -98,7 +141,7 @@ const base = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ executablePath: resolveChromePath() });
 let failed = false;
 try {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 850 } });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, deviceScaleFactor: process.env.CLAB_COMPOSER_SHOTS ? 2 : 1 });
   page.setDefaultTimeout(12_000);
   await page.route('**/api/agents/*/models', route => {
     const agent = new URL(route.request().url()).pathname.split('/')[3];
@@ -111,17 +154,152 @@ try {
   const pause = composerActions.getByRole('button', { name: '暂停任务', exact: true });
   const resume = composerActions.getByRole('button', { name: '继续任务', exact: true });
   const queued = page.locator('[data-queued-guidance]');
+  const more = queued.getByRole('button', { name: '更多待发送操作' });
+  const queueAction = async (name, entry = queued) => {
+    await entry.getByRole('button', { name: '更多待发送操作' }).click();
+    await page.getByRole('menuitem', { name, exact: true }).click();
+  };
   const enter = async text => {
     await textarea.fill(text);
     await textarea.press('Enter');
   };
+
+  const composer = page.locator('.tc-chat-composer .tc-chat-column');
+  const capture = async name => {
+    if (!process.env.CLAB_COMPOSER_SHOTS) return;
+    await mkdir(process.env.CLAB_COMPOSER_SHOTS, { recursive: true });
+    await page.mouse.move(0, 0);
+    await page.waitForTimeout(260);
+    const { x, y, width, height } = await composer.boundingBox();
+    await page.screenshot({ clip: { x: x - 12, y: y - 15, width: width + 24, height: height + 27 },
+      path: join(process.env.CLAB_COMPOSER_SHOTS, name + '.png') });
+  };
+  const stopGroup = composerActions.getByRole('button', { name: '停止本轮', exact: true });
+  const guide = queued.getByRole('button', { name: '引导', exact: true });
+  const queuedNotice = page.getByText('当前任务暂不支持运行中引导，结束后会按顺序自动发送', { exact: true });
+  await page.goto(`${base}/chat/${groupId}`);
+  await enter('不用分工，帮我检查一下文稿');
+  await replies.getByText('群聊第1步。').waitFor();
+  await page.locator('[data-attach-input="image"]').setInputFiles('src/assets/app-logo-ocean.png');
+  await page.locator('t-chat-sender [data-attachments] img').waitFor();
+  await textarea.fill('如果有图就是这样');
+  assert.equal(await composerActions.getByRole('button').count(), 1);
+  await stopGroup.waitFor();
+  await textarea.press('Enter');
+  await guide.waitFor();
+  await queued.locator('img').waitFor();
+  const path = await queued.locator('[data-attachment]').getAttribute('data-attachment');
+  assert.ok(path);
+  await queued.evaluate(node => Promise.all(node.getAnimations({subtree:true})
+    .filter(animation => animation.effect?.getTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => {}))));
+  await capture('group-guide');
+  const centers = await queued.evaluate(node => ['img', '.tc-queue-message', '.tc-queue-guide', '[aria-haspopup="menu"]'].map(selector => {
+    const rect = node.querySelector(selector).getBoundingClientRect();
+    return rect.y + rect.height / 2;
+  }));
+  assert.ok(Math.max(...centers) - Math.min(...centers) < 1, JSON.stringify(centers));
+  await more.click();
+  await page.getByRole('menuitem', { name: '编辑待发送消息' }).waitFor();
+  await page.keyboard.press('Escape');
+  await more.waitFor();
+  await guide.click();
+  await queued.waitFor({ state: 'hidden' });
+  const userBubble = replies.filter({hasText:'如果有图就是这样'});
+  await userBubble.locator('img').first().waitFor();
+  assert.equal(await userBubble.count(), 1);
+  assert.equal(await userBubble.evaluate(el => getComputedStyle(el).flexDirection), 'row-reverse');
+  assert.doesNotMatch(await userBubble.innerText(), /本轮补充要求/);
+  const guideId = await userBubble.getAttribute('data-message-id');
+  assert.equal(db.getMessage(guideId).role, 'user');
+  assert.ok(db.getMessage(guideId).content.includes(path));
+  if (process.env.CLAB_COMPOSER_SHOTS) {
+    await page.mouse.move(0, 0);
+    await page.waitForTimeout(280);
+    const bubble = await userBubble.boundingBox();
+    await page.screenshot({ clip: { x: bubble.x - 12, y: bubble.y - 10, width: bubble.width + 24, height: bubble.height + 20 },
+      path: join(process.env.CLAB_COMPOSER_SHOTS, 'group-guided-chat.png') });
+  }
+  assert.equal(groupCalls.length, 1);
+  assert.equal(groupCalls[0].signal.aborted, false);
+  assert.match(groupCalls[0].steered, /如果有图就是这样/);
+  assert.ok(groupCalls[0].steered.includes(path));
+  await enter('@Codex 帮我校对附录');
+  await queued.getByText(/帮我校对附录/).waitFor();
+  await guide.click();
+  await page.getByText(/这条消息需要单独发送/).waitFor();
+  assert.equal(groupCalls.length, 1);
+  await page.reload();
+  await stopGroup.waitFor();
+  await queued.getByText(/帮我校对附录/).waitFor();
+  await replies.getByText('群聊第1步。').waitFor();
+  await userBubble.waitFor();
+  assert.equal(await userBubble.count(), 1);
+  assert.ok((await replies.filter({hasText:'群聊第1步。'}).boundingBox()).y < (await userBubble.boundingBox()).y);
+  releaseGroup();
+  await replies.getByText('群聊第2步。').waitFor();
+  assert.deepEqual(groupCalls.map(c => c.agentId), ['antigravity', 'codex']);
+  assert.match(groupCalls[1].prompt, /帮我校对附录/);
+  const history = db.getMessagesBySession(groupId);
+  assert.ok(history.findIndex(m => m.content === '群聊第1步。') < history.findIndex(m => m.id === guideId));
+  assert.ok(history.findIndex(m => m.id === guideId) < history.findIndex(m => m.content.includes('帮我校对附录') && m.role === 'user'));
+  const stacked = ['再帮我检查脚注', '包括其他错误', '最后核对目录页码'];
+  for (const item of stacked) {
+    await enter(item);
+    await queued.getByText(item, { exact: true }).waitFor();
+  }
+  const stackText = queued.locator('.tc-queue-message');
+  assert.deepEqual(await stackText.allTextContents(), stacked);
+  assert.equal(await guide.count(), 3);
+  await capture('group-stack');
+  await guide.first().click();
+  await queuedNotice.waitFor();
+  assert.deepEqual(await stackText.allTextContents(), stacked);
+  assert.equal(await queued.getByText('队列已暂停').count(), 0);
+  await guide.nth(1).click();
+  await queued.getByText(stacked[1]).waitFor({ state: 'hidden' });
+  assert.deepEqual(await stackText.allTextContents(), [stacked[0], stacked[2]]);
+  await replies.getByText('包括其他错误', { exact: true }).waitFor();
+  await replies.getByText(/已纳入其他错误/).waitFor();
+  assert.equal(groupCalls[1].steered, '包括其他错误');
+  assert.equal(groupCalls[1].signal.aborted, false);
+  assert.equal(groupCalls.length, 2);
+  releaseGroup();
+  await replies.getByText('群聊第4步。').waitFor();
+  await queued.waitFor({state:'hidden'});
+  assert.match(groupCalls[2].prompt, /再帮我检查脚注/);
+  assert.match(groupCalls[3].prompt, /最后核对目录页码/);
+  assert.deepEqual(db.getMessagesBySession(groupId).filter(m => m.role === 'user').slice(-3).map(m => m.content),
+    [stacked[1], stacked[0], stacked[2]]);
+  await enter('稍后再看摘要');
+  await queued.getByText('稍后再看摘要').waitFor();
+  await guide.waitFor();
+  await capture('group-guide-text');
+  await guide.click();
+  await queuedNotice.first().waitFor();
+  assert.equal(await stackText.innerText(), '稍后再看摘要');
+  await stopGroup.click();
+  await queued.getByRole('button', { name: '继续队列' }).waitFor();
+  assert.equal(groupCalls[3].signal.aborted, true);
+  assert.equal(groupCalls.length, 4);
+  console.log('Group guidance, uninterrupted continuation, directed queue, reload and explicit stop passed');
 
   await page.goto(`${base}/chat/${id}`);
   await replies.getByText('可以开始准备动画。', { exact: true }).waitFor();
   await enter(task);
   await replies.getByText(partials[0], { exact: true }).waitFor();
   await enter('这条补充说明稍后移除。');
-  await queued.getByRole('button', { name: '引导', exact: true }).waitFor();
+  await queued.getByText('这条补充说明稍后移除。').waitFor();
+  await guide.click();
+  await queuedNotice.waitFor();
+  if (process.env.CLAB_COMPOSER_SHOTS) {
+    await page.mouse.move(0, 0);
+    await page.waitForTimeout(280);
+    const { x, y, width, height } = await queuedNotice.boundingBox();
+    await page.screenshot({ clip: { x: x - 65, y: Math.max(0, y - 31), width: width + 112, height: height + 66 },
+      path: join(process.env.CLAB_COMPOSER_SHOTS, 'steer-queued.png') });
+  }
+  await queuedNotice.waitFor({ state: 'hidden' });
+  await queued.getByText('这条补充说明稍后移除。').waitFor();
   assert.equal(calls.length, 1);
   assert.equal(calls[0].aborted, false);
   await queued.getByRole('button', { name: '移除待发送的补充说明' }).click();
@@ -163,20 +341,28 @@ try {
   console.log('Same-chat resume received the new Agent, model, permission, and original workspace');
 
   await textarea.fill(guidance);
-  await page.getByRole('button', { name: '加入待发送' }).click();
+  assert.equal(await composerActions.getByRole('button').count(), 1);
+  await textarea.press('Enter');
   await queued.getByText(guidance, { exact: true }).waitFor();
   assert.equal(calls[1].aborted, false);
   await queued.getByRole('button', { name: '引导', exact: true }).click();
+  await queued.waitFor({ state: 'hidden' });
+  await replies.getByText(guidance, { exact: true }).waitFor();
+  assert.equal(calls[1].steered, guidance);
+  assert.equal(calls[1].aborted, false);
+  assert.equal(calls.length, 2);
+  await pause.click();
+  await resume.click();
   await page.getByText('联测：Agent 暂时不可用', { exact: true }).first().waitFor({ state: 'attached' });
   await queued.waitFor({ state: 'hidden' });
   await resume.waitFor();
   assert.equal(calls[1].aborted, true);
-  assert.equal(calls[2].token, 'fixture-token-1');
+  assert.equal(calls[2].token, null);
   for (const value of [task, partials[1], guidance]) assert.ok(calls[2].prompt.includes(value));
   await resume.click();
   await replies.getByText('正在制作可编辑字幕。', { exact: true }).waitFor();
   assert.ok(calls[3].prompt.includes(guidance));
-  console.log('Guidance only interrupted on demand and was retained through a failed resume');
+  console.log('Live steering without interrupting or resubmitting, retained across manual pause and failed resume');
 
   await pause.click();
   await resume.waitFor();
@@ -216,14 +402,105 @@ try {
   await replies.getByText('可以开始准备动画。', { exact: true }).waitFor();
   await enter('队列起点');
   await replies.getByText('队列联测第1轮。').waitFor();
+  const strip = page.locator('t-chat-sender [data-attachments]');
+  const addImage = page.locator('[data-attach-input="image"]');
+  const preview = page.locator('.t-image-viewer__modal-pic');
+  const messageTitle = '对比两个图标，整理设计说明';
+  const firstImage = 'src/assets/app-logo-ocean.png';
+  const secondImage = 'src/assets/app-logo-claude.png';
+  await addImage.setInputFiles([firstImage, secondImage]);
+  await strip.locator('img').nth(1).waitFor();
+  await strip.locator('img').first().click();
+  await preview.waitFor();
+  await page.keyboard.press('Escape');
+  await preview.waitFor({ state: 'hidden' });
+  await textarea.fill(messageTitle);
+  const drag = await page.evaluateHandle(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['# Palette'], '设计说明.md', { type: 'text/markdown' }));
+    return transfer;
+  });
+  const sender = page.locator('t-chat-sender');
+  await sender.dispatchEvent('dragenter', { dataTransfer: drag });
+  await page.getByText('松开以添加附件').waitFor();
+  await capture('drop');
+  await sender.dispatchEvent('drop', { dataTransfer: drag });
+  await drag.dispose();
+  await strip.getByText('设计说明.md').waitFor();
+  await capture('draft');
+  assert.equal(await strip.locator('[data-attachment]').count(), 3);
+  assert.equal(await textarea.inputValue(), messageTitle);
+  await textarea.press('Enter');
+  await queued.getByText(messageTitle, { exact: true }).waitFor();
+  await strip.waitFor({ state: 'hidden' });
+  await queued.locator('img').nth(1).waitFor();
+  await queued.getByRole('button', { name: /待发送 1/ }).click();
+  assert.equal(await queued.locator('[data-queue-id]').isVisible(), false);
+  await queued.getByRole('button', { name: /待发送 1/ }).click();
+  await queueAction('暂停队列');
+  await queued.getByText('队列已暂停').waitFor();
+  await page.reload();
+  await queued.getByRole('button', { name: '继续队列' }).click();
+  await more.waitFor();
+  await queued.locator('img').nth(1).waitFor();
+  assert.doesNotMatch(await queued.innerText(), /\[附件\]|chat-attachments/);
+  await queued.locator('img').first().click();
+  await preview.waitFor();
+  await page.keyboard.press('Escape');
+  await preview.waitFor({ state: 'hidden' });
+  await queueAction('编辑待发送消息');
+  assert.equal(await queued.getByRole('textbox').inputValue(), messageTitle);
+  await queued.locator('.tc-attachment-remove').first().click();
+  await queued.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await queued.locator('[data-attachment]').count(), 3);
+  await queueAction('编辑待发送消息');
+  await queued.locator('.tc-attachment-remove').first().click();
+  await queued.getByRole('textbox').fill('按图标配色更新设计说明');
+  await queued.getByRole('button', { name: '保存', exact: true }).click();
+  await queued.getByText('按图标配色更新设计说明', { exact: true }).waitFor();
+  await queued.locator('img').waitFor();
+  const stored = await page.evaluate(async id => (await (await fetch('/api/sessions/' + id + '/followups')).json()).items[0].message, queueId);
+  assert.equal(stored.split('\n- ').length, 3);
+  assert.match(stored, /^按图标配色更新设计说明\n\n\[附件\]\n- .*\.png\n- .*设计说明\.md$/);
+  await addImage.setInputFiles(firstImage);
+  await strip.locator('img').waitFor();
+  await enter('同时导出一份蓝色版本');
+  await queued.getByText('同时导出一份蓝色版本').waitFor();
+  await page.locator('[data-attach-input="file"]').setInputFiles('CHANGELOG.md');
+  await strip.getByText('CHANGELOG.md').waitFor();
+  await textarea.fill('把今天的改动整理到更新日志里');
+  await capture('queue');
+  await page.setViewportSize({ width: 860, height: 800 });
+  await composer.evaluate(el => el.style.maxWidth = '370px');
+  await page.evaluate(() => document.documentElement.classList.add('dark'));
+  await capture('queue-dark');
+  assert.equal(await queued.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+  assert.equal(await composer.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+  await composer.evaluate(el => el.style.removeProperty('max-width'));
+  await page.evaluate(() => document.documentElement.classList.remove('dark'));
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await strip.locator('[data-attach-clear]').click();
+  await textarea.fill('');
+  for (const item of ['按图标配色更新设计说明', '同时导出一份蓝色版本']) {
+    const entry = queued.locator('[data-queue-id]').filter({ hasText: item });
+    await entry.getByRole('button', { name: '移除待发送的补充说明' }).click();
+    await entry.waitFor({ state: 'hidden' });
+  }
+  assert.equal(queueCalls.length, 1);
+  console.log('PASS attachment previews, drop, queue, reload, cancel/edit with files and removal');
   for (const item of ['补充第一条', '待移除', '快速消息', '慢速消息', '补充第二条', '补充第三条']) {
     await enter(item);
     await queued.getByText(item, { exact: true }).waitFor();
   }
   const row = text => queued.locator('[data-queue-id]').filter({ hasText: text });
+  const unavailable = page.waitForResponse(response => response.url().endsWith('/followups/steer'));
+  await row('慢速消息').getByRole('button', { name: '引导', exact: true }).click();
+  assert.equal((await unavailable).status(), 202);
+  await queuedNotice.waitFor();
+  assert.equal(await row('慢速消息').count(), 1);
   await row('待移除').getByRole('button', { name: '移除待发送的补充说明' }).click();
   await row('待移除').waitFor({ state: 'hidden' });
-  await row('补充第一条').getByRole('button', { name: '编辑待发送消息' }).click();
+  await queueAction('编辑待发送消息', row('补充第一条'));
   await queued.getByRole('textbox').fill('修改第一条');
   await queued.getByRole('button', { name: '保存', exact: true }).click();
   await row('修改第一条').waitFor();
@@ -238,6 +515,7 @@ try {
   releaseQueue();
   await replies.getByText('队列联测第4轮。').waitFor();
   assert.equal(queueCalls.length, 4);
+  assert.ok(queueCalls[2].includes('快速消息') && queueCalls[3].includes('慢速消息'));
   releaseQueue();
   await queued.getByText(/上次执行失败/).waitFor();
   await replies.getByText('快速回合已完成。').waitFor();
@@ -246,13 +524,44 @@ try {
   await row('补充第三条').waitFor();
   await queued.getByRole('button', { name: '继续队列' }).click();
   await page.locator('[data-resume-notice]').getByRole('button', { name: '查看处理' }).click();
-  await page.locator('[data-resume-dialog]').getByRole('button', { name: /新建会话/ }).click();
+  await page.locator('[data-resume-dialog]').getByRole('button', { name: /只发送本次内容/ }).click();
   await replies.getByText('队列已全部执行。').waitFor();
   await queued.waitFor({ state: 'hidden' });
   assert.equal(queueCalls.length, 6);
   assert.deepEqual(db.getMessagesBySession(queueId).filter(m => m.role === 'user').map(m => m.content),
     ['队列起点', '修改第一条', '快速消息', '慢速消息', '补充第二条', '补充第三条']);
   console.log('Queue edit, remove, reattach, fast turns, automatic FIFO, failure pause and manual resume passed');
+
+  // The last text delta can arrive before the server commits the reply.
+  await pause.waitFor({ state: 'hidden' });
+  const previous = db.getMessagesBySession(queueId);
+  assert.equal(previous.at(-1).content, '队列已全部执行。');
+  await enter('需要改正的指令');
+  const editing = page.locator('[data-turn-edit]');
+  await editing.waitFor();
+  assert.equal(await textarea.inputValue(), '需要改正的指令');
+  const failedTurn = db.getMessagesBySession(queueId).slice(previous.length);
+  assert.equal(failedTurn.length, 2);
+  await editing.locator('[data-cancel-edit]').click();
+  assert.equal(await textarea.inputValue(), '');
+  assert.equal(queueCalls.length, 7);
+  await page.locator('[data-chat-failure-edit]').click();
+  await editing.waitFor();
+  await enter('只执行更正后的指令');
+  await replies.getByText('更正后的结果。', { exact: true }).waitFor();
+  await editing.waitFor({ state: 'hidden' });
+  await pause.waitFor({ state: 'hidden' });
+  await page.reload();
+  await replies.getByText('更正后的结果。', { exact: true }).waitFor();
+  const updated = db.getMessagesBySession(queueId);
+  assert.deepEqual(updated.slice(0, previous.length), previous);
+  assert.equal(updated.length, previous.length + 2);
+  assert.equal(updated.at(-2).id, failedTurn[0].id);
+  assert.equal(updated.at(-2).content, '只执行更正后的指令');
+  assert.equal(updated.at(-1).content, '更正后的结果。');
+  assert.ok(!queueCalls.at(-1).includes('需要改正的指令'));
+  assert.equal(queueCalls.length, 8);
+  console.log('Failed turn restored, cancelled, edited and replaced without duplicate dispatch or stale prompt');
 } catch (error) {
   failed = true;
   console.error(error);

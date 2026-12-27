@@ -17,7 +17,6 @@
  *
  * 运行：node scripts/verify-a173-kb-ui.mjs
  */
-import { pickEnum } from './lib/enum-select.mjs';
 import { createServer } from 'node:http';
 import { mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -96,12 +95,15 @@ import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { KbSettingsPanel } from '../../../src/components/kb/KbSettingsPanel';
+import { AssistantHandoffContext } from '../../../src/components/AssistantHandoff';
+import { EasyRagPanel } from '../../../src/components/EasyRagPanel';
 import { KbAnswerCitations, kbCellText, useKbAnswerReferences } from '../../../src/components/kb/KbAnswerCitations';
 import { FeatureDialog } from '../../../src/components/FeatureDialog';
 import { KbReferences } from '../../../src/components/kb/KbReferences';
 import { KB_PANEL_EVENT } from '../../../src/components/kb/panelEvents';
 import { ChatHeader } from '../../../src/components/ChatHeader';
 import { GroupChatHeader } from '../../../src/components/GroupChatHeader';
+import { ConversationDetailsButton } from '../../../src/components/ConversationPanels';
 import './tokens.css';
 import '../../../src/kb-ui.css';
 
@@ -130,7 +132,7 @@ let toolAgents = [
 let bindings = [
   { id: 'my-zotero', kind: 'zotero', group: 'materials', label: '研究组 Zotero', path: 'D:/Library/zotero.sqlite',
     indexedAt: '2026-11-03T02:18:00Z', documents: 12 },
-  { id: 'my-papers', kind: 'papers', group: 'papers', label: '光伏项目论文', path: 'D:/Library/papers',
+  { id: 'my-papers', kind: 'papers', group: 'papers', label: '研究论文集', path: 'D:/Library/papers',
     indexedAt: '2026-11-03T02:18:00Z', documents: 6 },
 ];
 
@@ -193,6 +195,9 @@ window.fetch = async function (input, init) {
   }
   calls.push({ method: method, url: url, body: body });
 
+  if (url === '/api/knowledge/onenote/sections') return json({ sections: [{ id: 'fixture', name: '阅读笔记 / 摘录' }] });
+  if (url === '/api/knowledge/feishu/status') return json({ desktop: true, state: window.feishuState || 'login' });
+
   if (url === '/api/knowledge/sources' && method === 'GET') {
     if (sourcesFailOnce) {
       sourcesFailOnce = false;
@@ -201,16 +206,37 @@ window.fetch = async function (input, init) {
     return json({ sources: bindings });
   }
   if (url === '/api/knowledge/sources' && method === 'POST') {
+    if (body.kind === 'feishu' && window.failFeishuOnce && body.path.endsWith('SampleDoc2')) {
+      window.failFeishuOnce = false;
+      return json({ error: '添加失败' }, 500);
+    }
     const source = {
-      id: 'local-added',
+      id: body.kind === 'feishu' ? 'doc-' + bindings.length : 'local-added',
       group: body && body.kind === 'papers' ? 'papers' : 'materials',
       documents: 0,
       indexedAt: null,
-      label: body && body.label ? body.label : '野外调查 PDF',
+      label: body && body.label ? body.label : '综述资料 PDF',
       kind: body && body.kind ? body.kind : 'papers',
       path: body && body.path ? body.path : '',
     };
     bindings.push(source);
+    return json({ source });
+  }
+  if (url === '/api/knowledge/sources/local-added' && method === 'PATCH') {
+    const source = bindings.find(item => item.id === 'local-added');
+    source.paused = body.paused;
+    return json({ source });
+  }
+  if (url.startsWith('/api/knowledge/sources/doc-') && url.endsWith('/index') && method === 'POST') {
+    const source = bindings.find(item => item.id === url.split('/').at(-2));
+    if (!source) return json({ error: '来源不存在' }, 404);
+    await new Promise(resolve => setTimeout(resolve, 180));
+    if (window.failIndexOnce && source.path.endsWith('SampleDoc1')) {
+      window.failIndexOnce = false;
+      return json({ error: '读取失败' }, 503);
+    }
+    source.documents = 1;
+    source.indexedAt = '2026-11-04T02:18:00Z';
     return json({ source });
   }
   if (url === '/api/knowledge/sources/local-added/index' && method === 'POST') {
@@ -347,7 +373,9 @@ function ReferencesFixture() {
 function SettingsFixture() {
   return (
     <div style={{ padding: '24px 24px 48px', maxWidth: 820, margin: '0 auto' }}>
-      <KbSettingsPanel />
+      <AssistantHandoffContext.Provider value={text => { window.assistantRequest = text; }}>
+        <KbSettingsPanel />
+      </AssistantHandoffContext.Provider>
     </div>
   );
 }
@@ -399,21 +427,22 @@ function GroupHeaderFixture() {
     <MemoryRouter>
       <div style={{ width: headerWidth, overflow: 'hidden', background: 'var(--tc-surface-chrome)' }}>
         <GroupChatHeader
+          sessionId="kb-test"
           title="产品与研发协作群 · 知识库索引与检索验收（这是一个用于验证群聊窄宽截断的长群名示例）"
           members={members}
-          messages={[]}
-          onlineCount={2}
+          settingsOpen={false}
+          onGroupSettings={function () {}}
           onRename={function () {}}
           onShowAgentDetail={function () {}}
-          settingsOpen={false}
-          onSettingsOpenChange={function () {}}
+          detailsAction={<ConversationDetailsButton session={{id: 'kb-test', kind: 'group', messages: []}} />}
         />
       </div>
     </MemoryRouter>
   );
 }
 
-if (mode === 'header') createRoot(document.getElementById('root')).render(<HeaderFixture />);
+if (mode === 'plugin') createRoot(document.getElementById('root')).render(<EasyRagPanel />);
+else if (mode === 'header') createRoot(document.getElementById('root')).render(<HeaderFixture />);
 else if (mode === 'group') createRoot(document.getElementById('root')).render(<GroupHeaderFixture />);
 else if (mode === 'references') createRoot(document.getElementById('root')).render(<ReferencesFixture />);
 else createRoot(document.getElementById('root')).render(<SettingsFixture />);
@@ -485,7 +514,7 @@ await build({
   define: { 'process.env.NODE_ENV': '"production"', 'import.meta.glob': 'kbFixtureGlob' },
   banner: { js: `const kbFixtureGlob = pattern => pattern.startsWith('./assets/brand-logos/') ? ${JSON.stringify(logoUrls)} : {};` },
   nodePaths: [join(ROOT, 'node_modules')],
-  loader: { '.svg': 'dataurl', '.png': 'dataurl', '.webp': 'dataurl' },
+  loader: { '.svg': 'dataurl', '.png': 'dataurl', '.webp': 'dataurl', '.ico': 'dataurl' },
   logLevel: 'silent',
 });
 
@@ -506,6 +535,40 @@ const FREEZE_CSS = '*, *::before, *::after { transition: none !important; animat
 
 async function openSettings(state, opts = {}) {
   const page = await context.newPage();
+  if (opts.desktop) await page.addInitScript(() => {
+    window.ragCalls = [];
+    window.clab = { knowledgeNotes: async (action, input) => {
+      if (action === 'authorizeSearch') { window.feishuSearch = true; return true; }
+      if (action === 'documents') {
+        window.searchCount = (window.searchCount || 0) + 1;
+        if (!window.feishuSearch) return { error: 'searchPermission' };
+        const rows = ['访谈记录', '项目计划', '试验结果', '读书笔记', '会议纪要', '阅读清单'].map((title, index) => ({
+          title, url: 'https://example.feishu.cn/' + (index % 2 ? 'docx' : 'wiki') + '/SampleDoc' + (index + 1),
+          updatedAt: '2026-11-16T05:00:00Z',
+        }));
+        if (input.query) return { items: rows.filter(row => row.title.includes(input.query)) };
+        return input.pageToken === 'second' ? { items: rows.slice(3) } : { items: rows.slice(0,4), next: 'second' };
+      }
+      if (action === 'profile') return { appId: window.feishuId || '' };
+      if (action === 'configure') {
+        if (input.appId !== 'cli_fixture' || input.appSecret !== 'fixture-secret') return { error: 'invalidCredentials' };
+        if (window.feishuSaveError) return { error: 'saveFailed' };
+        window.feishuId = input.appId;
+        window.feishuState = 'login';
+        return true;
+      }
+      if (action !== 'authorize') return false;
+      if (window.feishuError) return { error: window.feishuError };
+      window.feishuState = 'ready';
+      return true;
+    }, easyRag: async action => {
+      window.ragCalls.push(action);
+      if (action === 'open') return { state: 'opened' };
+      if (window.ragCalls.length === 1) return { state: 'missing' };
+      return { state: 'ready', sources: 2, documents: 17, evidence: 220,
+        breakdown: [{ kind: 'zotero', documents: 17, evidence: 220 }] };
+    }};
+  });
   await page.setViewportSize(opts.viewport || { width: 760, height: 1100 });
   await page.goto(`${base}/index.html?mode=settings&state=${state}`, { waitUntil: 'load' });
   if (opts.freeze !== false) await page.addStyleTag({ content: FREEZE_CSS });
@@ -513,6 +576,9 @@ async function openSettings(state, opts = {}) {
     await page.evaluate(() => document.documentElement.classList.add('dark'));
   }
   await page.waitForSelector('.kb-settings-panel');
+  const section = opts.section || 'history';
+  if (section !== 'sources') await page.locator('[data-kb-page="' + section + '"]').click();
+  if (section !== 'history') return page;
   if (opts.wait !== false) {
     if (state === 'empty') await page.waitForSelector('[data-kb-empty]');
     else if (state === 'statusError') await page.waitForSelector('[data-kb-error]');
@@ -597,8 +663,8 @@ try {
 
   console.log('\n[3] 索引统计、维护动作与空态');
   const ready = await openSettings('ready');
-  await ready.waitForSelector('[data-kb-tool-agents]');
-  await ready.waitForSelector('.kb-bindings');
+  await ready.waitForSelector('[data-kb-tool-agents]', { state: 'attached' });
+  await ready.waitForSelector('.kb-bindings', { state: 'attached' });
   const stats = await ready.evaluate(() => ({
     chunks: document.querySelector('[data-kb-stat="chunks"]')?.innerText || '',
     size: document.querySelector('[data-kb-stat="size"]')?.innerText || '',
@@ -668,7 +734,7 @@ try {
   await statusErrorPage.close();
 
   console.log('\n[4] 检索范围策略必须显式确认');
-  const policyPage = await openSettings('ready');
+  const policyPage = await openSettings('ready', { section: 'access' });
   await policyPage.waitForSelector('[data-kb-policy-section]');
   const workspaceRow = await policyPage.locator('[data-kb-policy="workspace"]').innerText();
   ok(workspaceRow.includes('默认') && workspaceRow.includes('本工作区'), '本工作区标注为默认范围');
@@ -713,18 +779,144 @@ try {
   await policyPage.close();
 
   console.log('\n[5] 资料源绑定、索引提示与解绑');
-  const sourcesPage = await openSettings('ready');
+  const sourcesPage = await openSettings('ready', { section: 'sources', desktop: true });
   await sourcesPage.waitForSelector('.kb-bindings');
+  const checkSourceExample = async (kind, example) => {
+    const name = sourcesPage.getByLabel(/资料源名称/);
+    ok(await name.inputValue() === '' && await name.getAttribute('placeholder') === `例如「${example}」`,
+      kind + ' 按类型提示通用示例，不预填名称');
+  };
   ok((await sourcesPage.locator('[data-kb-binding]').count()) === 2, '已有资料源正常展示');
-  await pickEnum(sourcesPage.getByRole('combobox', { name: '资料类型' }), 'papers');
-  await sourcesPage.getByLabel(/资料源名称/).fill('野外调查 PDF');
-  await sourcesPage.getByLabel(/本机路径/).fill('D:/Papers/fieldwork');
+  ok(await sourcesPage.locator('[data-kb-easyrag], [data-ext-easyrag]').count() === 0
+    && await sourcesPage.getByText('可选插件').count() === 0, '知识库只管理资料源，不展示插件管理');
+  ok(await sourcesPage.evaluate(() => !window.ragCalls.length), '进入知识库不自动启动 EasyRAG');
+  await sourcesPage.locator('[data-kb-kind="folder"]').click();
+  await sourcesPage.getByLabel(/本机路径/).fill('D:/Papers/review');
+  ok(await sourcesPage.locator('[data-kb-source-form] button[type="submit"]').isEnabled()
+    && await sourcesPage.evaluate(() => window.ragCalls.length === 0), '没有插件也可添加本机目录，不会重复调用插件');
+  await sourcesPage.locator('.kb-source-back').click();
+  ok(await sourcesPage.locator('[data-kb-kind]').count() === 11, '十一种资料来源全部可选');
+  await sourcesPage.locator('[data-kb-add-source]').click();
+  ok(await sourcesPage.locator(':focus').getAttribute('data-kb-kind') === 'zotero', '添加资料源定位到软件列表并可直接用键盘选择');
+  await sourcesPage.waitForFunction(() => {
+    const logos = [...document.querySelectorAll('[data-kb-kind] img')];
+    return logos.length === 8 && logos.every(img => img.naturalWidth > 0);
+  });
+  await sourcesPage.locator('[data-kb-kind="onenote"]').click();
+  await checkSourceExample('onenote', '阅读笔记');
+  const form = sourcesPage.locator('[data-kb-source-form]');
+  await form.getByText('读取分区列表').click();
+  await form.getByRole('radio').check();
+  ok(await form.locator('button[type="submit"]').isEnabled() && await form.getByLabel(/本机路径/).count() === 0, 'OneNote 选择分区即可绑定');
+  await sourcesPage.locator('.kb-source-back').click();
+  await sourcesPage.evaluate(() => { window.feishuState = 'setup'; });
+  await sourcesPage.locator('[data-kb-kind="feishu"]').click();
+  const feishu = form.locator('[data-feishu-access]');
+  const grant = feishu.getByRole('button', { name: '授权读取云文档' });
+  const secret = feishu.getByLabel('App Secret');
+  const id = feishu.getByLabel('App ID');
+  await secret.waitFor();
+  ok(!await grant.count() && !await form.getByLabel('文档链接').count() && !await form.getByLabel(/资料源名称/).count()
+    && await secret.getAttribute('type') === 'password', '连接飞书只填应用凭证，密钥遮蔽，文档字段不出现');
+  await form.screenshot({ path: join(SHOTS, 'feishu-setup.png') });
+  await id.fill('cli_fixture');
+  await secret.fill('fixture-secret');
+  await sourcesPage.evaluate(() => { window.feishuSaveError = true; });
+  await secret.press('Enter');
+  await feishu.getByText(/未能保存应用凭证/).waitFor();
+  ok(await secret.inputValue() === '' && !await grant.count(), '保存失败清空密钥，不发起授权');
+  await sourcesPage.evaluate(() => { window.feishuSaveError = false; window.feishuError = 'browser'; });
+  await secret.fill('fixture-secret');
+  await feishu.getByRole('button', { name: '保存并授权' }).click();
+  await feishu.getByText(/无法打开授权页/).waitFor();
+  ok(await grant.isEnabled() && !await secret.count(), '保存后直接请求授权，浏览器打开失败可重试');
+  await feishu.getByRole('button', { name: '更新应用密钥' }).click();
+  await secret.waitFor();
+  ok(await id.inputValue() === 'cli_fixture' && !await id.isEditable() && await secret.inputValue() === '', '已有应用只带出当前 App ID');
+  await feishu.getByRole('button', { name: '取消' }).click();
+  await grant.waitFor();
+  await form.screenshot({ path: join(SHOTS, 'feishu-authorize.png') });
+  await sourcesPage.evaluate(() => { window.feishuError = 'timeout'; });
+  await grant.click();
+  await feishu.getByText(/授权已超时/).waitFor();
+  ok(await grant.isEnabled() && !await secret.count(), '超时可重试授权，无需重新填写密钥');
+  await sourcesPage.evaluate(() => { window.feishuError = undefined; });
+  await grant.click();
+  await feishu.getByText(/飞书账号已连接/).waitFor();
+  await form.getByText(/已安装飞书桌面版/).waitFor();
+  await form.screenshot({ path: join(SHOTS, 'feishu-connected.png') });
+  ok(!await form.getByLabel('文档链接').count() && await sourcesPage.evaluate(() =>
+    !window.searchCount && !JSON.stringify(window.__kbCalls).includes('fixture-secret') &&
+    !window.__kbCalls.some(c => c.url.includes('/knowledge/sources') && c.method !== 'GET')),
+    '账号连接不需要链接，不写入资料源，密钥不经 HTTP');
+  await feishu.getByRole('button', { name: '添加文档' }).click();
+  const picker = form.locator('[data-feishu-picker]');
+  const documentRows = picker.locator('.kb-feishu-results');
+  const selectAll = picker.getByRole('checkbox', { name: '全选', exact: true });
+  const deselectAll = picker.getByRole('checkbox', { name: '取消全选', exact: true });
+  const paste = picker.getByRole('button', { name: '粘贴链接' });
+  await picker.getByText('授权搜索文档').waitFor();
+  ok(await paste.isVisible(), '搜索未授权时可直接粘贴链接');
+  await picker.getByText('授权搜索文档').click();
+  await picker.getByLabel('全选已加载的文档').click();
+  ok(await documentRows.getByRole('checkbox', { checked: true }).count() === 4
+    && await picker.getByText('添加所选（4）').isVisible(), '一键全选已加载的文档');
+  await deselectAll.click();
+  ok(await picker.getByText('添加所选（0）').isDisabled(), '取消全选后不能提交空列表');
+  await picker.getByLabel('项目计划').check();
+  await picker.getByText('加载更多').click();
+  await picker.getByLabel('阅读清单').check();
+  ok(await documentRows.getByRole('checkbox').count() === 6 && await selectAll.evaluate(el => el.indeterminate),
+    '翻页合并重复项并保留勾选，全选框显示部分选中');
+  await selectAll.click();
+  ok(await documentRows.getByRole('checkbox', { checked: true }).count() === 6
+    && await picker.getByText('添加所选（6）').isVisible(), '部分选中后可一次选中所有已加载页');
+  await picker.getByText('查看已选').click();
+  await deselectAll.click();
+  await picker.getByLabel('项目计划').check();
+  await picker.getByLabel('阅读清单').check();
+  await form.screenshot({ path: join(SHOTS, 'feishu-documents.png') });
+  await picker.getByRole('searchbox').fill('访谈');
+  await selectAll.click();
+  ok(await picker.getByLabel('访谈记录').isChecked() && await picker.getByText('添加所选（3）').isVisible(),
+    '全选搜索结果保留其他勾选');
+  await deselectAll.click();
+  ok(await picker.getByText('添加所选（2）').isVisible(), '取消全选只影响当前搜索结果');
+  await selectAll.click();
+  await picker.getByText('查看已选').click();
+  ok(await documentRows.getByRole('checkbox', { checked: true }).count() === 3, '标题搜索后可查看跨页勾选的文档');
+  await paste.click();
+  await checkSourceExample('feishu', '阅读笔记');
+  await form.getByLabel('文档链接').fill('https://fake.feishu.cn.evil.test/docx/abcdefghi');
+  ok(await form.locator('button[type="submit"]').isDisabled(), '拒绝伪造的飞书主机名');
+  await form.getByLabel('文档链接').fill('https://example.feishu.cn/wiki/abcdefghi');
+  ok(await form.locator('button[type="submit"]').isEnabled(), '明确添加文档后才按链接绑定');
+  await sourcesPage.locator('.kb-source-back').click();
+  ok(await picker.getByText('添加所选（3）').isVisible(), '从链接入口返回保留文档选择');
+  await sourcesPage.locator('.kb-source-back').click();
+  await feishu.getByText(/飞书账号已连接/).waitFor();
+  await sourcesPage.locator('.kb-source-back').click();
+  for (const [kind, example] of Object.entries({
+    zotero: '综述参考文献', endnote: '综述参考文献', mendeley: '综述参考文献', citavi: '综述参考文献',
+    obsidian: '阅读笔记', notion: '阅读笔记', folder: '项目资料', 'paper-archive': '研究论文集',
+  })) {
+    await sourcesPage.locator('[data-kb-kind="' + kind + '"]').press('Enter');
+    await sourcesPage.getByLabel(/本机路径/).waitFor();
+    await checkSourceExample(kind, example);
+    if (kind === 'notion') ok((await sourcesPage.locator('[data-kb-source-form]').innerText()).includes('本机缓存'), 'Notion 明示读取范围');
+    await sourcesPage.locator('.kb-source-back').click();
+    ok(await sourcesPage.locator(':focus').getAttribute('data-kb-kind') === kind, kind + ' 返回后焦点恢复');
+  }
+  await sourcesPage.locator('[data-kb-kind="papers"]').click();
+  await checkSourceExample('papers', '研究论文集');
+  await sourcesPage.getByLabel(/资料源名称/).fill('综述资料 PDF');
+  await sourcesPage.getByLabel(/本机路径/).fill('D:/Papers/review');
   await sourcesPage.getByRole('button', { name: '添加资料源' }).click();
   const added = sourcesPage.locator('[data-kb-binding="local-added"]');
   await added.getByText('待建立索引').waitFor();
   const mutations = () => sourcesPage.evaluate(() =>
     window.__kbCalls.filter(c => c.url.indexOf('/knowledge/sources') >= 0 && c.method !== 'GET'));
-  ok((await mutations()).length === 1 && (await mutations())[0].body.path === 'D:/Papers/fieldwork',
+  ok((await mutations()).length === 1 && (await mutations())[0].body.path === 'D:/Papers/review',
     '绑定资料源不会自行建立索引');
   ok((await sourcesPage.locator('[data-kb-source-feedback]').innerText()).includes('点「建立索引」后即可检索'),
     '添加后有明确下一步提示');
@@ -735,15 +927,86 @@ try {
   await added.getByText('1 条索引提示').click();
   ok(await added.getByText('扫描件暂未提取文字').isVisible(), '部分文件无法提取时显示索引提示');
   ok(await added.getByRole('button', { name: '更新索引' }).isVisible(), '已建索引有更新入口');
+  await added.getByRole('button', { name: '暂停检索' }).click();
+  await added.getByText('已暂停', { exact: true }).waitFor();
+  await added.getByRole('button', { name: '恢复检索' }).click();
+  await added.getByRole('button', { name: '暂停检索' }).waitFor();
+  ok((await mutations()).filter(c => c.method === 'PATCH').length === 2, '暂停、恢复不重复建索引');
   await added.getByRole('button', { name: '解除绑定', exact: true }).click();
+  ok(!(await mutations()).some(c => c.method === 'DELETE'), '确认前没有删除请求');
   await added.getByRole('button', { name: '确认解除绑定' }).click();
   await added.waitFor({ state: 'detached' });
-  ok((await sourcesPage.locator('[data-kb-source-feedback]').innerText()).includes('已解除「野外调查 PDF」的绑定'),
+  ok((await sourcesPage.locator('[data-kb-source-feedback]').innerText()).includes('已解除「综述资料 PDF」的绑定'),
     '解绑后有反馈');
-  ok((await mutations()).length === 3, '解绑在确认后才发起 DELETE');
+  ok((await mutations()).filter(c => c.method === 'DELETE' && c.url.endsWith('/local-added')).length === 1, '确认后仅解绑所选来源一次');
+  await sourcesPage.evaluate(() => { window.failFeishuOnce = true; });
+  await sourcesPage.locator('[data-kb-kind="feishu"]').click();
+  await feishu.getByText('添加文档').click();
+  await picker.getByLabel('访谈记录').check();
+  await picker.getByLabel('项目计划').check();
+  await picker.getByText('添加所选（2）').click();
+  await picker.getByText(/部分文档未能添加/).waitFor();
+  ok(await picker.getByLabel('项目计划').isChecked() && await documentRows.getByRole('checkbox').count() === 1, '部分失败只保留失败项以便重试');
+  await picker.getByText('添加所选（1）').click();
+  await sourcesPage.getByText(/已添加 1 篇飞书文档/).waitFor();
+  const docCalls = (await mutations()).filter(c => c.body?.kind === 'feishu');
+  ok(docCalls.length === 3 && docCalls[0].body.label === '访谈记录' && docCalls[1].body.path === docCalls[2].body.path
+    && !(await mutations()).some(c => c.url.match(/sources\/doc-.*\/index/)), '只绑定勾选文档的标题和链接，不自动建立索引');
+  const batch = sourcesPage.locator('[data-feishu-batch]');
+  const indexCalls = async () => (await mutations()).filter(c => c.url.match(/sources\/doc-.*\/index/)).map(c => c.url);
+  await sourcesPage.evaluate(() => { window.failIndexOnce = true; });
+  await batch.getByText('批量建立索引（2）').click();
+  await batch.getByText(/已处理 0\/2/).waitFor();
+  ok(await sourcesPage.getByText('等待建立索引', { exact: true }).first().isVisible(), '整批建立索引时展示进度和排队状态');
+  await batch.getByText('重试失败项（1）').waitFor();
+  const attempted = await indexCalls();
+  ok(await batch.locator('[data-assistant-handoff="knowledge"]').isVisible(), '失败的飞书索引可交给助理');
+  await batch.locator('[data-assistant-handoff="knowledge"]').click();
+  const handedOff = await sourcesPage.evaluate(() => window.assistantRequest);
+  ok(handedOff.includes('访谈记录') !== handedOff.includes('项目计划') && !handedOff.includes('feishu.cn/'),
+    '只交接失败的文档，不传链接或成功项');
+  ok(attempted.length === 2 && new Set(attempted).size === 2, '一篇失败仍继续处理同批的其余文档');
+  await batch.getByText('重试失败项（1）').click();
+  await batch.getByText(/已为 1 篇飞书文档建立索引/).waitFor();
+  const afterRetry = await indexCalls();
+  ok(!await batch.locator('[data-assistant-handoff="knowledge"]').count(), '重试成功后移除交接入口');
+  ok(afterRetry.length === 3 && afterRetry[2] === attempted[0], '重试不重复处理已成功的文档');
+  await sourcesPage.locator('[data-kb-kind="feishu"]').click();
+  await feishu.getByText('添加文档').click();
+  ok(await picker.getByLabel('访谈记录').isDisabled() && await picker.getByLabel('项目计划').isDisabled(), '已添加的飞书文档不可重复勾选');
+  await picker.getByLabel('全选已加载的文档').click();
+  ok(await picker.getByText('添加所选（2）').isVisible() && await picker.getByText('已选 2 / 2').isVisible(),
+    '全选和可选篇数跳过已添加的飞书文档');
+  await picker.getByLabel('读书笔记').uncheck();
+  await picker.getByText('添加所选（1）').click();
+  await batch.getByText('批量建立索引（1）').waitFor();
+  await sourcesPage.locator('[data-kb-kind="feishu"]').click();
+  await feishu.getByText('添加文档').click();
+  await picker.getByLabel('读书笔记').check();
+  await picker.getByText('加载更多').click();
+  await picker.getByLabel('会议纪要').check();
+  await picker.getByText('添加并建立索引').click();
+  await batch.getByText(/已为 2 篇飞书文档建立索引/).waitFor();
+  await batch.getByText('关闭提示').click();
+  await batch.getByText('批量建立索引（1）').waitFor();
+  const direct = (await indexCalls()).slice(3);
+  ok(direct.length === 2 && new Set(direct).size === 2 && direct.every(url => !attempted.includes(url))
+    && await sourcesPage.locator('[data-kb-binding]').filter({ hasText: '试验结果' }).getByText('待建立索引').isVisible(),
+    '添加并建立索引只处理本次勾选，不读取更早添加的飞书文档');
+  await sourcesPage.goto(`${base}/index.html?mode=plugin`);
+  const rag = sourcesPage.locator('[data-ext-easyrag]');
+  await rag.waitFor();
+  ok(await sourcesPage.evaluate(() => !window.ragCalls.length), '查看扩展详情不自动启动 EasyRAG');
+  await rag.getByText('检查连接').click();
+  ok((await rag.innerText()).includes('你仍可在 Clab'), '未安装插件时说明基础检索仍可用');
+  await rag.getByText('重新检查').click();
+  await rag.locator('summary').click();
+  ok((await rag.innerText()).includes('Zotero') && (await rag.innerText()).includes('17 份文档'), '检查后按软件展示插件索引');
+  await rag.getByText('打开研究工作台').click();
+  ok((await sourcesPage.evaluate(() => window.ragCalls.join(','))) === 'status,status,open', '明确点击后才打开研究工作台');
   await sourcesPage.close();
 
-  const sourcesErrorPage = await openSettings('sourcesError', { wait: false });
+  const sourcesErrorPage = await openSettings('sourcesError', { section: 'sources' });
   await sourcesErrorPage.waitForSelector('[data-kb-sources-error]');
   ok((await sourcesErrorPage.locator('[data-kb-sources-error]').innerText()).includes('资料源暂时不可用'),
     '资料源读取失败显示原因');
@@ -781,7 +1044,7 @@ try {
   await manualPage.close();
 
   console.log('\n[7] 助手主动检索开关');
-  const toolsPage = await openSettings('ready');
+  const toolsPage = await openSettings('ready', { section: 'access' });
   await toolsPage.waitForSelector('[data-kb-tool-agents]');
   const toolSectionText = await toolsPage.locator('[data-kb-tool-section]').innerText();
   ok(toolSectionText.includes('每轮最多 2 次') && toolSectionText.includes('默认全部关闭'),
@@ -812,7 +1075,7 @@ try {
     '不支持的通道显示「仅接收片段」且没有开关');
   await toolsPage.close();
 
-  const toolErrorPage = await openSettings('toolError', { wait: false });
+  const toolErrorPage = await openSettings('toolError', { section: 'access' });
   await toolErrorPage.waitForSelector('[data-kb-tool-error]');
   ok((await toolErrorPage.locator('[data-kb-tool-error]').innerText()).includes('助手设置读取失败'),
     '助手设置读取失败显示原因');
@@ -843,8 +1106,7 @@ try {
   ok(lightBg !== darkBg, '浅 / 深主题走了同一套令牌', `${lightBg} → ${darkBg}`);
   await themePage.close();
 
-  const readyShots = await openSettings('ready', { theme: 'light' });
-  await readyShots.waitForSelector('[data-kb-tool-agents]');
+  const readyShots = await openSettings('ready', { theme: 'light', section: 'sources' });
   await readyShots.waitForSelector('.kb-bindings');
   await readyShots.screenshot({ path: join(SHOTS, 'settings-light.png'), fullPage: true });
   await readyShots.evaluate(() => document.documentElement.classList.add('dark'));
@@ -852,8 +1114,7 @@ try {
   await readyShots.screenshot({ path: join(SHOTS, 'settings-dark.png'), fullPage: true });
   await readyShots.close();
 
-  const narrow = await openSettings('ready', { viewport: { width: 390, height: 844 } });
-  await narrow.waitForSelector('[data-kb-tool-agents]');
+  const narrow = await openSettings('ready', { viewport: { width: 390, height: 844 }, section: 'sources' });
   await narrow.waitForSelector('.kb-bindings');
   const narrowInfo = await narrow.evaluate(() => ({
     doc: { sw: document.documentElement.scrollWidth, iw: window.innerWidth },
@@ -927,8 +1188,8 @@ try {
       whiteSpace: getComputedStyle(el).whiteSpace,
       height: el.getBoundingClientRect().height,
     }));
-    ok(statusInfo.text === '在线' && statusInfo.whiteSpace === 'nowrap' && statusInfo.height <= 28,
-      `${width}px：在线徽标横排、不参与压缩`, `h=${statusInfo.height.toFixed(1)}px`);
+    ok(statusInfo.text === '可用' && statusInfo.whiteSpace === 'nowrap' && statusInfo.height <= 28,
+      `${width}px：仅探测可用的徽标横排、不参与压缩`, `h=${statusInfo.height.toFixed(1)}px`);
     const titleInfo = await page.locator('.chat-row h1').evaluate(el => ({
       minWidth: parseFloat(getComputedStyle(el).minWidth),
       width: el.getBoundingClientRect().width,
@@ -960,13 +1221,9 @@ try {
     }));
     ok(rowMetrics.scroll <= rowMetrics.client + 1, `群聊 ${width}px：这一行不溢出`,
       `${rowMetrics.scroll}/${rowMetrics.client}`);
-    const statusInfo = await page.locator('[data-chat-status]').first().evaluate(el => ({
-      text: el.textContent.trim(),
-      whiteSpace: getComputedStyle(el).whiteSpace,
-      height: el.getBoundingClientRect().height,
-    }));
-    ok(statusInfo.text.includes('在线') && statusInfo.whiteSpace === 'nowrap' && statusInfo.height <= 28,
-      `群聊 ${width}px：在线徽标横排、不参与压缩`, `h=${statusInfo.height.toFixed(1)}px`);
+    const identity = page.locator('.group-chat-row [data-panel-header-title]');
+    ok(await identity.locator('button').count() === 1 && await identity.locator('.group-chat-name').isVisible(),
+      `群聊 ${width}px：标题区只保留群名按钮`);
     const titleInfo = await page.locator('.chat-row h1').evaluate(el => ({
       minWidth: parseFloat(getComputedStyle(el).minWidth),
       width: el.getBoundingClientRect().width,
@@ -975,20 +1232,16 @@ try {
     ok(titleInfo.width >= 96, `群聊 ${width}px：群名保留至少 6 个汉字的实际宽度`,
       `${titleInfo.width.toFixed(0)}px / min ${titleInfo.minWidth}px`);
     ok(titleInfo.fullName.includes('产品与研发协作群'), `群聊 ${width}px：群名截断后仍可读回全名（title）`);
-    ok(statusInfo.text.includes('5 人'), `群聊 ${width}px：成员数未被挤掉`, statusInfo.text);
-    const countInfo = await page.locator('.chat-row h1').evaluate(el => {
-      const count = el.querySelector('[data-chat-status] > span');
-      if (!count) return null;
-      const rect = count.getBoundingClientRect();
-      return { width: rect.width, right: rect.right, boxRight: el.getBoundingClientRect().right };
-    });
-    ok(!!countInfo && countInfo.width > 0 && countInfo.right <= countInfo.boxRight + 0.5,
-      `群聊 ${width}px：成员数在可视区内（未被裁切）`,
-      countInfo ? `${countInfo.right.toFixed(0)} / ${countInfo.boxRight.toFixed(0)}` : 'missing');
+    ok(!await identity.locator('[data-chat-status]').count() && !(await identity.innerText()).includes('在线'),
+      `群聊 ${width}px：群名旁不显示成员状态`);
+    ok(await identity.evaluate(el => el.scrollWidth <= el.clientWidth + 1),
+      `群聊 ${width}px：长群名在标题区域内截断`);
     const avatarCount = await page.locator('[data-member-avatar]').count();
     ok(avatarCount === 5, `群聊 ${width}px：成员头像堆叠保留 5 个`, `${avatarCount} 个`);
     ok(!(await page.locator('[data-kb-chip]').count()), `群聊 ${width}px：不再叠加知识库范围 chip`);
-    ok(await page.getByRole('button', { name: '群聊设置' }).isVisible(), `群聊 ${width}px：群聊设置入口可见`);
+    ok(await page.locator('[data-thread-panel-toggle]').isVisible() &&
+      !await page.getByRole('button', { name: '智能体协作' }).count(), `群聊 ${width}px：会话详情可见，顶栏不重复显示输入框的协作入口`);
+    ok(await page.getByRole('button', { name: '群聊设置' }).isVisible(), `群聊 ${width}px：设置入口可见`);
     await page.screenshot({ path: join(HEADER_SHOTS, `group-${width}-light.png`) });
     await page.evaluate(() => document.documentElement.classList.add('dark'));
     await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));

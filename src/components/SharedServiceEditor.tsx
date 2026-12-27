@@ -1,11 +1,14 @@
 import { useState } from 'react';
+import { ArrowUpRight } from 'lucide-react';
 import { api } from '../api';
 import { useTranslation, t } from '../i18n';
 import { sharedProviderProtocols, type ProviderEndpoint, type ProviderSource, type ProviderView } from '../../shared/shared-providers';
-import { providerEndpoints, providerPresets } from '../../shared/provider-endpoints';
+import { providerEndpoints } from '../../shared/provider-endpoints';
 import { EnumSelect } from './EnumSelect';
-import { PRESETS } from './ProviderSettings';
+import { planHint, type ServiceBrand, type ServiceMethod } from '../serviceCatalog';
 import { SettingDisclosure } from './SettingDisclosure';
+import { ServiceModelChoices } from './ServiceModelChoices';
+import { modelSelection } from '../../shared/shared-providers';
 
 export const protocols = {
   gemini: 'Gemini',
@@ -24,38 +27,36 @@ export async function serviceRequest<T>(path: string, method: 'get' | 'put' | 'p
 }
 
 type Draft = Omit<ProviderView, 'id'> & { id?: string; source?: string; sourceId?: string };
-const presets = [
-  ...providerPresets.map(p => ({ key: p.key, label: p.label, route: p.routes[0] })),
-  ...PRESETS.filter(p => !providerPresets.some(known => known.key === p.key))
-    .map(p => ({ key: p.key, label: p.label ?? p.key, route: {
-      protocol: p.dialect === 'gemini' ? 'gemini' as const : 'openai-chat-completions' as const,
-      baseUrl: p.baseUrl, authType: 'api-key' as const } })),
-];
 const initial: Draft = { name: '', baseUrl: '', protocol: 'openai-chat-completions', model: '', authType: 'api-key' };
 
-export function SharedServiceEditor({ item, affected, onCancel, onSaved }: {
+export function SharedServiceEditor({ item, brand, method, onBusy, affected, onCancel, onSaved }: {
   item?: ProviderView | ProviderSource;
+  brand?: ServiceBrand;
+  method?: ServiceMethod;
+  onBusy?: (busy: boolean) => void;
   affected: string;
   onCancel: () => void;
   onSaved: (provider: ProviderView) => void;
 }) {
   const { t } = useTranslation();
-  const [draft, setDraft] = useState<Draft>(item ?? initial);
-  const [preset, setPreset] = useState(item ? presets.find(p => p.route.baseUrl === item.baseUrl)?.key ?? 'custom' : 'custom');
+  const [draft, setDraft] = useState<Draft>(() => {
+    if (item || !brand || !method) return item ?? initial;
+    const name = method.plan ? brand.name + ' ' + method.label : brand.name;
+    return { ...initial, name, ...(method.routes[0] ?? { baseUrl: method.template ?? '' }) };
+  });
   const [key, setKey] = useState('');
   const [models, setModels] = useState<string[]>([]);
+  const [added, setAdded] = useState<string[]>(item && !('id' in item) ? item.savedModels ?? [] : []);
+  const choices = [...new Set([draft.model.trim(), ...added].filter(Boolean))];
   const [busy, setBusy] = useState<'loading' | 'saving'>();
   const [error, setError] = useState('');
   const [hint, setHint] = useState('');
-  const label = (p: typeof presets[number]) => {
-    if (p.key === 'paratera') return t('service.paratera');
-    if (p.key === 'ark') return t('service.ark');
-    if (p.key === 'bailian-plan') return t('service.bailianPlan');
-    const key = PRESETS.find(old => old.key === p.key)?.labelKey;
-    return key ? t(key) : p.label;
-  };
-  const routes = providerEndpoints(draft);
-  const automatic = providerEndpoints({ ...draft, endpoints: undefined });
+  const preset = method?.routes.some(r => r.baseUrl === draft.baseUrl && r.protocol === draft.protocol);
+  const local = preset && method?.key === 'ollama';
+  const inferred = providerEndpoints({ ...draft, endpoints: undefined });
+  const suggestedRoutes = preset ? method?.routes.filter(r => r.protocol !== draft.protocol) : undefined;
+  const automatic = suggestedRoutes ? [inferred[0], ...suggestedRoutes] : inferred;
+  const routes = draft.endpoints ? providerEndpoints(draft) : automatic;
   const allowed = [...automatic, ...(item?.endpoints ?? [])];
   const newAddress = draft.endpoints?.some(r => !allowed.some(a => a.protocol === r.protocol && a.baseUrl === r.baseUrl.trim().replace(/\/+$/, '')));
   const needsKey = !draft.source && (!draft.id || item?.baseUrl !== draft.baseUrl.trim() || newAddress);
@@ -69,26 +70,21 @@ export function SharedServiceEditor({ item, affected, onCancel, onSaved }: {
 
   function resetList() {
     setModels([]);
+    setAdded([]);
     setError('');
     setHint('');
-  }
-  function selectPreset(id: string) {
-    const p = presets.find(x => x.key === id);
-    const old = presets.find(x => x.key === preset);
-    const name = !draft.name || (old && label(old) === draft.name) ? (p ? label(p) : '') : draft.name;
-    setPreset(id);
-    setKey('');
-    resetList();
-    setDraft({ ...initial, name, ...p?.route });
   }
 
   async function submit(loadModels: boolean) {
     if (busy) return;
     setError(''); setHint('');
-    const data = { ...draft, endpoints: draft.endpoints ?? null, name: draft.name.trim(), baseUrl: draft.baseUrl.trim(), key: key.trim(), model: draft.model.trim() };
-    if (!data.baseUrl || (!loadModels && (!data.name || !data.model))) return setError(t('sharedProvider.required'));
+    const data = { ...draft, endpoints: draft.endpoints ?? suggestedRoutes ?? null,
+      name: draft.name.trim(), baseUrl: draft.baseUrl.trim(), key: local ? 'ollama' : key.trim(), model: undefined };
+    if (/[{}]/.test(data.baseUrl)) return setError(t('service.templateRequired'));
+    if (!data.baseUrl || (!loadModels && !data.name)) return setError(t('sharedProvider.required'));
     if (needsKey && !data.key) return setError(t('sharedProvider.keyRequired'));
     setBusy(loadModels ? 'loading' : 'saving');
+    onBusy?.(true);
     try {
       if (loadModels) {
         const result = await serviceRequest<{ ok: boolean; models: string[]; error?: string }>('/models', 'post', data);
@@ -96,34 +92,47 @@ export function SharedServiceEditor({ item, affected, onCancel, onSaved }: {
         setModels([...new Set(result.models)]);
         if (!result.models.length) setHint(t('service.noModels'));
       } else {
-        const saved = await serviceRequest<ProviderView>(draft.id ? '/' + draft.id : '', draft.id ? 'put' : 'post', data);
+        const saved = await serviceRequest<ProviderView>(draft.id ? '/' + draft.id : '', draft.id ? 'put' : 'post', {
+          ...data, addModels: draft.id ? [] : choices,
+          previous: item && 'id' in item ? modelSelection(item) : undefined,
+        });
         onSaved(saved);
       }
     } catch (e) { setError((e as Error).message); }
-    finally { setBusy(undefined); }
+    finally { setBusy(undefined); onBusy?.(false); }
   }
 
+  const credential = draft.source ? <p className="tc-hint">{t('service.importKey')}</p> : !local &&
+    <label className="ms-field">{preset && method?.plan ? t('service.planKey', { plan: method.plan }) : 'API Key'}
+      <input className="tc-input" type="password" autoComplete="new-password" value={key}
+        placeholder={t(needsKey ? 'sharedProvider.keyPlaceholder' : 'sharedProvider.keepKey')}
+        onChange={e => { resetList(); setKey(e.target.value); }} />
+    </label>;
   return <form data-shared-editor onSubmit={event => { event.preventDefault(); void submit(false); }}>
     <fieldset className="ms-editor" disabled={!!busy}>
-      <h3 className="tc-section-title">{t(draft.id ? 'sharedProvider.editTitle' : 'service.add')}</h3>
-      {!draft.id && <p className="tc-hint">{t('service.sharedHint')}</p>}
+      {item && <h3 className="tc-section-title">{t(draft.id ? 'sharedProvider.editTitle' : 'service.add')}</h3>}
+      {method && (preset || method.template) ? <div className="ms-between ms-connection">
+        <span className="tc-hint ms-grow">{method.template ? t('service.templateHint') : local ? t('service.localHint') : method.plan
+          ? planHint(method, t) : t('service.keyHint', { name: brand?.name ?? '' })}</span>
+        {method.docs && <a className="ms-inline" target="_blank" rel="noopener noreferrer" href={method.docs}>
+          {t('service.instructions')}<ArrowUpRight size={14} aria-hidden="true" />
+        </a>}
+      </div> : !draft.id && <p className="tc-hint">{t('service.sharedHint')}</p>}
       {affected && <p className="tc-hint">{t('service.bindingNotice', { names: affected })}</p>}
-      {!item && <div className="ms-field">
-        <span>{t('service.preset')}</span>
-        <EnumSelect size="field" label={t('service.preset')} value={preset} disabled={!!busy} onChange={selectPreset}
-          options={[...presets.map(p => ({ value: p.key, label: label(p) })), { value: 'custom', label: t('service.custom') }]} />
-      </div>}
       <label className="ms-field">{t('sharedProvider.name')}
         <input className="tc-input" name="serviceName" maxLength={80} value={draft.name} placeholder={t('sharedProvider.namePlaceholder')}
           onChange={e => setDraft({ ...draft, name: e.target.value })} />
       </label>
-      {routes.length > 1 && <span className="ms-sub" data-auto-routes>{t('service.autoProtocols')} {routes.map(r => protocols[r.protocol]).join(' / ')}</span>}
-      <SettingDisclosure key={preset} className="clab-setting-surface" label={t('service.options')} open={preset === 'custom' || undefined}>
+      {method && !method.template && credential}
+      <SettingDisclosure className="clab-setting-surface" label={t('service.options')} open={((!method || !!method.template) && !item) || undefined}
+        hint={method ? routes[0].baseUrl : undefined}>
         <div className="ms-editor">
+          {routes.length > 1 && <span className="ms-sub" data-auto-routes>{t('service.autoProtocols')} {routes.map(r => protocols[r.protocol]).join(' / ')}</span>}
           <label className="ms-field">{t('sharedProvider.baseUrl')}
             <input className="tc-input" name="baseUrl" readOnly={!!draft.source} value={draft.baseUrl}
               placeholder={t('sharedProvider.baseUrlPlaceholder')}
-              onChange={e => { resetList(); setKey(''); setDraft({ ...draft, baseUrl: e.target.value }); }} />
+              onChange={e => { resetList(); setKey(''); setDraft({ ...draft, baseUrl: e.target.value,
+                endpoints: method ? undefined : draft.endpoints }); }} />
           </label>
           <div className="ms-field">
             <span>{t('sharedProvider.protocol')}</span>
@@ -132,7 +141,7 @@ export function SharedServiceEditor({ item, affected, onCancel, onSaved }: {
                 resetList();
                 const next = routes.find(r => r.protocol === protocol);
                 setDraft({ ...draft, ...(next ?? { protocol, authType: 'api-key' as const }),
-                  endpoints: draft.endpoints ? routes.filter(r => r.protocol !== protocol) : undefined });
+                  endpoints: draft.endpoints || (method && next) ? routes.filter(r => r.protocol !== protocol) : undefined });
               }}
               options={sharedProviderProtocols.map(value => ({ value, label: protocols[value] }))} />
           </div>
@@ -172,26 +181,27 @@ export function SharedServiceEditor({ item, affected, onCancel, onSaved }: {
           </>}
         </div>
       </SettingDisclosure>
-      {draft.source ? <p className="tc-hint">{t('service.importKey')}</p> :
-        <label className="ms-field">API Key
-          <input className="tc-input" type="password" autoComplete="new-password" value={key}
-            placeholder={t(needsKey ? 'sharedProvider.keyPlaceholder' : 'sharedProvider.keepKey')}
-            onChange={e => { resetList(); setKey(e.target.value); }} />
-        </label>}
-      <div className="ms-field">
-        <div className="ms-between"><label htmlFor="shared-model-id">{t('sharedProvider.modelId')}</label>
+      {(!method || method.template) && credential}
+      {!draft.id && <div className="ms-field">
+        <div className="ms-between"><label htmlFor="shared-model-id">{t('service.manual')}</label>
           <button type="button" className="tc-btn-secondary" data-service-models onClick={() => void submit(true)}>
             {t(busy === 'loading' ? 'settings.provider.loading' : 'service.loadModels')}
           </button>
         </div>
-        {models.length > 0 && <EnumSelect size="field" label={t('service.loadModels')} disabled={!!busy}
-          value={models.includes(draft.model) ? draft.model : ''}
-          onChange={model => setDraft({ ...draft, model })}
-          options={[{ value: '', label: t('service.manual') }, ...models.map(value => ({ value, label: value }))]} />}
-        {!models.includes(draft.model) && <input id="shared-model-id" className="tc-input" maxLength={256} value={draft.model} placeholder={t('sharedProvider.modelIdPlaceholder')}
-          onChange={e => setDraft({ ...draft, model: e.target.value })} />}
-        {!models.length && <span className="tc-hint">{hint || t('service.modelHint')}</span>}
-      </div>
+        <input id="shared-model-id" className="tc-input" maxLength={256} value={draft.model}
+          placeholder={t('service.modelHint')}
+          onChange={e => setDraft({ ...draft, model: e.target.value })} />
+        {models.length > 0 && <>
+          <span className="tc-hint">{t('service.multiSelect')}</span>
+          <ServiceModelChoices models={models} existing={draft.model.trim() ? [draft.model.trim()] : []}
+            selected={added} setSelected={ids => {
+              setError('');
+              setAdded(ids);
+            }} />
+        </>}
+        {!!added.length && <span className="tc-hint ms-grow">{t('service.selectedModels', { names: added.join(', ') })}</span>}
+        {!models.length && hint && <span className="tc-hint">{hint}</span>}
+      </div>}
       {error && <p role="alert" className="ms-danger">{error}</p>}
       <div className="ms-actions">
         <button className="tc-btn-secondary" type="button" onClick={onCancel}>{t('settings.common.cancel')}</button>

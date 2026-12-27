@@ -42,8 +42,8 @@ import { normalizePrefs, validatePrefsPatch } from '../server/preferences.js';
 import { chatVideoFile } from '../shared/chat-video.js';
 import { resourceInfo } from '../src/answer/resources.js';
 import { validVideoId } from '../shared/video-preview.js';
-import { chatDocumentFile } from '../shared/chat-media.js';
-import { chatImageFile } from '../shared/markdown-image.js';
+import { chatDocumentFile, citesChatDocument } from '../shared/chat-media.js';
+import { chatImageFile, citesChatImage } from '../shared/markdown-image.js';
 
 let pass = 0;
 let fail = 0;
@@ -75,6 +75,22 @@ section('技术回复与引用');
   ok(isCitationLabel('S1') && isCitationLabel('A-aral') && !isCitationLabel('原始数据'), '引用编号与普通链接有独立样式');
 }
 
+section('粗体与斜体共用边界');
+{
+  const journal = '***Heliyon*（Elsevier，2024-06）**';
+  const expected = '**_Heliyon_（Elsevier，2024-06）**';
+  ok(normalizeAnswerMarkdown('2. ' + journal) === '2. ' + expected, '粗体列表项以斜体期刊名开头');
+  ok(normalizeAnswerMarkdown('**另见 *Nature***') === '**另见 _Nature_**', '粗体末尾的斜体');
+  ok(normalizeAnswerMarkdown('***标题** 出版*') === '*__标题__ 出版*', '斜体中嵌套粗体');
+  ok(normalizeAnswerMarkdown('`' + journal + '` 正文' + journal) === '`' + journal + '` 正文' + expected,
+    '同行的行内代码保留原文，仅调整正文');
+  for (const literal of [
+    '***完整粗斜体***', '***', '2 * 3', '\\' + journal, journal.slice(0, -2),
+    '~~~md\n' + journal + '\n~~~', '> ```\n> ' + journal + '\n> ```', '    ' + journal,
+    '$' + journal + '$', '$$\n' + journal + '\n$$', '[链接](https://example.com/***abc*def**)',
+  ]) ok(normalizeAnswerMarkdown(literal) === literal, '保留原文 ' + JSON.stringify(literal));
+}
+
 section('行内代码末尾的反斜杠');
 {
   const source = '1. **官方 `A\\` 图标**：说明 `24×24` / `\\`。';
@@ -103,17 +119,85 @@ section('章节稿：审稿段号、插图及图注');
     answerImagePath('C:/private.png', true) === null, '拒绝工作区之外的图片路径');
 }
 
+
+section('文件引用与实际打开使用相同路径');
+{
+  const encoded = 'file:///d:/%E6%8A%A5%E5%91%8A/100%25%20%E5%AE%8C%E6%88%90.png';
+  const raw = 'D:\\报告\\100% 完成.png';
+  const body = '[封面](' + encoded + ')，再次查看 ' + '\x60' + raw + '\x60';
+  const cards = planAnswer(body, { localFiles: true, imageLinks: true }).flatMap(seg => seg.kind === 'links' ? seg.items : []);
+  ok(cards.length === 1 && cards[0].localFile === 'D:/报告/100% 完成.png' && citesChatImage(body, raw),
+    '正反斜杠、百分号、盘符和中文转义指向同一个文件');
+  ok(chatImageFile('file:///C:/literal%2520name.png') === 'C:/literal%20name.png' &&
+    !citesChatImage('![示意](file:///C:/literal%2520name.png)', 'C:/literal%20name.png'),
+    '只解码一次，文件名中的字面转义不会误配空格');
+  const example = '~~~md title=示例\n![示例](demo.png)\n~~~~\n\x60![示例](demo.png)\x60\n    ![示例](demo.png)';
+  ok(!citesChatImage(example, 'demo.png') && citesChatImage(example + '\n![新图](chart 01.png)', 'chart 01.png'),
+    '围栏、缩进代码和行内代码中的图片示例不能授权读取，围栏后的图片仍可打开');
+  ok(planAnswer('~~~js title=示例\n[示例](test.pdf)\n~~~~', { localFiles: true }).every(s => s.kind === 'md'),
+    '带标题的代码围栏保留原文，不生成文件卡');
+  ok(citesChatDocument('[文档](./out/a%20b.pdf)', 'out\\a b.pdf') &&
+    !citesChatDocument('[文档](./out/a%20b.pdf)', 'other/a b.pdf'), '按完整路径核对文档，不按文件名猜测');
+  ok(resourceInfo({ localFile: '图.png', url: '图.png', host: '', label: '图', mediaType: 'audio/wav' }).kind === 'image' &&
+    resourceInfo({ localFile: '文档.pdf', url: '文档.pdf', host: '', label: '文档', mediaType: 'audio/wav' }).kind === 'pdf',
+    '本地文件类型不受错误的附件媒体类型干扰');
+}
+
+section('行内交付文件');
+{
+  const html = 'file:///D:/work/a%20b/pelican.html';
+  const line = '已制作[打开《动画》](' + html + ') · 双击即开。';
+  const body = line + '\n[同一份](<D:/work/a b/pelican.html>) 和 [另一份](other/pelican.html)\n截图：[白天](day.png) · [夜晚](night.png)';
+  const options = { localFiles: true, imageLinks: true, figures: true };
+  const segments = planAnswer(body, options);
+  const cards = segments.flatMap(seg => seg.kind === 'links' ? seg.items : []);
+  ok(cards.length === 4 && cards[0].url === html && cards[1].localFile === 'other/pelican.html' &&
+    cards[2].localFile === 'day.png', '同路径只保留一张卡，同名不同目录和图片分别显示');
+  ok(segments[0].kind === 'md' && segments[0].text.includes('打开《动画》') &&
+    segments[0].text.includes('双击即开') && !segments[0].text.includes('file:///'), '行内保留原文，文件地址不交给外链路由');
+  const sample = '`' + line + '`\n~~~markdown\n' + line + '\n~~~';
+  ok(citesChatDocument(body, html) && !citesChatDocument(body, 'pelican.html') && !citesChatDocument(sample, html)
+    && planAnswer(sample, options).every(s => s.kind === 'md'), '原始链接精确授权，代码中的文件示例不生成卡片');
+  ok(planAnswer(line, { ...options, streaming: true }).every(s => s.kind === 'md') &&
+    planAnswer('![预览](day.png)', options)[0].kind === 'figure', '流式不提前打开链接，内嵌图片仍保留预览');
+}
+
+{
+  const sample = '已生成：pelican-bicycle.html，截图：[白天](day.png) 和 [夜晚](night.png)。\n'
+    + '代码 `src/app.ts:42`，也见 [组件](src/app.ts#L8)。音频 test.mp3，视频 [片段](clip.mp4)。';
+  const plan = planAnswer(sample, { localFiles: true, imageLinks: true, videos: true });
+  const links = plan.flatMap(s => s.kind === 'links' ? s.items : []);
+  const body = plan.filter(s => s.kind === 'md').map(s => s.text).join('');
+  ok(links.length === 6 && body.includes('[白天](#clab-file-1-png)') && body.includes('[夜晚](#clab-file-2-png)')
+    && body.includes('0-html') && body.includes('4-mp3') && body.includes('5-mp4'), '行内文件保留标签，图片和音视频与卡片对应');
+  ok(body.includes('3-code-L42') && body.includes('3-code-L8') && citesChatDocument(sample, 'src/app.ts'),
+    '同一源文件不同位置共用一张卡片，保留各自行号');
+  const excluded = '专用命令 `node app.js`、`echo a.js`、npm run test.js 和 [站点](https://example.org/index.html) 以及 https://example.org/a.pdf\n'
+    + '~~~js\nconst sample = "a.pdf"\n~~~\n不可访问 ../a.pdf 和 file://host/share/a.pdf';
+  ok(!planAnswer(excluded, { localFiles: true }).some(s => s.kind === 'links' && s.items.some(i => i.localFile))
+    && !citesChatDocument(excluded, 'app.js') && !citesChatDocument(excluded, 'a.pdf'), '跳过命令、围栏、网址和越界文件路径');
+}
+
 section('回答中的聊天图片');
 {
-  const options = { figures: true, imageLinks: true };
-  const samples = '- **抽帧确认**：[final_logo_open.png](file:///D:/clab/previews/final_logo_open.png)（片头 7.2s）、' +
-    '[final_logo_close.png](file:///D:/clab/previews/final_logo_close.png)（片尾 74.6s）';
+  const options = { figures: true, imageLinks: true, localFiles: true };
+  const captioned = planAnswer('修复后\n\n![期刊名](D:/demo folder/result (1).png)\n\n- 保留原文', options);
+  ok(captioned.length === 3 && captioned[0].kind === 'md' && captioned[1].kind === 'figure' &&
+    captioned[1].source === 'D:/demo folder/result (1).png' && captioned[2].kind === 'md',
+    '含空格与括号的本地截图保留在文字和列表之间，不重复添加文件卡');
+  ok(planAnswer('![A](before.png)![B](after.png)', options).some(part =>
+    part.kind === 'image-gallery' && part.images.length === 2), '相邻插图仍是两张独立图片');
+  const samples = '- **抽帧确认**：![final_logo_open.png](file:///D:/clab/previews/final_logo_open.png)（片头 7.2s）、' +
+    '![final_logo_close.png](file:///D:/clab/previews/final_logo_close.png)（片尾 74.6s）';
   const gallery = planAnswer(samples, options)[0];
   ok(gallery?.kind === 'image-gallery' && gallery.title === '抽帧确认' &&
     gallery.images.map(image => image.note).join('|') === '片头 7.2s|片尾 74.6s', '同一组本地图片保留标题和图注');
   const mixed = planAnswer('看这张[片头](<out/shot 01.png>)的左上角，再看[参考](https://example.com/ref.png)。', options);
-  ok(mixed[0]?.kind === 'md' && mixed[0].text === '看这张片头的左上角，再看[参考](https://example.com/ref.png)。' &&
-    mixed[1]?.kind === 'image-gallery' && mixed[1].images[0].source === 'out/shot 01.png', '带空格的图片链接形成缩略图，保留正文和普通外链');
+  ok(mixed[0]?.kind === 'md' && mixed[0].text === '看这张[片头](#clab-file-0-png)的左上角，再看[参考](https://example.com/ref.png)。' &&
+    mixed[1]?.kind === 'links' && mixed[1].items[0].localFile === 'out/shot 01.png', '含空格的本地图片链接保留原标签和普通外链');
+  const report = planAnswer('- **图片报告**：[原图](file:///D:/out/report.png)\n[打开](/D:/out/report.png)', options);
+  ok(report[0]?.kind === 'md' && report[0].text === '- **图片报告**：[原图](#clab-file-0-png)\n[打开](#clab-file-0-png)' &&
+    report[1]?.kind === 'links' && report[1].items.length === 1, '独占一行或带标题的图片链接都保留正文，共用原图');
   ok(planAnswer('看 `[参考](shot.png)`\n\n~~~md\n' + samples + '\n~~~', options)
     .every(segment => segment.kind === 'md'), '代码中的图片示例维持原样');
   ok(chatImageFile('file:///D:/output/a%20b.png') === 'D:/output/a b.png' &&
@@ -199,6 +283,8 @@ section('代码改动卡：路径 + 区间 + 增删');
 
 {
   const ref = parseCodeRefLine('`src/components/AnswerCards.tsx` L128–L176 +42 −7');
+  ok(planAnswer('`src/components/AnswerCards.tsx` L128–L176 +42 −7', { localFiles: true }).length === 1,
+    '已有代码改动卡时不再追加重复文件卡片');
   ok(ref?.path === 'src/components/AnswerCards.tsx', '反引号路径解析');
   ok(ref?.from === 128 && ref?.to === 176, '区间解析');
   ok(ref?.added === 42 && ref?.removed === 7, '增删行数（含 U+2212 减号）');

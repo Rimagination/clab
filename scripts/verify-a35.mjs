@@ -20,7 +20,7 @@ import { extname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_UI_CHECK_DIST || join(ROOT, 'dist');
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -168,6 +168,8 @@ console.log('\n[2] 消息头部：logo + Agent 名，正文另起一行');
     if (!header || !answer) return { missing: true };
     const h = header.getBoundingClientRect();
     const a = answer.getBoundingClientRect();
+    const name = header.querySelector('[data-msg-agent]');
+    const model = name?.nextElementSibling;
     return {
       missing: false,
       text: header.innerText,
@@ -176,13 +178,16 @@ console.log('\n[2] 消息头部：logo + Agent 名，正文另起一行');
       headerLeft: h.left,
       answerLeft: a.left,
       headerHasAvatar: !!header.querySelector('[data-agent-avatar]'),
+      secondaryModel: model?.textContent.includes('Claude Sonnet') &&
+        getComputedStyle(model).color !== getComputedStyle(name).color &&
+        Number(getComputedStyle(model).fontWeight) < Number(getComputedStyle(name).fontWeight),
     };
   });
   ok(!geo.missing, '消息头部与正文都存在');
   if (!geo.missing) {
     ok(geo.headerHasAvatar, '头部里有 Agent logo');
     ok(geo.text.includes('WorkBuddy'), 'logo 后面是 Agent 名（不是模型名）', geo.text.replace(/\n/g, ' '));
-    ok(!geo.text.includes('Claude Sonnet'), '模型名退到次要位置（不与名字争主位）');
+    ok(geo.secondaryModel, '模型名紧随 Agent 名，使用次要颜色和更细的字重');
     ok(geo.answerTop >= geo.headerBottom - 1, '正文在头部下方（不再与 logo 同一行）', `answerTop ${Math.round(geo.answerTop)} ≥ headerBottom ${Math.round(geo.headerBottom)}`);
     ok(Math.abs(geo.answerLeft - geo.headerLeft) < 2, '正文与头部左对齐（整宽）', `${Math.round(geo.answerLeft)} vs ${Math.round(geo.headerLeft)}`);
   }
@@ -295,12 +300,13 @@ console.log('\n[5] 输入框附件：菜单 / chip / 清空');
   const jump = page.getByRole('button', { name: '回到最新', exact: true });
   const roundAndCentered = await jump.evaluate(button => {
     const { left, width, height } = button.getBoundingClientRect();
-    const chat = button.parentElement.getBoundingClientRect();
+    const composer = document.querySelector('.tc-chat-composer').getBoundingClientRect();
     const radius = parseFloat(getComputedStyle(button).borderTopLeftRadius);
-    return width === height && radius >= width / 2 && Math.abs(left + width / 2 - chat.left - chat.width / 2) <= 1 &&
+    return width === 32 && height === 32 && radius >= width / 2 &&
+      Math.abs(left + width / 2 - (composer.left + composer.width / 2)) <= 1 &&
       !!button.querySelector('svg') && !button.textContent.trim();
   });
-  ok(roundAndCentered, '回到最新是居中的圆形箭头按钮');
+  ok(roundAndCentered, '回到最新是与输入框水平居中的 32px 圆形箭头按钮');
   await jump.click();
   await waitForLatest();
   ok(await jump.count() === 0, '点击回到最新后贴底并隐藏按钮');
@@ -321,7 +327,7 @@ console.log('\n[5] 输入框附件：菜单 / chip / 清空');
   });
   ok(!!menu, '点开有菜单');
   if (menu) {
-    ok(menu.kinds.includes('file') && menu.kinds.includes('folder'), '菜单含「文件」与「文件夹」两项', menu.kinds.join(','));
+    ok(['image','file','folder'].every(kind => menu.kinds.includes(kind)), '菜单有独立的图片、文件和文件夹入口', menu.kinds.join(','));
     ok(/图片/.test(menu.text) && /文档/.test(menu.text) && /视频/.test(menu.text), '文件项写明支持图片 / 文档 / 视频');
   }
 
@@ -656,18 +662,18 @@ console.log('\n[8] 群设置：危险操作竖排且跟随内容滚动');
   const layout = await page.evaluate(() => {
     const panel = document.querySelector('[data-group-settings] aside');
     const clear = document.querySelector('[data-clear-messages]');
-    const notify = document.querySelector('[data-notify-trigger]');
+    const profile = panel?.querySelector('[data-group-profile]');
     const footer = document.querySelector('[data-settings-footer]');
-    if (!panel || !clear || !notify || !footer) return null;
+    if (!panel || !clear || !profile || !footer) return null;
     const p = panel.getBoundingClientRect();
     const c = clear.getBoundingClientRect();
-    const n = notify.getBoundingClientRect();
+    const n = profile.getBoundingClientRect();
     const f = footer.getBoundingClientRect();
     const scroller = panel.querySelector('div.overflow-y-auto');
     return {
       clear: { x: Math.round(c.x), y: Math.round(c.y), w: Math.round(c.width), h: Math.round(c.height) },
       hasExit: !!panel.querySelector('[data-exit-group]'),
-      notifyBottom: Math.round(n.bottom),
+      profileBottom: Math.round(n.bottom),
       footerPosition: getComputedStyle(footer).position,
       scrollable: !!scroller && scroller.scrollHeight > scroller.clientHeight + 1,
       footerVisible: f.top >= p.top - 1 && f.bottom <= p.bottom + 1,
@@ -683,9 +689,9 @@ console.log('\n[8] 群设置：危险操作竖排且跟随内容滚动');
       layout.footerPosition
     );
     ok(
-      layout.clear.y >= layout.notifyBottom,
-      '清空记录按钮位于「群消息设置」下方',
-      `notify.bottom=${layout.notifyBottom} clear.y=${layout.clear.y}`
+      layout.clear.y >= layout.profileBottom,
+      '清空记录按钮位于「群资料」下方',
+      `profile.bottom=${layout.profileBottom} clear.y=${layout.clear.y}`
     );
     // 需要往下滚才看得到：内容超出一屏时，按钮初始不能落在可视区内
     ok(

@@ -2,16 +2,18 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ChatMarkdown } from '@tdesign-react/chat';
 import katex, { type KatexOptions } from 'katex';
 import { useSmoothText } from '../hooks/useSmoothText';
+import { useFileMentions } from '../hooks/useFileMentions';
 import { stripEmoji } from '../utils/plainText';
 import { useTranslation } from '../i18n';
 import { answerImagePath, chartOf, normalizeAnswerMarkdown, planAnswer, readAnswerDocument, sanitizeHttpUrl, type AnswerSegment } from '../answer/renderPlan';
-import { CHAT_IMAGE_PATH, chatImageFile } from '../../shared/markdown-image';
+import { chatFileUrl } from '../../shared/chat-files';
+import { chatImageFile } from '../../shared/markdown-image';
 // 2026-11-21：dev-server 回环 URL 自动预览（用户拍板「首现即开」→ 右侧工作区）
 import { autoOpenLoopbackPreview, firstLoopbackUrl } from '../answer/linkRouter';
 import { AnswerChartCard, AnswerCodeCard, AnswerEvidence, AnswerTableCard } from './AnswerCards';
 import { AnswerLinkCards } from './AnswerResources';
-import { AnswerVideo } from './AnswerVideo';
-import { AnswerAudio } from './AnswerAudio';
+import type { InlineFileLink } from './ChatFileCard';
+import { ChatMedia } from './ChatFileCard';
 import { ChatImageGallery, type ChatImage } from './ChatImageGallery';
 import '../answer/reading.css';
 import { decorateKbText, KB_INLINE_CSS, useKbAnswerReferences } from './kb/KbAnswerCitations';
@@ -148,7 +150,8 @@ const MARKDOWN_LAYOUT_CSS = `
 }
 .cherry-markdown div[data-type='codeBlock'][data-type='codeBlock'] pre {
   border:0; border-radius:0; margin:0; padding:0.8rem; background:transparent; white-space:pre;
-  font: 0.8125rem/1.62 var(--font-mono, monospace);
+  /* Cherry sets its own language-specific monospace font on pre[class*=language-]. */
+  font: var(--tc-type-code-size)/1.62 var(--tc-type-code-font) !important;
 }
 /* 外层 ::part(md_code) 普通规则按封装级联优先于 shadow 内普通规则，块内重置须用 !important */
 .cherry-markdown div[data-type='codeBlock'][data-type='codeBlock'] pre :is(code, .token) {
@@ -438,13 +441,15 @@ function answerImage({ source, alt, note }: { source: string; alt: string; note?
 }: ImageLocation): ChatImage {
   const localPath = sessionId ? answerImagePath(source, manuscript) : null;
   const directSource = sanitizeHttpUrl(source);
-  if (directSource) return { src: directSource, alt, note };
+  if (directSource) return { src: directSource, alt, note, sessionId };
+  const localUrl = messageId && chatFileUrl(messageId, source, 'image');
   const request = /^\/api\/images\/[\w.-]+$/.test(source) ? source
-    : messageId && chatImageFile(source) ? `${CHAT_IMAGE_PATH}?${new URLSearchParams({ messageId, source })}`
+    : localUrl ? localUrl
     : sessionId && localPath ? `/api/fs/raw?${new URLSearchParams({ sessionId, path: localPath })}`
     : archive ? `/api/library/conversations/${encodeURIComponent(archive.key)}/figure?${
       new URLSearchParams({ seq: String(archive.seq), source })}` : undefined;
-  return { request, alt, note };
+  const citation = messageId && localUrl && request === localUrl ? { messageId, source } : undefined;
+  return { request, alt, note, sessionId, citation, name: chatImageFile(source)?.split(/[\\/]/).pop() };
 }
 
 export function AnswerFigure({ figure, ...location }: ImageLocation & { figure: Extract<AnswerSegment, { kind: 'figure' }> }) {
@@ -497,6 +502,7 @@ function trimTrailingEmptyFence(text: string): string {
 
 function AnswerMarkdownImpl({
   text,
+  userText = false,
   streaming,
   cwd,
   at,
@@ -505,6 +511,7 @@ function AnswerMarkdownImpl({
   archive,
 }: {
   text: string;
+  userText?: boolean;
   streaming: boolean;
   /** 会话工作目录：代码改动卡要靠它把相对路径补成绝对路径 */
   cwd?: string | null;
@@ -514,17 +521,25 @@ function AnswerMarkdownImpl({
   messageId?: string;
   archive?: ArchivedFigureLocation;
 }) {
-  const answer = useMemo(() => readAnswerDocument(text), [text]);
-  const plain = stripEmoji(answer.text);
+  const answer = useMemo(() => userText ? { text, document: false, manuscript: false } : readAnswerDocument(text), [text, userText]);
+  const plain = userText ? answer.text : stripEmoji(answer.text);
   const { shown, settling } = useSmoothText(plain, streaming);
   // 收尾追赶期间仍按「流式」规划分段：正文还没揭示完，不能提前把
   // 未闭合的表格/列表当成已收尾的结构（否则会闪一下卡片再变回去）
   const planStreaming = streaming || settling;
-  const segments = useMemo(
-    () => planAnswer(planStreaming ? trimTrailingEmptyFence(shown) : shown,
-      { streaming: planStreaming, figures: true, videos: !!messageId, localFiles: !!messageId && !archive, imageLinks: !!(messageId || archive) }),
-    [shown, planStreaming, messageId, archive]
-  );
+  const plan = useMemo(() => {
+    const content = planStreaming ? trimTrailingEmptyFence(shown) : shown;
+    const options = { streaming: planStreaming, figures: true, videos: !!messageId,
+      localFiles: !!messageId, imageLinks: !!(messageId || archive) };
+    const all = planAnswer(content, options);
+    const mentions = messageId ? all.flatMap(seg => seg.kind === 'links' ? seg.items.map(item => ({ messageId, item })) : []) : [];
+    return { content, options, all, mentions };
+  }, [shown, planStreaming, messageId, archive]);
+  const available = useFileMentions(plan.mentions);
+  const segments = useMemo(() => {
+    if (!messageId || plan.mentions.every(({ item }) => available(messageId, item.url))) return plan.all;
+    return planAnswer(plan.content, { ...plan.options, includeMention: source => available(messageId, source) });
+  }, [plan, messageId, available]);
   // 2026-11-21 用户拍板「回环 URL 首现即开」：正在增长的正文里首次稳定出现
   // dev-server 地址（1.5s 不再变化）→ 自动在右侧工作区浏览器打开。只在正在
   // 增长的块上生效 —— 历史消息滚动进视口不会把旧预览拉起来；同源只开一次。
@@ -536,6 +551,11 @@ function AnswerMarkdownImpl({
     return () => window.clearTimeout(timer);
   }, [shown, streaming]);
   const keys = useMemo(() => segmentKeys(segments), [segments]);
+  const fileLinks = useRef(new Map<number, InlineFileLink>());
+  function fileAnchor(event: Event) {
+    return event.composedPath().find((node): node is HTMLAnchorElement =>
+      node instanceof HTMLAnchorElement && node.hasAttribute('data-clab-file'));
+  }
   return (
     <div
       className="chat-markdown min-w-0 max-w-full"
@@ -545,6 +565,30 @@ function AnswerMarkdownImpl({
       data-revealed={shown.length}
       data-emoji-stripped={plain.length !== answer.text.length ? '1' : '0'}
       data-answer-segments={segments.length}
+      onMouseOverCapture={event => {
+        const link = fileAnchor(event.nativeEvent);
+        const file = link && fileLinks.current.get(Number(link.dataset.clabFile));
+        if (link && file) link.title = file.path;
+      }}
+      onContextMenuCapture={event => {
+        const link = fileAnchor(event.nativeEvent);
+        const file = link && fileLinks.current.get(Number(link.dataset.clabFile));
+        if (!file) return;
+        event.preventDefault();
+        event.stopPropagation();
+        file.showMenu(event.clientX, event.clientY, Number(link.dataset.fileLine) || undefined);
+      }}
+      onClickCapture={event => {
+        const link = fileAnchor(event.nativeEvent);
+        if (!link) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const index = link.dataset.clabFile;
+        if (index && /^\d+$/.test(index)) {
+          // Multiple line references share a single file card.
+          fileLinks.current.get(Number(index))?.open(Number(link.dataset.fileLine) || undefined);
+        }
+      }}
     >
       {segments.map((seg, idx) => {
         const key = keys[idx];
@@ -553,16 +597,15 @@ function AnswerMarkdownImpl({
             return <AnswerFigure key={`${key}:${sessionId ?? archive?.key ?? ''}`} figure={seg} sessionId={sessionId}
               messageId={messageId} manuscript={answer.manuscript} archive={archive} />;
           case 'image-gallery':
-            return <ChatImageGallery key={key} title={seg.title} images={seg.images.map(image =>
+            return <ChatImageGallery key={key} title={seg.title} standalone={seg.images.length === 1}
+              caption={seg.images.length === 1 ? seg.images[0].note : undefined} images={seg.images.map(image =>
               answerImage(image, { sessionId, messageId, manuscript: answer.manuscript, archive }))} />;
           case 'audio':
-            return messageId && <AnswerAudio key={`${messageId}:${key}`} messageId={messageId}
-              source={seg.source} label={seg.label} note={seg.note} />;
           case 'video':
-            return messageId && <AnswerVideo key={`${messageId}:${key}`} messageId={messageId}
+            return messageId && <ChatMedia key={`${messageId}:${key}`} messageId={messageId}
               source={seg.source} label={seg.label} note={seg.note} />;
           case 'links':
-            return <AnswerLinkCards key={key} items={seg.items} messageId={messageId} />;
+            return <AnswerLinkCards key={key} items={seg.items} messageId={messageId} fileLinks={fileLinks.current} />;
           case 'evidence':
             return (
               <AnswerEvidence

@@ -29,9 +29,9 @@ export const ORCHESTRATION_META: Record<
   OrchestrationMode,
   { label: string; description: string }
 > = {
-  dispatch: { label: '智能协作', description: '根据问题和团队分工，自动安排单人答复、自由讨论、任务分工或评审' },
-  discussion: { label: '自由讨论', description: '成员独立思考、相互质询和回应，协调人汇总共识与分歧' },
-  broadcast: { label: '各自作答', description: '全体可用成员分别在群里提交完整答案' },
+  dispatch: { label: '自动协作', description: '按需安排一人回答、多人讨论或分工交付' },
+  discussion: { label: '自由讨论', description: '先听取独立意见，有分歧时再质询或补查' },
+  broadcast: { label: '独立作答', description: '成员分别提交完整答案，方便比较' },
   relay: { label: '顺序接力', description: '按群成员顺序交接，每人接着上一位的结果处理' },
   debate: { label: '正反辩论', description: '前两位成员分任正反方，轮流辩论后由主审总结' },
   leader: { label: '分工完成', description: '按能力和依赖分工，成员可以提问或转交，主控汇总结果' },
@@ -43,13 +43,13 @@ export const ORCHESTRATION_META: Record<
 };
 
 const modeMetaEn: typeof ORCHESTRATION_META = {
-  dispatch: { label: 'Smart collaboration', description: 'Choose who replies and how to work together based on each request and the team’s roles' },
-  discussion: { label: 'Open discussion', description: 'Members share initial views, challenge one another and summarize where they agree and disagree' },
+  dispatch: { label: 'Auto collaboration', description: 'Choose a single reply, discussion or division of work for each request' },
+  discussion: { label: 'Open discussion', description: 'Gather independent views, then challenge or investigate as needed' },
   debate: { label: 'Debate', description: 'The first two members argue opposite sides before a judge sums up' },
   leader: { label: 'Divide work', description: 'Assign tasks by skill and dependencies, then combine the results' },
   supervisor: { label: 'Divide and verify', description: 'An independent reviewer checks each task and can request one revision' },
   relay: { label: 'Relay', description: 'Each member builds on the previous result in group order' },
-  broadcast: { label: 'Separate answers', description: 'All available members post their own complete answer here' },
+  broadcast: { label: 'Independent answers', description: 'Compare complete answers written independently by members' },
   'ai-cross': { label: 'Cross-provider check', description: 'One member does the work and a different provider checks the result' },
   review: { label: 'Review by aspect', description: 'Check facts, structure and language in separate reviews' },
   'blind-review': { label: 'Blind review', description: 'Models from at least two providers review the full text in isolation' },
@@ -90,16 +90,9 @@ export interface Model {
    * 官方清单里确实存在 `-m` 会被静默替换的名字（实测 `Qwen3.7-Plus`）。
    */
   verified?: boolean;
-  /**
-   * 这个模型支持的推理/思考强度档位（A62）。
-   *
-   * 与官方模型面板的「思考强度」对应，两种来源：
-   * - codex：`codex debug models` JSON 里每个模型自带，per-model 权威；
-   * - qoder：全局一套 8 档（CLI 报错原文 `auto…ultracode`）。
-   *
-   * **没有档位信息时这个字段不存在** —— 前端据此隐藏控件。
-   * 绝不填一个猜的值：摆一个传不下去的档位选择器就是假控件。
-   */
+  /** Explicit negative capability overrides the adapter's fallback. */
+  supportsReasoning?: boolean;
+  /** Per-model native levels, with an empty list meaning no adjustable effort. */
   reasoning?: {
     levels: Array<{ value: string; label: string; description?: string }>;
     /** 官方默认档（CLI 自己声明的）。没有就不预设选中值 */
@@ -224,6 +217,10 @@ export interface Message {
   model?: string;
   timestamp: Date;
   isStreaming?: boolean;
+  /** Live completion only. History loads never replay the delivery effect. */
+  deliveredAt?: number;
+  /** Set only for a newly accepted prompt in this renderer. */
+  sentAt?: number;
   imageGeneration?: boolean;
   toolCalls?: ToolCall[];  // 保留用于兼容
   contentBlocks?: ContentBlock[];  // 保留用于兼容（老消息/生图）
@@ -273,6 +270,7 @@ export interface Message {
   timing?: import('./utils/runTiming').TimingSummary;
   /** 本轮费用（美元）。SDK 适配器上报平台账单价时才有 */
   cost?: number;
+  tokensPerSecond?: number;
   /** 本轮消耗的 token 数。ACP 只上报这个 */
   tokens?: number;
   /**
@@ -311,6 +309,7 @@ export interface Session {
   archivedAt?: string;
   sidebarSection?: string;
   messageCount?: number;
+  preview?: string;
   pausedMessageId?: string | null;
   /** 一对一：会话绑定的 Agent。群聊不使用该字段（见 agentIds） */
   agentId?: string;
@@ -339,6 +338,7 @@ export interface Session {
   systemPrompt?: string;
   groupMemory?: string;
   groupReplyOwner?: string;
+  groupAutoReview?: boolean;
   permissionMode?: PermissionMode;
   /**
    * 置顶。空闲时归入会话列表的置顶区。
@@ -525,7 +525,7 @@ export interface PermissionResponse {
  * 前端拿到 `kind:'http'` 只是被类型系统当成「不可能的值」，运行时照样传进来，
  * 于是任何按 kind 分支的逻辑都会把豆包 / Kimi 开放平台当成默认分支。
  */
-export type AgentKind = 'sdk' | 'cli' | 'acp' | 'http' | 'mock';
+export type AgentKind = 'sdk' | 'cli' | 'acp' | 'mcp' | 'http' | 'mock';
 
 /** 能力标签，即 Agent 资料页上的「擅长领域」 */
 export type AgentCapability = 'chat' | 'code' | 'write' | 'tools' | 'image' | 'search';
@@ -568,10 +568,12 @@ export interface AgentSkill {
 export type AgentAvailability = ProbeAvailability;
 
 export interface AgentStatus {
+  catalogRevision?: number;
   availability: AgentAvailability;
   installed: boolean;
   binaryPath?: string;
   sdkMissing?: true;
+  sdkBinaryMissing?: true;
   transport?: 'cli';
   desktopInstallations?: { name: string; path: string }[];
   desktopSignedIn?: boolean;
@@ -835,7 +837,7 @@ export interface AgentAccount {
 }
 
 /** 产品形态（≠ 接入方式 kind）。`ide` 是保留值：本项目不接 IDE。 */
-export type AgentSurface = 'cli' | 'acp' | 'sdk' | 'http' | 'ide';
+export type AgentSurface = 'cli' | 'acp' | 'sdk' | 'http' | 'desktop' | 'ide';
 
 /** 凭据所属市场。`any` = 不分区 / 跟随模型 provider / 本地运行。 */
 export type AgentRegion = 'cn' | 'intl' | 'any';
@@ -846,6 +848,7 @@ export const SURFACE_META: Record<AgentSurface, { label: string }> = {
   acp: { label: 'ACP' },
   sdk: { label: 'SDK' },
   http: { label: 'HTTP API' },
+  desktop: { label: 'Desktop' },
   ide: { label: 'IDE' },
 };
 
@@ -1093,6 +1096,14 @@ export function agentStatusViewOf(agent: {
     };
   }
 
+  if (availability === 'ready') {
+    const verified = diag ? diag.class === 'ok' && diag.source !== 'probe' : agent.status.lastCanary?.state === 'ok';
+    // A real reply is useful history, never a prerequisite for chatting.
+    if (!verified) return {
+      ...AVAILABILITY_META.ready, key: 'ready', label: '可用', labelKey: 'contacts.runtimeReady',
+    };
+    return { ...AVAILABILITY_META.ready, key: 'ready', label: '已验证', labelKey: 'status.verified' };
+  }
   const base = AVAILABILITY_META[availability];
   if (availability === 'needs-auth' && usesKey) {
     return {
@@ -1141,8 +1152,14 @@ export function contactName(agent: RegisteredAgent) {
 
 export function contactStatusKey(agent: RegisteredAgent) {
   const view = agentStatusViewOf(agent);
+  if (agent.id === 'mimo-desktop' && agent.status.availability === 'needs-setup' && agent.diagnostic?.source === 'probe') return 'mimo.setup';
   const entry = agentEntryAction(agent, view.key);
-  if (view.key === 'ready') return 'contacts.runtimeReady';
+  if (view.key === 'ready') return view.labelKey ?? 'contacts.runtimeReady';
+  if (agent.id === 'claude' && agent.status.sdkBinaryMissing) return 'contacts.claudeBinaryMissing';
+  if (agent.id === 'claude' && agent.status.desktopInstallations?.length && agent.status.sdkMissing)
+    return 'contacts.claudeDesktopOnly';
+  if (agent.id === 'gemini' && !agent.custom && entry === 'key' && view.key !== 'credential-invalid' && view.key !== 'diag-auth_expired')
+    return 'contacts.geminiCliKey';
   if (entry === 'key' && view.key !== 'credential-invalid' && view.key !== 'diag-auth_expired') return 'contacts.keyRequired';
   if (entry === 'login' && ['needs-auth', 'cli-auth-required', 'diag-auth_missing'].includes(view.key))
     return 'contacts.runtimeLogin';
@@ -1159,8 +1176,10 @@ export function agentEntryAction(
   agent: RegisteredAgent,
   statusKey = agentStatusViewOf(agent).key
 ): AgentSetupSection | 'chat' | 'details' {
-  const usesKey = agent.kind === 'http' ||
-    (agent.install?.method === 'key' && !agent.login && !agent.status.authUrl);
+  if (agent.id === 'mimo-desktop' && agent.status.installed && statusKey !== 'ready' &&
+      statusKey !== 'diag-unknown' && statusKey !== 'diag-degraded') return 'details';
+  const usesKey = agent.kind === 'http' || (agent.id !== 'workbuddy' &&
+    agent.install?.method === 'key' && !agent.login && !agent.status.authUrl);
 
   switch (statusKey) {
     case 'needs-key':
@@ -1272,6 +1291,7 @@ export interface ExtensionItem {
 
 /** 列表项在 item 之上多带一份来源清单（`GET /api/extensions` 直接给） */
 export interface ExtensionListItem extends ExtensionItem {
+  linkProtected?: boolean;
   sources: ExtensionSourceRef[];
   sourceCount: number;
   /**
@@ -1292,6 +1312,7 @@ export interface ExtensionStats {
 }
 
 export interface ExtensionTargetSpec {
+  canLinkSkills?: boolean;
   agentId: string;
   label: string;
   skillsDir: string | null;

@@ -5,6 +5,7 @@ import { ChatInput } from '../ChatInput';
 import { NewChatControls } from '../NewChatControls';
 import { agentEntryAction, type AgentSetupSection, type PermissionMode, type RegisteredAgent, type Session } from '../../types';
 import { discardDraftItems, draftPrefix, readDraftFiles, readDraftItem, writeDraftItem } from '../../draftStorage';
+import { blocksPermissionMode } from '../../scenarios';
 import { getLocale } from '../../i18n';
 import { type LocalContinuation, usesOriginalThread } from '../../../shared/local-continuation';
 
@@ -63,6 +64,7 @@ export function LocalConversationComposer({ choice, agents, select, onSetup, onO
   const initialPermission = (id: string): PermissionMode =>
     id === plan.agentId && plan.nativePermission === 'plan' ? 'plan' : 'default';
   const [permission, setPermission] = useState<PermissionMode>(() => initialPermission(agentId));
+  const unsupported = blocksPermissionMode(permission, agent?.permissionSupport);
   const [effort, setEffort] = useState('');
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
@@ -86,7 +88,7 @@ export function LocalConversationComposer({ choice, agents, select, onSetup, onO
   };
 
   async function submit(message: string) {
-    if (submitting.current) return;
+    if (submitting.current || unsupported) return;
     submitting.current = true;
     setBusy(true);
     try {
@@ -120,7 +122,7 @@ export function LocalConversationComposer({ choice, agents, select, onSetup, onO
     }
   }
 
-  return <div data-local-composer className="relative z-10 shrink-0">
+  return <div data-local-composer data-chat-composer className="relative z-10 shrink-0">
     <div className="px-4 pt-2">
       <div className="tc-chat-column flex flex-wrap items-center gap-2 text-secondary text-[var(--td-text-color-secondary)]" role="status">
         <span className="min-w-0 break-words">{notice}</span>
@@ -133,12 +135,11 @@ export function LocalConversationComposer({ choice, agents, select, onSetup, onO
     </div>
     <ChatInput {...models} session={session} draftExtras={extras} inputValue={text}
       onChange={value => { if (!submitting.current) { setText(value); writeDraftItem(draftPrefix + draftId, value); } }}
-      permissionMode={permission} onPermissionModeChange={setPermission}
+      permissionSupport={agent?.permissionSupport} permissionMode={permission} onPermissionModeChange={setPermission}
       reasoningEffort={effort} onReasoningEffortChange={setEffort}
-      isLoading={false} onStop={() => {}} sendBlocked={busy || needsDirectory || action !== 'chat'}
+      isLoading={false} onStop={() => {}} sendBlocked={busy || unsupported || needsDirectory || action !== 'chat'}
       agentControls={<NewChatControls agents={agents} agentId={agentId} existing disabled={busy}
         onSelectAgent={id => { if (id !== agentId) { setEffort(''); setPermission(initialPermission(id)); select(id); } }} />}
-      placeholder={en ? 'Continue this conversation…' : '继续这段对话…'}
       onSend={message => { void submit(message); return false; }} />
   </div>;
 }

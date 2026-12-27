@@ -120,7 +120,7 @@ async function serverRoundTrip(): Promise<void> {
   const { registry } = await import('../server/agents/registry.js');
   const { findDef, registerCustomDefs } = await import('../server/agents/definitions.js');
   const { customCliSpecToDefinition } = await import('../server/agents/customCliAgents.js');
-  const { startLogin, getLoginState, stopLogin } = await import('../server/agents/loginRunner.js');
+  const { startLogin, getLoginState, stopLogin, writeLogin } = await import('../server/agents/loginRunner.js');
   const node = process.execPath;
 
   // 假登录命令与 CLI 各用一个 node 进程。
@@ -178,8 +178,13 @@ async function serverRoundTrip(): Promise<void> {
   await checkAsync('login：幂等——同 Agent 再点一次不重复拉起', async () => {
     const r = startLogin(spec.id);
     // 上一个会话已结束，这里会新开一个；立刻再点同一个 → started:false
-    const r2 = startLogin(spec.id);
+    const r2 = startLogin(spec.id, 'active');
     assert.ok('started' in r2 && r2.started === false, '同一 Agent 运行中再点应幂等');
+    assert.equal(writeLogin('text', spec.id, 'old'), false);
+    assert.equal(writeLogin('text', 'other', 'active'), false);
+    assert.equal(writeLogin('first\nsecond', spec.id, 'active'), false);
+    assert.equal(writeLogin('', spec.id, 'active', 'provider'), false);
+    assert.equal(writeLogin('choice', spec.id, 'active'), true);
     stopLogin();
   });
 

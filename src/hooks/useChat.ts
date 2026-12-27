@@ -9,7 +9,8 @@ import { push as pushPermission, markSessionEnded } from '../permissions/permiss
 import { createSilenceWatchdog } from '../lib/sse-watchdog';
 // F0-02②：SSE 分帧/解析与群聊共用一份，不再各写一遍。
 import { readSseStream } from '../lib/sse-parse';
-import { notifyRunsChanged } from './useBackgroundTasks';
+import { chatFailureOf } from '../utils/chatFailure';
+import { notifyRunsChanged, notifyTurnFinished } from './useBackgroundTasks';
 import {
   applyRunEvent,
   sealOpenBlocks,
@@ -31,7 +32,8 @@ import {
   type TimingSummary,
 } from '../utils/runTiming';
 import { api } from '../api';
-import { discardDraftItems, draftChanged, draftPrefix, hasFiles, readDraftItem, writeDraftItem } from '../draftStorage';
+import { lastTurn, retryStart, type TurnEdit } from '../../shared/failed-turn';
+import { readTurnDraft, writeTurnDraft, discardDraftItems, draftChanged, draftPrefix, hasFiles, readDraftItem, writeDraftItem } from '../draftStorage';
 import { useTranslation } from '../i18n';
 
 const STORAGE_KEYS = {
@@ -75,6 +77,7 @@ interface UseChatOptions {
 }
 
 interface NewChatOptions {
+  editTurn?: TurnEdit;
   /**
    * 以下三项仅在「从新对话页发起第一条消息」时用于建会话。
    * 已是既有会话时，生图只需带生成选项，
@@ -102,6 +105,7 @@ interface NewChatOptions {
   /** P4-4：生图模型（仅生图场景生效，不传由后端取默认） */
   imageModel?: string;
   keepComposerDraft?: boolean;
+  assistantHandoff?: boolean;
   resumePausedMessageId?: string;
   queueItemId?: string;
   continueQueue?: boolean;
@@ -162,6 +166,8 @@ interface NewChatOptions {
    */
   interface RegenerateOptions {
     replaceMessageId: string;
+    retryFailed?: boolean;
+    retryConfirmed?: boolean;
   }
 
 /** 待决项落盘时只保留刷新后仍用得上的字段（见 STORAGE_KEYS.resumePrompt） */
@@ -375,7 +381,7 @@ export function useChat(options: UseChatOptions) {
   const appendDraftToSession = useCallback((id: string, note: string) => {
     writeDraft(id, [readDraft(id).trimEnd(), note].filter(Boolean).join('\n\n'));
   }, [readDraft, writeDraft]);
-  const clearInputIfUnchanged = useCallback((value: string) => writeDraft(currentSessionId, '', value), [currentSessionId, writeDraft]);
+  const clearInputIfUnchanged = useCallback((value: string, restore = '') => writeDraft(currentSessionId, restore, value), [currentSessionId, writeDraft]);
   const discardDraft = useCallback((id: string) => {
     draftValues.current.delete(id);
     try {
@@ -457,7 +463,15 @@ export function useChat(options: UseChatOptions) {
   ) => {
     if (!messageContent.trim()) return;
     const watching = newChatOptions?.queueRun;
-    const imagePrompt = regen || newChatOptions?.resumePausedMessageId || watching || newChatOptions?.queueItemId
+    const editTurn = newChatOptions?.editTurn;
+    if (editTurn) {
+      const turn = lastTurn(currentSession?.messages ?? []);
+      if (!turn || turn.prompt.id !== editTurn.userId || turn.tailId !== editTurn.tailId || currentSession?.isLocal) {
+        MessagePlugin.warning(t('chat.edit.stale'));
+        return false;
+      }
+    }
+    const imagePrompt = editTurn || regen || newChatOptions?.resumePausedMessageId || watching || newChatOptions?.queueItemId
       ? undefined : imagePromptFromMessage(messageContent);
     if (imagePrompt === '') {
       MessagePlugin.warning('请在 /生图 后输入图像描述。');
@@ -474,6 +488,7 @@ export function useChat(options: UseChatOptions) {
        让他先点停止再发，等于把一次意图拆成两次操作。被打断的那轮照旧
        落库（部分产出保留），新指令成为下一轮。 */
     const busy = currentSessionId ? turnsRef.current.get(currentSessionId) : undefined;
+    if ((editTurn || regen) && busy) return false;
     if (watching && (busy || !currentSessionId || currentSession?.isLocal)) return false;
     if (busy?.pause || (busy && !busy.stopped && newChatOptions?.resumePausedMessageId)) return false;
     // `stopped` 的不算忙：用户按了停止之后 Map 里那条要等 finally 才摘掉，
@@ -569,19 +584,30 @@ export function useChat(options: UseChatOptions) {
     }
 
     const imageMode = imagePrompt !== undefined || newChatOptions?.generateImage === true;
-    const tempUserMessageId = watching?.userId ?? newChatOptions?.queueItemId ?? uuidv4();
+    const tempUserMessageId = editTurn?.userId ?? watching?.userId ?? newChatOptions?.queueItemId ?? uuidv4();
     const tempAssistantMessageId = uuidv4();
     const draftOwner = currentSessionId;
     const sentDraft = readDraft(draftOwner);
     const clearComposer = !newChatOptions?.keepComposerDraft && !regen && (!resumeChoice || sentDraft === messageContent);
+    const editing = draftOwner ? readTurnDraft(draftOwner) : undefined;
+    const replacesDraft = editing && (editTurn || (regen?.retryFailed && editing.tailId === regen.replaceMessageId));
     let composerCleared = false;
     const clearSentDraft = () => {
+      if (draftOwner && editing && replacesDraft && readTurnDraft(draftOwner)?.tailId === editing.tailId) {
+        writeTurnDraft(draftOwner);
+        if (readDraft(draftOwner) === sentDraft) {
+          writeDraft(draftOwner, editing.previous, sentDraft);
+          composerCleared = true;
+        }
+        return;
+      }
       if (!clearComposer || !sentDraft || readDraft(draftOwner) !== sentDraft) return;
       writeDraft(draftOwner, '', sentDraft);
       composerCleared = true;
     };
     const deliverySessionId = sessionId;
-    let deliveryPending = !!onDelivery && !!deliverySessionId && !regen && !watching;
+    let awaitingReplacement = !!editTurn || !!regen?.retryFailed;
+    let deliveryPending = !awaitingReplacement && !!onDelivery && !!deliverySessionId && !regen && !watching;
     const reportDelivery = (status: MessageDelivery['status']) => {
       if (deliverySessionId) onDelivery?.({ sessionId: deliverySessionId, messageId: tempUserMessageId, text: messageContent, status });
       if (status !== 'pending') deliveryPending = false;
@@ -611,8 +637,21 @@ export function useChat(options: UseChatOptions) {
       ? currentSession?.messages.find(m => m.id === regen.replaceMessageId)
       : undefined;
 
-    const showMessages = () => setSessions(prev => prev.map(s => {
+    const showMessages = (sentAt = Date.now()) => setSessions(prev => prev.map(s => {
       if (s.id !== sessionId) return s;
+      if (editTurn || regen?.retryFailed) {
+        const last = lastTurn(s.messages);
+        if (!last || last.tailId !== (editTurn?.tailId ?? regen?.replaceMessageId)) return s;
+        const prompt = editTurn ? { ...last.prompt, content: messageContent } : last.prompt;
+        const title = (text: string) => text.slice(0, 30) + (text.length > 30 ? '...' : '');
+        return {
+          ...s, pausedMessageId: null, dangling: null,
+          title: !last.index && s.title === title(last.prompt.content) ? title(prompt.content) : s.title,
+          messages: [...s.messages.slice(0, last.index), prompt,
+            ...last.replies.slice(0, editTurn ? 0 : retryStart(last.replies, reply => !!chatFailureOf(reply))),
+            assistantMessage],
+        };
+      }
       if (regen) {
         // 重新生成：**原位**换掉旧回复 —— 不新增用户气泡（提问已在会话里），
         // 也不把新回复接在旧回复后面（那会让一问问出两个答案）。
@@ -630,13 +669,15 @@ export function useChat(options: UseChatOptions) {
         ...s,
         title: newTitle,
         messages: s.messages.some(message => message.id === userMessage.id)
-          ? [...s.messages, assistantMessage] : [...s.messages, userMessage, assistantMessage]
+          ? [...s.messages, assistantMessage] : [...s.messages,
+            watching || newChatOptions?.queueItemId || newChatOptions?.resumePausedMessageId || resumeChoice
+              ? userMessage : { ...userMessage, sentAt }, assistantMessage]
       };
     }));
 
     if (deliveryPending) reportDelivery('pending');
-    else showMessages();
-    if (!deliveryPending && !imageMode) clearSentDraft();
+    else if (!awaitingReplacement) showMessages();
+    if (!awaitingReplacement && !deliveryPending && !imageMode) clearSentDraft();
 
     // A122：这一轮的停止把手。气泡此刻还是临时 id，run_start 到达后由
     // applyInit 换成后端真值（换错的后果是停止时点不到正在流的那条消息）。
@@ -669,6 +710,7 @@ export function useChat(options: UseChatOptions) {
     /** P1：一局只回显一次。断线重连会重放 run_start，不能每条都弹提示 */
     let modelResolvedDone = false;
     let errorText = '';
+    let deliveredAt: number | undefined;
     /**
      * 本轮的块序列（E3）。
      *
@@ -783,7 +825,9 @@ export function useChat(options: UseChatOptions) {
           controlId: turn.controlId,
           requireExistingSession: !!currentSession && !currentSession.isLocal,
           message: messageContent,
-          promptSuggestions: !regen && !newChatOptions?.keepComposerDraft,
+          editTurn,
+          promptSuggestions: !newChatOptions?.keepComposerDraft,
+          assistantHandoff: newChatOptions?.assistantHandoff,
           knowledgePicks: newChatOptions?.knowledgePicks,
           model: selectedModel,
           systemPrompt,
@@ -804,6 +848,7 @@ export function useChat(options: UseChatOptions) {
             ? {
                 regenerate: true,
                 replaceMessageId: regen.replaceMessageId,
+                retryConfirmed: regen.retryConfirmed,
               }
             : {}),
           // A207：用户已确认「继续 / 新建 / 跳过」，本轮不再弹同一个确认
@@ -831,7 +876,7 @@ export function useChat(options: UseChatOptions) {
         // 这里要把乐观气泡撤回：后端没有写 user 消息，留着它就是一条
         // 永远等不到回复的悬空提问（刷新后又会变成新的悬空回合）。
         const confirm = body?.confirm;
-        if (confirm?.kind === 'dangling-cli-turn') {
+        if (!awaitingReplacement && confirm?.kind === 'dangling-cli-turn') {
           setSessions(prev => prev.map(s => {
             if (s.id !== sessionId) return s;
             if (regen) {
@@ -867,7 +912,8 @@ export function useChat(options: UseChatOptions) {
 
         errorText = `${imageMode ? '生图失败' : '请求失败'}：${detail}`;
         if (deliveryPending) reportDelivery(response.status >= 500 || response.status === 408 ? 'unknown' : 'rejected');
-        else if (newChatOptions?.resumePausedMessageId || newChatOptions?.queueItemId) {
+        else if (awaitingReplacement) MessagePlugin.error(detail);
+        else if (newChatOptions?.resumePausedMessageId || newChatOptions?.queueItemId || (!regen && !imageMode)) {
           setSessions(prev => prev.map(s => s.id === sessionId ? {
             ...s, messages: s.messages.filter(m => m.id !== tempUserMessageId && m.id !== tempAssistantMessageId),
           } : s));
@@ -948,6 +994,11 @@ export function useChat(options: UseChatOptions) {
           sessionId = realSessionId;
         }
 
+        if (awaitingReplacement && sid === deliverySessionId && mid) {
+          awaitingReplacement = false;
+          showMessages();
+          clearSentDraft();
+        }
         if (deliveryPending && sid === deliverySessionId && mid) {
           showMessages();
           if (!imageMode) clearSentDraft();
@@ -993,13 +1044,15 @@ export function useChat(options: UseChatOptions) {
             patchAssistant({ error: errorText });
           } else if (data.type === 'done') {
             flushNow();
-            patchAssistant({ isStreaming: false });
+            if (!turn.stopped && !errorText && blocks.some(b => b.type === 'image')) deliveredAt = Date.now();
+            patchAssistant({ isStreaming: false, deliveredAt });
           }
           return;
         }
 
         switch (data.type) {
           case 'run_start':
+            notifyRunsChanged();
             runId = data.runId ?? null;
             turn.runId = runId;
             // 如果请求级停止和 run_start 交错，再按服务端的运行编号补一次。
@@ -1082,6 +1135,17 @@ export function useChat(options: UseChatOptions) {
             break;
 
           case 'run_end':
+            if (data.status === 'ok' && !turn.stopped && !turn.pause && !errorText && !blocks.some(b => b.type === 'error')) {
+              deliveredAt ??= Date.now();
+            }
+            if (data.status === 'aborted' && !blocks.length) {
+              // An empty pause has no assistant bubble to carry the live suggestion.
+              const pausedOffer = data.canSuggestPrompt && !turn.stopped && currentSessionIdRef.current === realSessionId;
+              setSessions(prev => prev.map(s => s.id === realSessionId
+                ? { ...s, messages: s.messages.filter(row => row.id !== realAssistantMessageId)
+                  .map(row => pausedOffer && row.id === data.pausedMessageId ? { ...row, suggestionRunId: data.runId } : row) }
+                : s));
+            }
             // 本轮收尾：服务端 `PendingReplies.clear()` 已把这些按 cancelled 兑现，
             // 前端再留一张卡就是永远批不掉的僵尸卡
             markSessionEnded(realSessionId);
@@ -1109,11 +1173,13 @@ export function useChat(options: UseChatOptions) {
             }
             patchAssistant({
               isStreaming: false,
-              ...(data.canSuggestPrompt && data.status === 'ok' && !turn.stopped &&
+              deliveredAt,
+              ...(data.canSuggestPrompt && !turn.stopped &&
                 (currentSessionIdRef.current === realSessionId || currentSessionIdRef.current === sessionId)
                 ? { suggestionRunId: data.runId } : {}),
               durationMs: typeof data.durationMs === 'number' ? data.durationMs : undefined,
               cost: typeof data.cost === 'number' ? data.cost : undefined,
+              tokensPerSecond: typeof data.tokensPerSecond === 'number' ? data.tokensPerSecond : undefined,
               tokens: typeof data.tokens === 'number' ? data.tokens : undefined,
               ...(timingSummary ? { timing: timingSummary } : {}),
             });
@@ -1164,6 +1230,7 @@ export function useChat(options: UseChatOptions) {
 
     } catch (error) {
       const userStopped = turn.stopped === true;
+      if (awaitingReplacement && !userStopped) MessagePlugin.warning(t('chat.edit.unknown'));
       if (!userStopped) console.error('Chat error:', error);
       if (!userStopped) errorText = `请求失败：${(error as Error).message || '未知错误'}`;
       // 必须按 realAssistantMessageId 匹配：applyInit() 早就把气泡 id 从
@@ -1201,6 +1268,10 @@ export function useChat(options: UseChatOptions) {
       sealOpenBlocks(blocks);
       flushNow();
       patchAssistant({ isStreaming: false });
+      if (turn.stopped && !blocks.length && !imageMode) {
+        setSessions(prev => prev.map(s => s.id === realSessionId
+          ? { ...s, messages: s.messages.filter(row => row.id !== realAssistantMessageId) } : s));
+      }
       // A142：只摘掉**这一轮**，别的会话继续跑。
       // 用 turn.sessionId（applyInit 可能已经换成后端真值）而不是闭包里的
       // sessionId —— 后者是发送那一刻的快照，换过 id 就摘错了。
@@ -1210,11 +1281,25 @@ export function useChat(options: UseChatOptions) {
       // delete 就会把新轮的停止把手拆掉（停止键失效、runningIds 被误摘，
       // 气泡还在长字按钮却变回了发送）。
       if (turnsRef.current.get(turn.sessionId) === turn) {
-        if (!imageMode && composerCleared && errorText && !textOfBlocks(blocks).trim()) {
-          writeDraft(draftOwner, sentDraft, '');
+        if (!imageMode && !newChatOptions?.keepComposerDraft && !watching && !turn.stopped &&
+            (errorText || blocks.some(block => block.type === 'error')) && !textOfBlocks(blocks).trim()) {
+          const owner = reportedAcceptance ? realSessionId : draftOwner;
+          if (reportedAcceptance && owner && (composerCleared || regen?.retryFailed || !sentDraft) &&
+              !readDraft(owner) && !hasFiles(owner) && !readTurnDraft(owner)) {
+            const userId = regen ? lastTurn(currentSession?.messages ?? [])?.prompt.id : tempUserMessageId;
+            if (userId) {
+              writeTurnDraft(owner, { userId, tailId: realAssistantMessageId, previous: '', recovered: true });
+              writeDraft(owner, messageContent, '');
+            }
+          } else if (!reportedAcceptance && composerCleared && !regen) {
+            writeDraft(draftOwner, messageContent, '');
+          }
         }
         turnsRef.current.delete(turn.sessionId);
         setRunningIds(prev => prev.filter(id => id !== turn.sessionId));
+        if (deliveredAt && !turn.stopped && !errorText) notifyTurnFinished(turn.sessionId);
+        notifyRunsChanged();
+        window.dispatchEvent(new Event('clab:agent-runtime-settled'));
       }
       if (turn.pause) {
         const pause = turn.pause;
@@ -1234,7 +1319,7 @@ export function useChat(options: UseChatOptions) {
    * 「刚刚看到的」；前端重发一遍内容即可，后端不会重复落库。
    */
   const regenerate = useCallback(
-    async (message: Message, action?: { freshNative?: boolean }) => {
+    async (message: Message, action?: { freshNative?: boolean; retryConfirmed?: boolean }) => {
       if (isLoading) return;
       const msgs = currentSession?.messages ?? [];
       const idx = msgs.findIndex(m => m.id === message.id);
@@ -1250,6 +1335,12 @@ export function useChat(options: UseChatOptions) {
         return;
       }
       const image = message.images?.find(item => item.provider);
+      const retryFailed = !image && !message.imageGeneration && !!chatFailureOf(message);
+      if (idx < 0 || (retryFailed && idx !== msgs.length - 1)) return;
+      if (retryFailed && currentSession && readTurnDraft(currentSession.id) && readDraft(currentSession.id) !== prompt) {
+        MessagePlugin.info(t('chat.edit.changed'));
+        return;
+      }
       const options = image || message.imageGeneration
         ? { generateImage: true, imageSize: image?.size, imageModel: image?.model ?? message.model }
         : undefined;
@@ -1257,11 +1348,11 @@ export function useChat(options: UseChatOptions) {
         prompt,
         options,
         undefined,
-        { replaceMessageId: message.id },
+        { replaceMessageId: message.id, retryFailed, retryConfirmed: action?.retryConfirmed },
         action?.freshNative ? 'fresh' : undefined
       );
     },
-    [currentSession, isLoading, sendMessage]
+    [currentSession, isLoading, sendMessage, readDraft, t]
   );
 
   /**
@@ -1291,7 +1382,7 @@ export function useChat(options: UseChatOptions) {
    */
   const resolveResumeConfirm = useCallback(async (choice: 'continue' | 'fresh' | 'skip' | 'cancel') => {
     const pending = resumePrompt;
-    if (!pending) return;
+    if (!pending || pending.sessionId !== currentSessionId || turnsRef.current.has(pending.sessionId)) return;
     setResumePrompt(null);
     if (choice === 'cancel') {
       // 提问原文已在 409 分支放回输入框；重新生成没有输入框语义，到此为止
@@ -1305,7 +1396,7 @@ export function useChat(options: UseChatOptions) {
       // 跳过 = 按安全默认（新建、不续接旧 CLI 会话）继续，假设已写在卡片上
       choice === 'skip' ? 'skip' : choice
     );
-  }, [resumePrompt, sendMessage]);
+  }, [resumePrompt, sendMessage, currentSessionId]);
 
   // A132：`resolvePermission` 与 `permissionRequest` 都搬走了。
   // 答复的唯一出口是 `permissionStore.answer()`（它做送达判定：只有 200 才摘卡），

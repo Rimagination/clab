@@ -65,6 +65,10 @@ const sample = () => page.evaluate(() => {
   const preCard = pre ? (pre.closest('[data-type="codeBlock"]') || pre) : null;
   const codeInPre = pre ? pre.querySelector('code') : null;
   const userBubble = document.querySelector('.tc-bubble-user');
+  // 多入口打包可能把 Clab 的共享样式排在 TDesign 前面。检查聊天页加载完后的实际用色。
+  const composer = document.querySelector('t-chat-sender')?.shadowRoot?.querySelector('[part~="t-chat__input__content"]');
+  const table = document.querySelector('[data-answer-markdown] .tc-answer-table');
+  const navIcon = document.querySelector('[data-nav-rail] .tc-nav-control:not([aria-current]):enabled');
   // 导航条底部两个原生按钮：preflight 关闭后若不重置，会保留 Chrome 原生灰底
   const navBtns = Array.from(document.querySelectorAll('nav button'));
   const themeBtn = navBtns[navBtns.length - 2];
@@ -145,6 +149,9 @@ const sample = () => page.evaluate(() => {
     // blueCount=0，会被同一条断言判成通过 —— 空页面静默过测。
     nodes: document.querySelectorAll('body *').length,
     pageBg: v('--td-bg-color-page'),
+    composerBg: composer ? getComputedStyle(composer).backgroundColor : null,
+    tableBg: table ? getComputedStyle(table).backgroundColor : null,
+    navColor: navIcon ? getComputedStyle(navIcon).color : null,
     container: v('--td-bg-color-container'),
     error: v('--td-error-color'),
     success: v('--td-success-color'),
@@ -285,6 +292,12 @@ const checks = [
   ['深色 品牌色不是蓝色系', isBlue(dark.brand) ? '是蓝' : '非蓝', '非蓝'],
   ['浅色 页面底色 = #ffffff', rgb(light.pageBg), '#ffffff'],
   ['深色 页面底色 = #121212（未被 TDesign 覆盖）', rgb(dark.pageBg), '#121212'],
+  ['浅色 输入框底色', light.composerBg, 'rgb(245, 246, 247)'],
+  ['深色 输入框底色', dark.composerBg, 'rgb(44, 44, 46)'],
+  ['浅色 回复表格底色', light.tableBg, 'rgb(255, 255, 255)'],
+  ['深色 回复表格底色', dark.tableBg, 'rgb(18, 18, 18)'],
+  ['浅色 未选中导航图标使用辅助文字色', light.navColor, 'rgb(115, 115, 115)'],
+  ['深色 未选中导航图标使用辅助文字色', dark.navColor, 'rgb(173, 178, 184)'],
   ['浅色 错误色 = #e34d59', rgb(light.error), '#e34d59'],
   ['深色 错误色 = #e34d59（未被 TDesign 覆盖）', rgb(dark.error), '#e34d59'],
   ['深色 成功色已定义 = #2ba471', rgb(dark.success), '#2ba471'],
@@ -292,7 +305,7 @@ const checks = [
   ['浅色 代码块底色 = #f7f7f8', rgb(light.preBg), 'rgb(247, 247, 248)'],
   ['深色 代码块底色 = #1b1b1b（不再发白）', rgb(dark.preBg), 'rgb(27, 27, 27)'],
   ['深色 代码块圆角 = 8px', rgb(dark.preRadius), '8px'],
-  ['深色 代码字号 = 13px', rgb(dark.codeSize), '13px'],
+  ['深色 默认代码字号 = 12px', rgb(dark.codeSize), '12px'],
   ['浅色 主题按钮无原生灰底', rgb(light.themeBtnBg), 'rgba(0, 0, 0, 0)'],
   ['深色 主题按钮无原生灰底', rgb(dark.themeBtnBg), 'rgba(0, 0, 0, 0)'],
   ['搜索框无原生黑边', rgb(light.rawInputBorder), '0px'],

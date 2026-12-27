@@ -22,7 +22,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { findItem, hashOf, importOne, listItems, listSources, pruneSources, registerSource, upsertTarget, type ImportPayload } from './store.js';
-import { MODE_LABEL, TARGETS, homeDir, scannableTargets, targetOf } from './targets.js';
+import { MODE_LABEL, TARGETS, homeDir, scannableTargets, skillRoots, targetOf } from './targets.js';
 import { blockedReason, scanSensitive } from './safety.js';
 
 /* ══════════════ frontmatter ══════════════ */
@@ -35,20 +35,27 @@ export interface Frontmatter {
 /**
  * 极简 YAML frontmatter 解析。
  *
- * 只认 `key: value` 单行（技能文件里全是这种），不处理嵌套 / 数组 / 多行块 ——
- * 引一个 YAML 库只为读 3 个字段不值得，而真正的嵌套（`metadata: {author}`）
- * 对我们没有用处，跳过即可。
+ * 读取顶层键。简介支持 YAML 多行标量，折为列表摘要，其他嵌套字段仍跳过。
  */
 export function parseFrontmatter(text: string): Frontmatter {
   const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
   if (!m) return { meta: {}, body: text };
   const meta: Record<string, string> = {};
-  for (const line of m[1].split(/\r?\n/)) {
+  const lines = m[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     // 缩进行属于上一条键的子结构，跳过
     if (/^\s/.test(line)) continue;
     const kv = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
     if (!kv) continue;
     let v = kv[2].trim();
+    if (kv[1] === 'description' && /^[>|][-+]?(?:\s+#.*)?$/.test(v)) {
+      const block: string[] = [];
+      while (i + 1 < lines.length && /^(?:\s|$)/.test(lines[i + 1])) {
+        block.push(lines[++i].trim());
+      }
+      v = block.filter(Boolean).join(' ');
+    }
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
       v = v.slice(1, -1);
     }
@@ -63,6 +70,8 @@ export interface ScannedSkill {
   agentId: string;
   name: string;
   dirPath: string;
+  /** 仅用于本机管理。dirPath 可能已经解析为链接指向的源目录。 */
+  entryPath?: string;
   /** 原始 SKILL.md 全文，用于算指纹 */
   raw: string;
   body: string;
@@ -113,6 +122,7 @@ export function scanSkillDir(agentId: string, skillsDir: string): ScannedSkill[]
       agentId,
       name: meta.name || e.name,
       dirPath: dir,
+      entryPath: path.join(skillsDir, e.name),
       raw,
       body,
       title: meta.name || e.name,
@@ -325,8 +335,7 @@ export function scanPluginSkills(): ScannedSkill[] {
 export function scanAllSkills(): ScannedSkill[] {
   const out: ScannedSkill[] = [];
   for (const t of scannableTargets()) {
-    if (!t.skillsDir) continue;
-    out.push(...scanSkillDir(t.agentId, t.skillsDir));
+    for (const root of skillRoots(t)) out.push(...scanSkillDir(t.agentId, root));
   }
   out.push(...scanPluginSkills());
   return out;
@@ -762,10 +771,11 @@ export function runImport(): ImportReport {
  * 所以 mcp 一律不写 target 行，详情页也就不渲染矩阵（见 ExtensionDetail）。
  * 等 P2 真测过再补，别先占位。
  */
-export function rebuildTargets(itemId: string, kind: string): void {
+export function rebuildTargets(itemId: string, kind: string, onlyAgent?: string): void {
   if (kind !== 'skill') return;
   const present = new Set(listSources(itemId).map(s => s.agentId));
   for (const t of TARGETS) {
+    if (onlyAgent && t.agentId !== onlyAgent) continue;
     upsertTarget(itemId, t.agentId, t.mode, present.has(t.agentId), `${MODE_LABEL[t.mode]}${t.note ? `（${t.note}）` : ''}`);
   }
 }

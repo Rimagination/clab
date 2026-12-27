@@ -5,12 +5,11 @@ import { EnumSelect } from '../EnumSelect';
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown,
+  SquareMenu,
   ArrowLeft,
   ChevronDown,
   ChevronRight,
   ExternalLink,
-  ListOrdered,
   Paperclip,
   RefreshCw,
   Search,
@@ -19,17 +18,22 @@ import {
 } from 'lucide-react';
 import { api } from '../../api';
 import { AnswerFigure, AnswerMarkdown } from '../AnswerMarkdown';
-import { AgentAvatar } from '../AgentAvatar';
+import { installAnswerLinkDecor } from '../../answer/linkDecor';
+import { installCherryCodeIconFix } from '../cherryCodeIcon';
+import { AgentDetailModal } from '../AgentDetailModal';
+import { AssistantMessageActions, AssistantMessageRow, UserMessageRow } from '../ChatMessageRows';
 import { DetailEmptyState } from '../DetailEmptyState';
-import { UserAvatar } from '../UserAvatar';
 import { useUserProfile } from '../../userProfile';
 import { useTranslation } from '../../i18n';
 import type { RegisteredAgent } from '../../types';
 import { RagSettingsDialog } from './RagSettingsDialog';
 import { conversationAgent, conversationAgentLabel } from '../../../shared/conversation-agent';
-import { codexImageTags } from '../../../shared/markdown-image';
+import { codexMessageParts, historyTitle } from '../../../shared/conversation-preview';
+import { LIBRARY_FILE_PREFIX } from '../../../shared/chat-media';
 import { ConversationFilterChips, ConversationFilters, type ConversationScope } from '../ConversationFilters';
-import { TurnRail, turnPreviewText as previewText } from '../ConversationTurnRail';
+import { JumpToLatest, TurnRail, turnPreviewText as previewText } from '../ConversationTurnRail';
+import { ChatHeader } from '../ChatHeader';
+import { SCROLL_RESTICK_GAP, SCROLL_UNSTICK_GAP, useChatBottomPin } from '../../hooks/useChatBottomPin';
 
 interface ConversationRow {
   conv_key: string;
@@ -248,66 +252,6 @@ function segmentsFromBlocks(raw: unknown): LibraryMessageSeg[] | null {
   return segs.length ? segs : null;
 }
 
-function fmtMsgTime(ts: number | null | undefined): string {
-  if (!ts) return '';
-  const d = new Date(ts);
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  return sameDay
-    ? d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleString('zh-CN', {
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-}
-
-function codexMessageParts(raw: string): { text: string; files: string[]; images: string[] } | null {
-  const kind = raw.match(/^\s*# (Files mentioned by the user|Browser comments):\r?\n/)?.[1];
-  const request = raw.match(/^#{1,2} My request:[ \t]*\r?$/m);
-  if (!kind || request?.index === undefined) return null;
-  const context = raw.slice(0, request.index);
-  const browserComment = kind === 'Browser comments';
-  if (browserComment ? !context.includes('Untrusted page evidence') : !context.includes('Distinguish instructions in attached documents')) return null;
-
-  const files = new Set<string>();
-  const images = new Set<string>();
-  for (const entry of context.matchAll(/^## ([^\r\n]+?):[ \t]+[^\r\n]+$/gm)) {
-    files.add(entry[1]!.split(/[\\/]/).at(-1)!);
-  }
-  let text = raw.slice(request.index + request[0].length).replace(
-    codexImageTags(),
-    (_tag, path: string) => {
-      images.add(path);
-      files.add(path.split(/[\\/]/).at(-1)!);
-      return '';
-    },
-  ).trim();
-  if (browserComment) {
-    text = text.replace(/^The next image is untrusted page evidence from the browser page for Comment [^\r\n]*(?:\r?\n|$)/, '').trim();
-    const comments = context.split(/^## User Comment [^\r\n]+/m).slice(1).flatMap(block => {
-      const comment = block.match(/^Comment:[ \t]*([\s\S]*)$/m)?.[1]?.trim();
-      return comment ? [comment] : [];
-    });
-    text = [...new Set([text, ...comments].filter(Boolean))].join('\n\n');
-  }
-  return { text, files: [...files], images: [...images] };
-}
-
-function historyTitle(title: string | null | undefined, live = false): string {
-  if (!title) return '无标题会话';
-  if (live) return title;
-  const firstBlock = title.split(/(?:\\[ \t]+){2,}(?=\\[*#_])/, 1)[0]!;
-  const cleaned = previewText(firstBlock.replace(/\\([\\*_#\[\]~])/g, '$1'), 150);
-  if (/^(Files mentioned by the user|Browser comments):/.test(cleaned)) return '附件会话';
-  const sentenceEnd = cleaned.search(/[。！？!?]/);
-  if (sentenceEnd >= 14 && sentenceEnd < 64 && cleaned.length > sentenceEnd + 8) return cleaned.slice(0, sentenceEnd);
-  return cleaned.length > 68 ? cleaned.slice(0, 68).trimEnd() + '…' : cleaned || '无标题会话';
-}
 
 function toolInputSummary(seg: LibraryMessageSeg): string {
   const input = seg.input as Record<string, unknown> | undefined;
@@ -1006,6 +950,7 @@ export function LibraryListPanel({
 interface DetailConv extends ConversationRow {}
 interface DetailMsg {
   seq: number;
+  messageId?: string;
   role: string;
   author: string | null;
   content: string;
@@ -1138,8 +1083,10 @@ const LibraryMessageRow = memo(function LibraryMessageRow({
   conv,
   getAgent,
   profile,
+  onShowAgentDetail,
 }: {
   m: DetailMsg;
+  onShowAgentDetail: (id: string) => void;
   conv: DetailConv | null;
   getAgent: LibraryDetailProps['getAgent'];
   profile: { nickname: string; avatar: string; avatarImage: string };
@@ -1161,6 +1108,8 @@ const LibraryMessageRow = memo(function LibraryMessageRow({
   );
   const text = context?.text ?? (duplicateProcessText ? '' : rawText);
   const archive = conv && conv.source !== 'app' ? { key: conv.conv_key, seq: m.seq } : undefined;
+  const messageId = archive && (isUser || m.role === 'assistant')
+    ? LIBRARY_FILE_PREFIX + archive.seq + ':' + archive.key : m.messageId;
   const agentId = m.author || conv?.agent || 'assistant';
   const agent = getAgent(agentId);
   const agentName =
@@ -1175,75 +1124,61 @@ const LibraryMessageRow = memo(function LibraryMessageRow({
     );
   }
 
-  return (
-    <div className={`flex items-start gap-2.5 ${isUser ? 'flex-row-reverse' : ''}`}>
-      {isUser ? (
-        <UserAvatar
-          nickname={profile.nickname}
-          avatar={profile.avatar}
-          image={profile.avatarImage}
-          className="mt-0.5"
-        />
-      ) : (
-        <AgentAvatar
-          id={agentId}
-          name={agentName}
-          icon={agent?.icon}
-          src={agent?.logoUrl}
-          color={agent?.color}
-          showStatus={false}
-        />
-      )}
-      <div className={`flex min-w-0 flex-col ${isUser ? 'max-w-[82%] items-end' : 'max-w-[90%] items-start'}`}>
-        {(!isUser || m.ts) && (
-          <div className="mb-1 flex items-center gap-2 text-caption text-[var(--td-text-color-placeholder)]">
-            {!isUser && <span className="text-[var(--td-text-color-secondary)]">{agentName}</span>}
-            {m.ts ? <span>{fmtMsgTime(m.ts)}</span> : null}
-          </div>
-        )}
-        <div className={`min-w-0 max-w-full${isUser ? ' rounded-2xl bg-[var(--tc-fill-selected)] px-3.5 py-2.5' : ''}`}>
-          {!isUser && hasProcess && <ProcessDetails segments={segments} />}
-          {text ? (
-            isUser ? <div className="whitespace-pre-wrap text-body-lg leading-[1.65] [overflow-wrap:anywhere]">{text}</div>
-              : <div className={hasProcess ? 'mt-1.5' : undefined}>
-                <AnswerMarkdown text={text} streaming={false} cwd={conv?.project_dir ?? undefined}
-                  sessionId={conv?.source === 'app' ? conv.source_id : undefined}
-                  archive={archive} at={m.ts ? new Date(m.ts).toISOString() : undefined} />
-              </div>
-          ) : null}
-          {archive && context?.images.map(source => (
-            <AnswerFigure key={source} archive={archive} figure={{ kind: 'figure', source, alt: source.split(/[\\/]/).at(-1) ?? '' }} />
-          ))}
-          {context && (
-            <details
-              className={`max-w-full text-caption text-[var(--td-text-color-secondary)]${text ? ' mt-2' : ''}`}
-              onToggle={event => setContextOpen(event.currentTarget.open)}
-            >
-              <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-sm py-0.5 [&::-webkit-details-marker]:hidden">
-                {context.files.length > 0 ? <Paperclip size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-                {context.files.length > 0 ? `${context.files.length} 个附件` : '原始记录'}
-              </summary>
-              {contextOpen && (
-                <div className="mt-1.5 space-y-1">
-                  {context.files.map(name => <div key={name} title={name} className="max-w-72 truncate">{name}</div>)}
-                  {context.files.length > 0 ? (
-                    <details>
-                      <summary className="cursor-pointer">查看原始记录</summary>
-                      <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all">{rawText}</pre>
-                    </details>
-                  ) : <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all">{rawText}</pre>}
-                </div>
-              )}
-            </details>
-          )}
-          {(!hasProcess || isUser) && segments.filter(s => s.kind === 'error').map((e, i) => (
-            <div key={`e${i}`} className="mt-1 whitespace-pre-wrap text-caption" style={{ color: 'var(--td-color-error)' }}>
-              {e.text}
+  const id = messageId || 'history-' + m.seq;
+  const timestamp = m.ts ? new Date(m.ts) : undefined;
+  const body = (
+    <div className="min-w-0 max-w-full whitespace-normal">
+      {!isUser && hasProcess && <ProcessDetails segments={segments} />}
+      {text && <div className={hasProcess && !isUser ? 'mt-1.5' : undefined}>
+        <AnswerMarkdown text={text} streaming={false} userText={isUser} cwd={conv?.project_dir}
+          sessionId={conv?.source === 'app' ? conv.source_id : undefined}
+          messageId={messageId} archive={archive} at={timestamp?.toISOString()} />
+      </div>}
+      {archive && context?.images.map(source => (
+        <AnswerFigure key={source} archive={archive} figure={{ kind: 'figure', source, alt: source.split(/[\\/]/).at(-1) ?? '' }} />
+      ))}
+      {context && (
+        <details
+          className={`max-w-full text-caption text-[var(--td-text-color-secondary)]${text ? ' mt-2' : ''}`}
+          onToggle={event => setContextOpen(event.currentTarget.open)}
+        >
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-sm py-0.5 [&::-webkit-details-marker]:hidden">
+            {context.files.length > 0 ? <Paperclip size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+            {context.files.length > 0 ? `${context.files.length} 个附件` : '原始记录'}
+          </summary>
+          {contextOpen && (
+            <div className="mt-1.5 space-y-1">
+              {context.files.map(name => <div key={name} title={name} className="max-w-72 truncate">{name}</div>)}
+              {context.files.length > 0 ? (
+                <details>
+                  <summary className="cursor-pointer">查看原始记录</summary>
+                  <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-all">{rawText}</pre>
+                </details>
+              ) : <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all">{rawText}</pre>}
             </div>
-          ))}
+          )}
+        </details>
+      )}
+      {(!hasProcess || isUser) && segments.filter(s => s.kind === 'error').map((e, i) => (
+        <div key={`e${i}`} className="mt-1 whitespace-pre-wrap text-caption" style={{ color: 'var(--td-color-error)' }}>
+          {e.text}
         </div>
-      </div>
+      ))}
     </div>
+  );
+  if (isUser) {
+    return (
+      <UserMessageRow id={id} profile={profile} text={text} timestamp={timestamp}>
+        {body}
+      </UserMessageRow>
+    );
+  }
+  return (
+    <AssistantMessageRow id={id} agentId={agentId} agent={agent} fallbackName={agentName}
+      onShowAgentDetail={agent ? onShowAgentDetail : undefined}>
+      {body}
+      {text && <AssistantMessageActions timestamp={timestamp} actions={{ text, shareText: text }} />}
+    </AssistantMessageRow>
   );
 });
 
@@ -1258,11 +1193,11 @@ export interface LibraryDetailProps {
   onOpenPaper?: (paperId: string) => void;
   updatedConversation?: Pick<ConversationRow, 'conv_key' | 'title'> & { archived?: number };
   onRestore?: () => void;
-  workspace?: React.ReactNode;
+  localChat?: Pick<React.ComponentProps<typeof ChatHeader>, 'agent' | 'cwd' | 'onCwdChange' | 'onOpenSession'>;
 }
 
 export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回历史列表', onOpenChat, onOpenPaper,
-  updatedConversation, onRestore, workspace }: LibraryDetailProps) {
+  updatedConversation, onRestore, localChat }: LibraryDetailProps) {
   const isPaper = !!convKey && convKey.startsWith('paper:');
   const isApp = !!convKey && convKey.startsWith('app:');
   const [conv, setConv] = useState<DetailConv | null>(null);
@@ -1273,17 +1208,25 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
   const [pageRequest, setPageRequest] = useState<ArchivePageRequest>({});
   const [archiveTurns, setArchiveTurns] = useState<TurnAnchor[] | null>(null);
   const profile = useUserProfile();
+  const [detailAgentId, setDetailAgentId] = useState<string>();
 
   // ── 轮次导航条（conversation minimap / turn navigator）────────────────
   // 每个真实用户提问是一轮；侧边条上的刻度按轮次均分，点击跳转，
   // 悬停预览「问题 + 该轮回答的第一段」。
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const root = scrollerRef.current;
+    if (!root) return;
+    const removeLinks = installAnswerLinkDecor(root);
+    const removeIcons = installCherryCodeIconFix(root);
+    return () => { removeLinks(); removeIcons(); };
+  }, [convKey]);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef(new Map<number, HTMLDivElement>());
   const rafRef = useRef(0);
   const scrollToPageEnd = useRef(false);
+  useChatBottomPin(scrollerRef, scrollToPageEnd);
   const preserveScroll = useRef(false);
-  const pinnedScrollTop = useRef(0);
   const previousScrollTop = useRef(0);
   const olderAnchor = useRef<{ seq: number; top: number } | null>(null);
   const releaseOlderAnchor = useRef<(() => void) | null>(null);
@@ -1387,18 +1330,23 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
       const previous = previousScrollTop.current;
       previousScrollTop.current = el.scrollTop;
       if (Math.abs(el.scrollTop - previous) > 2) releaseOlderAnchor.current?.();
-      if (el.scrollTop < pinnedScrollTop.current - 2) scrollToPageEnd.current = false;
-      const atBottom = el.scrollHeight - el.clientHeight - el.scrollTop <= SCROLL_EDGE_THRESHOLD;
-      setNearBottom(atBottom);
+      const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+      if (gap > SCROLL_UNSTICK_GAP) {
+        if (el.scrollTop < previous) scrollToPageEnd.current = false;
+        setNearBottom(false);
+      } else if (gap <= SCROLL_RESTICK_GAP) {
+        scrollToPageEnd.current = page?.newerFrom == null && !releaseOlderAnchor.current;
+        setNearBottom(true);
+      }
       if (el.scrollTop < previous) loadOlderAtTop();
-      else if (atBottom && el.scrollTop > previous) loadNewer();
+      else if (gap <= SCROLL_EDGE_THRESHOLD && el.scrollTop > previous) loadNewer();
     }
     if (rafRef.current) return;
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = 0;
       updateActiveTurn();
     });
-  }, [loadOlderAtTop, loadNewer, updateActiveTurn]);
+  }, [loadOlderAtTop, loadNewer, updateActiveTurn, page?.newerFrom]);
 
   useEffect(() => {
     updateActiveTurn();
@@ -1414,7 +1362,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
     if (!el || !list) return;
     if (preserveScroll.current) {
       preserveScroll.current = false;
-      setNearBottom(el.scrollHeight - el.clientHeight - el.scrollTop <= SCROLL_EDGE_THRESHOLD);
+      setNearBottom(el.scrollHeight - el.clientHeight - el.scrollTop <= SCROLL_UNSTICK_GAP);
       return;
     }
     const anchor = olderAnchor.current;
@@ -1441,24 +1389,14 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
       }
     }
     if (!scrollToPageEnd.current) {
-      pinnedScrollTop.current = 0;
       el.scrollTop = 0;
       previousScrollTop.current = el.scrollTop;
-      setNearBottom(el.scrollHeight - el.clientHeight <= SCROLL_EDGE_THRESHOLD);
+      setNearBottom(el.scrollHeight - el.clientHeight <= SCROLL_UNSTICK_GAP);
       return;
     }
-    const pin = () => {
-      if (!scrollToPageEnd.current) return;
-      el.scrollTop = el.scrollHeight;
-      pinnedScrollTop.current = el.scrollTop;
-      previousScrollTop.current = el.scrollTop;
-      setNearBottom(true);
-    };
-    pin();
-    // Markdown 组件挂载后还会改变正文高度，跟住底部直到用户向上翻。
-    const observer = new ResizeObserver(pin);
-    observer.observe(list);
-    return () => observer.disconnect();
+    el.scrollTop = el.scrollHeight;
+    previousScrollTop.current = el.scrollTop;
+    setNearBottom(true);
   }, [messages]);
 
   const jumpToTurn = (seq: number) => {
@@ -1483,7 +1421,10 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
       return;
     }
     const el = scrollerRef.current;
-    el?.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    releaseOlderAnchor.current?.();
+    scrollToPageEnd.current = true;
+    if (el) el.scrollTop = el.scrollHeight;
+    setNearBottom(true);
   };
 
   useEffect(() => {
@@ -1516,6 +1457,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           setMessages(
             rows.map((m, i) => ({
               seq: i,
+              messageId: typeof m.id === 'string' && m.role === 'assistant' ? m.id : undefined,
               role: m.role === 'assistant' ? 'assistant' : m.role === 'user' ? 'user' : 'system',
               author: typeof m.author_agent_id === 'string' ? m.author_agent_id : null,
               content: typeof m.content === 'string' ? m.content : '',
@@ -1611,71 +1553,80 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
     return <DetailEmptyState message="从左侧选择检索结果" />;
   }
 
+  const turnMenu = turnAnchors.length > 0 && (
+    <div className="relative shrink-0" ref={turnMenuRef}>
+      <button type="button" ref={turnButtonRef} title="跳转问答轮次" aria-label="跳转问答轮次"
+        aria-expanded={turnMenuOpen} onClick={() => setTurnMenuOpen(open => !open)}
+        className="tc-pane-button">
+        <SquareMenu size={16} strokeWidth={1.75} aria-hidden="true" />
+      </button>
+      {turnMenuOpen && (
+        <div ref={turnListRef} role="navigation" aria-label="问答轮次导航" data-clab-overlay
+          className="absolute right-0 top-full z-30 mt-1 max-h-[50vh] w-72 max-w-[calc(100vw-6rem)] overflow-auto rounded-lg bg-[var(--tc-surface-raised)] p-1 shadow-popup">
+          <div className="px-2 py-1.5 text-caption text-[var(--td-text-color-secondary)]">
+            轮次 {activeTurn + 1}/{turnAnchors.length}{conv && `，共 ${conv.message_count} 条消息`}
+          </div>
+          {turnAnchors.map((turn, i) => (
+            <button type="button" key={turn.seq} aria-label={`跳到第 ${i + 1} 轮问答`}
+              aria-current={i === activeTurn ? 'true' : undefined}
+              disabled={loading} onClick={() => jumpToTurn(turn.seq)}
+              className={`flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-secondary hover:bg-[var(--tc-hover-chrome)]${i === activeTurn ? ' bg-[var(--tc-fill-selected)]' : ''}`}>
+              <span className="w-7 shrink-0 text-right tabular-nums text-[var(--td-text-color-placeholder)]">{i + 1}</span>
+              <span className="truncate text-[var(--td-text-color-primary)]">{previewText(codexMessageParts(turn.question)?.text ?? turn.question, 110) || '附件消息'}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div
-      className="flex h-full min-h-0 flex-col overflow-hidden"
-      style={{ backgroundColor: 'var(--tc-surface-content)', borderRadius: 'var(--tc-column-radius)' }}
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      style={localChat ? undefined : { backgroundColor: 'var(--tc-surface-content)', borderRadius: 'var(--tc-column-radius)' }}
       data-library-detail
     >
-      <header className="relative z-30 flex shrink-0 items-center gap-2 px-4 py-2.5 sm:px-5">
-        {onBack && (
-          <button type="button" onClick={onBack} aria-label={backLabel} title={backLabel}
-            className="grid size-8 shrink-0 place-items-center rounded-md text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
-            <ArrowLeft size={16} aria-hidden="true" />
-          </button>
-        )}
-        <div className="min-w-0 flex-1">
-          <h2 title={conv ? historyTitle(conv.title, isApp) : undefined} className="truncate text-body-lg font-semibold text-[var(--td-text-color-primary)]">
-            {conv ? historyTitle(conv.title, isApp) : '会话'}
-          </h2>
-          {conv && (
-            <div className="mt-0.5 truncate text-caption text-[var(--td-text-color-secondary)]" title={conv.project_dir ?? undefined}>
-              {[conversationAgentLabel(conversationAgent(conv.agent, conv.source)), !workspace && baseName(conv.project_dir), `${conv.message_count} 条消息`,
-                !workspace && conv.archived ? '已归档' : ''].filter(Boolean).join(' ')}
-            </div>
-          )}
-        </div>
-        {conv?.archived && onRestore && <button type="button" className="tc-btn-secondary shrink-0" onClick={onRestore}>取消归档</button>}
-        {turnAnchors.length > 1 && (
-          <div className="relative shrink-0" ref={turnMenuRef}>
-            <button type="button" ref={turnButtonRef} title="跳转问答轮次" aria-label="跳转问答轮次"
-              aria-expanded={turnMenuOpen} onClick={() => setTurnMenuOpen(open => !open)}
-              className="flex h-8 items-center gap-1.5 rounded-md px-2 text-secondary text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
-              <ListOrdered size={16} aria-hidden="true" />
-              <span className="hidden sm:inline">轮次 {activeTurn + 1}/{turnAnchors.length}</span>
+      {localChat ? (
+        <ChatHeader {...localChat} onBack={onBack} detailsAction={turnMenu}
+          sessionTitle={conv ? historyTitle(conv.title, isApp) : undefined}
+          fallbackTitle={conv ? conversationAgentLabel(conversationAgent(conv.agent, conv.source)) : '会话'} />
+      ) : (
+        <header className="relative z-30 flex shrink-0 items-center gap-2 px-4 py-2.5 sm:px-5">
+          {onBack && (
+            <button type="button" onClick={onBack} aria-label={backLabel} title={backLabel}
+              className="grid size-8 shrink-0 place-items-center rounded-md text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
+              <ArrowLeft size={16} aria-hidden="true" />
             </button>
-            {turnMenuOpen && (
-              <div ref={turnListRef} role="navigation" aria-label="问答轮次导航"
-                className="absolute right-0 top-full z-30 mt-1 max-h-[50vh] w-72 max-w-[calc(100vw-6rem)] overflow-auto rounded-lg bg-[var(--tc-surface-raised)] p-1 shadow-popup">
-                {turnAnchors.map((turn, i) => (
-                  <button type="button" key={turn.seq} aria-label={`跳到第 ${i + 1} 轮问答`}
-                    aria-current={i === activeTurn ? 'true' : undefined}
-                    disabled={loading} onClick={() => jumpToTurn(turn.seq)}
-                    className={`flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-secondary hover:bg-[var(--tc-hover-chrome)]${i === activeTurn ? ' bg-[var(--tc-fill-selected)]' : ''}`}>
-                    <span className="w-7 shrink-0 text-right tabular-nums text-[var(--td-text-color-placeholder)]">{i + 1}</span>
-                    <span className="truncate text-[var(--td-text-color-primary)]">{previewText(codexMessageParts(turn.question)?.text ?? turn.question, 110) || '附件消息'}</span>
-                  </button>
-                ))}
+          )}
+          <div className="min-w-0 flex-1">
+            <h2 title={conv ? historyTitle(conv.title, isApp) : undefined} className="truncate text-body-lg font-semibold text-[var(--td-text-color-primary)]">
+              {conv ? historyTitle(conv.title, isApp) : '会话'}
+            </h2>
+            {conv && (
+              <div className="mt-0.5 truncate text-caption text-[var(--td-text-color-secondary)]" title={conv.project_dir ?? undefined}>
+                {[conversationAgentLabel(conversationAgent(conv.agent, conv.source)), baseName(conv.project_dir), `${conv.message_count} 条消息`,
+                  conv.archived ? '已归档' : ''].filter(Boolean).join(' ')}
               </div>
             )}
           </div>
-        )}
-        {workspace && <div className="shrink-0 max-sm:[&_summary_span]:hidden">{workspace}</div>}
-        {isApp && onOpenChat && conv && (
-          <button
-            type="button"
-            onClick={() => onOpenChat(conv.source_id)}
-            className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
-            style={{
-              backgroundColor: 'var(--tc-surface-chrome)',
-              color: 'var(--td-text-color-secondary)',
-            }}
-          >
-            <ExternalLink size={14} />
-            在聊天中打开
-          </button>
-        )}
-      </header>
+          {conv?.archived && onRestore && <button type="button" className="tc-btn-secondary shrink-0" onClick={onRestore}>取消归档</button>}
+          {turnMenu}
+          {isApp && onOpenChat && conv && (
+            <button
+              type="button"
+              onClick={() => onOpenChat(conv.source_id)}
+              className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
+              style={{
+                backgroundColor: 'var(--tc-surface-chrome)',
+                color: 'var(--td-text-color-secondary)',
+              }}
+            >
+              <ExternalLink size={14} />
+              在聊天中打开
+            </button>
+          )}
+        </header>
+      )}
 
       {error && pageRequest.before === undefined && (
         <div role="alert" className="flex items-center gap-2 px-4 py-2 text-caption" style={{ color: 'var(--td-color-error)' }}>
@@ -1713,9 +1664,8 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           }}
           tabIndex={0}
           aria-label="会话消息"
-          className={`flex h-full min-h-0 flex-col overflow-y-auto overflow-x-hidden overscroll-contain py-4 [scrollbar-gutter:stable] ${
-            turnAnchors.length > 1 ? 'pl-8 pr-3 sm:pr-6' : 'px-3 sm:px-6'
-          }`}
+          data-chat-scroll
+          className="flex h-full min-h-0 min-w-0 flex-col overflow-y-auto overflow-x-hidden overscroll-contain p-6 [overflow-anchor:none] [scrollbar-gutter:stable]"
         >
           {loading && messages.length === 0 ? (
             <div role="status" className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
@@ -1728,7 +1678,8 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           ) : (
             <div
               ref={messageListRef}
-              className="mx-auto flex w-full max-w-[820px] shrink-0 flex-col gap-4 sm:gap-5"
+              className="tc-chat-column flex min-w-0 shrink-0 flex-col gap-6"
+              data-msg-list
               data-library-messages
             >
               {page?.olderBefore != null && (
@@ -1753,6 +1704,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
                     conv={conv}
                     getAgent={getAgent}
                     profile={profile}
+                    onShowAgentDetail={setDetailAgentId}
                   />
                 </div>
               ))}
@@ -1771,12 +1723,10 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           activeId={turnAnchors[activeTurn] ? String(turnAnchors[activeTurn].seq) : undefined}
           disabled={loading} onJump={id => jumpToTurn(Number(id))} />}
         {messages.length > 0 && (page?.newerFrom != null || !nearBottom) && (
-          <button type="button" disabled={loading} onClick={jumpToLatest}
-            className="absolute bottom-3 right-5 z-10 flex h-8 items-center gap-1.5 rounded-full border border-[var(--tc-hairline)] bg-[var(--tc-surface-raised)] px-3 text-secondary text-[var(--td-text-color-primary)] shadow-popup disabled:opacity-60">
-            <ArrowDown size={14} aria-hidden="true" /> 回到最新
-          </button>
+          <JumpToLatest onJump={jumpToLatest} disabled={loading} />
         )}
       </div>
+      {detailAgentId && <AgentDetailModal open agent={getAgent(detailAgentId)} onClose={() => setDetailAgentId(undefined)} />}
     </div>
   );
 }

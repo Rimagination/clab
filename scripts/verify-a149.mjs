@@ -270,7 +270,7 @@ console.log('\n[2] 红框2：说明与活动按时间交错，工具步骤默认
   ok((await flowBar.count()) > 0, '过程流摘要行在 DOM 里');
   ok((await flowBar.getAttribute('aria-expanded')) === 'false', '有答案 → 过程流默认收起');
   ok((await page.locator('[data-flow-steps]').count()) === 0, '完成态默认折叠（无步骤容器）');
-  ok((await page.locator('[data-flow-row]').count()) === 0, '折叠态无步骤行（展开见 [3]）');
+  ok((await page.locator('[data-flow-steps] [data-flow-row], [data-flow-think-note], [data-flow-detail]').count()) === 0, '折叠态不挂载步骤和明细');
   ok((await page.locator('[data-flow-clock]').count()) === 1, '一轮只显示一处耗时');
   ok((await page.locator('[data-usage]').textContent())?.trim() === '365 tokens', '用量保留 token 并省去重复耗时');
 
@@ -298,10 +298,10 @@ console.log('\n[3] 红框2：说明与答案同档，点开才看工具和思考
   // 新语义：旁白与工具同在 ProcessFlow 内，答案仍走 AnswerMarkdown。
   await page.locator('[data-flow-summary]').first().click();
   await page.waitForTimeout(400);
-  const thinkCollapsed = await page.evaluate(() =>
+  const thinkOpened = await page.evaluate(() =>
     document.querySelectorAll('[data-flow-row-kind="thinking"]').length > 0 &&
-    document.querySelectorAll('.pf-think-note').length === 0);
-  ok(thinkCollapsed, '正文已出现 → 过程流内思考行默认收起（点开才看全文）', String(thinkCollapsed));
+    document.querySelectorAll('.pf-think-note').length === 1);
+  ok(thinkOpened, '一条思考直接展开，后续工具仍收起', String(thinkOpened));
   ok(await page.locator('[data-flow-narration] strong').textContent() === 'OpenAI 官方渠道', '旁白保留 Markdown 加粗');
   const noteSize = await page.evaluate(() => {
     const answer = [...document.querySelectorAll('[data-flow-answer] [data-answer-markdown]')].map(el => getComputedStyle(el).fontSize);
@@ -316,10 +316,7 @@ console.log('\n[3] 红框2：说明与答案同档，点开才看工具和思考
     [...noteSize.answer, ...noteSize.narr].join(',')
   );
 
-  // 思考正文：展开过程流后再展开思考行。新版按参考页用左细线标记「这是过程」，
-  // 与答案正文区分；守的是「不冒充答案」，而不是沿用旧灰卡外形。
-  const thinkHead = page.locator('[data-flow-row-kind="thinking"] .pf-step-head[data-clickable="1"]');
-  if (await thinkHead.count()) await thinkHead.first().click();
+  // 单条思考已经展开，检查其与答案的视觉区分。
   await page.waitForTimeout(300);
   const thinkCard = await page.evaluate(() => {
     const el = document.querySelector('.pf-think-note');

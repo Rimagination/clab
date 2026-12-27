@@ -81,6 +81,7 @@ function MemoryPanel({ sessionId }: { sessionId: string }) {
   }
 
   return <SettingDisclosure label={tr('团队记忆', 'Team memory')} icon={BookOpen} className="clab-setting-surface"
+    hint={tr('选择本群下次分工时可参考的经验', 'Review lessons for future assignments')}
     data-team-memory="" onToggle={event => {
       if (event.target === event.currentTarget && event.currentTarget.open && !editor) void sync('read');
     }}>

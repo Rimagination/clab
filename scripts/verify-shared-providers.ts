@@ -12,14 +12,41 @@ process.env.CLAUDE_CONFIG_DIR = path.join(dir, '.claude');
 try {
   const { saveCredential } = await import('../server/agent-credentials.js');
   const { bindProvider, boundProvider, fallbackProvider, providerForTurn, providerSettings, providerSources, removeProvider,
-    saveProvider, saveProviderFallback, sharedModelValue, dshProviderPatch, zcodeProviderFile, zcodePersonalProviderFile, sharedProviderForTest,
-    changeBindings, providerDraftConnection,
+    saveProvider, saveProviderFallback, sharedModelValue, sharedModelOptions, boundModelValue, dshProviderPatch, zcodeProviderFile, zcodePersonalProviderFile, sharedProviderForTest,
+    changeBindings, providerDraftConnection, saveProviderModels,
     piProviderFile, cleanStalePiProviders } = await import('../server/shared-providers.js');
   const { readZcodeModels } = await import('../server/agents/agentConfigModels.js');
   const { encodeZcodeModelId, parseZcodeModelId, ZCODE_NATIVE_MODEL } = await import('../shared/zcode-model.js');
   const { acceptsProvider, sharedProviderProtocols } = await import('../shared/shared-providers.js');
   const { claudeProfileEnv } = await import('../server/agents/claudeCredentials.js');
   const secret = 'fixture-private-key';
+  const { serviceCatalog, popularServices } = await import('../src/serviceCatalog.js');
+  const brands = serviceCatalog(key => key);
+  const ids = new Set(brands.map(p => p.id));
+  assert.equal(ids.size, brands.length);
+  assert.ok(popularServices.length <= 12 && popularServices.every(id => ids.has(id)));
+  const directory = JSON.parse(fs.readFileSync('src/assets/provider-directory.json', 'utf8'));
+  for (const [field, count] of Object.entries({ opencode: 330, cc: 84, zcode: 37 })) {
+    const entries = directory.flatMap((p: Record<string, string[]>) => p[field] ?? []);
+    assert.equal(new Set(entries).size, count, field);
+    assert.equal(entries.length, count, field);
+  }
+  for (const brand of brands) {
+    if (brand.logo) assert.ok(fs.existsSync(path.join('public/provider-logos', brand.logo)), brand.id);
+    assert.ok(brand.methods.length > 0);
+    assert.equal(new Set(brand.methods.map(m => m.key)).size, brand.methods.length, brand.id);
+    for (const method of brand.methods) {
+      if (method.docs) assert.equal(new URL(method.docs).protocol, 'https:');
+      if (method.agent || method.external || method.template) {
+        assert.ok(method.agent || method.docs);
+        assert.deepEqual(method.routes, []);
+        continue;
+      }
+      const [primary, ...endpoints] = method.routes;
+      const draft = providerDraftConnection({ ...primary, endpoints, key: secret });
+      assert.deepEqual(draft.endpoints, endpoints, method.key);
+    }
+  }
   const { providerPresets, endpointForAgent, endpointForTest, providerEndpoints } = await import('../shared/provider-endpoints.js');
   for (const preset of providerPresets) {
     const first = preset.routes[0];
@@ -472,13 +499,104 @@ try {
   assert.equal(boundProvider('claude')?.model, 'override');
   changeBindings([], { providerId: combined.id, previous: ['alt'], models: null });
   assert.equal(serviceContacts().length, 0);
+  assert.deepEqual(sharedProviderForTest(combined.id)?.savedModels, ['alt']);
   assert.equal(boundProvider('claude')?.model, 'override');
   changeBindings([], enable);
   assert.equal(serviceContacts()[0].descriptor.id, def.descriptor.id);
+  const previous = { active: ['primary', 'alt'], disabled: [] };
+  const update = { previous, active: ['primary', 'two', 'three'], disabled: ['alt'] };
+  for (const invalid of [['primary', 'primary'], ['alt'], ['  '], Array.from({ length: 51 }, (_, i) => String(i))])
+    assert.throws(() => saveProviderModels(combined.id, { ...update, active: invalid }));
+  const edited = saveProviderModels(combined.id, { ...update, key: 'ignored', baseUrl: 'https://other.invalid' });
+  assert.ok(!('key' in edited));
+  assert.equal(sharedProviderForTest(combined.id)?.key, 'rotated');
+  assert.equal(edited.baseUrl, combined.baseUrl);
+  assert.deepEqual(serviceContacts()[0].models, update.active);
+  assert.throws(() => saveProviderModels(combined.id, update), 'reject stale edits');
+  const beforeSelection = providerSettings().bindings;
+  assert.deepEqual(sharedModelOptions('claude', boundProvider('claude')!).map(m => m.name), [...update.active, 'override']);
+  for (const model of update.active) {
+    assert.equal(boundModelValue('claude', model), model);
+    assert.equal(providerForTurn('claude', undefined, model)?.model, model);
+    assert.equal(claudeProfileEnv({}, model).ANTHROPIC_MODEL, model);
+  }
+  assert.equal(boundModelValue('claude', 'alt'), '');
+  assert.throws(() => providerForTurn('claude', undefined, 'alt'), /对话框/);
+  assert.throws(() => providerForTurn('claude', undefined, 'stale-native-model'), /对话框/);
+  assert.deepEqual(providerSettings().bindings, beforeSelection);
+  changeBindings([{ agent: 'claude', providerId: combined.id, previousId: combined.id, previousModel: 'override' }]);
+  assert.equal(boundProvider('claude')?.model, '');
+  assert.ok(claudeProfileEnv({}).ANTHROPIC_BASE_URL, 'connection checks work before choosing a chat model');
+  assert.throws(() => providerForTurn('claude'), /对话框/);
+  assert.equal(providerForTurn('claude', undefined, 'three')?.model, 'three');
+  bindProvider('claude', combined.id, 'override');
+  changeBindings([{ agent: 'deepseek-harness', providerId: combined.id, previousId: null, previousModel: '' }]);
+  const harness = boundProvider('deepseek-harness')!;
+  assert.equal(harness.model, '');
+  const harnessModels = sharedModelOptions('deepseek-harness', harness);
+  assert.deepEqual(harnessModels.map(m => m.name), update.active);
+  for (const m of harnessModels) assert.equal(providerForTurn('deepseek-harness', undefined, m.modelId)?.model, m.name);
+  assert.throws(() => providerForTurn('deepseek-harness', undefined, 'two'));
+  bindProvider('deepseek-harness', null, '');
+  assert.throws(() => bindProvider('pi', combined.id, 'alt'));
+  const blocked = [];
+  const beforeDisabled = seen.length;
+  for await (const event of direct.send({ sessionId: randomUUID(), prompt: 'Test', model: 'alt', pureMode: true,
+    signal: AbortSignal.timeout(8000), cwd: dir, permissionMode: 'plan' })) blocked.push(event);
+  assert.ok(blocked.some(e => e.type === 'error'));
+  assert.equal(seen.length, beforeDisabled, 'stale contacts cannot call a disabled model');
+  // Removing a legacy selection must not silently retarget a consumer.
+  bindProvider('pi', combined.id, '');
+  bindProvider('zcode', combined.id, 'three');
+  saveProviderFallback(combined.id, 'three');
+  const snapshot = { active: update.active, disabled: update.disabled };
+  const switched = { active: ['three', 'two'], disabled: ['alt', 'primary'] };
+  saveProviderModels(combined.id, { previous: snapshot, ...switched });
+  assert.equal(boundProvider('pi')?.model, '');
+  assert.throws(() => providerForTurn('pi'), /对话框/);
+  assert.equal(fallbackProvider('pi'), undefined);
+  assert.equal(providerSettings().bindings.pi?.providerId, combined.id);
+  assert.equal(providerSettings().fallbackModel, 'three');
+  assert.equal(boundProvider('zcode')?.model, 'three');
+  assert.equal(serviceContacts()[0].defaultModel, undefined);
+  assert.throws(() => changeBindings([{ ...link, agent: 'pi', previousId: combined.id, model: 'primary' }],
+    undefined, { id: combined.id, previous: snapshot }), /模型列表已变更/);
+  assert.equal(boundProvider('claude')?.model, 'override');
+  assert.deepEqual(serviceContacts()[0].models, switched.active);
+  assert.throws(() => saveProvider({ ...edited, previous: snapshot }, combined.id), /模型列表已变更/);
+  const removed = { active: ['two'], disabled: ['alt', 'primary'] };
+  saveProviderModels(combined.id, { previous: switched, ...removed });
+  assert.throws(() => providerForTurn('zcode'), /对话框/);
+  assert.throws(() => providerForTurn('pi'), /对话框/);
+  assert.equal(providerSettings().fallbackProviderId, null);
+  assert.equal(providerSettings().fallbackModel, undefined);
+  bindProvider('pi', combined.id, 'two');
+  assert.equal(providerForTurn('pi')?.model, 'two');
+  assert.deepEqual(serviceContacts()[0].models, removed.active);
+  const empty = { active: [], disabled: [] };
+  saveProviderModels(combined.id, { previous: removed, ...empty });
+  assert.throws(() => providerForTurn('pi'), /对话框/);
+  assert.equal(boundProvider('claude')?.model, 'override');
+  assert.equal(serviceContacts().length, 0);
+  assert.equal(sharedProviderForTest(combined.id)?.key, 'rotated');
+  bindProvider('zcode', null, '');
+  bindProvider('pi', null, '');
+  saveProviderModels(combined.id, { previous: empty, ...snapshot });
+  assert.equal(serviceContacts()[0].descriptor.id, def.descriptor.id);
+  saveProviderModels(combined.id, { ...previous, previous: { active: update.active, disabled: update.disabled } });
   bindProvider('claude', null, '');
   assert.throws(() => removeProvider(combined.id), 'active contact prevents accidental deletion');
-  changeBindings([], { providerId: combined.id, previous: ['alt'], models: null });
+  changeBindings([], { providerId: combined.id, previous: previous.active, models: null });
   removeProvider(combined.id);
+  const catalog = saveProvider({ name: 'Catalog', baseUrl: root, key: secret, protocol: 'openai-chat-completions',
+    addModels: ['two', 'one', 'two'] });
+  assert.equal(catalog.model, '');
+  assert.deepEqual(catalog.savedModels, ['two', 'one']);
+  saveProviderFallback('auto');
+  assert.equal(fallbackProvider('pi'), undefined);
+  saveProviderFallback(catalog.id, 'one');
+  assert.equal(fallbackProvider('pi')?.model, 'one');
+  removeProvider(catalog.id);
   seen.length = 0;
   const { testProvider } = await import('../server/agents/providerTest.js');
   const responsesResult = await testProvider({

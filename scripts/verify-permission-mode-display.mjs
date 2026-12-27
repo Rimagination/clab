@@ -1,8 +1,11 @@
 /**
  * 权限模式选项呈现闸门（UI 审查 P1）。
  *
- * 守的是什么：设置页「Agent 权限模式」下拉里，危险档 bypassPermissions
- * 曾显示成英文原词 + 绿色字——绿色暗示「安全」，把「全放行」显示成绿色
+ * 权限模式现由 ChatInput 选择。核对显示名、风险说明、实际写入的枚举和图标颜色。
+ * 设置页管理规则和授权。若它重新提供模式选择，继续检查下述约束。
+ *
+ * 设置页「Agent 权限模式」下拉里，危险档 bypassPermissions
+ * 曾显示成英文原词 + 绿色字——绿色暗示「安全」，把「完全访问」显示成绿色
  * 是会让人放松警惕的误导。诊断指出后修法：
  *   ① 选项名走 i18n key（ChatInput 同一组文案，中英一致），不再显示英文原词；
  *   ② 危险档 label + desc 都用危险色 --tc-status-danger，不再用 success 绿；
@@ -78,8 +81,37 @@ function contract(s) {
   };
 }
 
-console.log('— 权限模式选项呈现（设置页下拉）—');
-const c = contract(src);
+const read = file => fs.readFileSync(path.join(ROOT, file), 'utf8');
+let chat = stripComments(read('src/components/ChatInput.tsx'));
+const zh = read('src/i18n/zh.ts');
+const en = read('src/i18n/en.ts');
+const styles = stripComments(read('src/index.css'));
+if (PROBE) {
+  chat = chat.replace("shortKey: 'chat.permission.bypass'", "shortKey: 'bypassPermissions'")
+    .replaceAll('t(config.shortKey)', 'mode').replace('--tc-perm-bypass', '--td-success-color');
+}
+const option = chat.match(/'bypassPermissions':\s*\{([\s\S]*?)\n\s*\},/)?.[1] || '';
+const composer = chat.slice(chat.indexOf('<div data-permission-mode-select>')).split('</Select>')[0];
+console.log('— 对话框权限模式 —');
+const c = {
+  labelKeyUsed: option.includes("shortKey: 'chat.permission.bypass'"),
+  renderUsesI18n: composer.includes('label={t(config.shortKey)}') && composer.includes('>{t(config.shortKey)}</span>'),
+  bypassWarning: option.includes("descKey: 'chat.permission.bypassDesc'") &&
+    composer.includes('content={t(currentModeConfig.descKey)}') &&
+    /'chat.permission.bypassDesc': '[^']*危险/.test(zh) && /'chat.permission.bypassDesc': '[^']*dangerous/.test(en),
+  fullAccess: zh.includes("'chat.permission.bypass': '完全访问'") &&
+    en.includes("'chat.permission.bypass': 'Full access'") &&
+    read('shared/scenarios.ts').includes("bypassPermissions: '完全访问'"),
+  neutralIcon: option.includes('var(--tc-perm-bypass)') && /--tc-perm-bypass:\s*var\(--td-text-color-primary\)/.test(styles)
+    && !/--tc-perm-bypass:[^;]*success/.test(styles) && !/success-color/.test(composer),
+  modeValue: composer.includes('value={permissionMode}') && composer.includes('value={mode}')
+    && composer.includes('onPermissionModeChange(value as PermissionMode)'),
+};
+if (/PERMISSION_MODES|bypassPermissions|chat\.permission\.bypass/.test(src)) {
+  for (const [k, v] of Object.entries(contract(src))) ok(v, '设置页 ' + k);
+} else {
+  ok(src.includes('<PermissionRulesPanel') && src.includes('<PermissionGrantsSection'), '设置页保留权限规则与授权管理');
+}
 for (const [k, v] of Object.entries(c)) ok(v, `契约：${k}`);
 
 if (PROBE) {

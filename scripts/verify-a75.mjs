@@ -48,7 +48,7 @@ const MODELS = [
     modelId: 'm1', name: 'Qwen3.8-Flash', providerName: 'Z.AI', multiplier: '0.0x',
     reasoning: { levels: [{ value: 'low', label: '低', description: '快' }, { value: 'high', label: '高', description: '慢' }], defaultLevel: 'low' },
   },
-  { modelId: 'm2', name: 'GLM-5.3', providerName: 'Z.AI', multiplier: '0.34x' },
+  { modelId: 'm2', name: 'GLM-5.3', supportsReasoning: false, providerName: 'Z.AI', multiplier: '0.34x' },
   ...Array.from({ length: 25 }, (_, index) => ({
     modelId: `extra-${index + 1}`,
     name: `Extra model ${index + 1}`,
@@ -333,7 +333,7 @@ const setHigh = effortPatch('high');
 await slider.press('End');
 await setHigh;
 ok(await effortLabel.textContent() === '高', '可用键盘设置推理强度');
-ok((await trigger.innerText()).includes('Qwen3.8-Flash') && await trigger.locator('[data-model-effort]').textContent() === '高',
+ok((await trigger.innerText()).includes('Qwen3.8-Flash') && await page.locator('[data-model-effort]').textContent() === '高',
   '输入框同时显示模型名和档位');
 const resetToDefault = effortPatch(null);
 await popup.locator('[data-reset-effort]').click();
@@ -345,13 +345,13 @@ const sliderY = sliderBox.y + sliderBox.height / 2;
 await page.mouse.move(sliderBox.x + 8, sliderY);
 await page.mouse.down();
 await page.mouse.move(sliderBox.x + sliderBox.width * .85, sliderY, { steps: 8 });
-ok(await effortLabel.textContent() === '高' && await trigger.locator('[data-model-effort]').textContent() === '默认',
+ok(await effortLabel.textContent() === '高' && await page.locator('[data-model-effort]').textContent() === '默认',
   '拖动时预览档位，松手前保持会话原有强度');
 const effortSlider = popup.locator('.clab-effort-slider');
 const rail = effortSlider.locator('.clab-effort-slider__track');
 const fill = effortSlider.locator('.clab-effort-slider__fill');
-ok((await rail.boundingBox()).height === 24 && await fill.evaluate(el => getComputedStyle(el).backgroundColor) === 'rgb(102, 8, 116)',
-  '轨道厚 24px，已选段复用 Clab 清华紫');
+ok((await rail.boundingBox()).height === 24 && await fill.evaluate(el => getComputedStyle(el).backgroundColor) === 'rgb(31, 31, 31)',
+  '轨道厚 24px，已选段跟随石墨主题');
 const progress = () => effortSlider.evaluate(el => Number.parseFloat(el.style.getPropertyValue('--effort-position')));
 const duringDrag = await progress();
 ok(duringDrag > 75 && duringDrag < 100, '滑块跟随指针，档位预览与滑块位置独立', String(duringDrag));
@@ -380,7 +380,7 @@ const resetEffort = effortPatch(null);
 await popup.locator('[data-model-id="m2"]').click();
 await resetEffort;
 ok((await trigger.innerText()).includes('GLM-5.3') && await popup.count() === 0, '切换模型后关闭菜单');
-ok(await trigger.locator('[data-model-effort]').count() === 0,
+ok(await page.locator('[data-model-effort]').count() === 0,
   '切换到无档位模型时移除不适用的档位');
 await trigger.click();
 await popup.locator('[data-model-id="m1"]').click();

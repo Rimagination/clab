@@ -1,5 +1,5 @@
 import { useEffect, useState, type KeyboardEvent, type MouseEvent } from 'react';
-import { Archive, ArchiveRestore, Bell, BellOff, Copy, Database, Download, ExternalLink, FileCode2, FolderInput, Forward, GitFork, List, Mail, MailOpen, PencilLine, Pin, PinOff, Share2, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, Copy, Database, Download, ExternalLink, FileCode2, FolderInput, Forward, GitFork, List, Mail, MailOpen, PencilLine, Pin, PinOff, Share2, Trash2 } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import { DeleteConversationDialog } from './DeleteConversationDialog';
@@ -7,8 +7,8 @@ import { RemarkDialog } from './RemarkDialog';
 import { copyText } from '../clipboard';
 import { patchKbSession } from './kb/kbApi';
 import { useAgentRemarks, setAgentRemark } from '../agentRemarks';
-import { markSessionRead, readLastReadMap } from './ConversationList';
-import { setGroupRemark, setManuallyUnread, toggleMuted, useSessionFlags } from '../sessionFlags';
+import type { UnreadReply } from '../hooks/useBackgroundTasks';
+import { setGroupRemark, setManuallyUnread, useSessionFlags } from '../sessionFlags';
 import { conversationProjectKey } from '../../shared/conversation-agent';
 import type { Project, RegisteredAgent, Session } from '../types';
 import { useTranslation } from '../i18n';
@@ -24,6 +24,7 @@ export type ConversationMenuTrigger = (
 
 export interface LocalConversation {
   conv_key: string;
+  preview?: string | null;
   title: string | null;
   source: string;
   agent: string | null;
@@ -39,6 +40,8 @@ export type LocalConversationPatch = { title?: string; archived?: boolean; pinne
 export type ConversationMenuTarget = { id: string; x: number; y: number; local?: LocalConversation };
 
 interface Props {
+  unreadReplies: Map<string, UnreadReply>;
+  markRead: (reply: UnreadReply) => void;
   menu: ConversationMenuTarget | null;
   onClose: () => void;
   sessions: Session[];
@@ -66,7 +69,7 @@ interface Props {
 type Prompt = { id: string; kind: 'title' | 'section' | 'remark' | 'delete'; local?: LocalConversation };
 
 export function ConversationActions({
-  menu, onClose, sessions, selectedId, runningIds, getAgent, projects, projectsLoading, loadProjects,
+  unreadReplies, markRead, menu, onClose, sessions, selectedId, runningIds, getAgent, projects, projectsLoading, loadProjects,
   onRename, onTogglePin, onMoveProject, onSetSection, onFork, onForward, onCopyMarkdown, onExport, onOpenWindow, onArchive, onDelete,
   onUpdateLocal, onDeleteLocal,
 }: Props) {
@@ -80,15 +83,11 @@ export function ConversationActions({
   const target = sessions.find(session => session.id === menu?.id);
   const prompted = sessions.find(session => session.id === prompt?.id);
   const canManage = (session: Session) => !runningIds.includes(session.id);
-  const unreadOf = (session: Session) => {
-    if (flags[session.id]?.unread) return true;
-    const lastRead = readLastReadMap()[session.id];
-    const lastMessage = session.messages.at(-1)?.timestamp ?? session.updatedAt ?? session.createdAt;
-    return session.id !== selectedId && session.messages.length > 0 && (!lastRead || new Date(lastRead) < lastMessage);
-  };
+  const unreadOf = (session: Session) => !!flags[session.id]?.unread || unreadReplies.has(session.id);
   const toggleUnread = (session: Session) => {
     const unread = unreadOf(session);
-    if (unread) markSessionRead(session.id);
+    const reply = unreadReplies.get(session.id);
+    if (reply) markRead(reply);
     setManuallyUnread(session.id, !unread);
   };
 
@@ -169,7 +168,6 @@ export function ConversationActions({
   const itemsOf = (session: Session): ContextMenuItem[] => {
     const { id, archivedAt, sidebarSection, pinned } = session;
     const group = session.kind === 'group';
-    const muted = flags[id]?.muted;
     const unread = unreadOf(session);
     const canChange = canManage(session);
     const hasHistory = Math.max(session.messageCount ?? 0, session.messages.length) > 0;
@@ -230,8 +228,6 @@ export function ConversationActions({
       ...(!archivedAt ? [
         { key: 'remark', label: t('chat.actions.editRemark'), icon: <PencilLine size={14} />, disabled: !group && !session.agentId,
           onSelect: () => setPrompt({ id, kind: 'remark' } as const) },
-        ...(!group ? [{ key: 'mute', label: muted ? t('chat.actions.unmute') : t('chat.actions.mute'), icon: muted ? <Bell size={14} /> : <BellOff size={14} />,
-          onSelect: () => toggleMuted(id) }] : []),
       ] : []),
       ...(!session.isLocal ? [{ key: 'kb-exclude', label: t('chat.actions.kbExclude'), icon: <Database size={14} />,
         onSelect: () => void excludeFromKb(session) }] : []),

@@ -111,7 +111,8 @@ w('.codex/config.toml', [
 ].join('\n'));
 w('.config/opencode/opencode.json', JSON.stringify({
   model: 'anthropic/claude-sonnet-4-5',
-  provider: { mygw: { models: { 'gpt-4o': {}, 'deepseek-chat': {} } } },
+  provider: { mygw: { model: 'mygw/gpt-4o', models: { 'gpt-4o': {}, 'deepseek-chat': {} } },
+    other: { models: { 'gpt-4o': {}, 'openai/gpt-4o': {} } } },
 }, null, 2));
 w('.config/opencode/opencode.jsonc', [
   '{',
@@ -136,6 +137,10 @@ const env = {
 const opts = { env, home: HOME };
 
 const list = listCliConfiguredModels(opts);
+w('isolated-codex/config.toml', 'model = "gpt-6.3-astra"');
+const isolated = listCliConfiguredModels({ home: HOME, env: { CODEX_HOME: path.join(HOME, 'isolated-codex') } });
+ok(isolated.some(m => m.id === 'gpt-6.3-astra' && m.source === '$CODEX_HOME/config.toml') &&
+  !isolated.some(m => m.id === 'gpt-5.1-codex-max'), 'Codex 只读取当前 CODEX_HOME，来源说明不暴露绝对路径');
 const ids = list.map(m => m.id);
 const serialized = JSON.stringify(list);
 const find = id => list.find(m => m.id === id);
@@ -174,12 +179,14 @@ ok(list.length > 0, '[1] 确实读到了模型（肯定式兜底）', `共 ${lis
 for (const id of [
   'claude-opus-4-5', 'claude-sonnet-4-5', 'claude-haiku',           // Claude
   'gpt-5.1-codex-max', 'gpt-5.1-mini',                              // Codex
-  'anthropic/claude-sonnet-4-5', 'gpt-4o', 'deepseek-chat',          // OpenCode json
-  'zen/jsonc-model', 'jsonc-only-model',                             // OpenCode jsonc
+  'anthropic/claude-sonnet-4-5', 'mygw/gpt-4o', 'mygw/deepseek-chat', 'other/gpt-4o', 'other/openai/gpt-4o',
+  'zen/jsonc-model', 'zen/jsonc-only-model',
   'dedup-env-model', 'llama3.2:latest', 'env-anthropic-model', 'azure-dep', // env
 ]) {
   ok(ids.includes(id), `[1] 发现模型 ${id}`);
 }
+ok(!ids.includes('gpt-4o') && !ids.includes('mygw/mygw/gpt-4o') && ids.filter(id => id === 'mygw/gpt-4o').length === 1,
+  '[1] OpenCode 保留服务商，避免重复前缀与重复的未验证项');
 
 // ── [2] 模型名清洗 / 去重 / 排序 ─────────────────────────────────────────
 console.log('\n[2] 清洗 / 去重 / 稳定排序');
@@ -232,6 +239,7 @@ ok(isConfiguredModelForAgent('claude', 'has space', opts) === false, '[5] 不像
 console.log('\n[6] 前端源码契约');
 const rd = rel => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 const app = rd('src/App.tsx');
+const catalog = rd('src/agentModels.ts');
 const popup = rd('src/components/ModelSelectPopup.tsx');
 const chatInput = rd('src/components/ChatInput.tsx');
 const chatPage = rd('src/pages/ChatPage.tsx');
@@ -239,8 +247,10 @@ const types = rd('src/types.ts');
 // F0-02③：agent-config 模型路由已迁 routes/custom-agents.ts
 const serverIndex = rd('server/routes/custom-agents.ts') + rd('server/index.ts');
 
-ok(/Array\.isArray\(data\.configured\)/.test(app), '[6] App 读取平级字段 data.configured 并 Array.isArray 校验');
-ok(/agentIds\.includes\(currentAgentId\)/.test(app), '[6] App 按当前 Agent 过滤 configured');
+ok(/const data = await loadAgentCatalog\(currentAgentId\b/.test(app) && app.includes('setConfiguredModels(data.configured)'),
+  '[6] App 使用当前 Agent 的统一模型清单');
+ok(/Array\.isArray\(data\.configured\)/.test(catalog), '[6] 清单读取平级字段 data.configured 并 Array.isArray 校验');
+ok(/data\.configured\.filter\([^;]*agentIds\.includes\(agentId\)/.test(catalog), '[6] 清单按当前 Agent 过滤 configured');
 ok((app.match(/setConfiguredModels\(\[\]\)/g) || []).length >= 3, '[6] App 切 Agent / 无 Agent / catch 三处都清空');
 ok(app.includes('configuredModels={agentModelSource.forAgent === currentAgentId ? configuredModels : []}'), '[6] App 按当前 Agent 过滤后下传 configuredModels');
 ok(popup.includes('data-configured-group'), '[6] ModelSelectPopup 有 data-configured-group 独立分组');

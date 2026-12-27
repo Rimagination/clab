@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import type { WorkActivityDay } from '../../shared/work-activity';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
@@ -6,8 +6,24 @@ import './work-activity.css';
 
 const dateFor = (day: string) => new Date(day + 'T00:00:00Z');
 const activityCount = (day: WorkActivityDay) => day.userMessages + day.completedRuns;
-const levelFor = (count: number) => count === 0 ? 0 : count < 4 ? 1 : count < 10 ? 2 : count < 25 ? 3 : 4;
 const daySteps: Record<string, number> = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -7, ArrowRight: 7 };
+
+// Anchor the curve to a typical active day so one exceptional peak doesn't
+// wash out the rest of the calendar. Reserve the neutral background for zero.
+function activityScale(days: WorkActivityDay[]) {
+  const counts = days.map(activityCount).filter(n => n > 0).sort((a, b) => a - b);
+  if (!counts.length) return { peak: 0, intensity: () => '0%' };
+  const peak = counts[counts.length - 1];
+  const middle = (counts.length - 1) / 2;
+  const median = (counts[Math.floor(middle)] + counts[Math.ceil(middle)]) / 2;
+  const peakWeight = peak / (peak + median);
+  function intensity(count: number) {
+    if (!count) return '0%';
+    const weight = (count / (count + median)) / peakWeight;
+    return `${10 + 90 * weight}%`;
+  }
+  return { peak, intensity };
+}
 
 function ActivityStats({ items }: { items: [string, number][] }) {
   const { locale } = useTranslation();
@@ -28,6 +44,8 @@ function ActivityCalendar({ days }: { days: WorkActivityDay[] }) {
   const { t, locale } = useTranslation();
   const [selectedDate, setSelectedDate] = useState<string>();
   const cells = useRef<(HTMLButtonElement | null)[]>([]);
+  const scale = activityScale(days);
+  const legend = t('attention.activityScale', { max: new Intl.NumberFormat(locale).format(scale.peak) });
   const summary = days.reduce((stats, day) => ({
     active: stats.active + Number(activityCount(day) > 0),
     messages: stats.messages + day.userMessages,
@@ -68,9 +86,9 @@ function ActivityCalendar({ days }: { days: WorkActivityDay[] }) {
       <div className="work-activity-calendar">
         <div className="work-activity-calendar-head">
           <span>{range.format(first)} – {range.format(dateFor(days[days.length - 1].date))}</span>
-          <div className="work-activity-legend" aria-hidden="true">
+          <div className="work-activity-legend" role="img" aria-label={legend} title={legend}>
             <span>{t('attention.activityLow')}</span>
-            {[0, 1, 2, 3, 4].map(level => <i key={level} data-activity-level={level} />)}
+            <i aria-hidden="true" />
             <span>{t('attention.activityHigh')}</span>
           </div>
         </div>
@@ -92,7 +110,7 @@ function ActivityCalendar({ days }: { days: WorkActivityDay[] }) {
             const active = selected.date === day.date;
             return (
               <button key={day.date} type="button" data-activity-date={day.date}
-                style={{ gridColumn: column, gridRow: row }} data-activity-level={levelFor(activityCount(day))}
+                style={{ gridColumn: column, gridRow: row, '--activity-intensity': scale.intensity(activityCount(day)) } as CSSProperties}
                 title={label} aria-label={label} aria-pressed={active} tabIndex={active ? 0 : -1}
                 ref={button => { cells.current[index] = button; }}
                 onKeyDown={event => moveSelection(event, index)} onClick={() => setSelectedDate(day.date)} />

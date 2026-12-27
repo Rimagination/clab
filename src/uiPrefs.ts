@@ -27,6 +27,7 @@
  */
 import { bootPref, pushPrefs } from './prefs';
 import { applyAccentPreset, readAccentPreset } from './accentPreset';
+import { CHAT_LINE_HEIGHTS, DEFAULT_TYPOGRAPHY, parseTypography, type Typography } from '../shared/typography';
 
 const TRANSPARENCY_KEY = 'clab.transparency';
 const SIDEBAR_KEY = 'clab.sidebar-width';
@@ -85,13 +86,10 @@ const CONTENT_ALPHA_RATIO = 1.14;
  *
  * 读数清晰靠的不是不透明，而是底下垫的那层中性 veil（见 index.css 的
  * `--tc-veil`）。**不要指望 `backdrop-filter`** —— A27 实测它在透明窗口里
- * 不可靠（可能整块空转），而且 blur 只降细节、不降对比度。气泡之所以能透到
- * 0.65 就够，是因为它下面垫的是窗口 acrylic，不是另一层字。
+ * 不可靠（可能整块空转），而且 blur 只降细节、不降对比度。用户气泡的底色
+ * 在 index.css 中按深浅主题设置不透明度下限，换主题无需重算窗口透明度。
  */
 const RAISED_ALPHA_RATIO = 1.22;
-
-/** 用户气泡保留灰底，确保玻璃模式下桌面背景透出来时仍有文字对比度。 */
-const BUBBLE_ALPHA_FLOOR = 0.65;
 
 /**
  * 浮层（弹窗 / 悬浮名片 / 右键菜单 / 下拉 / 滑出面板）的 alpha 下限。
@@ -155,7 +153,7 @@ export function readTransparency(): number {
  * 四档的先后关系（浅色下 alpha 越大越实）：
  *     chrome  1 − t/100        框架面：导航条 / 列表栏 / 标题条
  *     content chrome × 1.14    内容面：聊天区、设置页
- *     raised  chrome × 1.22    抬升面：气泡 / 输入框 / 卡片
+ *     raised  chrome × 1.22    抬升面：输入框 / 卡片，用户气泡另有 CSS 下限
  *     overlay max(0.9, content) 浮层：弹窗 / 悬浮名片 / 右键菜单 / 下拉 / 滑出面板
  * t = 0 时四者都是 1（全不透明）；t = 100 时前三者是 0，浮层停在 0.9。
  */
@@ -164,8 +162,6 @@ export function applyTransparency(transparency: number) {
   const chrome = 1 - t / 100;
   const content = Math.min(1, chrome * CONTENT_ALPHA_RATIO);
   const raised = Math.min(1, chrome * RAISED_ALPHA_RATIO);
-  // 用户气泡：跟大流一起变透，但不低于 0.65（见 BUBBLE_ALPHA_FLOOR）
-  const bubble = Math.max(BUBBLE_ALPHA_FLOOR, raised);
   // 浮层：跟到 0.9 为止（见 OVERLAY_ALPHA_FLOOR）
   const overlay = Math.max(OVERLAY_ALPHA_FLOOR, content);
   const root = document.documentElement;
@@ -173,15 +169,13 @@ export function applyTransparency(transparency: number) {
   root.style.setProperty('--clab-chrome-alpha', chrome.toFixed(3));
   root.style.setProperty('--clab-content-alpha', content.toFixed(3));
   root.style.setProperty('--clab-raised-alpha', raised.toFixed(3));
-  root.style.setProperty('--clab-bubble-alpha', bubble.toFixed(3));
   /**
    * 浮层单独一档，**不再等于内容面**。
    *
    * A26 之前这里是 `content`，于是 t=100 时浮层和内容面一起归零，弹窗变成
    * 一块纯 `backdrop-filter` 的玻璃纸 —— 背后的字整片穿上来。A27 把它拆成
    * 独立的下限（见 OVERLAY_ALPHA_FLOOR）。这也是「界面可以彻底透明，
-   * 压在内容之上的东西不行」这条原则的第三个落点（前两个是用户气泡
-   * 的 0.65 和主按钮的 0.72）。
+   * 压在内容之上的东西不行」这条原则的第三个落点（前两个是用户气泡和主按钮）。
    */
   root.style.setProperty('--clab-overlay-alpha', overlay.toFixed(3));
   /**
@@ -310,6 +304,40 @@ export function applyUiPrefs() {
   if (ws !== null) applyWorkspaceWidth(ws);
   applyGlow(readGlow());
   applyAccentPreset(readAccentPreset());
+  applyTypography(readTypography());
+}
+
+const TYPOGRAPHY_KEY = 'clab.typography';
+
+export function readTypography(): Typography {
+  const pref = parseTypography(bootPref('typography'));
+  if (pref) return pref;
+  try {
+    return parseTypography(JSON.parse(localStorage.getItem(TYPOGRAPHY_KEY) ?? 'null')) ?? DEFAULT_TYPOGRAPHY;
+  } catch {
+    return DEFAULT_TYPOGRAPHY;
+  }
+}
+
+function applyTypography({ ui, chat, code, spacing }: Typography) {
+  const root = document.documentElement;
+  const style = root.style;
+  root.toggleAttribute('data-custom-ui-size', ui.size !== DEFAULT_TYPOGRAPHY.ui.size);
+  style.setProperty('--text-body', ui.size + 'px');
+  style.setProperty('--tc-type-reading-size', chat.size + 'px');
+  style.setProperty('--tc-type-reading-line', String(CHAT_LINE_HEIGHTS[spacing]));
+  style.setProperty('--tc-type-code-size', code.size + 'px');
+  style.setProperty('--font-ui', ui.family ? `"${ui.family}", system-ui, sans-serif` : '');
+  style.setProperty('--tc-type-reading-font', chat.family ? `"${chat.family}", var(--font-ui)` : '');
+  style.setProperty('--tc-type-code-font', code.family ? `"${code.family}", var(--font-mono)` : '');
+}
+
+export function saveTypography(value: Typography) {
+  const next = parseTypography(value) ?? DEFAULT_TYPOGRAPHY;
+  applyTypography(next);
+  try { localStorage.setItem(TYPOGRAPHY_KEY, JSON.stringify(next)); } catch { /* server persists preferences */ }
+  pushPrefs({ typography: next });
+  return next;
 }
 
 /* ── 鼠标光斑（A28）──────────────────────────────────────────────

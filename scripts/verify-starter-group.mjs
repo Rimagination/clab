@@ -94,10 +94,12 @@ try {
     assert.equal(calls.length,0);
     assert.equal(db.getMessagesBySession(id).length,0);
     await page.locator('[data-send-ready]').waitFor();
+    const response = page.waitForResponse(r => r.url().endsWith('/api/group-chat') && r.ok());
     await page.locator('t-chat-sender button, [class*="chat-input__actions"] button').last().click();
-    await page.locator('[data-group-progress][data-progress-status="done"]').waitFor();
+    await (await response).finished();
+    await page.locator('[data-group-progress], [data-blackboard-bar], .tc-round-board').waitFor({state:'detached'});
     assert.deepEqual(new Set(calls.map(c=>c.agent)),new Set(members));
-    assert.ok(calls.length>=members.length+3,'discussion includes a challenge, response and summary');
+    assert.equal(calls.length,members.length+1,'identical replies go directly to the summary');
     assert.ok(calls.every(c=>c.mode==='plan'));
     assert.equal(await starters.count(),0);
     assert.deepEqual(errors,[]);

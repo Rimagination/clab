@@ -38,7 +38,7 @@ export function NewChatControls({ agents, agentId, onSelectAgent, disabled = fal
           )) : <div className="px-2 py-1.5 text-caption">{t('chat.new.noReadyAgent')}</div>}
         </div>
       }>
-      <button type="button" className={triggerClass} aria-label={t(existing ? 'chat.input.switchAgent' : 'chat.new.chooseAgent')}
+      <button type="button" className={triggerClass} title={agent?.name} aria-label={t(existing ? 'chat.input.switchAgent' : 'chat.new.chooseAgent')}
         aria-expanded={open && !disabled} disabled={disabled} data-draft-agent={existing ? undefined : ''} data-chat-agent-switch={existing ? '' : undefined}>
         <AgentAvatar id={agent?.id} name={agent?.name ?? t('chat.new.chooseAgent')} icon={agent?.icon}
           src={agent?.logoUrl} color={agent?.color} tileSize={18} showTooltip={false} />

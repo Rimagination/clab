@@ -33,10 +33,22 @@ export interface BlueprintVersion {
   id: string; family: string; version: number; spec: Blueprint; builtIn?: boolean;
   results?: { runs: number; avg: number };
 }
+export const featuredBlueprintIds = ['question','review-writing','perspective','paper'];
+/** Only the featured built-ins can fall back to a draft when no reviewer is available. */
+export function blueprintReviewPolicy(version?: BlueprintVersion) {
+  if (!version?.spec.review) return 'optional';
+  return version.builtIn && featuredBlueprintIds.includes(version.id) ? 'draft' : 'required';
+}
+export type BlueprintReviewPolicy = ReturnType<typeof blueprintReviewPolicy>;
 export interface Assignment {
   role: string; agent?: string; name?: string; suggested?: string; tools: string[];
 }
 export interface BlueprintHome {
+  /** 保存的群协调人、当前预览的协调人及其实际绑定的 Agent。 */
+  coordinator: string;
+  previewCoordinator: string;
+  coordinatorAgent?: string;
+  memberNames: { id: string; name: string }[];
   reviewers: { id: string; name: string }[];
   versions: BlueprintVersion[]; active?: string; previous?: string;
   previews: Record<string, Assignment[]>; members: string[];

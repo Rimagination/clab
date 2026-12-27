@@ -251,9 +251,9 @@ await shot('verify-p7-panel');
 
 ok(await panel.getByRole('region', { name: '群聊成员' }).isVisible() &&
   await panel.locator('[data-settings-invite-toggle]').isVisible(), '群聊成员区和邀请入口可见');
-ok(await page.locator('[data-group-collaboration-label]').isVisible() &&
-  !await panel.getByText('消息怎么分派').count(), '分工统一从聊天栏的智能体协作入口管理');
-for (const label of ['更多工具', '群资料', '群消息设置', '删除聊天记录']) {
+ok(await page.locator('[data-group-mode-link]').isVisible() &&
+  !await panel.getByText('消息怎么分派').count(), '分工统一从输入框的协作方式入口管理');
+for (const label of ['更多工具', '群资料', '删除聊天记录']) {
   ok((await panel.getByText(label, { exact: true }).count()) >= 1, `面板含「${label}」`);
 }
 ok(!await panel.locator('[data-group-nickname]').isVisible(), '群资料默认折叠');
@@ -289,11 +289,11 @@ ok((await panel.locator('[data-group-remark]').count()) === 0, '备注只在会�
   ok(await panel.locator('[data-exit-group]').count() === 0, '群设置没有重复的退出群聊入口');
   await panel.getByRole('button', { name: '更多工具' }).click();
   const shape = await panel.evaluate(el => ({
-    children: el.children.length,
-    clearInScroll: !!(el.children[1]?.querySelector?.('[data-clear-messages]')),
-    scheduleInScroll: !!(el.children[1]?.querySelector?.('[data-group-schedule]')),
+    settingsTab: !!el.querySelector('[role=tab][aria-controls=group-settings][aria-selected=true]'),
+    clearInScroll: !!(el.querySelector('#group-settings')?.querySelector('[data-clear-messages]')),
+    scheduleInScroll: !!(el.querySelector('#group-settings')?.querySelector('[data-group-schedule]')),
   }));
-  ok(shape.children === 2, '面板只有栏头和滚动区', `children=${shape.children}`);
+  ok(shape.settingsTab, '面板显示群聊设置页签');
   ok(shape.clearInScroll, '「删除聊天记录」在滚动内容里');
   ok(shape.scheduleInScroll, '「本群定时任务」在更多工具里');
   await panel.getByRole('button', { name: '更多工具' }).click();
@@ -354,58 +354,16 @@ await page.waitForTimeout(200);
 ok((await groupListItem.innerText()).includes('玻璃质感回归群'), '回车后备注保存并回显');
 await shot('verify-p7-nick-remark');
 
-// ============= [3] 置顶 / 群消息设置 ==============
-console.log('\n[3] 置顶 / 群消息设置（四档）');
+// ============= [3] 置顶 / 消息提醒 ==============
+console.log('\n[3] 置顶 / 消息提醒');
 await groupListItem.click({ button: 'right' });
 ok(await page.getByRole('menuitem', { name: /^置顶/ }).isVisible(), '列表菜单保留置顶');
-ok(await page.getByRole('menuitem', { name: /免打扰/ }).count() === 0, '群聊通知集中在群设置');
+ok(await page.getByRole('menuitem', { name: /免打扰/ }).count() === 0, '群聊菜单不提供免打扰');
 await page.keyboard.press('Escape');
 await page.locator('[data-chat-more]').click();
 
-// G-2（ui-review）：「消息免打扰」开关已删 —— 它与「群消息设置」下拉共用
-// notifyMode，是同一状态的两个控件。四档下拉是唯一入口，静音档从下拉进。
-const notifyTrigger = panel.locator('[data-notify-trigger]');
-await notifyTrigger.click();
-await page.waitForTimeout(150);
-const notifyList = page.locator('[id="' + await notifyTrigger.getAttribute('aria-controls') + '"]');
-const options = notifyList.locator('[role="option"]');
-ok((await options.count()) === 4, '群消息设置有四档（含「接收消息并提醒」）', `count=${await options.count()}`);
-{
-  const labels = (await options.allInnerTexts()).map(t => t.replace(/\n/g, ' ').trim());
-  ok(labels[0].includes('接收消息并提醒'), '第一档是「接收消息并提醒」（normal，不能被漏掉）', labels.join(' | '));
-  ok(labels.includes('屏蔽群消息'), '最后一档是「屏蔽群消息」');
-}
-// 先切到静音档：验证 muted 落 flags（G-2 后这是唯一入口）
-await options.nth(1).click();
-await page.waitForTimeout(200);
-{
-  const flags = await page.evaluate(() => JSON.parse(localStorage.getItem('clab:sessionFlags') || '{}'));
-  ok(flags.g1?.notifyMode === 'muted' && flags.g1?.muted === true, '静音档写 notifyMode（下拉与 flags 同源）', JSON.stringify(flags.g1 || null));
-}
-// 重开下拉：当前档位（muted）应该打勾
-await notifyTrigger.click();
-await page.waitForTimeout(150);
-{
-  const checked = await notifyList.locator('[role="option"][aria-selected="true"]').count();
-  ok(checked === 1, '当前档位有选中标记', `count=${checked}`);
-  const activeText = await notifyList.locator('[role="option"][aria-selected="true"]').innerText();
-  ok(/但不提醒/.test(activeText), '选中档位与 flags 一致', activeText.replace(/\n/g, ' '));
-}
-await options.nth(2).click();
-await page.waitForTimeout(200);
-ok((await notifyTrigger.innerText()).includes('群助手'), '切到「收进群助手且不提醒」');
-
-// 切回「接收消息并提醒」（normal 是缺省值，不占位存储）
-await notifyTrigger.click();
-await page.waitForTimeout(150);
-await options.first().click();
-await page.waitForTimeout(300);
-{
-  const label = await notifyTrigger.innerText();
-  const flags = await page.evaluate(() => JSON.parse(localStorage.getItem('clab:sessionFlags') || '{}'));
-  ok(label.includes('接收消息并提醒'), '切回「接收消息并提醒」后触发器文案还原', `标签=${label.replace(/\n/g, '')}`);
-  ok(flags.g1?.notifyMode === undefined, 'normal 是缺省值，不占位存储（localStorage 里不留 notifyMode）', JSON.stringify(flags.g1 || null));
-}
+await panel.waitFor();
+ok(await panel.locator('[data-notify-trigger]').count() === 0, '群设置不再显示消息提醒档位');
 
 // ============= [4] 删除聊天记录 / 右键删除群聊 ==============
 console.log('\n[4] 删除聊天记录 / 右键删除群聊（都过确认框）');
@@ -468,11 +426,6 @@ await page.waitForTimeout(450);
 await checkSurface(panel, '--tc-surface-content', '群聊设置面板');
 await shot('verify-p7-glass-panel');
 
-await notifyTrigger.click();
-const menu = page.locator('[id="' + await notifyTrigger.getAttribute('aria-controls') + '"]');
-await checkSurface(menu, '--tc-surface-raised', '群消息设置下拉');
-await page.keyboard.press('Escape');
-ok(await notifyTrigger.evaluate(el => document.activeElement === el), 'Esc 关闭菜单，焦点回到通知选择器');
 await page.keyboard.press('Escape');
 await panel.waitFor({ state: 'detached' });
 

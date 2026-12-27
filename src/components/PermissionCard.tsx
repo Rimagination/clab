@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { PermissionChanges } from './PermissionChanges';
 import { Button } from 'tdesign-react';
 import type { PermissionOption, PermissionRequest } from '../types';
 import type { PendingPermission } from '../permissions/permissionStore';
@@ -22,7 +23,7 @@ interface PermissionCardProps {
 
 /** 取命令 / 路径：不再截断（截断即假授权 —— 看不清就点了允许）。 */
 const commandOf = (input: Record<string, unknown>): string => {
-  const v = input.command ?? input.filePath ?? input.path ?? input.target_file;
+  const v = input.command ?? input.file_path ?? input.filePath ?? input.path ?? input.target_file;
   if (typeof v === 'string' && v) return v;
   for (const value of Object.values(input)) {
     if (typeof value === 'string' && value) return value;
@@ -155,6 +156,7 @@ export function PermissionCard({ item, sessionLabel, onResolve }: PermissionCard
         </div>
       )}
 
+      <PermissionChanges input={request.input} shown={cmd} />
       {request.rule && (
         <div className="pt-1 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
           命中规则：{request.rule}

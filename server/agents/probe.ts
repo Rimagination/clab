@@ -21,6 +21,7 @@ import { homedir } from 'os';
 import type { AgentDefinition } from './definitions.js';
 import path from 'path';
 import { dataDirPath } from '../paths.js';
+import { nodeVersion } from './privateReleases.js';
 
 /** 一次实际可执行的启动目标 */
 export interface LaunchTarget {
@@ -156,7 +157,7 @@ function findExecutableCached(
   const key = exeScanCacheKey(cmd, extraDirs, extraExts);
   const hit = exeScanCache.get(key);
   if (hit) {
-    if (isFile(hit)) return hit;
+    if (isFile(hit) && !desktopLauncher(cmd, hit)) return hit;
     exeScanCache.delete(key);
   }
   const full = findOneExecutable(cmd, extraDirs, extraExts);
@@ -184,6 +185,30 @@ export function findExecutable(
   return null;
 }
 
+// Skip GUI aliases in place so that a real CLI later on PATH can still win.
+// DeepSeek Harness has its own explicit Electron-as-Node launch contract.
+function desktopLauncher(cmd: string, file: string): boolean {
+  if (/[\\/]/.test(cmd)) return false;
+  const name = cmd.replace(/\.exe$/i, '').toLowerCase();
+  if (!/^(claude|codex|opencode|zcode|codebuddy|mimo|kimi|grok|copilot|deveco|muse|qwen|gemini|devin)$/.test(name)) return false;
+  if (process.platform === 'darwin') {
+    try { return /\.app\/Contents\/MacOS\/[^/]+$/.test(fs.realpathSync(file)); } catch { return false; }
+  }
+  if (!isWindows) return false;
+  if (/\.(cmd|bat)$/i.test(file)) {
+    const shim = resolveElectronNodeShim(file);
+    return !!shim && isIdeLauncher(shim);
+  }
+  if (!/\.exe$/i.test(file)) return false;
+  if (name === 'claude') return isClaudeDesktopLauncher(file);
+  const dir = path.dirname(file);
+  if (/[\\/]Microsoft[\\/]WindowsApps$/i.test(dir)) return true;
+  if (name === 'opencode' && (isFile(path.join(dir, 'opencode-cli.exe')) ||
+      openCodeWindowsDirs().some(root => path.relative(root, dir) === ''))) return true;
+  return ['resources/app.asar', 'resources/app/product.json', 'resources/glm/zcode.cjs', 'chrome_elf.dll']
+    .some(marker => isFile(path.join(dir, marker)));
+}
+
 function findOneExecutable(cmd: string, extraDirs: string[], extraExts: string[]): string | null {
   const exts = isWindows && /\.(exe|com|cmd|bat|ps1|[cm]?js)$/i.test(cmd) ? [''] : pathExts(extraExts);
   // 已带路径分隔符，直接检查
@@ -204,7 +229,11 @@ function findOneExecutable(cmd: string, extraDirs: string[], extraExts: string[]
   for (const dir of new Set(dirs)) {
     for (const ext of exts) {
       const candidate = path.join(dir, cmd + ext);
-      if (isFile(candidate)) return path.resolve(candidate);
+      if (!isFile(candidate)) continue;
+      // Desktop can register the same Windows execution alias as the CLI.
+      // Never spawn the GUI for --version, login or a protocol handshake.
+      if (desktopLauncher(cmd, candidate)) continue;
+      return path.resolve(candidate);
     }
   }
   return windowsPackageBinary(cmd);
@@ -225,7 +254,7 @@ function windowsPackageBinary(command: string): string | null {
   if (!Object.hasOwn(portablePackages, bin)) return null;
   const file = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages',
     portablePackages[bin] + '_Microsoft.Winget.Source_8wekyb3d8bbwe', bin + '.exe');
-  return isFile(file) ? file : null;
+  return isFile(file) && !desktopLauncher(command, file) ? file : null;
 }
 
 /** 展开形如 `%LOCALAPPDATA%\\hermes\\bin` 的路径模板 */
@@ -319,11 +348,12 @@ export function findWindowsDesktopExecutable(folder: string, executable: string,
   const installedDirs = [
     shortcutInstallRoot(shortcut),
     local && path.join(local, 'Programs', folder),
+    local && path.join(local, folder),
     process.env.ProgramFiles && path.join(process.env.ProgramFiles, folder),
     process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], folder),
   ];
   for (const dir of installedDirs) {
-    if (!dir) continue;
+    if (!dir || !path.isAbsolute(dir) || dir.startsWith('\\\\')) continue;
     const candidate = path.join(dir, executable);
     if (isFile(candidate)) return candidate;
   }
@@ -361,6 +391,120 @@ export function userAgentBinDirs(): string[] {
   return [...dirs];
 }
 
+function agentSearchPaths(
+  def: Pick<AgentDefinition, 'extraPaths' | 'engineCandidates' | 'shortcutNames'>,
+  command: string | string[],
+) {
+  const absolute = (file: string) => path.isAbsolute(file) && !/%[^%]+%/.test(file) &&
+    (!isWindows || /^[A-Za-z]:[\\/]/.test(file));
+  const roots = (def.shortcutNames ?? []).map(shortcutInstallRoot)
+    .filter((root): root is string => !!root && absolute(root));
+  const engines = (def.engineCandidates ?? []).flatMap(template => template.includes('{root}')
+    ? roots.map(root => template.replace('{root}', () => root)) : [template])
+    .map(expandPath).filter(absolute).map(file => path.normalize(file));
+  const dedicated = (def.extraPaths ?? []).map(expandPath).filter(absolute);
+  if (isWindows && (command === 'zcode' || command === 'DeepSeek Harness.exe')) {
+    const parts = command === 'zcode' ? ['ZCode', 'resources', 'glm', 'zcode.cjs'] : ['DeepSeek Harness', command];
+    for (const root of alternateWindowsProgramDirs()) engines.push(path.join(root, ...parts));
+  }
+  return { dedicated, engines, dirs: [...dedicated, ...userAgentBinDirs()] };
+}
+
+function vendorAliases(command: string | string[]) {
+  return command === 'codebuddy' ? ['codebuddy-code', 'cbc']
+    : command === 'cursor-agent' ? ['agent'] : [];
+}
+
+// Windows wheels of claude-agent-sdk can ship Claude Code without putting a
+// command on PATH. Only inspect standard user installs, never import Python
+// packages or execute a project-local virtual environment during discovery.
+function windowsPythonClaude(): string | null {
+  if (!isWindows) return null;
+  for (const [base, vendor, lib] of [
+    [process.env.APPDATA, 'Python', ''],
+    [process.env.LOCALAPPDATA, 'Programs/Python', 'Lib'],
+  ] as const) {
+    if (!base || !path.isAbsolute(base) || base.startsWith('\\\\')) continue;
+    const root = path.join(base, vendor);
+    let versions: string[];
+    try { versions = fs.readdirSync(root); } catch { continue; }
+    for (const version of versions.filter(v => /^Python3\d{1,2}t?$/i.test(v)).sort((a, b) => b.localeCompare(a, 'en', { numeric:true }))) {
+      const exe = path.join(root, version, lib, 'site-packages', 'claude_agent_sdk', '_bundled', 'claude.exe');
+      if (isFile(exe) && !checkNativeBinary(exe)) return exe;
+    }
+  }
+  return null;
+}
+
+function isClaudeDesktopLauncher(file: string) {
+  return /[\\/]claude\.exe$/i.test(file) && (
+    /[\\/]WindowsApps[\\/]|[\\/](?:AnthropicClaude|Programs[\\/]Claude)[\\/]/i.test(file) ||
+    isFile(path.join(path.dirname(file), 'resources', 'app.asar'))
+  );
+}
+
+/** The Code tab downloads a separate versioned binary. Never use the GUI as a fallback. */
+export function findClaudeDesktopCode(): string | null {
+  const local = process.env.LOCALAPPDATA;
+  const roots = isWindows ? [
+    local && path.join(local, 'Claude-Data', 'claude-code'),
+    local && path.join(local, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming', 'Claude', 'claude-code'),
+    process.env.APPDATA && path.join(process.env.APPDATA, 'Claude', 'claude-code'),
+  ] : process.platform === 'darwin' ? [path.join(homedir(), 'Library/Application Support/Claude/claude-code')] : [];
+  const candidates: string[] = [];
+  for (const root of roots) {
+    if (!root || !path.isAbsolute(root) || root.startsWith('\\\\')) continue;
+    try {
+      for (const version of fs.readdirSync(root)) {
+        if (/^\d+\.\d+\.\d+$/.test(version)) candidates.push(path.join(root, version));
+      }
+    } catch { /* This desktop installation layout is absent. */ }
+  }
+  for (const dir of candidates.sort((a,b) => path.basename(b).localeCompare(path.basename(a), 'en', {numeric:true}))) {
+    const exe = path.join(dir, isWindows ? 'claude.exe' : 'claude');
+    if (isFile(path.join(dir, '.verified')) && isFile(exe) && !checkNativeBinary(exe)) return exe;
+  }
+  return null;
+}
+
+export async function findClaudeDesktop(): Promise<string | null> {
+  if (process.platform === 'darwin') {
+    return ['/Applications', path.join(homedir(), 'Applications')].map(root =>
+      path.join(root, 'Claude.app/Contents/MacOS/Claude')).find(isFile) ?? null;
+  }
+  if (!isWindows) return null;
+  const desktop = findWindowsDesktopExecutable('Claude', 'Claude.exe', 'Claude.lnk');
+  if (desktop) return desktop;
+  const legacy = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'AnthropicClaude', 'Claude.exe');
+  if (legacy && isFile(legacy)) return legacy;
+  const system = process.env.SystemRoot;
+  if (!system || !path.isAbsolute(system)) return null;
+  const ps = path.join(system, 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  if (!isFile(ps)) return null;
+  const result = await runCapture(resolveLaunchTarget(ps), ['-NoProfile', '-NonInteractive', '-Command',
+    "Get-AppxPackage -Name Claude | Where-Object PackageFamilyName -eq 'Claude_pzs8sxrjxfjjc' | Select-Object -First 1 -ExpandProperty InstallLocation"
+  ], { timeoutMs: 3500 });
+  const root = result.stdout.trim();
+  if (result.code !== 0 || !path.isAbsolute(root)) return null;
+  const file = path.join(root, 'app', 'claude.exe');
+  return isFile(file) ? file : null;
+}
+
+// Older Z Code installs unpack official packages into a per-user directory.
+// Use only the known CLI entry, never its ACP wrapper or a project dependency.
+function zCodeBundledCli(command: 'gemini' | 'claude'): string | null {
+  const [folder, pkg, file] = command === 'gemini'
+    ? ['gemini-cli', '@google/gemini-cli', 'bundle/gemini.js'] as const
+    : ['claude-code', '@anthropic-ai/claude-agent-sdk', 'cli.js'] as const;
+  const dir = path.join(homedir(), '.zcode', 'agents', folder, 'node_modules', pkg);
+  const entry = path.join(dir, file);
+  if (!isFile(entry)) return null;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    return manifest.name === pkg && fs.statSync(entry).size > 0 ? entry : null;
+  } catch { return null; }
+}
+
 /** 探测、登录和实际调用共用同一套候选路径。未解析的模板不能落到工作目录。 */
 export function findAgentExecutable(
   def: Pick<AgentDefinition, 'extraPaths' | 'engineCandidates' | 'shortcutNames'>,
@@ -368,25 +512,87 @@ export function findAgentExecutable(
   extraExts: string[] = [],
 ): string | null {
   if (command === 'opencode') return findOpenCodeCli();
-  const absolute = (file: string) => path.isAbsolute(file) && !/%[^%]+%/.test(file);
-  const roots = (def.shortcutNames ?? []).map(shortcutInstallRoot)
-    .filter((root): root is string => !!root && absolute(root));
-  const engines = (def.engineCandidates ?? []).flatMap(template => template.includes('{root}')
-    ? roots.map(root => template.replace('{root}', () => root)) : [template])
-    .map(expandPath).filter(absolute).map(file => path.normalize(file));
-  const dedicated = (def.extraPaths ?? []).map(expandPath).filter(absolute);
-  const dirs = [...dedicated, ...engines.map(file => path.dirname(file)), ...userAgentBinDirs()];
+  if (command === 'DeepSeek Harness.exe') {
+    const cli = findExecutable('dsh', userAgentBinDirs());
+    if (cli) return cli;
+  }
+  const { dedicated, engines, dirs } = agentSearchPaths(def, command);
   const binary = findExecutable(command, dirs, extraExts) ?? engines.find(isFile);
   if (binary) return binary;
+  if (command === 'claude') return windowsPythonClaude() ?? findClaudeDesktopCode() ?? zCodeBundledCli(command);
+  if (command === 'gemini') return zCodeBundledCli(command);
   // Short aliases can name unrelated programs. Only look inside the vendor's own directory.
-  const aliases = command === 'codebuddy' ? ['codebuddy-code', 'cbc']
-    : command === 'cursor-agent' ? ['agent'] : [];
+  const aliases = vendorAliases(command);
   if (!aliases.length) return null;
   for (const dir of dedicated) {
     const alias = findExecutable(aliases.map(name => path.join(dir, name)), [], extraExts);
     if (alias) return alias;
   }
   return null;
+}
+
+/**
+ * 只筛选可能新装的程序。每轮对同一目录只异步读一次文件名，避免每个缺失的
+ * Agent 都同步遍历 PATH × PATHEXT。实际定位和验证仍交给原适配器。
+ */
+export function createInstallScan() {
+  const listings = new Map<string, Promise<Set<string>>>();
+  const key = (s: string) => isWindows ? s.toLowerCase() : s;
+  async function contains(dir: string, names: string[]) {
+    if (!path.isAbsolute(dir) || (isWindows && dir.startsWith('\\\\'))) return false;
+    const id = key(path.normalize(dir));
+    let files = listings.get(id);
+    if (!files) {
+      files = fs.promises.readdir(dir).then(list => new Set(list.map(key)), () => new Set<string>());
+      listings.set(id, files);
+    }
+    const entries = await files;
+    return names.some(name => entries.has(key(name)));
+  }
+  const envDirs = (process.env.PATH ?? '').split(path.delimiter)
+    .map(dir => isWindows ? dir.replace(/^"(.+)"$/, '$1') : dir);
+  return async (def: AgentDefinition) => {
+    const command = def.cli?.bin ?? def.descriptor.command;
+    if (!command) return false;
+    if (command === 'claude') return !!findAgentExecutable(def, command);
+    if (command === 'DeepSeek Harness.exe' && findExecutable('dsh', userAgentBinDirs())) return true;
+    if (command === 'gemini' && zCodeBundledCli(command)) return true;
+    // Codex SDK 还接受桌面应用自带的独立 CLI，桌面启动器本身不能用来发消息。
+    if (def.descriptor.id === 'codex') {
+      if (isWindows) {
+        for (const base of [process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs'), process.env.ProgramFiles]) {
+          if (!base || !path.isAbsolute(base)) continue;
+          const resources = path.join(base, 'Codex', 'resources');
+          if (isFile(path.join(resources, 'codex-cli', 'bin', 'codex.exe')) || isFile(path.join(resources, 'codex.exe'))) return true;
+        }
+      } else if (process.platform === 'darwin') {
+        for (const base of ['/Applications', path.join(homedir(), 'Applications')]) {
+          if (['ChatGPT.app/Contents/Resources/codex-cli/bin/codex', 'ChatGPT.app/Contents/Resources/codex',
+               'Codex.app/Contents/Resources/codex'].some(file => isFile(path.join(base, file)))) return true;
+        }
+      }
+    }
+    const commands = Array.isArray(command) ? command : [command];
+    const { dirs, dedicated, engines } = agentSearchPaths(def, command);
+    const exts = pathExts(def.cli?.binExts);
+    const variants = (bin: string) => exts.map(ext => bin + ext);
+    const names = commands.filter(bin => !/[\\/]/.test(bin)).flatMap(variants);
+    if (command === 'opencode') {
+      names.push(...variants('opencode-cli'));
+      if (isWindows && stagedOpenCodeCli()) return true;
+      if (process.platform === 'darwin') return !!findOpenCodeCli();
+      if (isWindows) for (const dir of openCodeWindowsDirs()) engines.push(path.join(dir, 'opencode-cli.exe'), path.join(dir, 'resources', 'opencode-cli.exe'));
+    }
+    const aliases = vendorAliases(command).flatMap(variants);
+    if (commands.some(windowsPackageBinary)) return true;
+    const hits = await Promise.all([
+      ...[...engines, ...commands.filter(bin => path.isAbsolute(bin))].map(file =>
+        contains(path.dirname(file), variants(path.basename(file)))),
+      ...(names.length ? [...envDirs, ...dirs].map(dir => contains(dir, names)) : []),
+      ...(aliases.length ? dedicated.map(dir => contains(dir, aliases)) : []),
+    ]);
+    return hits.some(Boolean) && !!findAgentExecutable(def, command, def.cli?.binExts);
+  };
 }
 
 let windowsProgramDirs: { dirs: string[]; expires: number } | undefined;
@@ -451,9 +657,8 @@ export function findOpenCodeCli(): string | null {
       path.join(dir, 'OpenCode.app', 'Contents', 'MacOS', 'opencode-cli'),
     ]).find(isFile) ?? null;
   }
-  if (!isWindows || (local && path.basename(local).toLowerCase() !== 'opencode.exe')) return local;
+  if (!isWindows || local) return local;
   const dirs = openCodeWindowsDirs();
-  if (local && !dirs.some(dir => path.relative(dir, path.dirname(local)) === '')) return local;
   const bundled = (roots: string[]) => roots.flatMap(dir => [
     path.join(dir, 'opencode-cli.exe'), path.join(dir, 'resources', 'opencode-cli.exe'),
   ]).find(isFile);
@@ -715,6 +920,16 @@ export function resolveLaunchTarget(binPath: string): LaunchTarget {
     return { command: binPath, prefixArgs: [], displayPath: binPath };
   }
 
+  // Node's Windows distribution assigns NPM_CLI_JS through a batch variable.
+  // Run the matching bundled pair directly, without cmd.exe or a user prefix lookup.
+  if (path.basename(binPath).toLowerCase() === 'npm.cmd' && content.includes('NPM_CLI_JS')) {
+    const dir = path.dirname(binPath);
+    const node = path.join(dir, 'node.exe');
+    const cli = path.join(dir, 'node_modules/npm/bin/npm-cli.js');
+    if (fs.existsSync(node) && fs.existsSync(cli)) {
+      return { command: node, prefixArgs: [cli], displayPath: binPath };
+    }
+  }
   return resolveShimContent(content, path.dirname(binPath), binPath, 0);
 }
 
@@ -1042,8 +1257,30 @@ export function isIdeLauncher(target: LaunchTarget): boolean {
  * Electron-node 垫片，最后退回原样执行。
  */
 export function resolveAnyLaunchTarget(binPath: string): LaunchTarget {
+  const target = resolveWithShims(binPath);
+  // Keep a portable Node scoped to Clab's own npm installations, including
+  // child processes and Unix shebangs. Never modify the host's PATH.
+  const tools = path.join(dataDirPath, 'agent-runtimes', 'acp-tools');
+  if (binPath.startsWith(tools + path.sep) && path.relative(tools, binPath).split(path.sep)[2] === 'npm') {
+    const os = isWindows ? 'windows' : process.platform;
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+    const dir = path.join(tools, 'clab-node', nodeVersion, os + '-' + arch,
+      'node-v' + nodeVersion + '-' + (isWindows ? 'win' : os) + '-' + process.arch, isWindows ? '' : 'bin');
+    const node = path.join(dir, isWindows ? 'node.exe' : 'node');
+    if (isFile(node)) {
+      if (target.prefixArgs.length && (target.command === process.execPath || /^node(\.exe)?$/i.test(path.basename(target.command)))) {
+        target.command = node;
+        if (target.env) delete target.env.ELECTRON_RUN_AS_NODE;
+      }
+      target.env = { ...target.env, PATH: dir + path.delimiter + (process.env.PATH || '') };
+    }
+  }
+  return target;
+}
+
+function resolveWithShims(binPath: string): LaunchTarget {
   const js = resolveLaunchTarget(binPath);
-  if (js.command !== binPath) return js;
+  if (js.command !== binPath || (js.problem && /\.(exe|com)$/i.test(binPath))) return js;
 
   const py = resolvePythonLauncher(binPath);
   if (py) return py;
@@ -1227,9 +1464,25 @@ function extractVersion(raw: string): string | undefined {
  */
 export const PROBE_VERSION_TIMEOUT_MS = 3000;
 
-export async function probeVersion(
+// Discovery and the very first send can race (OpenCode, Gemini, ZCode).
+// Share only in-flight probes with the same deadline, never cache failures.
+const probingVersions = new Map<string, ReturnType<typeof readVersion>>();
+
+export function probeVersion(
   binPath: string,
   timeoutMs = PROBE_VERSION_TIMEOUT_MS
+): ReturnType<typeof readVersion> {
+  const key = JSON.stringify([binPath, timeoutMs]);
+  const pending = probingVersions.get(key);
+  if (pending) return pending;
+  const probe = readVersion(binPath, timeoutMs).finally(() => probingVersions.delete(key));
+  probingVersions.set(key, probe);
+  return probe;
+}
+
+async function readVersion(
+  binPath: string,
+  timeoutMs: number
 ): Promise<{ version?: string; raw?: string; timedOut?: boolean }> {
   const target = resolveAnyLaunchTarget(binPath);
   // 已知不是可执行程序就别去试了 —— 徒增一次失败和一段误导性的输出

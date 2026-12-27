@@ -37,6 +37,17 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isFailedAssistantRow, type HistorySourceRow } from './history.js';
 
+// Pi's --session-id creates an empty session if the file is missing in this cwd.
+export function hasPiSession(id: string, cwd: string) {
+  if (!cwd || !path.isAbsolute(cwd)) return false;
+  const base = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
+  const folder = '--' + path.resolve(cwd).replace(/^[/\\]/, '').replace(/[/\\:]/g, '-') + '--';
+  try {
+    return fs.readdirSync(path.join(base, 'sessions', folder), { withFileTypes: true })
+      .some(entry => entry.isFile() && entry.name.endsWith('_' + id + '.jsonl'));
+  } catch { return false; }
+}
+
 export interface DanglingTurn {
   /** 没有答完的那条用户指令原文 */
   userText: string;

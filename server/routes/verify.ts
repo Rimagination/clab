@@ -24,7 +24,7 @@ import { runVerifyCommand } from '../verify-runner.js';
 import { summarizeEvidence, verifyFileChanges } from '../file-evidence.js';
 import { legacyToBlocks } from '../../shared/blocks.js';
 import { captureTurnWorkspace, turnWorkspaceForMessage } from '../turn-files.js';
-import { getReviewableMessageIds } from '../turn-records.js';
+import { getTurnReviewTargets } from '../turn-records.js';
 
 export function registerVerifyRoutes(app: Express): void {
   app.get("/api/verify/commands", (req, res) => {
@@ -42,7 +42,7 @@ export function registerVerifyRoutes(app: Express): void {
       res.status(400).json({ error: "缺少 sessionId 参数" });
       return;
     }
-    res.json({ verifications: db.getVerificationsBySession(sessionId), reviewableMessageIds: getReviewableMessageIds(sessionId) });
+    res.set('Cache-Control', 'no-store').json({ verifications: db.getVerificationsBySession(sessionId), ...getTurnReviewTargets(sessionId) });
   });
 
   /**

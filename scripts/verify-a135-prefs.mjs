@@ -211,6 +211,10 @@ try {
     );
 
     const wanted = {
+      typography: {
+        chat: { size: 18, family: '微软雅黑' }, code: { size: 15, family: 'Consolas' },
+        ui: { size: 13, family: '' }, spacing: 'relaxed',
+      },
       theme: 'dark',
       transparency: 64,
       sidebarWidth: 380,
@@ -219,6 +223,7 @@ try {
       glow: { enabled: true, size: 520, brightness: 120 },
       defaultModel: 'glm-4.6',
       agentDefaultModels: { workbuddy: 'wb-pref-model' },
+      favoriteExtensions: ['plugin:easyrag', 'skill:alpha', 'skill:alpha'],
     };
     const r = await fetch(`${base}/api/preferences`, {
       method: 'PATCH',
@@ -226,7 +231,7 @@ try {
       body: JSON.stringify(wanted),
     });
     const saved = await json(r);
-    ok(r.status === 200, 'PATCH 七项全部接受', `status=${r.status}`);
+    ok(r.status === 200, 'PATCH 接受有效偏好', `status=${r.status}`);
     ok(saved.transparency === 64 && saved.glow?.size === 520, '响应回显写入后的值');
 
     const file = path.join(DATA, 'preferences.json');
@@ -252,6 +257,7 @@ try {
     ok(after.theme === 'dark' && after.sidebarWidth === 380, '★ 主题与栏宽也还在');
     ok(after.glow?.enabled === true && after.glow?.size === 520, '★ 光斑设置还在');
     ok(after.agentDefaultModels?.workbuddy === 'wb-pref-model', '★ 逐 Agent 默认模型重启后仍在（不是 localStorage）');
+    ok(after.favoriteExtensions?.join(',') === 'plugin:easyrag,skill:alpha', '扩展收藏去重并保留到下次启动');
     const mergeRes = await fetch(`${base}/api/preferences`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -273,7 +279,10 @@ try {
 
   console.log('\n[2] 非法值一律 400，且不动原值');
   {
+    const { typography } = await json(await fetch(`${base}/api/preferences`));
     const bad = [
+      [{ typography: { ...typography, chat: { size: 25, family: '' } } }, '对话字号超出范围'],
+      [{ typography: { ...typography, code: { size: 12, family: 'url(example)' } } }, '拒绝非字体名'],
       [{ transparency: 101 }, 'transparency 101 越界'],
       [{ transparency: -1 }, 'transparency -1 越界'],
       [{ transparency: 64.5 }, 'transparency 小数'],
@@ -286,6 +295,7 @@ try {
       [{ glow: { enabled: 'yes' } }, 'glow.enabled 非布尔'],
       [{ glow: { enabled: true, size: 10 } }, 'glow.size 越界'],
       [{ defaultModel: '' }, 'defaultModel 空串'],
+      [{ favoriteExtensions: ['invalid:alpha'] }, '扩展收藏的类别无效'],
       [{ agentDefaultModels: { workbuddy: '' } }, 'agentDefaultModels 模型空串'],
       [{ agentDefaultModels: { workbuddy: 123 } }, 'agentDefaultModels 值非字符串'],
       [{ agentDefaultModels: [] }, 'agentDefaultModels 数组'],
@@ -346,6 +356,8 @@ try {
     }
     ok(parsed?.transparency === 64, '注入值与磁盘一致', `transparency=${parsed?.transparency}`);
     ok(parsed?.glow?.size === 520, '嵌套对象（glow）也完整注入');
+    ok(parsed?.typography?.chat?.size === 18 && parsed.typography.chat.family === '微软雅黑'
+      && parsed.typography.code.size === 15 && parsed.typography.spacing === 'relaxed', '跨进程保留并注入文字偏好');
     const locale = html.match(/window\.__CLAB_SYSTEM_LOCALE__=("(?:\\.|[^"\\])*");/)?.[1];
     ok(
       !!locale && locale.length > 2,

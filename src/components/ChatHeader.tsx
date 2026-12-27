@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { FeatureDialog } from './FeatureDialog';
 import { CalendarClock, IdCard, MoreHorizontal } from 'lucide-react';
 import { PanelHeader } from './PanelHeader';
@@ -33,6 +33,8 @@ const STATUS_KEY: Record<string, MessageKey> = {
 };
 
 interface ChatHeaderProps {
+  assistantTools?: ReactNode;
+  detailsAction?: ReactNode;
   agent: RegisteredAgent | undefined;
   authRequired?: boolean;
   /** 会话已绑定但 Agent 未注册（例如后端已下线该 Agent）时的兜底标题 */
@@ -89,6 +91,8 @@ export function ChatHeader({
   onBack,
   sessionId,
   sessionTitle,
+  assistantTools,
+  detailsAction,
   onOpenSession,
 }: ChatHeaderProps) {
   const { t } = useTranslation();
@@ -141,7 +145,7 @@ export function ChatHeader({
       // 容器查询的容器挂在「这一行」上（见 kb-ui.css 的 .chat-row）。
       // 会话头部要按**这一行**的可用宽度降级：右侧工作区一展开，窗口宽度
       // 没变但这一行少了 300px，媒体查询量不出来。
-      rowClassName="chat-row"
+      rowClassName={isAssistant ? 'chat-row assistant-chat-row' : 'chat-row'}
       surface="content"
       className="relative"
       onBack={onBack}
@@ -201,7 +205,9 @@ export function ChatHeader({
       }
       actions={
         <>
+          {assistantTools}
           {onCwdChange && <WorkspaceBadge cwd={cwd} onChange={onCwdChange} />}
+          {detailsAction}
           <details ref={moreRef} className="relative" data-chat-more>
           <summary
             className="flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-lg bg-transparent transition-colors hover:bg-[var(--tc-hover-chrome)]"

@@ -1,3 +1,4 @@
+import { AssistantHandoffButton, scheduleFailure } from './AssistantHandoff';
 import { CompactButton } from './CompactButton';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlarmClock, ArrowUpRight, BookOpen, Bug, CalendarClock, ChartNoAxesCombined, CheckCircle2, ChevronDown,
@@ -34,7 +35,7 @@ interface ScheduleDialogProps {
   onClose: () => void;
 }
 
-interface ScheduleTaskView extends ScheduleOptions {
+export interface ScheduleTaskView extends ScheduleOptions {
   id: string;
   sessionId: string;
   sessionKind: 'direct' | 'group';
@@ -393,6 +394,8 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
       </div>
       <div className="schedule-run-actions">
         {resultLink(run.messageId)}
+        {!hostId && canResume && <AssistantHandoffButton kind="schedule" disabled={task.runtime.running}
+          items={[scheduleFailure(task.name || task.id, run)]} />}
         {canResume && <CompactButton variant="outline" disabled={task.runtime.running}
           onClick={() => void runNow(task, run)}>{steps.length > 1 && next ? t('sched.resumeStep', { n: next }) : t('sched.resume')}</CompactButton>}
       </div>

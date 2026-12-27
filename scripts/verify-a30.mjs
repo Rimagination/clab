@@ -129,7 +129,9 @@ await ctx.route('**/api/**', async route => {
   }
   if (req.method() === 'POST' && url.includes('/api/agent-credentials')) {
     credPosts.push(req.postDataJSON());
-    return json({ credential: { ...CREDENTIALS[1], configured: true, masked: 'ark-1****cdef' }, agent: { id: 'doubao', status: { availability: 'ready' } } });
+    return json({ credential: { ...CREDENTIALS[1], configured: true, masked: 'ark-1****cdef' },
+      agent: { id: 'doubao', name: '豆包', kind: 'http', capabilities: ['chat'],
+        permissionSupport: { enforced: ['default', 'plan'] }, status: { availability: 'ready' } } });
   }
   if (req.method() === 'DELETE' && url.includes('/api/agent-credentials')) {
     return json({ credential: CREDENTIALS[1], agent: { id: 'doubao', status: { availability: 'needs-auth' } } });
@@ -219,12 +221,7 @@ if (senderBefore && senderAfter) {
  * `font: var(--td-font-body-medium)`，外层五条路径全部实测改不动
  * （`::part` 跨不了两层 shadow、CSS 变量被 shadow 内的本地定义压过、
  * 内联 style 被 autosize 每次重写抹掉 —— 详见 src/senderTextarea.ts 文件头）。
- * 现在由注入的样式表改成 15px，这里断言它真的落地，别再退回 16px。
- *
- * 正文基准是 `.chat-markdown ::part(md_p)` 的 15px / 1.72。那也在另一层
- * shadow 里，`document.querySelector` 取不到，所以字号写死 15 并在标签里
- * 标明来源；行高只校验**倍率区间**（1.4–1.8），不锁死像素值 —— 锁死了
- * 以后调整行距就会误报。
+ * 输入框跟随对话默认字号，不能退回组件内置的 16px。
  */
 {
   const r = await page.evaluate(() => {
@@ -261,7 +258,7 @@ if (senderBefore && senderAfter) {
     };
   });
   ok(!r.err, '取得到输入框里的 textarea', r.err || 'ok');
-  ok(!r.err && r.fontSize === 15, '输入框字号 = 15px（与正文 md_p 一致）', r.err ? '-' : `${r.fontSize}px`);
+  ok(!r.err && r.fontSize === 14, '输入框默认字号 = 14px（与正文 md_p 一致）', r.err ? '-' : `${r.fontSize}px`);
   const ratio = r.err ? 0 : r.lineHeight / r.fontSize;
   ok(
     !r.err && ratio >= 1.4 && ratio <= 1.8,
@@ -446,8 +443,8 @@ ok((await panel.count()) === 1, '群设置面板已打开');
 console.log('\n[3] 设置页：Agent API Key');
 
 await go('/settings');
-// 切到「登录配置」分区
-await page.getByRole('button', { name: /登录配置/ }).first().click();
+// 通过稳定的分区标识打开「账号与服务」。
+await page.locator('[data-settings-section="login"]').first().click();
 await page.waitForTimeout(500);
 
 ok((await page.locator('[data-agent-credentials-section]').count()) === 1, '登录配置里有「Agent API Key」分区');

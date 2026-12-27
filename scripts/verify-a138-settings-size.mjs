@@ -158,14 +158,14 @@ const ABOUT_FIXTURE = {
 /**
  * 更新区需要「有可用版本」态，但浏览器开发态没有 preload。
  *
- * 注意：**不能**用 addInitScript 在应用启动前塞 `window.clab` —— 主程序会据此
- * 走桌面分支，`/settings` 反而不渲染。这里等设置弹窗起来之后再补桥，
- * 「关于」分区是点击时才挂载，届时读到的就是这份固定状态。
+ * 标题栏、侧栏和关于页共用首次订阅，必须在渲染前提供更新状态。
+ * 与 verify-update-notice 一样，同时提供桌面分支初始化用的主题接口。
  */
 async function installUpdateBridge(page, fixture) {
-  await page.evaluate(f => {
+  await page.addInitScript(f => {
     const state = f.updateState;
     window.clab = {
+      setTheme() {},
       appInfo: async () => f.appInfo,
       update: {
         getState: async () => state,
@@ -387,6 +387,16 @@ console.log('\n[2] 固定高度后「还有更多」的信号仍按真实溢出�
     '「外观」的渐隐与真实溢出量一致',
     appearance ? `溢出 ${appearance.overflow}px, fade=${appearance.fade}` : '量不到');
 
+  const fonts = page.locator('[data-typography]');
+  const preview = () => fonts.locator('.settings-font-preview').evaluate(n =>
+    [n, n.querySelector('code')].map(el => getComputedStyle(el).fontSize).join('/'));
+  ok(await preview() === '14px/12px', '外观预览使用对话和代码默认字号');
+  await fonts.locator('[data-font-row="chat"] input[type="number"]').fill('19');
+  await fonts.locator('[data-font-row="code"] .settings-font-size button').last().click();
+  ok(await preview() === '19px/13px', '分别输入和点按即可实时调整对话与代码字号');
+  await fonts.locator('.settings-font-heading button').click();
+  ok(await preview() === '14px/12px', '恢复文字默认值同步更新预览');
+
   /**
    * 切分区要回到顶部。
    *
@@ -445,8 +455,8 @@ console.log('\n[4] 关于页三段式：版本条单行、说明进弹层、隐�
 {
   const viewport = { width: 1440, height: 900 };
   const { ctx, page } = await newPage(viewport, { theme: 'light' });
-  await openSettings(page);
   await installUpdateBridge(page, ABOUT_FIXTURE);
+  await openSettings(page);
   await page.locator('[data-settings-section="about"]').first().click();
   await page.waitForTimeout(500);
 
@@ -683,8 +693,8 @@ console.log('\n[4] 关于页三段式：版本条单行、说明进弹层、隐�
 
   /* ── 浅/深主题：配色必须跟着令牌变化 ── */
   const dark = await newPage(viewport, { theme: 'dark' });
-  await openSettings(dark.page);
   await installUpdateBridge(dark.page, ABOUT_FIXTURE);
+  await openSettings(dark.page);
   await dark.page.locator('[data-settings-section="about"]').first().click();
   await dark.page.waitForTimeout(500);
   const darkCard = await dark.page.evaluate(() => {

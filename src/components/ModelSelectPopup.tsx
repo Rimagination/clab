@@ -26,27 +26,48 @@
    推理强度从统一入口进入子视图，手动填模型名从固定入口就地展开输入框。
  */
 
+import { configuredModelExtras, displayModel, modelListKey, modelName, modelSourceHints, uniqueCatalogModels } from '../modelPresentation';
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Brain, Check, ChevronRight, Info, PencilLine, Plus, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Brain, Check, ChevronRight, Infinity as InfinityIcon, Zap, Info, PencilLine, Plus, RotateCcw } from 'lucide-react';
 import { Switch, Tooltip } from 'tdesign-react';
 import type { Model, CliConfiguredModel } from '../types';
 import { modelTagKind } from '../../shared/model-tag';
 import { useTranslation } from '../i18n';
+import { QuotaHint } from './QuotaPace';
 import { ModelAvatar } from './ModelAvatar';
 import './reasoning-slider.css';
 
-export interface ModelSelectPopupProps {
+export function ModelEffortButton({ buttonRef, label, expanded, disabled, onToggle, composer = true }: {
+  buttonRef: RefObject<HTMLButtonElement>; label?: string; expanded: boolean;
+  disabled?: boolean; onToggle: () => void; composer?: boolean;
+}) {
+  const { t } = useTranslation();
+  const text = label ?? t('chat.input.default');
+  return <button type="button" ref={buttonRef} data-model-effort title={t('chat.input.reasoning')}
+    aria-label={t('chat.input.reasoning') + ' ' + text}
+    aria-haspopup="dialog" aria-expanded={expanded} disabled={disabled}
+    onPointerDown={event => { if (composer && event.button === 0) { event.preventDefault(); onToggle(); } }}
+    onClick={event => { if (!composer || event.detail === 0) onToggle(); }}
+    className="clab-chip h-8 shrink-0 rounded-lg px-1.5 text-body text-[var(--td-text-color-secondary)]">
+    {text}
+  </button>;
+}
+
+export type ModelSelectPopupProps = ({ inline: true; anchor?: never; triggerRef?: never } | {
+  inline?: false; anchor: DOMRect; triggerRef: RefObject<HTMLButtonElement>;
+}) & {
+  agentId?: string;
   models: Model[];
   value: string;
   /**
-   * 「本机 CLI 配置里写过的模型名」（自动发现并可选）。
-   *
-   * 只是配置里写过的名字，**不代表账号真有权益、也不代表 CLI 现在还认** ——
-   * 界面单独成一组、标「未验证」，选中只是把 id 原样透传给 CLI。
-   * 与 `models` / `readonly` 那套闸门完全独立；不传 / 空数组 = 不渲染这一组。
+   * 本机配置和自定义路由仅补充目录未列出的完整 ID。
+   * 可切换时单独成组，标明来源和「未验证」，选中后原样传递 ID。
    */
   configuredModels?: CliConfiguredModel[];
+  /** A scope may inherit its parent's model. An empty value clears only that scope. */
+  inheritLabel?: string;
+  modelTitle?: string;
   onChange: (modelId: string) => void;
   onSetModelEnabled?: (modelId: string, enabled: boolean) => Promise<void>;
   onClose: () => void;
@@ -54,9 +75,9 @@ export interface ModelSelectPopupProps {
   onAddModel: () => void;
   onRefresh?: () => void;
   refreshing?: boolean;
-  anchor: DOMRect;
-  triggerRef: RefObject<HTMLButtonElement>;
-  reasoning?: NonNullable<Model['reasoning']> & { value: string; onChange: (value: string) => void };
+  reasoningView?: boolean;
+  onReasoningViewChange?: (open: boolean) => void;
+  reasoning?: NonNullable<Model['reasoning']> & { modelName?: string; value: string; onChange: (value: string) => void };
   /**
    * 只读清单（A151）。
    *
@@ -116,15 +137,19 @@ function tagStyle(tag: NonNullable<Model['tag']>): React.CSSProperties {
 }
 
 export function ModelSelectPopup({
-  models: allModels,
+  agentId,
+  models: rawModels,
   value,
-  configuredModels = [],
+  configuredModels: rawConfigured,
+  inheritLabel,
+  modelTitle,
   onChange,
   onSetModelEnabled,
   onClose,
   onAddModel,
   onRefresh,
   refreshing,
+  inline,
   anchor,
   readonly = false,
   note,
@@ -132,19 +157,33 @@ export function ModelSelectPopup({
   onSelectUnverified,
   manual = false,
   reasoning,
+  reasoningView,
+  onReasoningViewChange,
   triggerRef,
 }: ModelSelectPopupProps) {
   const { t } = useTranslation();
+  const allModels = useMemo(() => uniqueCatalogModels(rawModels).map(displayModel), [rawModels]);
+  const configuredModels = useMemo(() => configuredModelExtras(rawModels, rawConfigured).map(m => ({
+    ...m, label: modelName(m.id, m.label),
+  })), [rawModels, rawConfigured]);
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const effortTrackRef = useRef<HTMLDivElement>(null);
-  const [view, setView] = useState<'models' | 'reasoning'>('models');
+  const [localReasoning, setLocalReasoning] = useState(false);
+  const setReasoningView = onReasoningViewChange ?? setLocalReasoning;
   const [managingModels, setManagingModels] = useState(false);
   const [savingModel, setSavingModel] = useState(false);
   const [manageError, setManageError] = useState(false);
   const [dragPosition, setDragPosition] = useState<number | null>(null);
-  const showReasoning = view === 'reasoning' && !!reasoning;
-  const models = useMemo(() => allModels.filter(model => model.enabled !== false), [allModels]);
+  const showReasoning = (reasoningView ?? localReasoning) && !!reasoning;
+  const models = useMemo(() => {
+    const enabled = allModels.filter(model => model.enabled !== false);
+    if (inheritLabel && !readonly) enabled.unshift({ modelId: '', name: inheritLabel });
+    return enabled;
+  }, [allModels, inheritLabel, readonly]);
+  const visibleCount = models.length + (readonly ? 0 : configuredModels.length);
+  const sources = useMemo(() => modelSourceHints(models, readonly ? [] : configuredModels), [models, configuredModels, readonly]);
+  const selectedKey = modelListKey(readonly ? currentId || '' : value);
 
   const showMultipliers = !!onSetModelEnabled || allModels.some(m => m.multiplier);
   function renderMultiplier(model: Model) {
@@ -190,7 +229,7 @@ export function ModelSelectPopup({
   // 原来 TDesign Select 自带方向键 + 回车，换成自绘后这部分能力不能丢，
   // 否则「只能用鼠标」是一次静默的可用性回退。
   const [cursor, setCursor] = useState(() => {
-    const i = models.findIndex(m => m.modelId === value);
+    const i = models.findIndex(m => modelListKey(m.modelId) === selectedKey);
     return i >= 0 ? i : 0;
   });
 
@@ -223,6 +262,7 @@ export function ModelSelectPopup({
     setManualCanForce(false);
     try {
       const r = await onSelectUnverified(v);
+      if (!panelRef.current) return;
       if (r.ok) {
         onChange(v);
         onClose();
@@ -237,7 +277,7 @@ export function ModelSelectPopup({
 
   const selectModel = (id: string) => {
     onChange(id);
-    setView('models');
+    setReasoningView(false);
     onClose();
   };
 
@@ -248,6 +288,7 @@ export function ModelSelectPopup({
       setVerifyError('');
       try {
         const r = await onSelectUnverified(m.modelId);
+        if (!panelRef.current) return;
         if (r.ok) selectModel(m.modelId);
         else setVerifyError(r.message || t('chat.input.manualUnavailable'));
       } finally {
@@ -260,38 +301,45 @@ export function ModelSelectPopup({
 
   // 模型列表在视图中时，把当前模型滚进可见区，并让键盘游标可直接接管。
   useEffect(() => {
-    if (managingModels || showReasoning) return;
+    if (showReasoning) {
+      const slider = panelRef.current?.querySelector<HTMLInputElement>('[data-reasoning-slider]');
+      if (slider && !triggerRef?.current?.matches(':focus-visible')) slider.dataset.pointerFocus = 'true';
+      slider?.focus({ preventScroll: true });
+      return;
+    }
+    if (managingModels) return;
     const el = listRef.current?.querySelector<HTMLElement>('[data-model-row="1"]') ??
       listRef.current?.querySelector<HTMLElement>('[data-model-row]');
     el?.scrollIntoView({ block: 'nearest' });
     const active = document.activeElement;
-    if (!panelRef.current?.contains(active) || active === panelRef.current || active === triggerRef.current) {
+    if (!panelRef.current?.contains(active) || active === panelRef.current || active === triggerRef?.current) {
       (el ?? panelRef.current)?.focus({ preventScroll: true });
     }
   }, [showReasoning, managingModels, triggerRef, value]);
 
   const openReasoning = () => {
-    setView('reasoning');
+    setReasoningView(true);
     panelRef.current?.focus({ preventScroll: true });
   };
   const backToModels = () => {
-    setView('models');
+    setReasoningView(false);
     panelRef.current?.focus({ preventScroll: true });
   };
 
   // 只在指针落到弹层和触发器之外时关闭。
   useEffect(() => {
+    if (inline) return; // 群聊由外层点名菜单处理关闭。
     const onDown = (e: PointerEvent) => {
       const path = e.composedPath();
       if ((panelRef.current && path.includes(panelRef.current)) ||
-          (triggerRef.current && path.includes(triggerRef.current))) return;
+          (triggerRef?.current && path.includes(triggerRef.current.closest('[data-composer-model]') ?? triggerRef.current))) return;
       onClose();
     };
     // 用 pointerdown 而不是 click：click 要等松开，期间浮层还挂着，
     // 用户会看到「点了没反应」再到下一步才消失。
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);
-  }, [onClose, triggerRef]);
+  }, [inline, onClose, triggerRef]);
 
   // Esc 返回或关闭。方向键和回车只在模型列表中用于选模型。
   useEffect(() => {
@@ -307,7 +355,7 @@ export function ModelSelectPopup({
           backToModels();
           return;
         }
-        if (panelRef.current?.contains(document.activeElement)) triggerRef.current?.focus();
+        if (panelRef.current?.contains(document.activeElement)) triggerRef?.current?.focus();
         onClose();
         return;
       }
@@ -322,7 +370,7 @@ export function ModelSelectPopup({
         listRef.current?.querySelectorAll<HTMLButtonElement>('[data-model-row]')[next]?.focus();
         return;
       }
-      if (e.key === 'Enter' && !modelRow && target !== triggerRef.current) {
+      if (e.key === 'Enter' && !modelRow && target !== triggerRef?.current) {
         e.preventDefault();
         const m = models[cursor];
         if (m) void pick(m);
@@ -335,17 +383,23 @@ export function ModelSelectPopup({
   }, [cursor, models, manual, onChange, onClose, readonly, triggerRef, verifying, onSelectUnverified,
     showReasoning, managingModels]);
 
-  const width = Math.min(PANEL_WIDTH, window.innerWidth - 24);
-  const left = Math.max(12, Math.min(anchor.right - width, window.innerWidth - width - 12));
-  const roomAbove = anchor.top - 20;
-  const roomBelow = window.innerHeight - anchor.bottom - 20;
+  const width = Math.min(showReasoning ? 280 : PANEL_WIDTH, window.innerWidth - 24);
+  const left = Math.max(12, Math.min((anchor?.right ?? 0) - width, window.innerWidth - width - 12));
+  const roomAbove = (anchor?.top ?? 0) - 20;
+  const roomBelow = window.innerHeight - (anchor?.bottom ?? 0) - 20;
   const opensUp = roomAbove >= roomBelow;
-  const steps = [{ value: '', label: t('chat.input.default') }, ...(reasoning?.levels ?? [])];
-  const currentEffortLabel = steps.find(level => level.value === (reasoning?.value ?? ''))?.label ?? t('chat.input.default');
+  const modelId = readonly ? currentId || value : value;
+  const currentName = reasoning?.modelName || allModels.find(m => m.modelId === modelId)?.name ||
+    configuredModels.find(m => m.id === modelId)?.label || modelName(modelId);
+  const persistent = reasoning?.levels.find(level => level.value === 'persistent');
+  const isPersistent = !!persistent && reasoning?.value === persistent.value;
+  const steps = [{ value: '', label: t('chat.input.default') }, ...(reasoning?.levels ?? []).filter(level => level !== persistent)];
   const maxStep = steps.length - 1;
-  const savedStep = Math.max(0, steps.findIndex(level => level.value === reasoning?.value));
+  const savedStep = isPersistent ? maxStep : Math.max(0, steps.findIndex(level => level.value === reasoning?.value));
+  const currentEffortLabel = isPersistent ? persistent.label : steps[savedStep].label;
   const position = dragPosition ?? savedStep;
   const stepIndex = Math.round(position);
+  const previewLabel = dragPosition === null ? currentEffortLabel : steps[stepIndex].label;
   const defaultEffort = reasoning?.levels.find(level => level.value === reasoning.defaultLevel);
   const positionAt = (clientX: number) => {
     const track = effortTrackRef.current?.getBoundingClientRect();
@@ -356,18 +410,20 @@ export function ModelSelectPopup({
     if (next !== undefined && next !== reasoning?.value) reasoning?.onChange(next);
   };
 
-  return createPortal(
+  const panel = (
     <div
       ref={panelRef}
       tabIndex={-1}
-      role="dialog"
-      aria-label={t(managingModels ? 'chat.input.manageModels' : showReasoning ? 'chat.input.modelAndReasoning' : 'chat.input.chooseModel')}
+      role={inline ? "group" : "dialog"}
+      aria-label={modelTitle ?? t(managingModels ? 'chat.input.manageModels' : showReasoning ? 'chat.input.modelAndReasoning' : 'chat.input.chooseModel')}
       data-model-popup
+      data-effort-card={showReasoning || undefined}
       data-model-popup-manual={manual ? '1' : '0'}
-      className="clab-choice-panel fixed z-[60] flex flex-col overflow-y-auto overscroll-contain rounded-xl shadow-popup outline-none"
-      style={{
+      className={inline ? "flex min-h-0 flex-col overflow-y-auto overscroll-contain outline-none"
+        : "clab-choice-panel fixed z-[60] flex flex-col overflow-y-auto overscroll-contain rounded-xl shadow-popup outline-none"}
+      style={inline ? undefined : {
         left,
-        ...(opensUp ? { bottom: window.innerHeight - anchor.top + 8 } : { top: anchor.bottom + 8 }),
+        ...(opensUp ? { bottom: window.innerHeight - (anchor?.top ?? 0) + 8 } : { top: (anchor?.bottom ?? 0) + 8 }),
         maxHeight: Math.max(0, opensUp ? roomAbove : roomBelow),
         width,
         border: '1px solid var(--tc-edge-strong)',
@@ -390,7 +446,7 @@ export function ModelSelectPopup({
             {allModels.map(model => (
               <div key={model.modelId} className="flex min-h-9 items-center gap-2 rounded-md px-2"
                 data-model-switch={model.modelId}>
-                <ModelAvatar id={model.modelId} name={model.name} provider={model.providerName} />
+                <ModelAvatar agentId={agentId} id={model.modelId} name={model.name} provider={model.providerName} />
                 <span className="min-w-0 flex-1 truncate text-body" title={model.name}>{model.name}</span>
                 {renderMultiplier(model)}
                 <Switch className="tc-switch-hit" size="small" aria-label={model.name} aria-checked={model.enabled !== false} value={model.enabled !== false}
@@ -403,81 +459,88 @@ export function ModelSelectPopup({
           </p>}
         </>
       ) : reasoning && showReasoning ? (
-        <section className="shrink-0 p-3" data-reasoning-select
-          aria-label={t('chat.input.reasoning')}>
-          <div className="flex items-center gap-1.5">
-            <button type="button" data-back-to-models onClick={backToModels}
-              aria-label={t('chat.input.chooseModel')} title={t('chat.input.chooseModel')}
-              className="grid h-8 w-8 shrink-0 place-items-center rounded-md hover:bg-[var(--tc-fill-hover)]">
-              <ArrowLeft size={16} aria-hidden="true" />
-            </button>
-            <span className="flex items-center gap-1.5 text-body font-medium">
-              <Brain size={14} aria-hidden="true" />
-              {t('chat.input.reasoning')}
-            </span>
-            <span className="clab-effort-value ml-auto text-body font-semibold" data-effort-label>
-              {steps[stepIndex].label}
-            </span>
+        <section className="clab-effort-card" data-reasoning-select aria-label={t('chat.input.reasoning')}>
+          <div className="clab-effort-heading">
+            <Zap size={16} fill="currentColor" aria-hidden="true" />
+            <div className="min-w-0 text-center">
+              <div className="clab-effort-value text-body-lg font-semibold" data-effort-label>{previewLabel}</div>
+              <button type="button" data-back-to-models onClick={backToModels}
+                aria-label={t('chat.input.chooseModel')} title={currentName || t('chat.input.chooseModel')}
+                className="clab-effort-model text-secondary">
+                <span className="truncate">{currentName || t('chat.input.chooseModel')}</span>
+                <ChevronRight size={13} className="shrink-0" aria-hidden="true" />
+              </button>
+            </div>
             <button type="button" data-reset-effort
               aria-label={t('chat.input.resetReasoning')} title={t('chat.input.resetReasoning')}
-              disabled={stepIndex === 0} onClick={() => reasoning.onChange('')}
-              className="grid h-8 w-8 place-items-center rounded-md text-[var(--td-text-color-secondary)] enabled:hover:bg-[var(--tc-fill-hover)] disabled:opacity-40">
-              <RotateCcw size={14} aria-hidden="true" />
+              disabled={!reasoning.value} onClick={() => reasoning.onChange('')}
+              className="tc-icon-btn h-8 w-8 disabled:opacity-40">
+              <RotateCcw size={16} aria-hidden="true" />
             </button>
           </div>
-          <div className="clab-effort-slider" data-dragging={dragPosition !== null || undefined}
-            style={{ '--effort-position': `${maxStep ? position / maxStep * 100 : 0}%` } as CSSProperties}>
-            <input type="range" min={0} max={maxStep} step={1} value={stepIndex}
-              data-reasoning-slider aria-label={t('chat.input.reasoning')} aria-valuetext={steps[stepIndex].label}
-              title={stepIndex === 0 && defaultEffort
-                ? t('chat.input.reasoningDefaultLevel', { level: defaultEffort.label })
-                : reasoning.levels[stepIndex - 1]?.description}
-              className="clab-effort-slider__input"
-              onChange={event => commitEffort(event.currentTarget.valueAsNumber)}
-              onKeyDown={event => { delete event.currentTarget.dataset.pointerFocus; }}
-              onBlur={event => { delete event.currentTarget.dataset.pointerFocus; }}
-              onPointerDown={event => {
-                if (!event.isPrimary || event.button !== 0) return;
-                event.preventDefault();
-                event.currentTarget.dataset.pointerFocus = 'true';
-                event.currentTarget.focus({ preventScroll: true });
-                event.currentTarget.setPointerCapture(event.pointerId);
-                setDragPosition(positionAt(event.clientX));
-              }}
-              onPointerMove={event => {
-                if (event.currentTarget.hasPointerCapture(event.pointerId)) setDragPosition(positionAt(event.clientX));
-              }}
-              onPointerUp={event => {
-                if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-                setDragPosition(null);
-                commitEffort(Math.round(positionAt(event.clientX)));
-              }}
-              onLostPointerCapture={() => setDragPosition(null)} />
-            <div className="clab-effort-slider__track" ref={effortTrackRef} aria-hidden="true">
-              <div className="clab-effort-slider__fill">
-                <span key={savedStep} className="clab-effort-slider__sheen" />
-              </div>
-              <div className="clab-effort-slider__ticks">
-                {steps.map((step, index) => <i key={step.value} data-passed={index <= position || undefined} />)}
-              </div>
-              <div className="clab-effort-slider__cursor">
-                <span className="clab-effort-slider__thumb" />
+          <div className="clab-effort-controls">
+            <div className="clab-effort-slider" data-dragging={dragPosition !== null || undefined}
+              style={{ '--effort-position': `${maxStep ? position / maxStep * 100 : 0}%` } as CSSProperties}>
+              <input type="range" min={0} max={maxStep} step={1} value={stepIndex}
+                data-reasoning-slider aria-label={t('chat.input.reasoning')} aria-valuetext={previewLabel}
+                title={stepIndex === 0 && defaultEffort
+                  ? t('chat.input.reasoningDefaultLevel', { level: defaultEffort.label })
+                  : isPersistent ? persistent.description : steps[stepIndex]?.description}
+                className="clab-effort-slider__input"
+                onChange={event => commitEffort(event.currentTarget.valueAsNumber)}
+                onKeyDown={event => {
+                  delete event.currentTarget.dataset.pointerFocus;
+                  if (isPersistent && ['ArrowLeft', 'ArrowDown'].includes(event.key)) {
+                    event.preventDefault();
+                    commitEffort(maxStep);
+                  }
+                }}
+                onBlur={event => { delete event.currentTarget.dataset.pointerFocus; }}
+                onPointerDown={event => {
+                  if (!event.isPrimary || event.button !== 0) return;
+                  event.preventDefault();
+                  event.currentTarget.dataset.pointerFocus = 'true';
+                  event.currentTarget.focus({ preventScroll: true });
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                  setDragPosition(positionAt(event.clientX));
+                }}
+                onPointerMove={event => {
+                  if (event.currentTarget.hasPointerCapture(event.pointerId)) setDragPosition(positionAt(event.clientX));
+                }}
+                onPointerUp={event => {
+                  if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                  setDragPosition(null);
+                  commitEffort(Math.round(positionAt(event.clientX)));
+                }}
+                onLostPointerCapture={() => setDragPosition(null)} />
+              <div className="clab-effort-slider__track" ref={effortTrackRef} aria-hidden="true">
+                <div className="clab-effort-slider__fill">
+                  <span key={savedStep} className="clab-effort-slider__sheen" />
+                </div>
+                <div className="clab-effort-slider__ticks">
+                  {steps.map((step, index) => <i key={step.value} data-passed={index <= position || undefined} />)}
+                </div>
+                <div className="clab-effort-slider__cursor">
+                  <span className="clab-effort-slider__thumb" />
+                </div>
               </div>
             </div>
-          </div>
-          <div className="mt-2 truncate text-center text-caption text-[var(--td-text-color-secondary)]"
-            title={models.find(model => model.modelId === value)?.name || value}>
-            {models.find(model => model.modelId === value)?.name || value}
+            {persistent && <button type="button" className="clab-effort-persistent" data-effort-persistent
+              aria-label={persistent.label} title={persistent.description || persistent.label} aria-pressed={isPersistent}
+              onClick={() => reasoning.onChange(isPersistent ? steps[maxStep].value : persistent.value)}>
+              <InfinityIcon size={17} aria-hidden="true" />
+            </button>}
           </div>
         </section>
       ) : <>
       {/* ── 标题栏 ── */}
-      <div
+      <QuotaHint agentId={agentId} />
+      {!inline && <div
         className="flex shrink-0 items-center gap-1.5 px-3 py-2.5"
         style={{ borderBottom: '1px solid var(--tc-divider)' }}
       >
-        <span className="text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-          {t('chat.input.chooseModel')}
+        <span className="min-w-0 truncate text-body font-medium" title={modelTitle} style={{ color: 'var(--td-text-color-primary)' }}>
+          {modelTitle ?? t('chat.input.chooseModel')}
         </span>
         <Tooltip
           content={
@@ -492,13 +555,13 @@ export function ModelSelectPopup({
         {/* M-4（审查报告）：模型总数 ≤5 时不显示计数 —— 两个模型配一个「2」
             是分组开销大于信息量；>5 时计数才值得占一个角。 */}
         <span className="ml-auto text-caption tabular-nums" style={{ color: 'var(--td-text-color-secondary)' }}>
-          {models.length > 5 ? models.length : null}
+          {visibleCount > 5 ? visibleCount : null}
         </span>
-      </div>
+      </div>}
 
       <div ref={listRef} data-model-popup-list="" className="min-h-0 flex-1 overflow-y-auto"
         style={{ maxHeight: LIST_MAX_HEIGHT }}>
-      {!manual && models.length === 0 && (
+      {!inline && !manual && visibleCount === 0 && (
         <p className="px-3 py-3 text-caption text-[var(--td-text-color-secondary)]">
           {t(onSetModelEnabled ? 'chat.input.noEnabledModels' : 'chat.input.modelByAgentHint')}
         </p>
@@ -520,7 +583,7 @@ export function ModelSelectPopup({
             <PencilLine size={15} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true" />
             <span className="min-w-0 flex-1 truncate text-body leading-5">{t('chat.input.manualModel')}</span>
             {value && !manualExpanded && (
-              <span className="max-w-[112px] shrink-0 truncate text-caption text-[var(--td-text-color-secondary)]">{value}</span>
+              <span className="max-w-[112px] shrink-0 truncate text-caption text-[var(--td-text-color-secondary)]">{modelName(value)}</span>
             )}
             <ChevronRight size={14}
               className={`shrink-0 text-[var(--td-text-color-secondary)] transition-transform ${manualExpanded ? 'rotate-90' : ''}`}
@@ -540,11 +603,12 @@ export function ModelSelectPopup({
               id="clab-manual-model"
               data-model-manual-input
               value={manualValue}
-              onChange={e => setManualValue(e.target.value)}
+              disabled={manualBusy}
+              onChange={e => { setManualValue(e.target.value); setManualMsg(''); setManualCanForce(false); }}
               onKeyDown={e => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  void confirmManual();
+                  if (!e.nativeEvent.isComposing) void confirmManual();
                 }
               }}
               placeholder={t('chat.input.manualModelPlaceholder')}
@@ -594,14 +658,16 @@ export function ModelSelectPopup({
           /* 只读时「选中」的语义换成「当前用的是这条」：`value` 是会话里
              真正要传给 CLI 的模型，只读清单根本没有那个值（传下去也不生效），
              所以这里高亮的是 Agent 自己配置里最近用过的那一条。 */
-          const isCurrent = readonly && !!currentId && m.modelId === currentId;
-          const selected = readonly ? isCurrent : m.modelId === value;
+          const matches = modelListKey(m.modelId) === selectedKey;
+          const isCurrent = readonly && !!currentId && matches;
+          const selected = readonly ? isCurrent : matches;
           return (
             <button
               key={m.modelId}
               type="button"
-              role="option"
-              aria-selected={selected}
+              role={inline ? undefined : "option"}
+              aria-pressed={inline ? selected : undefined}
+              aria-selected={inline ? undefined : selected}
               aria-disabled={readonly || undefined}
               data-model-row={selected ? '1' : '0'}
               data-model-id={m.modelId}
@@ -633,9 +699,11 @@ export function ModelSelectPopup({
                 cursor: readonly ? 'default' : 'pointer',
               }}
             >
-              <ModelAvatar id={m.modelId} name={m.name} provider={m.providerName} />
+              {inheritLabel && !m.modelId ? <RotateCcw size={16} className="shrink-0" aria-hidden="true" />
+                : <ModelAvatar agentId={agentId} id={m.modelId} name={m.name} provider={m.providerName} />}
               <span className="flex min-w-0 flex-1 items-center gap-1.5">
                 <span className="truncate text-body leading-5">{m.name}</span>
+                {sources.get(m.modelId) && <span data-model-source className="max-w-[40%] truncate text-caption text-[var(--td-text-color-secondary)]">{sources.get(m.modelId)}</span>}
                 {m.tag && (
                   <span
                     className="shrink-0 rounded px-1 text-caption"
@@ -683,20 +751,14 @@ export function ModelSelectPopup({
       </div>
       )}
 
-      {/* ── 本机 CLI 配置（独立分组）──
-          这些名字来自本机各家 CLI 配置 / 通用环境变量，只是「写过的名字」，
-          不代表账号真有权益、也不代表 CLI 现在还认 —— 一律标「未验证」，
-          选中只是把 id 原样透传给 CLI。
-          只读清单**不渲染**这个可点分组（最多显示、但行不可点，这里选择不显示）；
-          分组为空时整块不渲染（data-configured-group 不存在）。 */}
+      {/* 配置中的补充项只用于可切换的菜单，不能推断账号权限。 */}
       {!readonly && configuredModels.length > 0 && (
         <div
           data-configured-group
           className="shrink-0"
           style={{ borderTop: '1px solid var(--tc-divider)' }}
         >
-          {/* M-4：同主清单 —— 组内 ≤5 条时不显示分组标题与计数，直接列模型；
-              行上各自的「未验证」标与来源行已经说清这些是什么。 */}
+          {/* M-4：每行已标明来源和验证状态，小组省略标题与计数。 */}
           {configuredModels.length > 5 && (
             <div className="flex items-center gap-1.5 px-3 pt-2 pb-1">
               <span
@@ -715,7 +777,7 @@ export function ModelSelectPopup({
           )}
           <div className={configuredModels.length > 5 ? 'pb-1' : 'py-1'}>
             {configuredModels.map((m) => {
-              const selected = m.id === value;
+              const selected = modelListKey(m.id) === selectedKey;
               return (
               <button
                 key={m.id}
@@ -733,9 +795,10 @@ export function ModelSelectPopup({
                   cursor: 'pointer',
                 }}
               >
-                <ModelAvatar id={m.id} name={m.label || m.id} />
+                <ModelAvatar agentId={agentId} id={m.id} name={m.label || m.id} />
                 <span className="flex min-w-0 flex-1 items-center gap-1.5">
                   <span className="truncate text-body leading-5">{m.label || m.id}</span>
+                  {sources.get(m.id) && <span data-model-source className="max-w-[40%] truncate text-caption text-[var(--td-text-color-secondary)]">{sources.get(m.id)}</span>}
                   <span
                     className="shrink-0 rounded px-1 text-caption"
                     style={{
@@ -744,7 +807,7 @@ export function ModelSelectPopup({
                     }}
                     data-configured-unverified
                   >
-                    {t('chat.input.unverified')}
+                    {t(m.source.startsWith('用户自定义路由') ? 'chat.input.customUnverified' : 'chat.input.localUnverified')}
                   </span>
                 </span>
                 {selected && <Check size={14} className="shrink-0" style={{ color: 'var(--td-brand-color)' }} />}
@@ -813,7 +876,7 @@ export function ModelSelectPopup({
         </div>
       </div>
       </>}
-    </div>,
-    triggerRef.current?.closest('dialog[open]') ?? document.body
+    </div>
   );
+  return inline ? panel : createPortal(panel, triggerRef.current?.closest('dialog[open]') ?? document.body);
 }

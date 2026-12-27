@@ -134,7 +134,7 @@ const TOOLS = [
   {
     name: 'send_session_message',
     description:
-      '向另一个 Clab 一对一会话发消息或订阅其空闲通知。目标空闲时立即作为新一轮后台执行（权限沿用目标会话自身设置，不能提权）；' +
+      '向另一个 Clab 一对一会话发消息或订阅其空闲通知。目标空闲时作为新一轮后台执行，委派任务跟随助理本轮权限，普通会话保留原权限。' +
       '目标运行中则按顺序排队（返回 delivery="queued"、queued=true），当前回合结束后自动投递。' +
       '若目标会话正在用 ask_caller 等待你的回复，普通 message 会直接作为答案送回它的 ask_caller（delivery="question-answered"，不另起回合），' +
       '除非传 forceTurn=true；也可显式传 questionId 指定回答哪一条提问。' +

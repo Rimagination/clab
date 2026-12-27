@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, ChevronLeft, ChevronRight, Download, FileArchive, Globe2, LoaderCircle, Music2, Play, RotateCw } from 'lucide-react';
-import { MessagePlugin } from 'tdesign-react';
-import { CHAT_DOCUMENT_PATH } from '../../shared/chat-media';
+import { ArrowUpRight, ChevronLeft, ChevronRight, FileArchive, Globe2, Music2, Play } from 'lucide-react';
+import { ChatFileCard, type InlineFileLink } from './ChatFileCard';
 import { validVideoId, VIDEO_PREVIEW_PATH, type VideoPreview } from '../../shared/video-preview';
 import { api } from '../api';
-import { mediaTime, saveChatFile } from '../answer/media';
+import { mediaTime } from '../answer/media';
 import { openAnswerLink } from '../answer/linkRouter';
 import type { AnswerLinkItem } from '../answer/renderPlan';
 import { resourceInfo, type Resource } from '../answer/resources';
@@ -111,46 +110,40 @@ function VideoDeck({ items }: { items: Resource[] }) {
   </div>;
 }
 
-function ResourceCard({ item, messageId }: { item: Resource; messageId?: string }) {
-  const { t } = useTranslation();
-  const [state, setState] = useState<'ready' | 'saving' | 'failed'>('ready');
-  const busy = state === 'saving';
-  const content = item.video ? <VideoFace item={item} large={false} /> : <>
+function ResourceCard({ item, messageId, fileLinks }: {
+  item: Resource; messageId?: string; fileLinks?: Map<number, InlineFileLink>;
+}) {
+  const index = item.fileIndex;
+  if (item.localFile) return <ChatFileCard item={item} messageId={messageId}
+    inlineRef={fileLinks && index != null ? actions => {
+      if (actions) fileLinks.set(index, actions);
+      else fileLinks.delete(index);
+    } : undefined} />;
+  return <ExternalCard item={item}>{item.video ? <VideoFace item={item} large={false} /> : <>
     <WebCover item={item} />
     <span className="tc-resource-copy">
       <span className="tc-answer-linkcard-title">{item.title}</span>
-      <span className="tc-answer-linkcard-host">{state === 'failed' ? t('chat.answer.retryFile')
-        : busy ? t('chat.answer.savingFile') : item.source}</span>
+      <span className="tc-answer-linkcard-host">{item.source}</span>
     </span>
-  </>;
-  if (!item.localFile) return <ExternalCard item={item}>{content}</ExternalCard>;
-
-  async function download() {
-    if (!messageId || busy) return;
-    setState('saving');
-    try {
-      await saveChatFile(CHAT_DOCUMENT_PATH + '?' + new URLSearchParams({ messageId, source: item.url }),
-        item.source, 'application/octet-stream');
-      setState('ready');
-    } catch {
-      setState('failed');
-      MessagePlugin.error(t('chat.answer.documentUnavailable'));
-    }
-  }
-  const Action = busy ? LoaderCircle : state === 'failed' ? RotateCw : Download;
-  return <button type="button" className="tc-answer-linkcard" data-answer-document-card data-resource-kind={item.kind} data-status={state}
-    title={item.localFile} aria-label={t('chat.answer.downloadDocument', { name: item.title })}
-    disabled={busy || !messageId} aria-busy={busy} onClick={download}>
-    {content}<Action className="tc-resource-action" size={14} aria-hidden="true" />
-  </button>;
+  </>}</ExternalCard>;
 }
 
-export function AnswerLinkCards({ items, messageId }: { items: AnswerLinkItem[]; messageId?: string }) {
-  const resources = items.map(resourceInfo);
-  if (resources.length && resources.every(item => item.video)) return <VideoDeck items={resources} />;
-  return <div className="tc-resources">
-    <div className="tc-answer-links" data-answer-links={items.length}>
-      {resources.map((item, index) => <ResourceCard key={item.url + '#' + index} item={item} messageId={messageId} />)}
+export function AnswerLinkCards({ items, messageId, fileLinks }: {
+  items: AnswerLinkItem[]; messageId?: string; fileLinks?: Map<number, InlineFileLink>;
+}) {
+  const resources: Resource[] = [];
+  const inline = [];
+  for (const item of items.map(resourceInfo)) {
+    const index = item.fileIndex;
+    if (fileLinks && index != null && item.kind === 'image' && item.linkedFile) {
+      inline.push(<ResourceCard key={item.url} item={item} messageId={messageId} fileLinks={fileLinks} />);
+    } else resources.push(item);
+  }
+  if (!resources.length) return <>{inline}</>;
+  if (resources.every(item => item.video)) return <>{inline}<VideoDeck items={resources} /></>;
+  return <>{inline}<div className="tc-resources">
+    <div className="tc-answer-links" data-answer-links={resources.length}>
+      {resources.map((item, index) => <ResourceCard key={item.url + '#' + index} item={item} messageId={messageId} fileLinks={fileLinks} />)}
     </div>
-  </div>;
+  </div></>;
 }

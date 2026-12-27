@@ -10,6 +10,7 @@ export interface ChildNode {
   agentId: string;
   status: ChildStatus;
   waiting?: AssistantTask['waiting'];
+  waitingId?: AssistantTask['waitingId'];
   version: string;
   updated: string;
   count: number;

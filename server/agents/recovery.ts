@@ -12,44 +12,56 @@
  *      跑不通的 `xxx login`。
  */
 import { workbuddyState } from './wbProductProfile.js';
+import { modelRejected } from '../../shared/failed-turn.js';
 import { isNativeSessionMissingError } from '../../shared/diagnostics.js';
 
 /** 每个 Agent 的「怎么恢复」一句话。键与定义表 id 一致。 */
 const RECOVERY_HINTS: Record<string, string> = {
   workbuddy:
     '点「去登录」在应用内完成一次授权（登录态独立保存，不影响桌面端）；也可在「设置 → 登录配置 → Agent API Key」填 CODEBUDDY_API_KEY',
-  codex: '在终端运行 `codex login`（登录态写入 ~/.codex/auth.json），或设置 OPENAI_API_KEY',
+  codex: '在 Codex 名片点「登录」，在浏览器中确认 OpenAI 账号。也可以填写 OPENAI_API_KEY。',
   gemini:
     '填写 Google AI Studio API Key。使用 Google 个人账号时，请通过 Antigravity 登录。',
   opencode:
-    '在终端运行 `opencode auth login`（凭据写入 ~/.local/share/opencode/auth.json）；免费模型额度用尽时等待重置或换模型',
+    '在 OpenCode 名片点「登录」，选择服务商。免费模型额度用尽时可换模型或等待重置。',
   claude:
-    'CLI 登录失效时，在 Clab 的 Claude Code 资料页登录，或运行 `claude auth login`。使用 Claude Console 时可在资料页填写 API Key。',
+    '在 Claude Code 名片重新登录。使用 Claude Console 时可在名片填写 API Key。',
   hermes:
-    '重启 Hermes 后端（终端运行 `hermes gateway restart`）或 Hermes 桌面端后重试；若提示未登录，再在终端运行 `hermes`（凭据在 ~/.hermes/auth.json 或 %LOCALAPPDATA%/hermes/auth.json）',
-  cursor: '在终端运行 `cursor-agent login`，或在「设置 → 登录配置 → Agent API Key」填 CURSOR_API_KEY',
+    '在 Hermes 名片点「登录」，选择服务商并配置模型，然后重新检测。',
+  cursor: '在 Cursor 名片点「登录」，或在「设置 → 登录配置 → Agent API Key」填 CURSOR_API_KEY。',
   qoder:
     '在 Clab 点「授权 CLI」，按 Qoder 的提示完成授权。',
   'qoder-cn':
-    '用 Qoder CN 自己的命令行入口完成授权，再回到 Clab 重新探测。',
+    '在 Qoder CN 名片点「登录」，用国内账号完成授权。',
   doubao:
     '在「设置 → 登录配置 → Agent API Key」填 ARK_API_KEY（或 DOUBAO_API_KEY）',
-  zcode: '打开 ZCode 桌面端重新登录（凭据在 ~/.zcode/cli/config.json），然后点「重新探测」',
+  zcode: '在 ZCode 名片点「登录」，选择 Z.AI 或 BigModel。也可绑定共享模型。',
   kimicode:
     '在「设置 → 登录配置 → Agent API Key」填 MOONSHOT_API_KEY（或 KIMI_API_KEY）；注意它和 Kimi Code 的登录态不通用',
-  pi: 'pi 的模型由它自己的 provider 配置管理（实测 sensenova 等已可用）：在终端运行 `pi` 后用 `/login`，或编辑其 provider 配置；也可设对应 API Key（如 DEEPSEEK_API_KEY）',
+  pi: '在 Pi 名片点「登录」，再点「选择服务商」。也可以在 Clab 绑定共享模型。',
   antigravity:
-    '在 Clab 通讯录中打开 Antigravity 登录，也可在终端运行 `agy acp --login`。',
+    '在 Clab 通讯录中打开 Antigravity 名片并登录。',
   'muse-code':
     '在 Muse Code 名片中点「登录」，核对授权码并在 Meta 页面确认。若 Meta 提示当前地区不支持 Model API，本次授权无法完成。',
   kimicli:
-    '在终端运行 `kimi login`（凭据写入 ~/.kimi-code/credentials/kimi-code.json）',
+    '在 Kimi Code 名片点「登录」，按提示确认设备码。',
+  'deepseek-harness': '在 Clab 绑定共享模型，或在 DeepSeek Harness 桌面版完成账号授权后重新检测。',
+  'codebuddy-code': '在 CodeBuddy Code 名片点「登录」或配置 API Key 和服务地址。',
+  'glm-acp-agent': '在 GLM 名片中配置 Z.AI API Key，或点「登录」完成设置。',
+  'github-copilot': '在 GitHub Copilot 名片点「登录」，按提示确认设备码。',
+  'devin-cli': '在 Devin 名片点「登录」，按提示完成授权。',
+  'qwen-code': '在 Qwen Code 名片点「登录」，选择账号或模型服务。',
+  'grok-build': '在 Grok 名片点「登录」，按提示完成授权。',
+  'minimax-code': '在 MiniMax Code 名片点「登录」，按提示完成授权。',
+  'mimo-desktop': '打开并登录 MiMo Desktop，在 MiMo 名片选择桌面会话后重新检测。',
+  'mimo-code': '在 MiMo Code 名片点「登录」，选择服务商并授权。',
+  deveco: '在 DevEco 名片点「登录」，选择服务商并授权。',
   trae: '在终端运行 `trae` 完成登录后重试',
 };
 
 /** 没有专门话术的自建 Agent 兜底；不假装知道它的登录方式 */
 const FALLBACK_HINT =
-  '在终端手动运行一次该 Agent 的命令查看它自己的报错；若是登录失效，请在该 Agent 内重新登录；然后点「重新探测」';
+  '打开 Agent 名片，查看连接详情。更新登录配置后点「重新检测」。';
 
 export function recoveryHintFor(id: string): string {
   if (id === 'workbuddy') return workbuddyRecoveryHint();
@@ -106,6 +118,7 @@ const NETWORK_RE =
 export function classifyFailure(message: string): FailureKind {
   const text = message ?? '';
   if (isNativeSessionMissingError(text)) return 'session-missing';
+  if (modelRejected(text)) return 'unknown';
   if (QUOTA_RE.test(text)) return 'quota';
   if (AUTH_RE.test(text)) return 'auth';
   if (MISSING_RE.test(text)) return 'not-installed';
@@ -128,6 +141,7 @@ export function failureAdvice(id: string, message: string): string | undefined {
   if (ACP_STAGE_RE.test(message ?? '')) {
     return `这是 ACP 连接/建会话阶段的失败（不是登录问题，先看上面的原始报错）：${hint}`;
   }
+  if (modelRejected(message)) return '请切换到当前账号可用的模型，再重试本轮。';
   const kind = classifyFailure(message);
   switch (kind) {
     case 'quota':

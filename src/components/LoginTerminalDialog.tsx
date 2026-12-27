@@ -63,6 +63,7 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
   const [retryCount, setRetryCount] = useState(0);
   const [error, setError] = useState('');
   const [input, setInput] = useState('');
+  const attempt = useRef('');
   const preRef = useRef<HTMLPreElement>(null);
   const onStatusChangedRef = useRef(onStatusChanged);
   onStatusChangedRef.current = onStatusChanged;
@@ -75,6 +76,7 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
     let finished = false;
     let openedUrl: string | undefined;
     const attemptId = crypto.randomUUID();
+    attempt.current = attemptId;
     const tick = async () => {
       try {
         const r = await api.get('/api/agents/login-terminal/state');
@@ -159,14 +161,15 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
     if (el) el.scrollTop = el.scrollHeight;
   }, [output]);
 
-  const send = () => {
-    const line = input.trim();
-    if (!line) return;
-    void api.post('/api/agents/login-terminal/write', {
+  const send = async (key?: 'up' | 'down' | 'enter' | 'back' | 'provider') => {
+    if (!running || (!key && !input.trim())) return;
+    const response = await api.post('/api/agents/login-terminal/write', {
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ data: line }),
-    }).catch(() => undefined);
-    setInput('');
+      body: JSON.stringify({ agentId: agent.id, attemptId: attempt.current, key, data: key ? '' : input.trim() }),
+    }).catch(() => null);
+    if (!response?.ok) return setError('未能提交，请检查当前登录步骤。');
+    setError('');
+    if (!key) setInput('');
   };
 
   const closeLabel = t(browserAuth ? running ? 'login.browser.cancel' : 'agentDetail.close' : 'login.terminal.close');
@@ -216,7 +219,7 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
             </h3>
             {!browserAuth && (
               <p className="truncate text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                {agent.login?.command} {agent.login?.note ?? ''}
+                {agent.login?.note ?? '按服务商提示完成授权，Clab 会自动重新检测。'}
                 {pty ? '' : ` ${t('login.terminal.pipe')}`}
               </p>
             )}
@@ -274,6 +277,18 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
           </>
         )}
 
+        {!browserAuth && running && pty && (
+          <div className="flex flex-wrap items-center gap-2 px-5 pb-2" data-login-navigation>
+            {(agent.id === 'pi' || agent.id === 'codebuddy-code') && (
+              <button type="button" className="tc-btn-brand" onClick={() => void send('provider')}>
+                {agent.id === 'pi' ? '选择服务商' : '登录账号'}
+              </button>
+            )}
+            {([['up', '上一项'], ['down', '下一项'], ['enter', '确认'], ['back', '返回']] as const).map(([key, label]) => (
+              <button key={key} type="button" className="tc-btn-secondary" onClick={() => void send(key)}>{label}</button>
+            ))}
+          </div>
+        )}
         <div
           className={`flex h-[60px] shrink-0 items-center gap-2 px-5${browserAuth ? ' justify-end' : ''}`}
           style={{ borderTop: '1px solid var(--tc-divider)' }}
@@ -284,7 +299,12 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
                 value={input}
                 onChange={e => setInput(e.target.value)}
                 onKeyDown={e => {
-                  if (e.key === 'Enter') send();
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === 'Enter') void send(!input.trim() && pty ? 'enter' : undefined);
+                  if (pty && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
+                    e.preventDefault();
+                    void send(e.key === 'ArrowUp' ? 'up' : 'down');
+                  }
                 }}
                 placeholder={t('login.terminal.input')}
                 data-login-terminal-input
@@ -292,7 +312,7 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
                 className="h-9 min-w-0 flex-1 rounded-lg px-3 font-mono text-body outline-none"
                 style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}
               />
-              <Button variant="outline" onClick={send} disabled={!running} data-login-terminal-send>
+              <Button variant="outline" onClick={() => void send()} disabled={!running} data-login-terminal-send>
                 {t('login.terminal.send')}
               </Button>
             </>

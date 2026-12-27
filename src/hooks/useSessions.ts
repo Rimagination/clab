@@ -160,7 +160,7 @@ export function useSessions(discussionReady = false) {
   const loadList = useCallback(async (starterOnly: boolean) => {
     const request = starterOnly ? listRequest.current : ++listRequest.current;
     try {
-      const res = await api.get('/api/sessions?includeArchived=1');
+      const res = await api.get('/api/sessions?includeArchived=1&includePreview=1');
       const data = await sessionResult(res);
       if (request !== listRequest.current) return false;
       if (!Array.isArray(data.sessions)) throw new Error('会话列表格式无效');
@@ -194,11 +194,13 @@ export function useSessions(discussionReady = false) {
           systemPrompt: s.system_prompt ?? undefined,
           groupMemory: s.kind === 'group' ? s.group_memory ?? undefined : undefined,
           groupReplyOwner: s.kind === 'group' ? s.group_reply_owner ?? undefined : undefined,
+          groupAutoReview: s.kind === 'group' && s.group_auto_review === 1,
           // 置顶是持久状态，刷新后必须还原，否则「钉住的会话」每次重开都掉下来
           pinned: s.pinned === 1 || s.pinned === true,
           archivedAt: s.archived_at || undefined,
           sidebarSection: s.sidebar_section || undefined,
           messageCount: s.messageCount ?? undefined,
+          preview: s.preview ?? undefined,
           pausedMessageId: s.paused_message_id ?? null,
           // A117：所属项目。漏掉这一行，项目视图按 project_id 分会话会
           // 一个都分不出来（全部落到「未归属」），而列表页看起来完全正常 ——
@@ -262,30 +264,41 @@ export function useSessions(discussionReady = false) {
       if (!Array.isArray(data.messages)) throw new Error('会话消息格式无效');
 
       {
-        const messages: Message[] = data.messages.map((m: any) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-          model: m.model,
-          providerReceipt: m.providerReceipt,
-          // 群聊里这句话是哪个 Agent 说的，前端据此渲染独立气泡
-          agentId: m.author_agent_id ?? undefined,
-          assistantName: m.assistant_name ?? undefined,
-          timestamp: new Date(m.created_at),
-          toolCalls: m.tool_calls || undefined,
-          // 有序块序列（E2）。新消息只有它，老消息为 undefined → 渲染层退回旧字段
-          blocks: Array.isArray(m.blocks) && m.blocks.length > 0 ? m.blocks : undefined,
-          kbRefs: Array.isArray(m.kbRefs) ? m.kbRefs : undefined,
-          // P4-4：生图消息的图片块。后端已解析成数组；这里再兜一层，
-          // 只有确实是数组且非空才带上（坏值不该让整条消息渲染失败）
-          images: Array.isArray(m.images) && m.images.length > 0 ? m.images : undefined,
-          // P6 成本统计：库里有才带。老消息这三列是 NULL，还原成 undefined，
-          // 前端据此不渲染统计行 —— 而不是显示 0 秒 / $0 冒充「这次没花钱」
-          durationMs: typeof m.duration_ms === 'number' ? m.duration_ms : undefined,
-          cost: typeof m.cost === 'number' ? m.cost : undefined,
-          tokens: typeof m.tokens === 'number' ? m.tokens : undefined,
-          note: m.note || (m.role === 'assistant' && !m.author_agent_id && m.blocks?.[0]?.type === 'note') || undefined,
-        }));
+        const messages: Message[] = data.messages.map((m: any) => {
+          // Earlier versions persisted group steering as a Clab note. Only
+          // reinterpret the exact generated form, leaving the archive untouched.
+          const prefix = '本轮补充要求\n';
+          const note = m.blocks?.[0];
+          if (m.role === 'assistant' && !m.author_agent_id && m.blocks?.length === 1 &&
+              note?.type === 'note' && note.speaker === 'clab' && note.text === m.content && m.content?.startsWith(prefix)) {
+            return { id: m.id, role: 'user', content: m.content.slice(prefix.length), timestamp: new Date(m.created_at) };
+          }
+          return {
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            model: m.model,
+            providerReceipt: m.providerReceipt,
+            // 群聊里这句话是哪个 Agent 说的，前端据此渲染独立气泡
+            agentId: m.author_agent_id ?? undefined,
+            assistantName: m.assistant_name ?? undefined,
+            timestamp: new Date(m.created_at),
+            toolCalls: m.tool_calls || undefined,
+            // 有序块序列（E2）。新消息只有它，老消息为 undefined → 渲染层退回旧字段
+            blocks: Array.isArray(m.blocks) && m.blocks.length > 0 ? m.blocks : undefined,
+            kbRefs: Array.isArray(m.kbRefs) ? m.kbRefs : undefined,
+            // P4-4：生图消息的图片块。后端已解析成数组；这里再兜一层，
+            // 只有确实是数组且非空才带上（坏值不该让整条消息渲染失败）
+            images: Array.isArray(m.images) && m.images.length > 0 ? m.images : undefined,
+            // P6 成本统计：库里有才带。老消息这三列是 NULL，还原成 undefined，
+            // 前端据此不渲染统计行 —— 而不是显示 0 秒 / $0 冒充「这次没花钱」
+            durationMs: typeof m.duration_ms === 'number' ? m.duration_ms : undefined,
+            cost: typeof m.cost === 'number' ? m.cost : undefined,
+            tokensPerSecond: typeof m.tokensPerSecond === 'number' ? m.tokensPerSecond : undefined,
+            tokens: typeof m.tokens === 'number' ? m.tokens : undefined,
+            note: m.note || (m.role === 'assistant' && !m.author_agent_id && m.blocks?.[0]?.type === 'note') || undefined,
+          };
+        });
 
         const switches = parseSessionSwitches(data.switches);
         const assistant = sessionId === ASSISTANT_SESSION_ID ? data.session : null;
@@ -300,6 +313,7 @@ export function useSessions(discussionReady = false) {
                 messages,
                 switches,
                 messageCount: messages.length,
+                preview: undefined,
                 pausedMessageId: data.session?.paused_message_id ?? null,
                 // A100：后端算好的「上一轮没有产出回复」。只在拿到响应时更新，
                 // 不做本地推断 —— 前端看不到别的标签页是否正在跑这一轮。
@@ -386,7 +400,7 @@ export function useSessions(discussionReady = false) {
         const data = await res.json();
         const deleted: number = typeof data.deleted === 'number' ? data.deleted : 0;
         setSessions(prev =>
-          prev.map(s => (s.id === sessionId ? { ...s, messages: [], switches: [], messageCount: 0 } : s))
+          prev.map(s => (s.id === sessionId ? { ...s, messages: [], switches: [], messageCount: 0, preview: undefined } : s))
         );
         // 清空是**已拉取**状态下的空，不是「还在路上」——
         // 不标记的话界面会退回骨架屏，等一个不会来的加载

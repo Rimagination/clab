@@ -5,9 +5,8 @@ import {
   useCallback,
   useMemo,
   useRef,
-  lazy,
-  Suspense,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from 'react';
 import { Routes, Route, Navigate, matchPath, useNavigate, useParams, useLocation } from 'react-router-dom';
 import { v4 as uuidv4 } from 'uuid';
@@ -18,6 +17,8 @@ import type { FileHit } from '../shared/workbench';
 import { WorkbenchPalette } from './components/WorkbenchPalette';
 import { SolutionComparison } from './components/SolutionComparison';
 import { AssistantTaskTree } from './components/AssistantTaskTree';
+import { useAssistantPresence } from './components/AssistantPresence';
+import { ConversationForwardLinks } from './components/ConversationForwardLinks';
 import { ChildDialog, ParentLink, useChildChats } from './components/ChildChats';
 
 import { useTheme } from './hooks/useTheme';
@@ -26,7 +27,9 @@ import { useSessions } from './hooks/useSessions';
 import { useModels } from './hooks/useModels';
 import { emitCredentialsChanged, subscribeCredentialChanges } from './lib/credentialEvents';
 import { useChat } from './hooks/useChat';
-import { useBackgroundTasks } from './hooks/useBackgroundTasks';
+import { useReadVisibleReply, useSidebarActivity } from './hooks/useBackgroundTasks';
+import { useRunningGroups } from './hooks/useGroupChat';
+import { useSessionFlags } from './sessionFlags';
 import { useAgentRegistry } from './hooks/useAgentRegistry';
 import { useExtensions, useExtensionDetail } from './hooks/useExtensions';
 import { isAutoSessionTitle } from '../shared/session-title';
@@ -45,14 +48,16 @@ import { GuestController, GuestNotice, useGuestList } from './components/GuestSh
 import { FleetDialogs } from './components/FleetDialogs';
 import { ASSISTANT_MEMORY_SOURCE, ASSISTANT_SESSION_ID } from '../shared/assistant-session';
 import { queueAssistantHandoff } from './assistant-handoff';
+import { AssistantHandoffContext } from './components/AssistantHandoff';
 import { isGroupReplyOwner } from '../shared/group-reply-owner';
+import { lastTurn } from '../shared/failed-turn';
 import { discussionCandidate } from '../shared/starter-group';
 import { FeatureDialog } from './components/FeatureDialog';
 import { KbReferences } from './components/kb/KbReferences';
 import { citedKbIds, KB_PANEL_EVENT, type KbPanelRequest, type KbTrace } from './components/kb/panelEvents';
 import { TitleBar } from './components/TitleBar';
 import { CursorGlow } from './components/CursorGlow';
-import { ConversationList, markSessionRead } from './components/ConversationList';
+import { ConversationList } from './components/ConversationList';
 import { chatFailureOf } from './utils/chatFailure';
 import { ScheduleDialog } from './components/ScheduleDialog';
 import { ConversationActions, type ConversationMenuTarget, type ConversationMenuTrigger,
@@ -62,6 +67,7 @@ import { ContactsPanel } from './components/ContactsPanel';
 import { ProjectTaskSwitcher } from './components/ProjectTaskSwitcher';
 import { ExtensionPanel } from './components/ExtensionPanel';
 import { ExtensionDetail } from './components/ExtensionDetail';
+import { openNativeActivity } from './components/ExternalActivity';
 import { LibraryListPanel, LibraryDetail } from './components/library/LibraryPanel';
 import { DEFAULT_MEMORY_VIEW, MemoryListPanel, MemoryDetail, validMemoryView } from './components/memory/MemoryPanel';
 import { InsightsDetail } from './components/insights/InsightsPanel';
@@ -74,11 +80,12 @@ import { ChatHeader } from './components/ChatHeader';
 import type { ComposerDraftExtras } from './components/ChatInput';
 import { discardDraftItems } from './draftStorage';
 import { LocalConversationComposer, useLocalContinuation } from './components/library/LocalConversationComposer';
-import { WorkspaceBadge } from './components/WorkspaceBadge';
 import { WorkspacePanel } from './components/WorkspacePanel';
-import { ConversationPanels } from './components/ConversationPanels';
+import { GroupSidebarStart } from './components/GroupSidebarStart';
+import { ConversationDetailsButton, ConversationPanels } from './components/ConversationPanels';
 import { TerminalDrawer } from './components/TerminalDrawer';
 import { PullRequestWatchAlerts } from './components/PullRequestWatch';
+import { ReturnBrief } from './components/ReturnBrief';
 import type { PullRequestWatchItem } from '../shared/pull-request-watch';
 import { SessionWorktreeDialog } from './components/SessionWorktreeDialog';
 import { hasWorkspaceDraft } from './components/ProjectWorkspaceEditor';
@@ -87,34 +94,20 @@ import { SettingsPage } from './components/SettingsPage';
 import { setSessionTitleResolver } from './permissions/permissionStore';
 import { bootPref, getAgentDefaultModels, pushPrefs } from './prefs';
 import {
-  clearPendingWorkspaceUrl,
+  clearPendingWorkspaceRequest,
   hasInAppBrowser,
   openInSystemBrowser,
   WORKSPACE_OPEN_URL_EVENT,
 } from './answer/linkRouter';
 import type { Message, RegisteredAgent, SessionSwitch } from './types';
-import type { CreateGroup } from './components/NewGroupDialog';
+import type { GroupSettingsTarget } from './components/GroupSettingsPanel';
+import { NewGroupDialog, type CreateGroup } from './components/NewGroupDialog';
 import { api } from './api';
+import { agentCatalogKey, loadAgentCatalog, probeAgentModel } from './agentModels';
 
-/**
- * ChatPage 按需加载。
- *
- * 它连带引入 ChatMessages → ChatMarkdown → cherry-markdown，
- * 而 cherry-markdown 又把 mermaid / katex / highlight.js 一起拖进来，
- * 实测这条链占整个 bundle 的 **2 MB 以上**（gzip 后约 600 kB）。
- *
- * 但这些只有「真的在看消息」时才需要。用户打开应用先看到的是
- * 空态页或新建对话页 —— 那时候花 2 MB 去加载一个 markdown 渲染器是纯浪费。
- *
- * 打包态由 Electron 用 `http://127.0.0.1` 托管 dist，chunk 就是普通 HTTP
- * 请求，本地回环下延迟可忽略，所以这次拆分不会让用户感到「点了要等一下」。
- */
-const ChatPage = lazy(() =>
-  import('./pages/ChatPage').then(m => ({ default: m.ChatPage }))
-);
-const ArchivedConversation = lazy(() =>
-  import('./pages/ChatPage').then(m => ({ default: m.ArchivedConversation }))
-);
+// 扩展审阅与聊天共用同一版入口。窗口打开后即使 dist 被替换，交接也不再依赖旧的脚本地址。
+import { ArchivedConversation, ChatPage } from './pages/ChatPage';
+
 type LibraryChange = { key: string; conversation: LocalConversation | null };
 
 function App() {
@@ -230,7 +223,6 @@ function AppContent() {
     section === 'attention' || section === 'contacts' ||
     section === 'extensions' || section === 'memory' || section === 'insights' ? section : 'chats';
   const attentionItems = useAttentionInbox();
-  const workInbox = useWorkInbox(isAttention, attentionItems);
   const guestList = useGuestList();
   const guestCount = guestList?.shares.reduce((total, s) => total + s.pending, 0) ?? 0;
   const fleet = useFleet();
@@ -424,7 +416,7 @@ function AppContent() {
    */
   const compact = useMediaQuery('(max-width: 899px)');
   const { models, modelProvenance, modelsLoading, modelsError, selectedModel, setSelectedModel, fetchModels } = useModels();
-  const registry = useAgentRegistry();
+  const registry = useAgentRegistry(nav === 'contacts');
   // HTTP entries provide models for chats and settings. The address book lists Agent runtimes.
   const contactAgents = useMemo(() => registry.agents.filter(agent => agent.kind !== 'http'), [registry.agents]);
   const hiddenContactAgents = useMemo(() => registry.hiddenAgents.filter(agent => agent.kind !== 'http'), [registry.hiddenAgents]);
@@ -471,10 +463,15 @@ function AppContent() {
   const personalAssistant = sessions.find(session => session.id === ASSISTANT_SESSION_ID);
   const groupAssistant = {
     name: personalAssistant?.title || t('chat.groupReply.assistant'),
+    agentId: personalAssistant?.agentId,
+    model: personalAssistant?.model,
+    reasoningEffort: personalAssistant?.reasoningEffort,
     agentName: personalAssistant?.agentId ? registry.getAgent(personalAssistant.agentId)?.name ?? personalAssistant.agentId : undefined,
   };
   const [conversationMenu, setConversationMenu] = useState<ConversationMenuTarget | null>(null);
   const [forwardSource, setForwardSource] = useState<{ id: string; messageId?: string }>();
+  const [groupDialogOpen, setGroupDialogOpen] = useState(false);
+  const closeGroupDialog = useCallback(() => setGroupDialogOpen(false), []);
   const [agentSwitchSession, setAgentSwitchSession] = useState<string>();
   const [modelSwitchSession, setModelSwitchSession] = useState<string>();
   const switchingSessionRef = useRef<string | undefined>(undefined);
@@ -574,7 +571,7 @@ function AppContent() {
   const handleModelResolved = useCallback(
     ({ sessionId, effective }: { sessionId: string; effective: string }) => {
       if (!effective) return;
-      setSelectedModel(effective);
+      if (viewedSessionRef.current === sessionId) setSelectedModel(effective);
       updateSessionModel(sessionId, effective);
     },
     [setSelectedModel, updateSessionModel]
@@ -615,21 +612,24 @@ function AppContent() {
   useOrganizerSync(currentSessionId, sessions, setSessions, session =>
     hasComposerDraft(session.id) || !!composerDrafts.current.get(session.id)?.attachments?.length ||
     (!!session.cwd && hasWorkspaceDraft(session.id, session.cwd)));
-  const activeRuns = useBackgroundTasks();
+  const { runs: activeRuns, unread: incoming, markRead } = useSidebarActivity();
+  const runningGroups = useRunningGroups();
   const activeSessionIds = useMemo(() => {
-    const ids = new Set(runningIds);
+    const ids = new Set([...runningIds, ...runningGroups]);
     for (const run of activeRuns) {
       if (run.sessionId) ids.add(run.sessionId);
     }
     return [...ids];
-  }, [runningIds, activeRuns]);
+  }, [runningIds, runningGroups, activeRuns]);
   const childHub = useChildChats(sessions,currentSessionId,activeSessionIds);
 
+  const localChatKey = chatArchiveKey && !returnMemoryView && !/^(app|own|paper):/.test(chatArchiveKey)
+    ? chatArchiveKey : null;
+  const local = useLocalContinuation(localChatKey);
   // 当前会话绑定的 Agent
-  const local = useLocalContinuation(chatArchiveKey && !returnMemoryView && !/^(app|own|paper):/.test(chatArchiveKey)
-    ? chatArchiveKey : null);
   const currentAgent = registry.getAgent(local.choice?.agentId ?? currentSession?.agentId);
   const currentAgentId = currentAgent?.id;
+  const currentCatalogKey = agentCatalogKey(currentAgent);
   const [authRecovered, setAuthRecovered] = useState<Record<string, number>>({});
   const refreshAgents = registry.load;
   const handleAuthRecovered = useCallback((agentId: string) => {
@@ -769,11 +769,7 @@ function AppContent() {
     let cancelled = false;
     void (async () => {
       try {
-        const res = await api.get(
-          `/api/agents/${encodeURIComponent(currentAgentId)}/models${forceModelRefresh.current ? '?refresh=1' : ''}`
-        );
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
+        const data = await loadAgentCatalog(currentAgentId, forceModelRefresh.current);
         if (!cancelled) {
           setAgentModels(Array.isArray(data.models) ? data.models : []);
           setAgentDefaultModel(typeof data.defaultModel === 'string' ? data.defaultModel : '');
@@ -793,7 +789,7 @@ function AppContent() {
             selectable: data.selectable !== false,
             // P3：手动填模型名模式。后端只在这种 Agent **真的接受 --model**
             // 时才会给，前端不自己判断。
-            manual: kind === 'manual' && data.manual !== false,
+            manual: data.manual,
             note: typeof data.note === 'string' ? data.note : undefined,
             sharedProvider: data.sharedProvider && typeof data.sharedProvider.name === 'string' &&
               typeof data.sharedProvider.model === 'string' ? data.sharedProvider : undefined,
@@ -809,12 +805,7 @@ function AppContent() {
           /* 「本机 CLI 配置模型」是**平级字段**，与 data.source / selectable
              那套闸门无关：单独读、按 agentIds 过滤成只属于当前 Agent 的，
              单独成组。老服务端不下发 data.configured 时按空处理。 */
-          const configured: CliConfiguredModel[] = Array.isArray(data.configured)
-            ? (data.configured as CliConfiguredModel[]).filter(
-                (m) => m && Array.isArray(m.agentIds) && m.agentIds.includes(currentAgentId)
-              )
-            : [];
-          setConfiguredModels(configured);
+          setConfiguredModels(data.configured);
         }
       } catch {
         // 拿不到就当没有：宁可不显示下拉，也不塞一份不属于它的模型列表
@@ -830,7 +821,7 @@ function AppContent() {
     return () => {
       cancelled = true;
     };
-  }, [currentAgentId, modelsEpoch, setSelectedModel]);
+  }, [currentAgentId, currentCatalogKey, modelsEpoch, setSelectedModel]);
 
   /**
    * A156：只有 Tencent SDK（CodeBuddy / WorkBuddy）用平台模型清单。
@@ -894,11 +885,11 @@ function AppContent() {
       platformAutoRefreshRef.current = null;
       return;
     }
-    const key = `${currentAgentId}:ready`;
+    const key = currentCatalogKey;
     if (platformAutoRefreshRef.current === key) return;
     platformAutoRefreshRef.current = key;
     void fetchModels(true);
-  }, [usesPlatformModels, currentAgentId, currentAgent?.status.availability, fetchModels]);
+  }, [usesPlatformModels, currentAgentId, currentAgent?.status.availability, currentCatalogKey, fetchModels]);
 
   /**
    * **能真正传下去**的模型（A151）。
@@ -946,53 +937,14 @@ function AppContent() {
    * 成功时 `modelsEpoch++` 让清单重取一次：那条的 `verified` 会变成 true，
    * 「未验证」角标随之消失。只改本地 state 不够 —— 刷新一次又回来了。
    */
-  const handleProbeModel = useCallback(
-    async (
-      modelId: string
-    ): Promise<{ ok: boolean; message?: string; verdict?: 'ok' | 'routed' | 'invalid' | 'unknown' }> => {
-      if (!currentAgentId) return { ok: false, message: '当前没有绑定 Agent，无法标定' };
-      try {
-        const res = await api.post(
-          `/api/agents/${encodeURIComponent(currentAgentId)}/models/probe`,
-          {
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ models: [modelId] }),
-          }
-        );
-        const data: any = await res.json().catch(() => null);
-        if (!res.ok) {
-          return { ok: false, message: data?.error || `标定失败（HTTP ${res.status}）` };
-        }
-        const rec = data?.results?.[modelId];
-        if (!rec) return { ok: false, message: '标定没有返回结果' };
-        if (rec.verdict === 'ok' || rec.verdict === 'routed') {
-          setModelsEpoch(e => e + 1);
-          return { ok: true, verdict: rec.verdict };
-        }
-        if (rec.verdict === 'invalid') {
-          return {
-            ok: false,
-            verdict: 'invalid',
-            message: `该模型在本机不可用：${rec.evidence || 'CLI 说这个名字不存在'}`,
-          };
-        }
-        /* unknown 与 invalid 必须分开报：invalid 是「CLI 明确说没这个名字」，
-           unknown 是「CLI 没给出可判读的回应」（超时 / 没装 / 没登录）。
-           手动模式（P3）下前者不许选中，后者允许用户自己决定 —— 比如
-           claude 本机缺 native binary，永远判 unknown，一刀切会把这个功能
-           直接锁死。 */
-        return {
-          ok: false,
-          verdict: 'unknown',
-          message: `CLI 没有给出可判读的回应：${rec.evidence || '无输出'}`,
-        };
-      } catch (e: any) {
-        return { ok: false, message: e?.message || '标定请求失败' };
-      }
-    },
-    [currentAgentId]
-  );
+  const handleProbeModel = useCallback(async (modelId: string) => {
+    const result = await probeAgentModel(currentAgentId || '', modelId);
+    if (result.ok) setModelsEpoch(e => e + 1);
+    return result;
+  }, [currentAgentId]);
 
+  const usesSharedCatalog = agentModelSource.forAgent === currentAgentId && agentModelSource.sharedProvider?.automatic === false;
+  const sessionChoice = currentSessionId ? sessionModels[currentSessionId] ?? currentSession?.model : undefined;
   // 切到某个 Agent 后，若当前选中的模型不属于它，改用**它自己的默认模型**
   // （后端随列表给出），拿不到默认值时才退到第一条。
   // 否则界面上会显示一个该 Agent 根本不认识的模型名。
@@ -1007,7 +959,21 @@ function AppContent() {
        `pickableModels` 为空时下面会走「清空选中」—— 那正是 A151 踩过的
        坑，这次从「切 Agent」这个入口复发。等清单回来再判。 */
     if (agentModelSource.forAgent !== currentAgentId) return;
+    if (usesSharedCatalog) {
+      const wanted = (currentSessionId ? sessionChoice : selectedModel) || agentDefaultModel;
+      const next = pickableModels.some(m => m.modelId === wanted) ? wanted : '';
+      if (selectedModel !== next) setSelectedModel(next);
+      return;
+    }
     if (configuredModels.some(m => m.id === selectedModel)) return;
+    // 基础模型列表不一定包含自建接入点。不能用服务方返回的第一项覆盖
+    // 已选模型或在用户尚未选择时代选一个可能收费的模型。
+    if (currentAgentId === 'doubao' || currentAgentId === 'kimicode') {
+      if (!selectedModel && agentDefaultModel && pickableModels.some(m => m.modelId === agentDefaultModel)) {
+        setSelectedModel(agentDefaultModel);
+      }
+      return;
+    }
     if (pickableModels.length === 0) {
       if (selectedModel) setSelectedModel('');
       return;
@@ -1028,6 +994,9 @@ function AppContent() {
     selectedModel,
     setSelectedModel,
     agentDefaultModel,
+    usesSharedCatalog,
+    currentSessionId,
+    sessionChoice,
     manualModel,
     agentModelSource.forAgent,
     currentAgentId,
@@ -1100,21 +1069,18 @@ function AppContent() {
     void reloadExtList();
   }, [nav, reloadExtList]);
 
-  // 打开会话即标记已读（驱动未读红点）
-  useEffect(() => {
-    if (currentSessionId) markSessionRead(currentSessionId);
-  }, [currentSessionId]);
   // 当切换会话时，恢复该会话的模型选择。
   // 会话里**没有记模型**（新会话 / 老数据）时不要写空值 —— 那会把上面
   // 按 Agent 默认模型选好的值清掉，界面变成一个空的模型下拉。
   // 该 Agent 真的没有模型列表时，由上面的 effect 负责清空。
   useEffect(() => {
+    if (usesSharedCatalog) return;
     if (currentSessionId && sessionModels[currentSessionId]) {
       setSelectedModel(sessionModels[currentSessionId]);
     } else if (currentSession?.model) {
       setSelectedModel(currentSession.model);
     }
-  }, [currentSessionId, sessionModels, currentSession, setSelectedModel]);
+  }, [currentSessionId, sessionModels, currentSession, setSelectedModel, usesSharedCatalog]);
 
   useEffect(() => {
     fetchSessions();
@@ -1135,7 +1101,8 @@ function AppContent() {
       }
       const result = await response.json().catch(() => null);
       if (result?.switchEvent) addSessionSwitch(session.id, result.switchEvent);
-      updateSession(session.id, { agentId, model, reasoningEffort: '', dangling: null });
+      updateSession(session.id, { agentId, model, reasoningEffort: '', dangling: null,
+        ...(result?.permissionMode ? {permissionMode:result.permissionMode} : {}) });
       updateSessionModel(session.id, model);
       if (viewedSessionRef.current === session.id) setSelectedModel(model);
     } catch {
@@ -1160,7 +1127,7 @@ function AppContent() {
       setSelectedModel(modelId);
       // A135：用户亲手选过的模型成为下次启动的默认（原来只落在 localStorage，
       // 打包态换端口就没了）。会话级那份仍由 updateSessionModel 管，两者不冲突。
-      pushPrefs({ defaultModel: modelId });
+      if (!usesSharedCatalog) pushPrefs({ defaultModel: modelId });
       if (!currentSessionId) return;
       updateSessionModel(currentSessionId, modelId);
       const session = currentSession;
@@ -1183,7 +1150,7 @@ function AppContent() {
           updateSessionModel(session.id, previousSessionModel);
           if (viewedSessionRef.current === session.id) {
             setSelectedModel(previous => (previous === modelId ? previousSelected : previous));
-            pushPrefs({ defaultModel: previousSelected || null });
+            if (!usesSharedCatalog) pushPrefs({ defaultModel: previousSelected || null });
           }
           MessagePlugin.error(t('chat.input.modelChangeFailed'));
         } finally {
@@ -1194,7 +1161,7 @@ function AppContent() {
         }
       })();
     },
-    [currentSessionId, currentSession, selectedModel, updateAssistantBinding, updateSessionModel, addSessionSwitch, loadSessionMessages, setSelectedModel]
+    [currentSessionId, currentSession, selectedModel, updateAssistantBinding, updateSessionModel, addSessionSwitch, loadSessionMessages, setSelectedModel, usesSharedCatalog]
   );
 
   /**
@@ -1210,11 +1177,14 @@ function AppContent() {
     (agentId?: string) => {
       if (agentId) {
         const saved = getAgentDefaultModels()[agentId];
+        if (usesSharedCatalog && agentId === currentAgentId) {
+          return saved && pickableModels.some(m => m.modelId === saved) ? saved : agentDefaultModel;
+        }
         if (saved) return saved;
       }
       return agentId && agentId === currentAgentId ? selectedModel : '';
     },
-    [currentAgentId, selectedModel]
+    [currentAgentId, selectedModel, usesSharedCatalog, agentDefaultModel, pickableModels]
   );
 
   const handleDeleteSession = useCallback(
@@ -1376,6 +1346,9 @@ function AppContent() {
   const openForwardLink = useCallback((id: string, messageId: string) => {
     handleSelectSession(id, undefined, undefined, messageId);
   }, [handleSelectSession]);
+  const forwardLinks = currentSession && !currentSession.isLocal && <ConversationForwardLinks key={currentSession.id}
+    sessionId={currentSession.id} refreshMessages={loadSessionMessages} openSession={openForwardLink}
+    agentName={id => registry.getAgent(id)?.name} />;
 
   async function forwardConversation(recipient: ForwardRecipient, prompt: string, model?: string) {
     if (!forwardSource) return;
@@ -1492,9 +1465,12 @@ function AppContent() {
     const bridge = (window as unknown as {
       clab?: { onPermissionFocus?: (cb: (sessionId: string) => void) => () => void };
     }).clab;
-    const off = bridge?.onPermissionFocus?.(id => handleSelectSession(id));
+    const off = bridge?.onPermissionFocus?.(id => {
+      if (id.startsWith('native-monitor:')) void openNativeActivity(id.slice('native-monitor:'.length), handleSelectChatArchive);
+      else handleSelectSession(id);
+    });
     return () => off?.();
-  }, [handleSelectSession]);
+  }, [handleSelectSession, handleSelectChatArchive]);
 
   useEffect(() => {
     const bridge = (window as Window & { clab?: { onAttentionFocus?: (callback: () => void) => () => void } }).clab;
@@ -1549,6 +1525,7 @@ function AppContent() {
 
   const handleHandoffToAssistant = useCallback(
     (prompt: string) => {
+      setScheduleTarget(null);
       queueAssistantHandoff(prompt);
       handleSelectSession(ASSISTANT_SESSION_ID);
     },
@@ -1708,7 +1685,9 @@ function AppContent() {
     agent.diagnostic.class === 'ok')?.id ?? draftAgents.find(agent => agent.status.availability === 'ready')?.id ?? draftAgents[0]?.id;
 
   const handleNewTask = () => handleStartChatWith(defaultDraftAgent ?? '', true);
-  const [scheduleTarget, setScheduleTarget] = useState<{ id: string; title: string; kind: 'group' } | 'all' | null>(null);
+  const [scheduleTarget, setScheduleTarget] = useState<
+    { id: string; title: string } & ({ kind: 'group' } | { kind: 'direct' }) | 'all' | null
+  >(null);
 
   useEffect(() => {
     if (!defaultDraftAgent || !currentSession?.isLocal || currentSession.agentId || currentSession.kind === 'group') return;
@@ -1774,7 +1753,7 @@ function AppContent() {
    * 从设置页点「消息 / 通讯录」时，原先只 `navigate('/')`，会话 id 由
    * 「URL → sessionId」的 effect 在**渲染之后**清掉。于是这一帧里
    * `currentSession` 还在：
-   *   ① React 先把整个 ChatPage 挂起来（懒加载组件 + 整段聊天记录重渲染，
+   *   ① React 先把整个 ChatPage 挂起来（整段聊天记录重渲染，
    *      消息里的 markdown 全部重新解析）；
    *   ② effect 跑完，session 变 null，ChatPage 立刻又被卸载。
    * 一次点击要付一次「完整挂载 + 完整卸载」的代价 —— 用户感受到的就是
@@ -1915,7 +1894,7 @@ function AppContent() {
   useEffect(() => {
     if (!isSettingsPage) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !document.querySelector('[data-workbench-palette]')) handleCloseSettings();
+      if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('[data-workbench-palette], [data-organizer]')) handleCloseSettings();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -1929,12 +1908,22 @@ function AppContent() {
    * 字段（contentBlocks、thinking）抹掉。
    */
   const upsertGroupMessage = useCallback(
-    (sessionId: string, message: Message) => {
+    (sessionId: string, message: Message, beforeId?: string, replaceTailId?: string) => {
       setSessions(prev =>
         prev.map(s => {
           if (s.id !== sessionId) return s;
+          if (replaceTailId) {
+            const turn = lastTurn(s.messages);
+            if (!turn || turn.prompt.id !== message.id || turn.tailId !== replaceTailId) return s;
+            const messages = [...s.messages.slice(0, turn.index), { ...turn.prompt, content: message.content }];
+            return { ...s, messages, messageCount: messages.length };
+          }
           const idx = s.messages.findIndex(m => m.id === message.id);
-          if (idx < 0) return { ...s, messages: [...s.messages, message] };
+          if (idx < 0) {
+            const at = beforeId ? s.messages.findIndex(m => m.id === beforeId) : -1;
+            if (at < 0) return { ...s, messages: [...s.messages, message] };
+            return { ...s, messages: [...s.messages.slice(0, at), message, ...s.messages.slice(at)] };
+          }
           const next = [...s.messages];
           next[idx] = { ...next[idx], ...message };
           return { ...s, messages: next };
@@ -1944,21 +1933,27 @@ function AppContent() {
     [setSessions]
   );
 
-  /**
-   * 改群聊的编排模式。本地先改（界面立刻响应），再 PATCH 后端持久化。
-   * 后端 /api/group-chat 每次请求也会带 mode，这里主要是为了让
-   * 「刷新后模式还在」。
-   */
+  // 切换方式和独立验收都在保存成功后更新。旧群将验收编码在固定分工方式里。
   const handleOrchestrationChange = useCallback(
-    (mode: OrchestrationMode) => {
-      if (!currentSessionId) return;
-      updateSession(currentSessionId, { orchestration: mode });
-      void api.patch(`/api/sessions/${currentSessionId}`, {
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orchestration: mode }),
-      }).catch(err => console.error('保存编排模式失败:', err));
+    async (mode: OrchestrationMode, groupAutoReview?: boolean) => {
+      if (!currentSessionId) return false;
+      const fixed = [mode, currentSession?.orchestration].find(m => m === 'leader' || m === 'supervisor');
+      const patch = groupAutoReview !== undefined ? { groupAutoReview }
+        : { orchestration: mode, ...(fixed ? { groupAutoReview: fixed === 'supervisor' } : {}) };
+      try {
+        const response = await api.patch(`/api/sessions/${currentSessionId}`, {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        if (!response.ok) throw new Error();
+        updateSession(currentSessionId, patch);
+        return true;
+      } catch {
+        MessagePlugin.error(t('newGroup.saveFailed'));
+        return false;
+      }
     },
-    [currentSessionId, updateSession]
+    [currentSessionId, currentSession?.orchestration, updateSession, t]
   );
 
   /**
@@ -2033,7 +2028,7 @@ function AppContent() {
   }, [t, updateSession]);
 
   const handleCreateGroup = useCallback<CreateGroup>(
-    async (agentIds, { title, mode, groupReplyOwner }) => {
+    async (agentIds, { title, mode, groupReplyOwner, groupAutoReview, groupModels }) => {
       if (agentIds.length === 0) return false;
       const names = agentIds.map(id => registry.getAgent(id)?.name || id);
       const permissionMode = mode === 'research' ? 'plan' : 'default';
@@ -2042,7 +2037,7 @@ function AppContent() {
       try {
         const response = await api.post('/api/sessions', {
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ kind: 'group', title: groupTitle, agentIds, orchestration: mode, permissionMode, groupReplyOwner }),
+          body: JSON.stringify({ kind: 'group', title: groupTitle, agentIds, orchestration: mode, permissionMode, groupReplyOwner, groupAutoReview, groupModels }),
         });
         const { session: saved, error } = await response.json();
         if (!response.ok || !saved?.id) throw new Error(error || '创建群聊失败');
@@ -2057,6 +2052,7 @@ function AppContent() {
           agentIds,
           orchestration: mode,
           groupReplyOwner,
+          groupAutoReview,
         };
       } catch (error) {
         MessagePlugin.error(error instanceof Error ? error.message : '创建群聊失败');
@@ -2105,19 +2101,50 @@ function AppContent() {
     !!chatArchiveKey ||
     !!detailAgent ||
     !!currentSession ||
-    (nav === 'extensions' && !!selectedExt) ||
+    nav === 'extensions' ||
     (nav === 'memory' && !!memorySelected)
   ));
-  const showColumn = !isAttention && nav !== 'insights' && (!compact || !showContent);
+  const showColumn = !isAttention && nav !== 'extensions' && nav !== 'insights' && (!compact || !showContent);
 
   // 群成员没有统一的工作目录。群设置和纯网页预览共用右栏，单聊工作区偏好独立。
   const workChat = nav === 'chats' && !isKnowledgeSearch && !chatArchiveKey ? currentSession : undefined;
+  const workInbox = useWorkInbox(isAttention, attentionItems,
+    !isSettingsPage && workChat && isMessagesLoaded(workChat.id) && (!compact || showContent) ? workChat.id : undefined);
+  const assistantPresence = useAssistantPresence(workInbox, childHub.nodes, activeSessionIds.length,
+    !!personalAssistant && !personalAssistant.archivedAt, workChat?.id === ASSISTANT_SESSION_ID);
+  const visibleReply = !isSettingsPage && workChat ? incoming.get(workChat.id) : undefined;
+  const seeingReply = useReadVisibleReply(workChat, visibleReply, !!workChat && activeSessionIds.includes(workChat.id),
+    isMessagesLoaded(workChat?.id), loadSessionMessages, markRead);
+  const unreadReplies = useMemo(() => {
+    if (!seeingReply || !visibleReply) return incoming;
+    const other = new Map(incoming);
+    other.delete(visibleReply.sessionId);
+    return other;
+  }, [incoming, seeingReply, visibleReply]);
+  const sessionFlags = useSessionFlags();
+  const unreadCount = useMemo(() => sessions.reduce((count, session) => session.archivedAt ? count :
+    count + (unreadReplies.get(session.id)?.count ?? (sessionFlags[session.id]?.unread ? 1 : 0)), 0),
+    [sessions, unreadReplies, sessionFlags]);
   const writable = workChat && !workChat.archivedAt ? workChat : undefined;
-  const [groupPane, setGroupPane] = useState<{ id: string; view: 'settings' | 'browser' }>();
-  const groupSettingsOpen = writable?.kind === 'group' && groupPane?.id === writable.id && groupPane.view === 'settings';
+  const [groupPane, setGroupPane] = useState<{ id: string; view: GroupSettingsTarget } | { id: string; view: 'home' } | { id: string; view: 'browser' }>();
+  const activeGroupPane = writable?.kind === 'group' && groupPane?.id === writable.id ? groupPane : undefined;
   const groupBrowserAvailable = writable?.kind === 'group' && hasInAppBrowser();
-  const groupBrowserOpen = groupBrowserAvailable && groupPane?.id === writable.id && groupPane.view === 'browser';
-  const closeGroupSettings = useCallback(() => setGroupPane(pane => pane?.view === 'settings' ? undefined : pane), []);
+  const groupSettings = activeGroupPane?.view === 'home' || activeGroupPane?.view === 'browser' ? undefined : activeGroupPane;
+  const groupWorkspaceOpen = !!activeGroupPane && !groupSettings;
+  function openGroupHome() {
+    if (groupBrowserAvailable) setGroupPane({ id: writable.id, view: 'home' });
+  }
+  function handleGroupSettings(target: GroupSettingsTarget) {
+    if (writable?.kind !== 'group') return;
+    setFocusedWorkspaceSession(null);
+    setGroupPane(target === 'settings' && groupSettings ? undefined : { id: writable.id, view: target });
+  }
+  const libraryKey = isKnowledgeSearch ? knowledgeSelected : chatArchiveKey;
+  const [libraryBrowser, setLibraryBrowser] = useState<string>();
+  const libraryBrowserOpen = !!libraryKey && libraryBrowser === libraryKey;
+  const libraryFocused = libraryBrowserOpen && focusedWorkspaceSession === libraryKey;
+  useEffect(() => setLibraryBrowser(undefined), [libraryKey]);
+  const closeGroupSettings = useCallback(() => setGroupPane(pane => pane?.view === 'browser' || pane?.view === 'home' ? pane : undefined), []);
   useEffect(() => setGroupPane(undefined), [writable?.id]);
   /**
    * C2：窄窗里工作区不再占列宽，改成浮层抽屉。
@@ -2134,7 +2161,7 @@ function AppContent() {
   const taskWorkspaceVisible = taskWorkspaceOverride?.id === projectTaskId ? taskWorkspaceOverride?.open : !drawerWorkspace;
   const showWorkspace =
     (projectTaskId ? !!taskWorkspaceVisible : workspaceOpen && !hideDraftDrawer) && !!currentSession && currentSession.kind !== 'group';
-  const rightWorkspaceVisible = showWorkspace || groupBrowserOpen;
+  const rightWorkspaceVisible = showWorkspace || groupWorkspaceOpen;
   const workspaceFocused = rightWorkspaceVisible && focusedWorkspaceSession === currentSession?.id;
   const chatPaneRef = useRef<HTMLDivElement>(null);
   const workspaceCoversChat = rightWorkspaceVisible && (drawerWorkspace || workspaceFocused);
@@ -2143,6 +2170,7 @@ function AppContent() {
   }, [workspaceCoversChat, currentSession?.id, nav]);
 
   const [requestedReview, setRequestedReview] = useState<PullRequestWatchItem>();
+  const [gitTarget, setGitTarget] = useState<string>();
   const [isolating, setIsolating] = useState<{ sessionId: string; cwd: string }>();
   const sharedDirectory = currentSession?.cwd && currentSession.kind !== 'group' && sessions.some(other =>
     other.id !== currentSession.id && activeSessionIds.includes(other.id) && matchesConversationProject(currentSession.cwd!, other.cwd));
@@ -2165,12 +2193,13 @@ function AppContent() {
   };
 
   const hideWorkspace = useCallback(() => {
+    setGitTarget(undefined);
     setRequestedReview(undefined);
     setFocusedWorkspaceSession(null);
-    if (groupBrowserOpen) setGroupPane(undefined);
+    if (groupWorkspaceOpen) setGroupPane(undefined);
     else if (projectTaskId) setTaskWorkspaceOverride({ id: projectTaskId, open: false });
     else setWorkspaceVisibility(false);
-  }, [groupBrowserOpen, projectTaskId, setWorkspaceVisibility]);
+  }, [groupWorkspaceOpen, projectTaskId, setWorkspaceVisibility]);
 
   const handlePrFeedback = async (id: string, note: string) => {
     if (!sessions.some(session => session.id === id)) await fetchSessions();
@@ -2184,24 +2213,30 @@ function AppContent() {
   const closeWorkspace = useCallback(() => {
     hideWorkspace();
     requestAnimationFrame(() => {
-      document.querySelector<HTMLButtonElement>('[data-group-browser-toggle], [data-workspace-toggle="expand"]')?.focus({ preventScroll: true });
+      document.querySelector<HTMLButtonElement>('[data-right-panel-toggle]')?.focus({ preventScroll: true });
     });
   }, [hideWorkspace]);
 
   useEffect(() => {
     setFocusedWorkspaceSession(null);
-  }, [currentSession?.id]);
+  }, [currentSession?.id, libraryKey]);
 
-  // WorkspacePanel 只消费一次待打开的网址。这里负责打开对应会话的面板。
+  // WorkspacePanel 只消费一次待打开的网址或文件。这里负责打开对应会话的面板。
   useEffect(() => {
     const onOpenRequest = (ev: Event) => {
-      const url = (ev as CustomEvent<{ url?: string }>).detail?.url;
-      if (!url) return;
-      if (!currentSession || (currentSession.kind === 'group' && !groupBrowserAvailable)) {
-        clearPendingWorkspaceUrl();
-        void openInSystemBrowser(url);
+      const { url, file } = (ev as CustomEvent<{ url?: string; file?: boolean }>).detail ?? {};
+      if (!url && !file) return;
+      if (libraryKey && hasInAppBrowser()) {
+        if (file) ev.preventDefault();
+        setLibraryBrowser(libraryKey);
         return;
       }
+      if (!currentSession || (currentSession.kind === 'group' && !groupBrowserAvailable)) {
+        clearPendingWorkspaceRequest();
+        if (url) void openInSystemBrowser(url);
+        return;
+      }
+      if (file) ev.preventDefault(); // 当前会话已接管文件预览。
       if (currentSession.kind === 'group') {
         setGroupPane({ id: currentSession.id, view: 'browser' });
         return;
@@ -2212,7 +2247,7 @@ function AppContent() {
     };
     window.addEventListener(WORKSPACE_OPEN_URL_EVENT, onOpenRequest);
     return () => window.removeEventListener(WORKSPACE_OPEN_URL_EVENT, onOpenRequest);
-  }, [currentSession, groupBrowserAvailable, projectTaskId, setWorkspaceVisibility]);
+  }, [currentSession, groupBrowserAvailable, libraryKey, projectTaskId, setWorkspaceVisibility]);
 
   /** 单栏模式的返回：回到列表（清掉会话与资料页） */
   const handleBackToList = useCallback(() => {
@@ -2236,12 +2271,10 @@ function AppContent() {
    * 会话时同理。窄屏（≤899px）本来就是列表与内容二选一，收起没有意义。
    */
   const canCollapseSidebar =
-    showColumn && !compact && !chatArchiveKey &&
-    (isKnowledgeSearch
+    showColumn && !compact &&
+    (chatArchiveKey ? !!localChatKey : isKnowledgeSearch
       ? !!knowledgeSelected
-      : nav === 'extensions'
-        ? !!selectedExt
-        : nav === 'contacts'
+      : nav === 'contacts'
           ? !!detailAgent
           : nav === 'memory'
             ? !!memorySelected
@@ -2291,6 +2324,7 @@ function AppContent() {
   }
   quickCommands.push('settings');
   const openWorkSession = async (id: string, messageId?: string) => {
+    if (id.startsWith('native-monitor:')) return openNativeActivity(id.slice('native-monitor:'.length), handleSelectChatArchive);
     setPalette(undefined);
     if (!sessions.some(s => s.id === id)) await fetchSessions();
     if (workspaceCoversChat) hideWorkspace();
@@ -2378,6 +2412,85 @@ function AppContent() {
     if (currentSessionId !== ASSISTANT_SESSION_ID) setTaskRequest(0);
   }, [currentSessionId, viewLocation.pathname]);
 
+  const detailsAction = writable && !detailAgent && (
+    <ConversationDetailsButton key={writable.id} session={writable} childHub={childHub}
+      onGit={() => { setRequestedReview(undefined); setGitTarget(writable.id); void openWorkspace(); }}
+      onSchedules={() => setScheduleTarget({ id: writable.id, title: writable.title, kind: writable.kind ?? 'direct' })}
+      onMessage={id => {
+        if (workspaceCoversChat) hideWorkspace();
+        if (groupSettings && drawerWorkspace) closeGroupSettings();
+        navigate({ pathname: '/chat/' + encodeURIComponent(writable.id), search: location.search,
+          hash: '#msg-' + encodeURIComponent(id) }, { replace: true });
+      }} />
+  );
+  const renderChatHeader = (assistantTools?: ReactNode) => currentSession && currentSession.kind !== 'group' && (
+    <ChatHeader assistantTools={assistantTools} detailsAction={detailsAction}
+      agent={currentAgent}
+      onOpenSession={openWorkSession}
+      authRequired={authRequired}
+      fallbackTitle={currentSession.title || '新对话'}
+      // 首条消息之前，Agent 显示在输入区，顶栏保留「新会话」。
+      isNewChatShell={
+        isMessagesLoaded(currentSession.id) &&
+        !messageLoadFailures.has(currentSession.id) &&
+        currentSession.messages.length === 0
+      }
+      // 单聊使用顶部徽标，群聊在群设置中选择项目。
+      cwd={currentSession.cwd}
+      onCwdChange={projectTaskId ? undefined : cwd => currentSession.isLocal && showWorkspace && cwd
+        ? void updateConversation(currentSession.id, { cwd })
+        : void setSessionCwd(currentSession.id, cwd).catch(error => MessagePlugin.error(error.message))}
+      onBack={compact ? handleBackToList : undefined}
+      sessionId={currentSession.id}
+      sessionTitle={currentSession.title}
+    />
+  );
+
+  const renderConversationList = (archivedOnly: boolean) => (
+    <ConversationList
+      archivedOnly={archivedOnly}
+      unreadReplies={unreadReplies}
+      activeRuns={activeRuns}
+      assistantInbox={workInbox}
+      assistantPresence={assistantPresence}
+      childHub={childHub}
+      sessions={sessions}
+      currentSessionId={currentSessionId}
+      authRequired={authRequired}
+      selectedArchiveKey={chatArchiveKey}
+      libraryRevision={libraryChange.revision}
+      initialScope={archivedOnly ? undefined : { agent: viewParams.get('agent') ?? '', project: linkedProject }}
+      initialQuery={archivedOnly ? '' : viewParams.get('q') ?? ''}
+      onBackToProject={!archivedOnly && returnProjectId ? backToProjectSessions : undefined}
+      hidden={!archivedOnly && (!showColumn || collapsedSidebar)}
+      runningIds={activeSessionIds}
+      getAgent={registry.getAgent}
+      onNewTask={handleNewTask}
+      onOpenSchedules={() => setScheduleTarget('all')}
+      onOpenKnowledgeSearch={(scope, query) => {
+        const pathname = currentSessionId ? `/chat/${encodeURIComponent(currentSessionId)}/knowledge` : '/chat/knowledge';
+        const search = new URLSearchParams();
+        if (scope.agent) search.set('agent', scope.agent);
+        if (scope.project) search.set('project', scope.project);
+        if (query) search.set('q', query);
+        navigate(search.size ? `${pathname}?${search}` : pathname);
+      }}
+      onOpenLocalConversation={key => {
+        if (archivedOnly && key === chatArchiveKey) handleCloseSettings();
+        else handleSelectChatArchive(key);
+      }}
+      onCloseLocalConversation={closeChatArchive}
+      onAddContacts={handleAddContacts}
+      onSelect={handleSelectSession}
+      onConversationMenu={openConversationMenu}
+      onPinConversation={handlePinConversation}
+      onArchiveConversation={handleArchiveSession}
+      onUpdateLocal={changeLibraryConversation}
+      compact={archivedOnly || compact}
+      onStartGroup={() => setGroupDialogOpen(true)}
+    />
+  );
+
   return (
     /*
      * 纵向两段：自绘标题栏（40px 固定）+ 三栏主体。
@@ -2389,6 +2502,7 @@ function AppContent() {
      * 主体必须 `min-h-0 flex-1`：flex 子项默认 `min-height: auto`，
      * 消息列表一旦变长就会把整行撑出视口，`h-screen` 也拦不住。
      */
+    <AssistantHandoffContext.Provider value={handleHandoffToAssistant}>
     <div className="flex h-screen w-screen flex-col overflow-hidden">
       <OrganizerHost sessions={sessions} getAgent={registry.getAgent} />
       {childHub.selected && <ChildDialog key={childHub.selected} hub={childHub} sessions={sessions}
@@ -2397,6 +2511,8 @@ function AppContent() {
       <GuestController title={id => sessions.find(s => s.id === id)?.title ?? ''}
         onUpdated={id => { void loadSessionMessages(id, true); }} />
       <ConversationActions
+        unreadReplies={unreadReplies}
+        markRead={markRead}
         menu={conversationMenu}
         onClose={closeConversationMenu}
         sessions={sessions}
@@ -2424,21 +2540,25 @@ function AppContent() {
       />
       {forwardingSession && <HandoffDialog source={forwardingSession} messageId={forwardSource?.messageId}
         sessions={sessions} agents={registry.agents} onSend={forwardConversation} onClose={() => setForwardSource(undefined)} />}
+      {/* 窄窗会卸载会话列表，建群草稿需在窗口缩放时保留。 */}
+      {groupDialogOpen && <NewGroupDialog open agents={registry.agents}
+        groups={sessions.filter(s => s.kind === 'group' && !s.archivedAt)}
+        getAgent={registry.getAgent} groupAssistant={groupAssistant}
+        onClose={closeGroupDialog} onCreate={handleCreateGroup}
+        onOpenGroup={id => { closeGroupDialog(); handleSelectSession(id); }} />}
       <TitleBar
         compact={compact}
         panelControls={writable && !detailAgent && (
           <ConversationPanels key={writable.id} session={writable}
-            agentName={id => registry.getAgent(id)?.name ?? id}
-            projectName={projects.find(p => p.id === writable.projectId)?.name}
-            model={selectedModel}
             terminalOpen={terminalOpen} onToggleTerminal={toggleTerminal}
-            rightOpen={writable.kind === 'group' ? groupSettingsOpen : showWorkspace}
-            onToggleRight={writable.kind === 'group'
-              ? () => {
-                  setFocusedWorkspaceSession(null);
-                  setGroupPane(groupSettingsOpen ? undefined : { id: writable.id, view: 'settings' });
-                }
-              : showWorkspace ? closeWorkspace : openWorkspace} />
+            rightOpen={writable.kind === 'group' ? !!activeGroupPane : showWorkspace}
+            onToggleRight={() => {
+              if (rightWorkspaceVisible) closeWorkspace();
+              else if (groupSettings) closeGroupSettings();
+              else if (groupBrowserAvailable) openGroupHome();
+              else if (writable.kind === 'group') handleGroupSettings('settings');
+              else void openWorkspace();
+            }} />
         )}
         sidebarCollapsed={collapsedSidebar}
         canCollapseSidebar={canCollapseSidebar}
@@ -2483,6 +2603,9 @@ function AppContent() {
             onClose={() => setCompare(undefined)} onRefresh={fetchSessions} onOpenSession={openWorkSession}
             onAdopt={text => insertQuote(compare.id, text)} />}
           {!isAttention && <PullRequestWatchAlerts onOpen={openWatchedReview} items={workInbox.watches} />}
+          {!isAttention && !isSettingsPage && <ReturnBrief sessions={sessions} running={activeSessionIds}
+            unread={incoming} inbox={workInbox} guests={guestCount}
+            onInbox={() => navigate('/attention')} onSession={openWorkSession} />}
           {isolating && <SessionWorktreeDialog sessionId={isolating.sessionId} cwd={isolating.cwd}
             onCancel={() => setIsolating(undefined)} onCreated={(cwd, branch) => {
               updateSession(isolating.sessionId, { cwd, isLocal: false });
@@ -2497,6 +2620,8 @@ function AppContent() {
             <NavRail
               active={isSettingsPage ? 'settings' : isAttention ? 'attention' : isKnowledgeSearch || chatArchiveKey ? 'chats' : nav}
               attentionCount={workInbox.count + guestCount}
+              attentionReady={workInbox.ready}
+              unreadCount={unreadCount}
               onNavigate={handleNavigate}
               onOpenSettings={handleOpenSettings}
               onOpenKnowledge={openKnowledgeSettings}
@@ -2518,60 +2643,7 @@ function AppContent() {
                 hidden={!showColumn || collapsedSidebar}
               />
             ) : nav === 'chats' || chatArchiveKey ? (
-              <ConversationList
-                childHub={childHub}
-                sessions={sessions}
-                currentSessionId={currentSessionId}
-                authRequired={authRequired}
-                selectedArchiveKey={chatArchiveKey}
-                libraryRevision={libraryChange.revision}
-                initialScope={{ agent: viewParams.get('agent') ?? '', project: linkedProject }}
-                initialQuery={viewParams.get('q') ?? ''}
-                onBackToProject={returnProjectId ? backToProjectSessions : undefined}
-                hidden={!showColumn || collapsedSidebar}
-                runningIds={activeSessionIds}
-                getAgent={registry.getAgent}
-                onNewTask={handleNewTask}
-                onOpenSchedules={() => setScheduleTarget('all')}
-                onOpenKnowledgeSearch={(scope, query) => {
-                  const pathname = currentSessionId ? `/chat/${encodeURIComponent(currentSessionId)}/knowledge` : '/chat/knowledge';
-                  const search = new URLSearchParams();
-                  if (scope.agent) search.set('agent', scope.agent);
-                  if (scope.project) search.set('project', scope.project);
-                  if (query) search.set('q', query);
-                  navigate(search.size ? `${pathname}?${search}` : pathname);
-                }}
-                onOpenLocalConversation={handleSelectChatArchive}
-                onCloseLocalConversation={closeChatArchive}
-                onAddContacts={handleAddContacts}
-                onSelect={handleSelectSession}
-                onConversationMenu={openConversationMenu}
-                onPinConversation={handlePinConversation}
-                onArchiveConversation={handleArchiveSession}
-                onUpdateLocal={changeLibraryConversation}
-                compact={compact}
-                agents={registry.agents}
-                groups={sessions.filter(s => s.kind === 'group' && !s.archivedAt)}
-                onCreateGroup={handleCreateGroup}
-                groupAssistant={groupAssistant}
-                onSelectGroup={handleSelectSession}
-              />
-            ) : nav === 'extensions' ? (
-              <ExtensionPanel
-                items={ext.items}
-                stats={ext.stats}
-                loading={ext.loading}
-                importing={ext.importing}
-                error={ext.error}
-                selected={selectedExt}
-                onSelect={handleSelectExtension}
-                onImport={() => void handleImportExtensions()}
-                onRefresh={() => void reloadExtList()}
-                onToggleEnabled={(kind, name, enabled) => void toggleExtEnabled(kind, name, enabled)}
-                onToggleKindEnabled={(kind, enabled) => void toggleExtKindEnabled(kind, enabled)}
-                onHandoffToAssistant={handleHandoffToAssistant}
-                compact={compact}
-              />
+              renderConversationList(false)
             ) : nav === 'memory' ? (
               <MemoryListPanel
                 selectedKey={memorySelected ?? (compact ? null : DEFAULT_MEMORY_VIEW)}
@@ -2628,37 +2700,53 @@ function AppContent() {
                       ? handleSelectSession(item.sessionId, undefined, undefined, item.messageId)
                       : handleSelectSession(item.sessionId, item.decision.answer ? undefined : item.decision.id, item.chapterId)} />
                 ) : isKnowledgeSearch || chatArchiveKey ? (
-                  <>
-                  <LibraryDetail
-                    workspace={local.choice && <WorkspaceBadge cwd={local.choice.cwd} onChange={cwd => local.change({ cwd })} />}
-                    key={isKnowledgeSearch ? knowledgeSelected : chatArchiveKey}
-                    convKey={isKnowledgeSearch ? knowledgeSelected : chatArchiveKey}
-                    updatedConversation={libraryChange.change?.conversation ?? undefined}
-                    onRestore={chatArchiveKey && !local.choice ? () => void changeLibraryConversation(chatArchiveKey, { archived: false }) : undefined}
-                    getAgent={registry.getAgent}
-                    onBack={chatArchiveKey && returnMemoryView ? closeChatArchive : compact ? (isKnowledgeSearch ? () => openKnowledgeResult(null) : closeChatArchive) : undefined}
-                    backLabel={chatArchiveKey && returnMemoryView ? t('chat.actions.backMemory') : isKnowledgeSearch ? t('chat.actions.backSearch') : t('chat.actions.backChats')}
-                    onOpenChat={handleSelectSession}
-                    onOpenPaper={isKnowledgeSearch ? id => openKnowledgeResult(`paper:${id}`) : undefined}
-                  />
-                  {local.choice && !linkedChat && <LocalConversationComposer
-                    key={local.choice.plan.key} choice={local.choice} agents={registry.agents}
-                    select={agentId => { setSelectedModel(''); local.change({ agentId }); }}
-                    onSetup={openAgentDetail} onOpen={openLocalChat}
-                    models={activeModels} selectedModel={selectedModel} modelSource={activeModelSource}
-                    onModelChange={setSelectedModel} onSelectUnverified={handleProbeModel}
-                    onSetModelEnabled={currentAgentId === 'qoder' ? setQoderModelEnabled : undefined}
-                    configuredModels={agentModelSource.forAgent === currentAgentId ? configuredModels : []}
-                    onRefreshModelList={() => {
-                      forceModelRefresh.current = true;
-                      setAgentModelSource(source => ({ ...source, loading: true }));
-                      setModelsEpoch(epoch => epoch + 1);
-                      if (usesPlatformModels) void fetchModels(true);
-                    }} />}
-                  {local.error && <div className="flex items-center justify-center gap-2 p-3 text-secondary" role="alert">
-                    {local.error}<button type="button" className="tc-btn-secondary" onClick={local.retry}>{t('chat.history.retry')}</button>
-                  </div>}
-                  </>
+                  <div key={libraryKey} className="relative flex min-h-0 min-w-0 flex-1" style={{ gap: 'var(--tc-column-gap)' }}>
+                    {/* 正文和续接输入框按会话一起卸载，不能给两个同级节点用相同的 key。 */}
+                    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                      data-tc-column={localChatKey ? 'chat' : undefined}
+                      ref={node => { if (node) node.inert = libraryBrowserOpen && (drawerWorkspace || libraryFocused); }}>
+                      <LibraryDetail
+                        localChat={localChatKey ? {
+                          agent: local.choice ? currentAgent : undefined,
+                          cwd: local.choice?.cwd,
+                          onCwdChange: local.choice ? cwd => local.change({ cwd }) : undefined,
+                          onOpenSession: openWorkSession,
+                        } : undefined}
+                        convKey={libraryKey}
+                        updatedConversation={libraryChange.change?.conversation ?? undefined}
+                        onRestore={chatArchiveKey && !local.choice ? () => void changeLibraryConversation(chatArchiveKey, { archived: false }) : undefined}
+                        getAgent={registry.getAgent}
+                        onBack={chatArchiveKey && returnMemoryView ? closeChatArchive : compact ? (isKnowledgeSearch ? () => openKnowledgeResult(null) : closeChatArchive) : undefined}
+                        backLabel={chatArchiveKey && returnMemoryView ? t('chat.actions.backMemory') : isKnowledgeSearch ? t('chat.actions.backSearch') : t('chat.actions.backChats')}
+                        onOpenChat={handleSelectSession}
+                        onOpenPaper={isKnowledgeSearch ? id => openKnowledgeResult(`paper:${id}`) : undefined}
+                      />
+                      {local.choice && !linkedChat && <LocalConversationComposer
+                        choice={local.choice} agents={registry.agents}
+                        select={agentId => { setSelectedModel(''); local.change({ agentId }); }}
+                        onSetup={openAgentDetail} onOpen={openLocalChat}
+                        models={activeModels} selectedModel={selectedModel} modelSource={activeModelSource}
+                        onModelChange={setSelectedModel} onSelectUnverified={handleProbeModel}
+                        onSetModelEnabled={currentAgentId === 'qoder' ? setQoderModelEnabled : undefined}
+                        configuredModels={agentModelSource.forAgent === currentAgentId ? configuredModels : []}
+                        onRefreshModelList={() => {
+                          forceModelRefresh.current = true;
+                          setAgentModelSource(source => ({ ...source, loading: true }));
+                          setModelsEpoch(epoch => epoch + 1);
+                          if (usesPlatformModels) void fetchModels(true);
+                        }} />}
+                      {local.error && <div className="flex items-center justify-center gap-2 p-3 text-secondary" role="alert">
+                        {local.error}<button type="button" className="tc-btn-secondary" onClick={local.retry}>{t('chat.history.retry')}</button>
+                      </div>}
+                    </div>
+                    {libraryBrowserOpen && drawerWorkspace && !libraryFocused && (
+                      <div className="absolute inset-0 z-20 bg-[var(--tc-scrim)]" aria-hidden="true"
+                        onClick={() => setLibraryBrowser(undefined)} />
+                    )}
+                    {libraryBrowserOpen && <WorkspacePanel browserOnly sessionId={libraryKey} drawer={drawerWorkspace}
+                      focused={libraryFocused} onToggleFocus={() => setFocusedWorkspaceSession(libraryFocused ? null : libraryKey)}
+                      onClose={() => { setLibraryBrowser(undefined); setFocusedWorkspaceSession(null); }} />}
+                  </div>
                 ) : nav === 'memory' ? (
                   /* 阅读本应用记忆和 ChatMem 项目记忆。 */
                   <MemoryDetail
@@ -2676,30 +2764,46 @@ function AppContent() {
                 ) : nav === 'insights' ? (
                   <InsightsDetail agents={registry.agents} />
                 ) : nav === 'extensions' ? (
-                  /* A164：扩展详情。**不判 selectedExt 是否为空** —— 组件自己
-                     会渲染空态（「选一个扩展」），比在这里再写一份空态少一处漂移。
-                     窄屏下 showContent 为 false 时这块整段不渲染，所以空态
-                     不会把列表栏顶掉。 */
-                  <ExtensionDetail
-                    item={extDetail.item}
-                    targets={extDetail.targets}
-                    allTargets={ext.targets}
-                    matrixStates={ext.matrixStates}
-                    agents={registry.agents}
-                    loading={extDetail.loading}
-                    error={extDetail.error}
-                    /* S5-1：零条目时右栏不再说「选一个扩展」（左侧一条都没有，
-                       没得选），改说前瞻引导。列表是否有货由这里递下去。 */
-                    hasItems={ext.items.length > 0}
-                    onReload={() => void reloadExtDetail()}
-                    onBack={compact ? handleBackToExtensions : undefined}
-                    onSaved={() => void reloadExtList()}
-                    onDeleted={() => {
-                      setSelectedExt(null);
-                      navigate('/extensions', { replace: true });
-                    }}
-                    onDelete={handleDeleteExtension}
-                  />
+                  <>
+                    <div className={selectedExt ? 'hidden' : 'flex min-h-0 min-w-0 flex-1'}>
+                      <ExtensionPanel
+                        detailOpen={!!selectedExt}
+                        agents={registry.agents}
+                        targets={ext.targets}
+                        items={ext.items}
+                        stats={ext.stats}
+                        loading={ext.loading}
+                        importing={ext.importing}
+                        error={ext.error}
+                        onSelect={handleSelectExtension}
+                        onImport={() => void handleImportExtensions()}
+                        onRefresh={() => void reloadExtList()}
+                        onToggleEnabled={(kind, name, enabled) => void toggleExtEnabled(kind, name, enabled)}
+                        onToggleKindEnabled={(kind, enabled) => void toggleExtKindEnabled(kind, enabled)}
+                        onHandoffToAssistant={handleHandoffToAssistant}
+                      />
+                    </div>
+                    {selectedExt && (
+                      <ExtensionDetail
+                        item={extDetail.item}
+                        targets={extDetail.targets}
+                        allTargets={ext.targets}
+                        matrixStates={ext.matrixStates}
+                        agents={registry.agents}
+                        loading={extDetail.loading}
+                        error={extDetail.error}
+                        hasItems={ext.items.length > 0}
+                        onReload={() => void reloadExtDetail()}
+                        onBack={handleBackToExtensions}
+                        onSaved={() => void reloadExtList()}
+                        onDeleted={() => {
+                          setSelectedExt(null);
+                          navigate('/extensions', { replace: true });
+                        }}
+                        onDelete={handleDeleteExtension}
+                      />
+                    )}
+                  </>
                 ) : detailAgent ? (
                   <AgentDetailPanel
                     agent={detailAgent}
@@ -2720,13 +2824,11 @@ function AppContent() {
                     onOpenSession={sessionId => handleSelectSession(sessionId)}
                   />
                 ) : currentSession?.archivedAt ? (
-                  <Suspense fallback={null}>
-                    <ArchivedConversation session={currentSession} messagesLoaded={isMessagesLoaded(currentSession.id)}
-                      messagesFailed={messageLoadFailures.has(currentSession.id)}
-                      onRetryMessages={() => loadSessionMessages(currentSession.id, true)}
-                      getAgent={registry.getAgent} onRestore={() => void handleArchiveSession(currentSession.id, false)}
-                      onBack={compact ? handleBackToList : undefined} />
-                  </Suspense>
+                  <ArchivedConversation session={currentSession} messagesLoaded={isMessagesLoaded(currentSession.id)}
+                    messagesFailed={messageLoadFailures.has(currentSession.id)}
+                    onRetryMessages={() => loadSessionMessages(currentSession.id, true)}
+                    getAgent={registry.getAgent} onRestore={() => void handleArchiveSession(currentSession.id, false)}
+                    onBack={compact ? handleBackToList : undefined} />
                 ) : currentSession ? (
                   /* A103：gap 让「聊天列 / 工作区」之间留缝；两块各自圆角，
                      缝里露出的是外层画布（内容面白）。
@@ -2739,10 +2841,6 @@ function AppContent() {
                       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
                       data-tc-column="chat"
                       ref={chatPaneRef}
-                      style={{
-                        backgroundColor: 'var(--tc-surface-content)',
-                        borderRadius: 'var(--tc-column-radius)',
-                      }}
                     >
                       {/*
                         群聊用自己的头部（成员堆叠 + 编排模式），由 ChatPage 内部渲染；
@@ -2750,30 +2848,12 @@ function AppContent() {
                         规格统一，差别只在往槽位里填什么。
                       */}
                       <GuestNotice sessionId={currentSession.id} />
-                      {currentSession.kind !== 'group' && (
-                        <ChatHeader
-                          agent={currentAgent}
-                          onOpenSession={openWorkSession}
-                          authRequired={authRequired}
-                          fallbackTitle={currentSession.title || '新对话'}
-                          // 首条消息之前，Agent 显示在输入区，顶栏保留「新会话」。
-                          isNewChatShell={
-                            isMessagesLoaded(currentSession.id) &&
-                            !messageLoadFailures.has(currentSession.id) &&
-                            currentSession.messages.length === 0
-                          }
-                          // 单聊使用顶部徽标，群聊在群设置中选择项目。
-                          cwd={currentSession.cwd}
-                          onCwdChange={projectTaskId ? undefined : cwd => currentSession.isLocal && showWorkspace && cwd
-                            ? void updateConversation(currentSession.id, { cwd })
-                            : void setSessionCwd(currentSession.id, cwd).catch(error => MessagePlugin.error(error.message))}
-                          onBack={compact ? handleBackToList : undefined}
-                          sessionId={currentSession.id}
-                          sessionTitle={currentSession.title}
-                        />
-                      )}
-                      {currentSession.id === ASSISTANT_SESSION_ID && <AssistantTaskTree openRequest={taskRequest}
-                        onOpenSession={openWorkSession} onRefresh={fetchSessions} />}
+                      {currentSession.id === ASSISTANT_SESSION_ID
+                        ? <AssistantTaskTree openRequest={taskRequest} onLibrary={handleSelectChatArchive}
+                            revision={currentSession.messages.length} onDraft={text => insertQuote(ASSISTANT_SESSION_ID, text)}
+                            renderHeader={renderChatHeader} inbox={workInbox} onInbox={() => navigate('/attention')}
+                            onOpenSession={openWorkSession} onRefresh={fetchSessions} forwardLinks={forwardLinks} />
+                        : renderChatHeader()}
                       <ParentLink hub={childHub} id={currentSession.id} go={openWorkSession}/>
                       {sharedDirectory && <div role="status" className="tc-chat-column flex items-center gap-2 px-4 py-1 text-caption"
                         data-shared-directory>
@@ -2785,24 +2865,16 @@ function AppContent() {
                         projectId={returnProjectId} taskId={projectTaskId}
                         onBack={backToProjectSessions}
                         onSelect={(sessionId, taskId) => void openTaskWorkspace(returnProjectId, sessionId, taskId)} />}
-                      <Suspense
-                        fallback={
-                          <div
-                            className="flex flex-1 items-center justify-center text-body"
-                            style={{ color: 'var(--td-text-color-placeholder)' }}
-                          >
-                            正在加载会话…
-                          </div>
-                        }
-                      >
+                      {currentSession.id !== ASSISTANT_SESSION_ID && forwardLinks}
                       <ChatPage
+                        activeRuns={activeRuns}
+                        assistantDelegates={currentSession.id === ASSISTANT_SESSION_ID && !childHub.offline ? assistantPresence.delegates : undefined}
                         currentSession={currentSession}
-                        settingsOpen={groupSettingsOpen}
+                        groupDetailsAction={detailsAction}
+                        groupSettings={groupSettings}
+                        onGroupSettings={writable?.kind === 'group' ? handleGroupSettings : undefined}
                         closeGroupSettings={closeGroupSettings}
-                        groupBrowserOpen={groupBrowserOpen}
-                        onToggleGroupBrowser={groupBrowserAvailable
-                          ? groupBrowserOpen ? closeWorkspace : () => setGroupPane({ id: currentSession.id, view: 'browser' })
-                          : undefined}
+                        onGroupHome={groupBrowserAvailable ? openGroupHome : undefined}
                         currentSessionId={currentSessionId}
                         messagesLoaded={isMessagesLoaded(currentSession.id)}
                         messagesFailed={messageLoadFailures.has(currentSession.id)}
@@ -2867,7 +2939,6 @@ function AppContent() {
                         onRegenerate={!(currentSession?.kind === 'group') ? regenerate : undefined}
                         onBranch={!(currentSession?.kind === 'group') ? handleBranch : undefined}
                         onForward={currentSession.messages.length ? message => setForwardSource({ id: currentSession.id, messageId: message.id }) : undefined}
-                        onOpenForward={openForwardLink}
                         onRebindAgent={handleRebindAgent}
                         agentSwitching={agentSwitchSession === currentSession.id}
                         agentSwitchBusy={activeSessionIds.includes(currentSession.id)}
@@ -2881,7 +2952,6 @@ function AppContent() {
                         }
                         onResolveResume={choice => void resolveResumeConfirm(choice)}
                       />
-                    </Suspense>
                     </div>
 
                     {/* A77：工作区面板（右侧兄弟列）。
@@ -2899,21 +2969,38 @@ function AppContent() {
                     {rightWorkspaceVisible && (
                       <WorkspacePanel
                         key={currentSession.id + ':' + (currentSession.cwd ?? '')}
-                        browserOnly={groupBrowserOpen}
-                        requestedFile={!groupBrowserOpen && requestedFile?.id === currentSession.id && requestedFile.cwd === currentSession.cwd ? requestedFile.file : undefined}
+                        browserOnly={groupWorkspaceOpen}
+                        onHome={groupBrowserAvailable ? openGroupHome : undefined}
+                        startPage={activeGroupPane?.view === 'home' && (
+                          <GroupSidebarStart session={currentSession}
+                            onBrowser={() => setGroupPane({ id: currentSession.id, view: 'browser' })}
+                            onSettings={handleGroupSettings}
+                            onTerminal={() => {
+                              hideWorkspace();
+                              if (!terminalOpen) toggleTerminal();
+                            }}
+                            onMessage={id => {
+                              hideWorkspace();
+                              navigate({ pathname: '/chat/' + encodeURIComponent(currentSession.id), search: location.search,
+                                hash: '#msg-' + encodeURIComponent(id) }, { replace: true });
+                            }} />
+                        )}
+                        requestedFile={!groupWorkspaceOpen && requestedFile?.id === currentSession.id && requestedFile.cwd === currentSession.cwd ? requestedFile.file : undefined}
                         onFileOpened={() => setRequestedFile(undefined)}
+                        requestGit={!groupWorkspaceOpen && gitTarget === currentSession.id}
+                        onGitOpened={() => setGitTarget(undefined)}
                         onCreateWorktree={createWorktree}
                         onPullRequestFeedback={handlePrFeedback}
-                        requestedReview={!groupBrowserOpen && requestedReview?.sessionId === currentSession.id ? requestedReview : undefined}
+                        requestedReview={!groupWorkspaceOpen && requestedReview?.sessionId === currentSession.id ? requestedReview : undefined}
                         sessionId={currentSession.id}
-                        cwd={groupBrowserOpen ? undefined : currentSession.cwd}
+                        cwd={groupWorkspaceOpen ? undefined : currentSession.cwd}
                         projectTaskId={projectTaskId}
                         taskRunning={activeSessionIds.includes(currentSession.id)}
                         drawer={drawerWorkspace}
                         focused={workspaceFocused}
                         onToggleFocus={() => setFocusedWorkspaceSession(workspaceFocused ? null : currentSession.id)}
                         onClose={closeWorkspace}
-                        onSendFeedback={groupBrowserOpen ? undefined : async prompt => {
+                        onSendFeedback={groupWorkspaceOpen ? undefined : async prompt => {
                           if (workspaceFocused) setFocusedWorkspaceSession(null);
                           else if (drawerWorkspace) closeWorkspace();
                           return await sendMessage(prompt);
@@ -2971,9 +3058,9 @@ function AppContent() {
               窗口按钮和拖动区仍然可用 —— 全屏 fixed 会把它们盖住。
             · 遮罩点击 = 关闭（次要出口），右上角 × 是主出口（Esc 也行）。
             · 尺寸用 min() 夹住：窗口再大也不会把弹窗撑成第二块全屏页面。 */}
-        {scheduleTarget && <ScheduleDialog open session={null}
+        {scheduleTarget && <ScheduleDialog open session={scheduleTarget !== 'all' && scheduleTarget.kind === 'direct' ? scheduleTarget : null}
           onOpenSession={openWorkSession}
-          group={scheduleTarget === 'all' ? undefined : scheduleTarget}
+          group={scheduleTarget !== 'all' && scheduleTarget.kind === 'group' ? scheduleTarget : undefined}
           sessions={sessions.filter(session => !session.isLocal && !session.archivedAt)}
           onClose={() => setScheduleTarget(null)} />}
         {isSettingsPage && (
@@ -3022,12 +3109,12 @@ function AppContent() {
             >
               <SettingsPage
                 sessions={sessions}
-                onRestore={id => handleArchiveSession(id, false)}
+                archivedChats={renderConversationList(true)}
                 onSchedules={() => { handleCloseSettings(); setScheduleTarget('all'); }}
                 registeredAgents={registry.agents}
                 hiddenAgents={registry.hiddenAgents}
                 onViewAgent={openAgentDetail}
-                remoteChatSessionId={currentSession?.isLocal ? undefined : currentSession?.id}
+                currentSessionId={currentSession?.isLocal ? undefined : currentSession?.id}
                 themePreference={preference}
                 onThemePreferenceChange={setPreference}
                 onStartAgentChat={handleStartConnectedAgent}
@@ -3054,6 +3141,7 @@ function AppContent() {
             PermissionDock；切走的会话由列表角标与「等待授权」预览提醒。 */}
       </div>
     </div>
+    </AssistantHandoffContext.Provider>
   );
 }
 

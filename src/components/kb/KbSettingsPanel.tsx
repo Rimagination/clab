@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Database, RefreshCw } from 'lucide-react';
 import { useTranslation } from '../../i18n';
 import { KbSourceManager } from './KbSourceManager';
+import { AgentAvatar } from '../AgentAvatar';
 import {
   KbApiError,
   backfillKb,
@@ -60,6 +61,7 @@ function FeedbackLine({ feedback, ...attrs }: { feedback: Feedback } & Record<`d
 
 export function KbSettingsPanel() {
   const { t, locale } = useTranslation();
+  const [section, setSection] = useState<'sources' | 'history' | 'access'>('sources');
   const nLocale = locale === 'en' ? 'en-US' : 'zh-CN';
   const [status, setStatus] = useState<KbStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -265,377 +267,381 @@ export function KbSettingsPanel() {
 
   return (
     <div className="kb-settings-panel">
-      <p className="kb-settings-intro">{t('settings.kb.intro')}</p>
+      <div className="kb-settings-nav" role="group" aria-label={t('settings.section.knowledge')}>
+        {(['sources', 'history', 'access'] as const).map(id => (
+          <button key={id} type="button" data-kb-page={id} aria-pressed={section === id}
+            onClick={() => setSection(id)}>{t(`settings.kb.page.${id}`)}</button>
+        ))}
+      </div>
 
-      <section className="kb-settings-section" data-kb-index-section>
-        <div className="kb-settings-section-head">
-          <div>
-            <h2 className="tc-section-title">{t('settings.kb.indexTitle')}</h2>
-            <p className="kb-section-desc">{t('settings.kb.indexDesc')}</p>
-          </div>
-          <button
-            type="button"
-            className="tc-icon-btn size-8 shrink-0"
-            data-kb-refresh-status
-            aria-label={t('settings.kb.refresh')}
-            title={t('settings.kb.refresh')}
-            aria-busy={loading}
-            disabled={loading || !!busy}
-            onClick={reloadStatus}
-          >
-            <RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" className={loading ? 'motion-safe:animate-spin' : undefined} />
-          </button>
-        </div>
-        {loading && !status ? (
-          <div className="kb-skeleton" role="status" aria-label={t('settings.kb.loadingStatus')} data-kb-skeleton>
-            <div className="kb-stats" aria-hidden="true">
-              {[0, 1, 2, 3].map(index => (
-                <div className="kb-stat kb-skel-stat" data-kb-skel-stat key={index}>
-                  <span className="kb-skel-fill kb-skel-line is-label" />
-                  <span className="kb-skel-fill kb-skel-line is-value" />
-                </div>
-              ))}
-            </div>
-          </div>
-        ) : null}
-        {error ? (
-          <div className="kb-error" role="alert" data-kb-error>
-            <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
-            <span>{error}</span>
-            <button type="button" className="kb-link" disabled={loading} onClick={reloadStatus}>{t('settings.kb.retry')}</button>
-          </div>
-        ) : null}
-        {status && !notIndexed ? (
-          <div className="kb-stats" data-kb-stats>
-            <div className="kb-stat" data-kb-stat="chunks">
-              <span className="kb-stat-label">{t('settings.kb.statChunks')}</span>
-              <span className="kb-stat-value">{status.chunkCount.toLocaleString(nLocale)}</span>
-            </div>
-            <div className="kb-stat" data-kb-stat="size">
-              <span className="kb-stat-label">{t('settings.kb.statSize')}</span>
-              <span className="kb-stat-value">{formatBytes(status.sizeBytes)}</span>
-            </div>
-            <div className="kb-stat" data-kb-stat="last">
-              <span className="kb-stat-label">{t('settings.kb.statLast')}</span>
-              <span className="kb-stat-value" title={formatTime(status.lastBackfillAt)}>{formatTime(status.lastBackfillAt)}</span>
-            </div>
-            <div className="kb-stat" data-kb-stat="sessions">
-              <span className="kb-stat-label">{t('settings.kb.statSessions')}</span>
-              <span className="kb-stat-value">{status.sessionCount.toLocaleString(nLocale)}</span>
-            </div>
-          </div>
-        ) : null}
-        {notIndexed ? (
-          <div className="kb-empty" data-kb-empty>
-            <Database size={20} strokeWidth={1.5} aria-hidden="true" />
-            <div>
-              <h3 className="kb-empty-title">{t('settings.kb.emptyTitle')}</h3>
-              <p className="kb-empty-text">{t('settings.kb.emptyText')}</p>
+      <div className="kb-settings-page" data-kb-view="sources" hidden={section !== 'sources'}>
+        <section className="kb-settings-section" data-kb-sources-section>
+          {sourceLoading && bindings === null ? (
+            <p className="kb-settings-loading" role="status">{t('settings.kb.sourcesLoading')}</p>
+          ) : null}
+          {sourceError ? (
+            <p className="kb-inline-error" role="alert" data-kb-sources-error>
+              <span>{sourceError}</span>
               <button
                 type="button"
-                className="tc-btn-brand"
-                data-kb-empty-action
-                disabled={!!busy}
-                onClick={() => void runBackfill('recent')}
+                className="kb-link"
+                data-kb-sources-retry
+                disabled={sourceLoading}
+                onClick={() => setSourceRevision(value => value + 1)}
               >
-                {busy === 'recent' ? t('settings.kb.building') : t('settings.kb.emptyAction')}
+                {t('settings.kb.retry')}
               </button>
-            </div>
-          </div>
-        ) : null}
-      </section>
-
-      {status ? (
-        <section className="kb-settings-section" data-kb-maintenance>
+            </p>
+          ) : null}
+          {bindings !== null ? (
+            <KbSourceManager
+              sources={bindings}
+              onRefresh={() => setSourceRevision(value => value + 1)}
+              onRemove={id => setBindings(items => items ? items.filter(item => item.id !== id) : items)}
+            />
+          ) : null}
+        </section>
+      </div>
+      <div className="kb-settings-page" data-kb-view="history" hidden={section !== 'history'}>
+        <section className="kb-settings-section" data-kb-index-section>
           <div className="kb-settings-section-head">
             <div>
-              <h2 className="tc-section-title">{t('settings.kb.maintenanceTitle')}</h2>
-              <p className="kb-section-desc">{t('settings.kb.maintenanceDesc')}</p>
+              <h2 className="tc-section-title">{t('settings.kb.indexTitle')}</h2>
+              <p className="kb-section-desc">{t('settings.kb.indexDesc')}</p>
             </div>
-          </div>
-          <div className="kb-row-actions">
             <button
               type="button"
-              className="tc-btn-secondary"
-              data-kb-backfill="recent"
-              disabled={!!busy}
-              onClick={() => void runBackfill('recent')}
+              className="tc-icon-btn size-8 shrink-0"
+              data-kb-refresh-status
+              aria-label={t('settings.kb.refresh')}
+              title={t('settings.kb.refresh')}
+              aria-busy={loading}
+              disabled={loading || !!busy}
+              onClick={reloadStatus}
             >
-              {busy === 'recent' ? t('settings.kb.backfillingRecent') : t('settings.kb.backfillRecent')}
-            </button>
-            <button
-              type="button"
-              className="tc-btn-secondary"
-              data-kb-backfill="full"
-              disabled={!!busy}
-              onClick={() => void runBackfill('full')}
-            >
-              {busy === 'full' ? t('settings.kb.backfillingFull') : t('settings.kb.backfillFull')}
-            </button>
-            <button
-              type="button"
-              className="tc-btn-secondary kb-danger-action"
-              data-kb-rebuild
-              disabled={!!busy}
-              onClick={() => setConfirmRebuild(true)}
-            >
-              {busy === 'rebuild' ? t('settings.kb.rebuilding') : t('settings.kb.rebuild')}
+              <RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" className={loading ? 'motion-safe:animate-spin' : undefined} />
             </button>
           </div>
-          {confirmRebuild ? (
-            <div className="kb-notice kb-notice-danger" data-kb-rebuild-confirm>
-              <p>{t('settings.kb.rebuildConfirm', { count: status.chunkCount.toLocaleString(nLocale) })}</p>
-              <div className="kb-inline-actions">
-                <button type="button" className="tc-btn-secondary" onClick={() => setConfirmRebuild(false)}>
-                  {t('settings.kb.cancel')}
-                </button>
-                <button
-                  type="button"
-                  className="tc-btn-secondary kb-danger-action"
-                  disabled={!!busy}
-                  onClick={() => void runRebuild()}
-                >
-                  {t('settings.kb.confirmRebuild')}
-                </button>
+          {loading && !status ? (
+            <div className="kb-skeleton" role="status" aria-label={t('settings.kb.loadingStatus')} data-kb-skeleton>
+              <div className="kb-stats" aria-hidden="true">
+                {[0, 1, 2, 3].map(index => (
+                  <div className="kb-stat kb-skel-stat" data-kb-skel-stat key={index}>
+                    <span className="kb-skel-fill kb-skel-line is-label" />
+                    <span className="kb-skel-fill kb-skel-line is-value" />
+                  </div>
+                ))}
               </div>
             </div>
           ) : null}
-        </section>
-      ) : null}
-
-      {feedback ? <FeedbackLine feedback={feedback} data-kb-feedback="" /> : null}
-
-      {status ? (
-        <section className="kb-settings-section" data-kb-policy-section>
-          <div className="kb-settings-section-head">
-            <div>
-              <h2 className="tc-section-title">{t('settings.kb.scopeTitle')}</h2>
-              <p className="kb-section-desc">{t('settings.kb.scopeDesc')}</p>
+          {error ? (
+            <div className="kb-error" role="alert" data-kb-error>
+              <AlertTriangle size={14} strokeWidth={1.5} aria-hidden="true" />
+              <span>{error}</span>
+              <button type="button" className="kb-link" disabled={loading} onClick={reloadStatus}>{t('settings.kb.retry')}</button>
             </div>
-          </div>
-          <div className="clab-setting-surface">
-            <div className="clab-setting-row" data-kb-policy="workspace">
-              <div className="clab-setting-row__text">
-                <h3 className="clab-setting-row__heading">{t('settings.kb.scopeWorkspace')}</h3>
-                <p className="clab-setting-row__hint">{t('settings.kb.scopeWorkspaceDesc')}</p>
+          ) : null}
+          {status && !notIndexed ? (
+            <div className="kb-stats" data-kb-stats>
+              <div className="kb-stat" data-kb-stat="chunks">
+                <span className="kb-stat-label">{t('settings.kb.statChunks')}</span>
+                <span className="kb-stat-value">{status.chunkCount.toLocaleString(nLocale)}</span>
               </div>
-              <div className="clab-setting-row__control">
-                <span className="kb-badge kb-badge-quiet">{t('settings.kb.scopeDefault')}</span>
+              <div className="kb-stat" data-kb-stat="size">
+                <span className="kb-stat-label">{t('settings.kb.statSize')}</span>
+                <span className="kb-stat-value">{formatBytes(status.sizeBytes)}</span>
+              </div>
+              <div className="kb-stat" data-kb-stat="last">
+                <span className="kb-stat-label">{t('settings.kb.statLast')}</span>
+                <span className="kb-stat-value" title={formatTime(status.lastBackfillAt)}>{formatTime(status.lastBackfillAt)}</span>
+              </div>
+              <div className="kb-stat" data-kb-stat="sessions">
+                <span className="kb-stat-label">{t('settings.kb.statSessions')}</span>
+                <span className="kb-stat-value">{status.sessionCount.toLocaleString(nLocale)}</span>
               </div>
             </div>
-            {POLICY_SCOPES.map(scope => {
-              const enabled = status.policy[scope.allowedKey];
-              const busyHere = policyBusy === scope.key;
-              return (
-                <div
-                  key={scope.key}
-                  className="clab-setting-row"
-                  data-kb-policy={scope.key}
-                  data-kb-policy-enabled={enabled ? 'true' : 'false'}
-                >
-                  <div className="clab-setting-row__text">
-                    <h3 className="clab-setting-row__heading">{t(scope.labelKey)}</h3>
-                    <p className="clab-setting-row__hint">{t(scope.hintKey)}</p>
-                  </div>
-                  <div className="clab-setting-row__control kb-policy-control">
-                    {enabled ? <span className="kb-badge">{t('settings.kb.scopeEnabled')}</span> : null}
-                    <button
-                      type="button"
-                      className="tc-btn-secondary"
-                      data-kb-policy-action
-                      disabled={!!policyBusy}
-                      onClick={() => enabled ? void setPolicy(scope.key, false) : setPendingScope(scope.key)}
-                    >
-                      {busyHere
-                        ? t(pendingScope === scope.key ? 'settings.kb.scopeTurningOn' : 'settings.kb.scopeTurningOff')
-                        : enabled ? t('settings.kb.scopeDisable') : t('settings.kb.scopeEnable')}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          {pendingScope ? (
-            <div className="kb-notice" data-kb-scope-notice={pendingScope}>
-              <p>{t(pendingScope === 'project' ? 'settings.kb.scopeConfirmProject' : 'settings.kb.scopeConfirmAll')}</p>
-              <div className="kb-inline-actions">
-                <button
-                  type="button"
-                  className="tc-btn-secondary"
-                  disabled={!!policyBusy}
-                  onClick={() => setPendingScope(null)}
-                >
-                  {t('settings.kb.cancel')}
-                </button>
+          ) : null}
+          {notIndexed ? (
+            <div className="kb-empty" data-kb-empty>
+              <Database size={20} strokeWidth={1.5} aria-hidden="true" />
+              <div>
+                <h3 className="kb-empty-title">{t('settings.kb.emptyTitle')}</h3>
+                <p className="kb-empty-text">{t('settings.kb.emptyText')}</p>
                 <button
                   type="button"
                   className="tc-btn-brand"
-                  data-kb-scope-confirm
-                  disabled={!!policyBusy}
-                  onClick={() => void setPolicy(pendingScope, true)}
+                  data-kb-empty-action
+                  disabled={!!busy}
+                  onClick={() => void runBackfill('recent')}
                 >
-                  {policyBusy === pendingScope ? t('settings.kb.scopeTurningOn') : t('settings.kb.scopeConfirmAction')}
+                  {busy === 'recent' ? t('settings.kb.building') : t('settings.kb.emptyAction')}
                 </button>
               </div>
             </div>
           ) : null}
-          {scopeFeedback ? <FeedbackLine feedback={scopeFeedback} data-kb-scope-feedback="" /> : null}
         </section>
-      ) : null}
 
-      <section className="kb-settings-section" data-kb-sources-section>
-        <div className="kb-settings-section-head">
-          <div>
-            <h2 className="tc-section-title">{t('settings.kb.sourcesTitle')}</h2>
-            <p className="kb-section-desc">{t('settings.kb.sourcesDesc')}</p>
-          </div>
-        </div>
-        {sourceLoading && bindings === null ? (
-          <p className="kb-settings-loading" role="status">{t('settings.kb.sourcesLoading')}</p>
-        ) : null}
-        {sourceError ? (
-          <p className="kb-inline-error" role="alert" data-kb-sources-error>
-            <span>{sourceError}</span>
-            <button
-              type="button"
-              className="kb-link"
-              data-kb-sources-retry
-              disabled={sourceLoading}
-              onClick={() => setSourceRevision(value => value + 1)}
-            >
-              {t('settings.kb.retry')}
-            </button>
-          </p>
-        ) : null}
-        {bindings !== null ? (
-          <KbSourceManager
-            sources={bindings}
-            onRefresh={() => setSourceRevision(value => value + 1)}
-            onRemove={id => setBindings(items => items ? items.filter(item => item.id !== id) : items)}
-          />
-        ) : null}
-      </section>
-
-      {status ? (
-        <section className="kb-settings-section" data-kb-excluded-section>
-          <div className="kb-settings-section-head">
-            <div>
-              <h2 className="tc-section-title">{t('settings.kb.excludedTitle')}</h2>
-              <p className="kb-section-desc">{t('settings.kb.excludedDesc')}</p>
+        {status ? (
+          <section className="kb-settings-section" data-kb-maintenance>
+            <div className="kb-settings-section-head">
+              <div>
+                <h2 className="tc-section-title">{t('settings.kb.maintenanceTitle')}</h2>
+                <p className="kb-section-desc">{t('settings.kb.maintenanceDesc')}</p>
+              </div>
             </div>
-          </div>
-          <div className="clab-setting-surface">
-            {disabledSessions.length === 0 ? (
-              <p className="kb-settings-empty" data-kb-excluded-empty>{t('settings.kb.excludedEmpty')}</p>
-            ) : disabledSessions.map(item => {
-              const auto = item.reason === 'auto_failure';
-              return (
-                <div
-                  key={item.sessionId}
-                  className="clab-setting-row kb-excluded-row"
-                  data-kb-session={item.sessionId}
-                  data-kb-stop-reason={auto ? 'auto' : 'user'}
-                >
-                  <div className="clab-setting-row__text">
-                    <div className="kb-excluded-title">
-                      <span className={`kb-badge${auto ? ' kb-badge-warn' : ' kb-badge-quiet'}`}>
-                        {auto ? t('settings.kb.stopAuto') : t('settings.kb.stopUser')}
-                      </span>
-                      <strong className="clab-setting-row__heading">{sessionTitle(item.sessionId)}</strong>
-                    </div>
-                    <p className="clab-setting-row__hint">
-                      {auto
-                        ? t('settings.kb.stopAutoText', { count: item.consecutiveFailures ?? 3 })
-                        : t('settings.kb.stopUserText')}
-                    </p>
-                    {auto && item.lastError ? <p className="kb-session-error">{item.lastError}</p> : null}
-                  </div>
-                  <div className="clab-setting-row__control">
-                    <button
-                      type="button"
-                      className="tc-btn-secondary"
-                      data-kb-session-action
-                      disabled={!!sessionBusy}
-                      onClick={() => void restoreSession(item)}
-                    >
-                      {sessionBusy === item.sessionId ? t('settings.kb.saving') : t('settings.kb.restoreIndex')}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          {sessionFeedback ? <FeedbackLine feedback={sessionFeedback} data-kb-session-feedback="" /> : null}
-        </section>
-      ) : null}
-
-      <section className="kb-settings-section" data-kb-tool-section>
-        <div className="kb-settings-section-head">
-          <div>
-            <h2 className="tc-section-title">{t('settings.kb.toolTitle')}</h2>
-            {toolPolicy ? (
-              <p className="kb-section-desc">{t('settings.kb.toolDesc', { max: toolPolicy.maxPerTurn })}</p>
-            ) : null}
-          </div>
-        </div>
-        {toolLoading && !toolPolicy ? (
-          <p className="kb-settings-loading" role="status" data-kb-tool-loading>{t('settings.kb.toolLoading')}</p>
-        ) : null}
-        {toolError ? (
-          <p className="kb-inline-error" role="alert" data-kb-tool-error>
-            <span>{toolError}</span>
-            <button
-              type="button"
-              className="kb-link"
-              disabled={toolLoading}
-              onClick={() => setToolRevision(value => value + 1)}
-            >
-              {t('settings.kb.retry')}
-            </button>
-          </p>
-        ) : null}
-        {toolPolicy ? (
-          <div className="clab-setting-surface kb-agent-list" data-kb-tool-agents>
-            {toolPolicy.agents.map(agent => (
-              <div className="clab-setting-row" data-kb-tool-agent={agent.id} key={agent.id}>
-                <div className="clab-setting-row__text">
-                  <h3 className="clab-setting-row__heading">{agent.name || agent.id}</h3>
-                  <p className="clab-setting-row__hint">
-                    {agent.supported ? t('settings.kb.toolAllowedHint') : t('settings.kb.toolUnsupportedHint')}
-                  </p>
-                </div>
-                <div className="clab-setting-row__control">
-                  {agent.supported ? (
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={agent.enabled}
-                      aria-label={t('settings.kb.toolToggleLabel', { name: agent.name || agent.id })}
-                      className={`kb-switch${agent.enabled ? ' is-on' : ''}`}
-                      data-kb-tool-toggle
-                      data-kb-tool-enabled={agent.enabled ? 'true' : 'false'}
-                      disabled={toolBusy === agent.id}
-                      onClick={() => void toggleAgentTool(agent.id, !agent.enabled)}
-                    >
-                      <span className="kb-switch-track" aria-hidden="true">
-                        <span className="kb-switch-thumb" />
-                      </span>
-                      <span className="kb-switch-text">
-                        {toolBusy === agent.id
-                          ? t('settings.kb.saving')
-                          : agent.enabled ? t('settings.kb.toolOn') : t('settings.kb.toolOff')}
-                      </span>
-                    </button>
-                  ) : (
-                    <span className="kb-agent-unsupported">{t('settings.kb.toolReceiveOnly')}</span>
-                  )}
+            <div className="kb-row-actions">
+              <button
+                type="button"
+                className="tc-btn-secondary"
+                data-kb-backfill="recent"
+                disabled={!!busy}
+                onClick={() => void runBackfill('recent')}
+              >
+                {busy === 'recent' ? t('settings.kb.backfillingRecent') : t('settings.kb.backfillRecent')}
+              </button>
+              <button
+                type="button"
+                className="tc-btn-secondary"
+                data-kb-backfill="full"
+                disabled={!!busy}
+                onClick={() => void runBackfill('full')}
+              >
+                {busy === 'full' ? t('settings.kb.backfillingFull') : t('settings.kb.backfillFull')}
+              </button>
+              <button
+                type="button"
+                className="tc-btn-secondary kb-danger-action"
+                data-kb-rebuild
+                disabled={!!busy}
+                onClick={() => setConfirmRebuild(true)}
+              >
+                {busy === 'rebuild' ? t('settings.kb.rebuilding') : t('settings.kb.rebuild')}
+              </button>
+            </div>
+            {confirmRebuild ? (
+              <div className="kb-notice kb-notice-danger" data-kb-rebuild-confirm>
+                <p>{t('settings.kb.rebuildConfirm', { count: status.chunkCount.toLocaleString(nLocale) })}</p>
+                <div className="kb-inline-actions">
+                  <button type="button" className="tc-btn-secondary" onClick={() => setConfirmRebuild(false)}>
+                    {t('settings.kb.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="tc-btn-secondary kb-danger-action"
+                    disabled={!!busy}
+                    onClick={() => void runRebuild()}
+                  >
+                    {t('settings.kb.confirmRebuild')}
+                  </button>
                 </div>
               </div>
-            ))}
-          </div>
+            ) : null}
+          </section>
         ) : null}
-        {toolFeedback ? <FeedbackLine feedback={toolFeedback} data-kb-tool-feedback="" /> : null}
-      </section>
+
+        {feedback ? <FeedbackLine feedback={feedback} data-kb-feedback="" /> : null}
+
+        {status ? (
+          <section className="kb-settings-section" data-kb-excluded-section>
+            <div className="kb-settings-section-head">
+              <div>
+                <h2 className="tc-section-title">{t('settings.kb.excludedTitle')}</h2>
+                <p className="kb-section-desc">{t('settings.kb.excludedDesc')}</p>
+              </div>
+            </div>
+            <div className="clab-setting-surface">
+              {disabledSessions.length === 0 ? (
+                <p className="kb-settings-empty" data-kb-excluded-empty>{t('settings.kb.excludedEmpty')}</p>
+              ) : disabledSessions.map(item => {
+                const auto = item.reason === 'auto_failure';
+                return (
+                  <div
+                    key={item.sessionId}
+                    className="clab-setting-row kb-excluded-row"
+                    data-kb-session={item.sessionId}
+                    data-kb-stop-reason={auto ? 'auto' : 'user'}
+                  >
+                    <div className="clab-setting-row__text">
+                      <div className="kb-excluded-title">
+                        <span className={`kb-badge${auto ? ' kb-badge-warn' : ' kb-badge-quiet'}`}>
+                          {auto ? t('settings.kb.stopAuto') : t('settings.kb.stopUser')}
+                        </span>
+                        <strong className="clab-setting-row__heading">{sessionTitle(item.sessionId)}</strong>
+                      </div>
+                      <p className="clab-setting-row__hint">
+                        {auto
+                          ? t('settings.kb.stopAutoText', { count: item.consecutiveFailures ?? 3 })
+                          : t('settings.kb.stopUserText')}
+                      </p>
+                      {auto && item.lastError ? <p className="kb-session-error">{item.lastError}</p> : null}
+                    </div>
+                    <div className="clab-setting-row__control">
+                      <button
+                        type="button"
+                        className="tc-btn-secondary"
+                        data-kb-session-action
+                        disabled={!!sessionBusy}
+                        onClick={() => void restoreSession(item)}
+                      >
+                        {sessionBusy === item.sessionId ? t('settings.kb.saving') : t('settings.kb.restoreIndex')}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {sessionFeedback ? <FeedbackLine feedback={sessionFeedback} data-kb-session-feedback="" /> : null}
+          </section>
+        ) : null}
+      </div>
+      <div className="kb-settings-page" data-kb-view="access" hidden={section !== 'access'}>
+        {status ? (
+          <section className="kb-settings-section" data-kb-policy-section>
+            <div className="kb-settings-section-head">
+              <div>
+                <h2 className="tc-section-title">{t('settings.kb.scopeTitle')}</h2>
+                <p className="kb-section-desc">{t('settings.kb.scopeDesc')}</p>
+              </div>
+            </div>
+            <div className="clab-setting-surface">
+              <div className="clab-setting-row" data-kb-policy="workspace">
+                <div className="clab-setting-row__text">
+                  <h3 className="clab-setting-row__heading">{t('settings.kb.scopeWorkspace')}</h3>
+                  <p className="clab-setting-row__hint">{t('settings.kb.scopeWorkspaceDesc')}</p>
+                </div>
+                <div className="clab-setting-row__control">
+                  <span className="kb-badge kb-badge-quiet">{t('settings.kb.scopeDefault')}</span>
+                </div>
+              </div>
+              {POLICY_SCOPES.map(scope => {
+                const enabled = status.policy[scope.allowedKey];
+                const busyHere = policyBusy === scope.key;
+                return (
+                  <div
+                    key={scope.key}
+                    className="clab-setting-row"
+                    data-kb-policy={scope.key}
+                    data-kb-policy-enabled={enabled ? 'true' : 'false'}
+                  >
+                    <div className="clab-setting-row__text">
+                      <h3 className="clab-setting-row__heading">{t(scope.labelKey)}</h3>
+                      <p className="clab-setting-row__hint">{t(scope.hintKey)}</p>
+                    </div>
+                    <div className="clab-setting-row__control kb-policy-control">
+                      {enabled ? <span className="kb-badge">{t('settings.kb.scopeEnabled')}</span> : null}
+                      <button
+                        type="button"
+                        className="tc-btn-secondary"
+                        data-kb-policy-action
+                        disabled={!!policyBusy}
+                        onClick={() => enabled ? void setPolicy(scope.key, false) : setPendingScope(scope.key)}
+                      >
+                        {busyHere
+                          ? t(pendingScope === scope.key ? 'settings.kb.scopeTurningOn' : 'settings.kb.scopeTurningOff')
+                          : enabled ? t('settings.kb.scopeDisable') : t('settings.kb.scopeEnable')}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {pendingScope ? (
+              <div className="kb-notice" data-kb-scope-notice={pendingScope}>
+                <p>{t(pendingScope === 'project' ? 'settings.kb.scopeConfirmProject' : 'settings.kb.scopeConfirmAll')}</p>
+                <div className="kb-inline-actions">
+                  <button
+                    type="button"
+                    className="tc-btn-secondary"
+                    disabled={!!policyBusy}
+                    onClick={() => setPendingScope(null)}
+                  >
+                    {t('settings.kb.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="tc-btn-brand"
+                    data-kb-scope-confirm
+                    disabled={!!policyBusy}
+                    onClick={() => void setPolicy(pendingScope, true)}
+                  >
+                    {policyBusy === pendingScope ? t('settings.kb.scopeTurningOn') : t('settings.kb.scopeConfirmAction')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            {scopeFeedback ? <FeedbackLine feedback={scopeFeedback} data-kb-scope-feedback="" /> : null}
+          </section>
+        ) : null}
+
+        <section className="kb-settings-section" data-kb-tool-section>
+          <div className="kb-settings-section-head">
+            <div>
+              <h2 className="tc-section-title">{t('settings.kb.toolTitle')}</h2>
+              {toolPolicy ? (
+                <p className="kb-section-desc">{t('settings.kb.toolDesc', { max: toolPolicy.maxPerTurn })}</p>
+              ) : null}
+            </div>
+          </div>
+          {toolLoading && !toolPolicy ? (
+            <p className="kb-settings-loading" role="status" data-kb-tool-loading>{t('settings.kb.toolLoading')}</p>
+          ) : null}
+          {toolError ? (
+            <p className="kb-inline-error" role="alert" data-kb-tool-error>
+              <span>{toolError}</span>
+              <button
+                type="button"
+                className="kb-link"
+                disabled={toolLoading}
+                onClick={() => setToolRevision(value => value + 1)}
+              >
+                {t('settings.kb.retry')}
+              </button>
+            </p>
+          ) : null}
+          {toolPolicy ? (
+            <div className="clab-setting-surface kb-agent-list" data-kb-tool-agents>
+              {toolPolicy.agents.map(agent => (
+                <div className="clab-setting-row" data-kb-tool-agent={agent.id} key={agent.id}>
+                  <AgentAvatar id={agent.id} icon={agent.id} name={agent.name || agent.id} tileSize={28} />
+                  <div className="clab-setting-row__text">
+                    <h3 className="clab-setting-row__heading">{agent.name || agent.id}</h3>
+                    <p className="clab-setting-row__hint">
+                      {agent.supported ? t('settings.kb.toolAllowedHint') : t('settings.kb.toolUnsupportedHint')}
+                    </p>
+                  </div>
+                  <div className="clab-setting-row__control">
+                    {agent.supported ? (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={agent.enabled}
+                        aria-label={t('settings.kb.toolToggleLabel', { name: agent.name || agent.id })}
+                        className={`kb-switch${agent.enabled ? ' is-on' : ''}`}
+                        data-kb-tool-toggle
+                        data-kb-tool-enabled={agent.enabled ? 'true' : 'false'}
+                        disabled={toolBusy === agent.id}
+                        onClick={() => void toggleAgentTool(agent.id, !agent.enabled)}
+                      >
+                        <span className="kb-switch-track" aria-hidden="true">
+                          <span className="kb-switch-thumb" />
+                        </span>
+                        <span className="kb-switch-text">
+                          {toolBusy === agent.id
+                            ? t('settings.kb.saving')
+                            : agent.enabled ? t('settings.kb.toolOn') : t('settings.kb.toolOff')}
+                        </span>
+                      </button>
+                    ) : (
+                      <span className="kb-agent-unsupported">{t('settings.kb.toolReceiveOnly')}</span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {toolFeedback ? <FeedbackLine feedback={toolFeedback} data-kb-tool-feedback="" /> : null}
+        </section>
+      </div>
     </div>
   );
 }

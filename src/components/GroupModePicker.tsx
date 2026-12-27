@@ -1,70 +1,115 @@
-import { FlaskConical, GitFork, ListChecks, MessageSquare, Route } from 'lucide-react';
+import { useState } from 'react';
+import { Copy, FlaskConical, ListChecks, Route } from 'lucide-react';
+import { Switch } from 'tdesign-react';
 import { GROUP_MODE_CHOICES, groupModeChoices, type GroupMode, type OrchestrationMode } from '../../shared/orchestration';
+import type { BlueprintReviewPolicy } from '../../shared/team-lab';
 import { useTranslation } from '../i18n';
 import { groupModeMeta } from '../types';
 import { EnumSelect } from './EnumSelect';
 
 const categories = {
-  dispatch: { title: 'newGroup.modeGeneral', Icon: Route, hint: '根据问题自动安排回复或协作', enHint: 'Choose how to respond to each request' },
-  discussion: { title: 'newGroup.modeDiscussion', Icon: MessageSquare, hint: '自由讨论或正反辩论', enHint: 'Exchange perspectives or debate two sides' },
-  leader: { title: 'newGroup.modeDelivery', Icon: GitFork, hint: '分工、接力、各自作答或跨厂商复核', enHint: 'Divide work, relay it, answer separately or cross-check' },
-  review: { title: 'newGroup.modeReview', Icon: ListChecks, hint: '对原稿分项评审或跨厂商盲审', enHint: 'Review by aspect or run a blind review' },
-  research: { title: 'newGroup.modeResearch', Icon: FlaskConical, hint: '查找证据、复核来源并撰写报告', enHint: 'Find evidence, check sources and write a report' },
+  dispatch: { title: 'newGroup.modeGeneral', Icon: Route },
+  broadcast: { title: 'newGroup.modeIndependent', Icon: Copy },
+  review: { title: 'newGroup.modeReview', Icon: ListChecks },
+  research: { title: 'newGroup.modeResearch', Icon: FlaskConical },
 } as const;
 
-export function GroupModePicker({ mode, onChange, creating = false, saved }: {
+export function GroupModePicker({ mode, onChange, creating = false, saved, advanced = false, autoReview }: {
   mode: OrchestrationMode;
   onChange: (next: OrchestrationMode) => void;
   creating?: boolean;
   saved?: OrchestrationMode;
+  advanced?: boolean;
+  autoReview?: boolean;
 }) {
   const { t, locale } = useTranslation();
   const en = locale === 'en';
+  const [showMethod, setShowMethod] = useState(false);
   const choices = groupModeChoices(mode);
   const category = choices[0];
   const options = GROUP_MODE_CHOICES.map(([value]) => {
-    const { title, Icon, hint, enHint } = categories[value];
-    return { value, label: t(title), Icon, hint: en ? enHint : hint };
+    const { title, Icon } = categories[value];
+    const hint = value === 'review' ? (en ? 'Review by aspect or run a blind review' : '分项评审或跨厂商盲审')
+      : groupModeMeta(value,en).description;
+    return { value, label:t(title), Icon, hint };
   });
   function selectCategory(value: GroupMode) {
     if (value === category) return;
-    // 预览其他类别后切回，保留已保存的验收、盲审等选项。
+    setShowMethod(false);
     onChange(saved && groupModeChoices(saved)[0] === value ? saved : value);
   }
 
+  const manual = category === 'dispatch' && mode !== 'dispatch';
   const method = mode === 'supervisor' ? 'leader' : mode;
-  const methods = choices.filter(value => value !== 'supervisor').map(value => {
-    const { label, description } = groupModeMeta(value, en);
-    return { value, label, hint: description };
-  });
-  const label = en ? 'Method' : category === 'leader' ? '执行方式' : category === 'review' ? '评审方式' : '讨论方式';
+  const methods = choices.filter(value => value !== 'supervisor').map(value => ({
+    value, label:value === 'dispatch' ? (en ? 'As needed' : '按需安排') : groupModeMeta(value,en).label,
+    hint:groupModeMeta(value,en).description,
+  }));
+  const methodLabel = category === 'review' ? (en ? 'Review method' : '评审方式') : (en ? 'Preferred method' : '指定方式');
+  const methodSelect = <EnumSelect label={methodLabel} size="compact" showHints value={method} options={methods}
+    onChange={next => onChange(next === 'leader' && (autoReview || saved === 'supervisor' || mode === 'supervisor') ? 'supervisor' : next)}
+    triggerAttrs={{ 'data-group-method': '' }} />;
+  const meta = groupModeMeta(mode,en);
+  if (advanced) return <div className="clab-setting-row flex-wrap">
+    <div className="clab-setting-row__text">
+      <h3 className="clab-setting-row__heading">{methodLabel}</h3>
+      <p className="clab-setting-row__hint">{meta.description}</p>
+    </div>
+    <div className="clab-setting-row__control">{methodSelect}</div>
+  </div>;
 
   return <>
     {creating && <div role="group" aria-label={t('newGroup.workMode')} className="flex flex-wrap items-center gap-1.5">
       {options.map(({ value, label }) => <button key={value} type="button"
         aria-pressed={category === value} data-group-preset={value}
-        className={`tc-list-item flex min-h-8 items-center rounded-md px-2.5 py-1.5 text-secondary${category === value ? ' is-active' : ''}`}
+        className={`tc-list-item flex min-h-8 items-center gap-1.5 rounded-md px-2.5 text-secondary max-sm:px-1${category === value ? ' is-active' : ''}`}
         onClick={() => selectCategory(value)}>{label}</button>)}
     </div>}
-    <div className={creating ? 'flex flex-wrap items-center gap-2' : 'clab-setting-row flex-wrap'}>
-      <div className="clab-setting-row__text">
-        {!creating && <h3 className="clab-setting-row__heading">{en ? 'Collaboration mode' : '协作模式'}</h3>}
+    <div className={creating ? 'flex flex-wrap items-center justify-between gap-2' : 'clab-setting-row flex-wrap'}>
+      <div className={creating ? 'min-w-[110px] flex-1' : 'clab-setting-row__text'}>
+        {!creating && <h3 className="clab-setting-row__heading">{t('newGroup.workMode')}</h3>}
         <p className={creating ? 'text-secondary text-[var(--td-text-color-secondary)]' : 'clab-setting-row__hint'}>
-          {groupModeMeta(mode, en).description}
+          {manual && !creating ? <>
+            {en ? `Pinned in advanced settings (${meta.label})` : `高级设置已指定「${meta.label}」`}
+            <button type="button" className="group-advanced-link underline" onClick={()=>onChange('dispatch')}>
+              {en ? 'Reset to auto' : '恢复自动'}
+            </button>
+          </> : meta.description}
         </p>
       </div>
-      {(!creating || methods.length > 1) && <div className="clab-setting-row__control flex flex-wrap items-center gap-1.5">
-        {!creating && <EnumSelect label={en ? 'Collaboration mode' : '协作模式'} size="compact" showHints
+      <div className="clab-setting-row__control flex flex-wrap items-center gap-1.5">
+        {!creating && <EnumSelect label={t('newGroup.workMode')} size="compact" showHints
           value={category} options={options} onChange={selectCategory} triggerAttrs={{ 'data-orchestration-menu': '' }} />}
-        {methods.length > 1 && <EnumSelect label={label} size="compact" showHints value={method} options={methods}
-          onChange={next => onChange(next === 'leader' && saved === 'supervisor' ? saved : next)}
-          triggerAttrs={{ 'data-group-method': '' }} />}
-      </div>}
+        {category === 'review' && methodSelect}
+        {creating && category === 'dispatch' && (manual || showMethod ? methodSelect :
+          <button type="button" className="group-advanced-link" onClick={()=>setShowMethod(true)}>
+            {en ? 'Advanced' : '高级设置'}
+          </button>)}
+      </div>
     </div>
-    {method === 'leader' && <label className={`flex min-h-8 cursor-pointer items-center gap-2 text-secondary${creating ? '' : ' px-3.5 pb-2'}`}>
-      <input type="checkbox" className="accent-[var(--td-brand-color)]" checked={mode === 'supervisor'}
-        onChange={event => onChange(event.target.checked ? 'supervisor' : 'leader')} />
-      {en ? 'Require independent verification' : '强制独立验收'}
-    </label>}
   </>;
+}
+
+export function GroupVerification({ checked, onChange, compact, disabled, policy }: {
+  checked: boolean; onChange: (next:boolean)=>void | Promise<boolean>; compact?: boolean; disabled?: boolean; policy?: BlueprintReviewPolicy;
+}) {
+  const required = policy === 'required';
+  const [saving,setSaving] = useState(false);
+  const en = useTranslation().locale === 'en';
+  const label = en ? 'Independent verification' : '独立验收';
+  return <div className={compact ? 'ml-auto flex items-center gap-2 text-secondary' : 'clab-setting-surface clab-setting-row'}>
+    <div className="clab-setting-row__text">
+      <span className={compact ? undefined : 'clab-setting-row__heading'}>{label}</span>
+      {!compact && <p className="clab-setting-row__hint">{required
+        ? (en ? 'Required by the active team template' : '当前分工模板要求独立验收')
+        : policy === 'draft'
+        ? (en ? 'When enabled, stop if no reviewer is available instead of submitting a draft' : '开启后，缺少验收人时暂停交付，不提交待复核草稿')
+        : (en ? 'Require another member to check delegated work' : '分工交付时，须由未参与执行的成员核验')}</p>}
+    </div>
+    <Switch className="tc-switch-hit" aria-label={label} aria-checked={!!required || checked} data-group-verification=""
+      value={required || checked} disabled={disabled || required || saving} onChange={async value => {
+        setSaving(true);
+        try { await onChange(value === true); } finally { setSaving(false); }
+      }} />
+  </div>;
 }

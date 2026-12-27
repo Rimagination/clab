@@ -22,20 +22,30 @@ export function attachmentImageDirectory(file: string): string | undefined {
   }
 }
 
-export function splitChatAttachments(content: string) {
+export function splitChatAttachmentPaths(content: string) {
   const marker = content.lastIndexOf(CHAT_ATTACHMENT_SEPARATOR);
   if (marker < 0) return undefined;
   const lines = content.slice(marker + CHAT_ATTACHMENT_SEPARATOR.length).split(/\r?\n/);
   if (lines.some(line => !line.startsWith('- ') || !line.slice(2).trim())) return undefined;
 
-  const files = lines.map(line => {
-    const path = line.slice(2);
+  const text = content.slice(0, marker);
+  return { text: text === CHAT_ATTACHMENT_ONLY_PROMPT ? '' : text, paths: lines.map(line => line.slice(2)) };
+}
+
+export function chatAttachmentImageUrl(path: string): string | undefined {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  const name = parts.at(-1) ?? '';
+  const directory = attachmentImageDirectory(name);
+  return directory && parts.at(-2) === directory ? `${CHAT_ATTACHMENT_IMAGE_ROUTE}/${name}` : undefined;
+}
+
+export function splitChatAttachments(content: string) {
+  const split = splitChatAttachmentPaths(content);
+  if (!split) return undefined;
+  const files = split.paths.map(path => {
     const parts = path.split(/[\\/]/).filter(Boolean);
     const name = parts.at(-1) ?? path;
-    const directory = attachmentImageDirectory(name);
-    const imageUrl = directory && parts.at(-2) === directory ? `${CHAT_ATTACHMENT_IMAGE_ROUTE}/${name}` : undefined;
-    return { name, imageUrl };
+    return { name, imageUrl: chatAttachmentImageUrl(path) };
   });
-  const text = content.slice(0, marker);
-  return { text: text === CHAT_ATTACHMENT_ONLY_PROMPT ? '' : text, files };
+  return { text: split.text, files };
 }

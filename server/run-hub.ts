@@ -20,8 +20,11 @@
  * 用落库的 blocks 快照就够了。这里只保留最近 4096 条 / 2 分钟。
  */
 
+import { LiveOutputRate } from '../shared/output-speed.js';
+import type { AgentEvent } from './agents/types.js';
 import { applyRunEvent, runActivity } from '../shared/blocks.js';
 import type { Block, RunEvent } from '../shared/blocks.js';
+import type { PermissionMode } from '../shared/types.js';
 import type { Request, RequestHandler, Response } from 'express';
 
 /** 单个 run 保留的最大事件数 */
@@ -32,6 +35,8 @@ const TTL_MS = 2 * 60 * 1000;
 const MAX_IDLE_MS = 30 * 60 * 1000;
 
 interface RunRecord {
+  outputRate: LiveOutputRate;
+  assistantMode?: PermissionMode;
   events: RunEvent[];
   blocks: Block[];
   subscribers: Set<(event: RunEvent) => void>;
@@ -54,6 +59,7 @@ interface RunRecord {
 
 /** 后台任务快照：只暴露「还在跑」的 run，不带事件与块 */
 export interface ActiveRun {
+  liveTps?: number;
   runId: string;
   sessionId?: string;
   agentId?: string;
@@ -70,9 +76,11 @@ class RunHub {
     this.sweeper.unref?.();
   }
 
-  create(runId: string): void {
+  create(runId: string, assistantMode?: PermissionMode): void {
     const now = Date.now();
     this.runs.set(runId, {
+      assistantMode,
+      outputRate: new LiveOutputRate(),
       events: [],
       blocks: [],
       subscribers: new Set(),
@@ -80,6 +88,20 @@ class RunHub {
       lastEventAt: now,
       finishedAt: null,
     });
+  }
+
+  /** A later change in the composer must not grant an active turn more access. */
+  activeAssistantMode(sessionId: string): PermissionMode | undefined {
+    for (const run of this.runs.values()) {
+      if (run.sessionId === sessionId && run.finishedAt === null && run.assistantMode) return run.assistantMode;
+    }
+  }
+
+  observeOutput(runId: string, event: AgentEvent, now = Date.now()) {
+    const meter = this.runs.get(runId)?.outputRate;
+    if (!meter) return;
+    if (event.type === 'text' && !event.fullMessage) meter.append(event.content, now);
+    else if (event.type === 'thinking' || event.type === 'tool' || event.type === 'text') meter.reset();
   }
 
   publish(event: RunEvent): void {
@@ -226,6 +248,7 @@ class RunHub {
         sessionId: run.sessionId,
         agentId: run.agentId,
         startedAt: run.createdAt,
+        liveTps: run.outputRate.read(Date.now()),
       });
     }
     return out.sort((a, b) => a.startedAt - b.startedAt);
@@ -249,7 +272,8 @@ class RunHub {
 }
 
 export const runHub = new RunHub();
-const requestsBySession = new Map<string, number>();
+const newSession = Symbol('new-session');
+const requestsBySession = new Map<string | symbol, number>();
 
 export function hasActiveWork(): boolean {
   return requestsBySession.size > 0 || runHub.activeRuns().length > 0;
@@ -263,18 +287,17 @@ export function isSessionWorkActive(sessionId: string, ignoreCurrentRequest = fa
 // Track the request even before its first Agent run is registered (for example during group probing).
 export function withSessionWork(handler: (req: Request, res: Response) => Promise<unknown>): RequestHandler {
   return async (req, res, next) => {
-    const id = typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined;
-    if (id) requestsBySession.set(id, (requestsBySession.get(id) ?? 0) + 1);
+    // A first request may still be creating its session when the desktop exits.
+    const id = typeof req.body?.sessionId === 'string' && req.body.sessionId ? req.body.sessionId : newSession;
+    requestsBySession.set(id, (requestsBySession.get(id) ?? 0) + 1);
     try {
       await handler(req, res);
     } catch (error) {
       next(error);
     } finally {
-      if (id) {
-        const remaining = (requestsBySession.get(id) ?? 1) - 1;
-        if (remaining > 0) requestsBySession.set(id, remaining);
-        else requestsBySession.delete(id);
-      }
+      const remaining = (requestsBySession.get(id) ?? 1) - 1;
+      if (remaining > 0) requestsBySession.set(id, remaining);
+      else requestsBySession.delete(id);
     }
   };
 }

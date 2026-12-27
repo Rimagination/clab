@@ -1,28 +1,30 @@
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { ArrowDown } from 'lucide-react';
 import { splitChatAttachments } from '../../shared/pasted-image';
 import { textOfBlocks } from '../../shared/blocks';
 import type { Message } from '../types';
 import { useTranslation } from '../i18n';
+import { turnPreviewText } from '../../shared/conversation-preview';
+export { turnPreviewText };
 import './turn-navigation.css';
 
 type TurnAnchor = { id: string; question: string; answer: string };
 type Preview = { id: string; offset: number; edge?: 'top' | 'bottom' };
 
-export function turnPreviewText(text: string, limit: number): string {
-  return text
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/\*\*|__/g, '')
-    .replace(/`([^`]*)`/g, '$1')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/^\s*\|?[\s:|-]{3,}\|?\s*$/gm, ' ')
-    .replace(/\|/g, ' ')
-    .replace(/^\s*[-*+]\s+/gm, '')
-    .replace(/^\s*\d+\.\s+/gm, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, limit);
+export function JumpToLatest({ onJump, running, disabled }: {
+  onJump: () => void; running?: boolean; disabled?: boolean;
+}) {
+  const { t } = useTranslation();
+  const label = running ? t('chat.flow.returnToRun') : t('chat.jumpToLatest');
+  return (
+    <div className="tc-chat-jump">
+      <button type="button" data-jump-latest data-running={running || undefined}
+        aria-label={label} title={label} onClick={onJump} disabled={disabled}>
+        <ArrowDown size={17} aria-hidden="true" />
+        {running && <span aria-hidden="true"><i /><i /><i /></span>}
+      </button>
+    </div>
+  );
 }
 
 export function TurnRail({ turns, activeId, onJump, disabled }: {

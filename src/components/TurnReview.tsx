@@ -9,6 +9,7 @@ import type { VerificationRow } from '../hooks/useVerifications';
 import { useTranslation } from '../i18n';
 import { VerifyPanel } from './VerifyPanel';
 import { FeatureDialog } from './FeatureDialog';
+import { TurnEdits } from './TurnEdits';
 import { ReviewEditorMenu, type ReviewEditorNotice } from './ReviewEditorMenu';
 import { ReviewFollowUp, type ReviewCitation } from './ReviewFollowUp';
 import { ReviewEvidencePanel, formulaLines, type ReviewEvidenceDetail, type ReviewVersions } from './ReviewEvidence';
@@ -544,9 +545,10 @@ function FileComparison({ file, detail, fileUrl, evidence, position, previousFil
   </>;
 }
 
-export function TurnReviewButton({ sessionId, messageId, pending, hasSnapshot, rows, onUpdated, onAsk }: {
+export function TurnReviewButton({ sessionId, messageId, roundId, pending, hasSnapshot, rows, onUpdated, onAsk }: {
   sessionId: string;
   messageId: string;
+  roundId?: string;
   pending: boolean;
   hasSnapshot: boolean;
   rows: VerificationRow[];
@@ -573,6 +575,7 @@ export function TurnReviewButton({ sessionId, messageId, pending, hasSnapshot, r
   const savedPositions = useRef(new Map<string, number>());
   const path = `/api/sessions/${encodeURIComponent(sessionId)}/turn-records`;
   const params = new URLSearchParams({ messageId });
+  if (roundId) params.set('roundId', roundId);
   const roundUrl = `${path}?${params}`;
   const versionUrl = `${path}/review-version?${params}`;
   const round = data?.round;
@@ -681,11 +684,20 @@ export function TurnReviewButton({ sessionId, messageId, pending, hasSnapshot, r
   const status = fileStatuses.find(value => value === (round?.files.status ?? 'history'));
   const title = t(hasSnapshot ? 'chat.review.title' : 'chat.review.verificationOnly');
   const summary = <VerificationSummary checks={rows} versions={versions} onDetails={openDetails} detailsOpen={inspection?.kind === 'verification'} />;
+  function openReview(id?: string) {
+    setFileId(id ?? '');
+    setDetail(undefined);
+    setData(undefined);
+    setPosition(id ? savedPositions.current.get(id) ?? 'first' : 'formula');
+    setFailed(false); setFileFailed(false); setVersions(undefined); setOpen(true);
+  }
+  const trigger = <button type="button" className="tc-verify-bar w-fit" data-turn-review={messageId}
+    onClick={() => openReview(fileId)}><GitCompareArrows size={14} aria-hidden="true" />
+    <span className="tc-verify-title">{title}</span></button>;
   return <>
-    <button type="button" className="tc-verify-bar w-fit" data-turn-review={messageId} onClick={() => {
-      setPosition(savedPositions.current.get(fileId) ?? 'formula');
-      setFailed(false); setFileFailed(false); setVersions(undefined); setOpen(true);
-    }}><GitCompareArrows size={14} aria-hidden="true" /> <span className="tc-verify-title">{title}</span></button>
+    {roundId ? <TurnEdits key={roundId} url={path + '/edits/' + encodeURIComponent(roundId)}
+      messageId={messageId} pending={pending} revision={workspaceRevision} fallback={trigger}
+      onOpen={openReview} onUpdated={onUpdated} /> : trigger}
     {open && <FeatureDialog title={title} closeOnEscape={!inspection} onClose={() => {
       closeDetails(); setOpen(false); setCitation(undefined); setLogsVisited(false);
     }}

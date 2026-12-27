@@ -50,12 +50,62 @@ function makeGuessTag(): HTMLSpanElement {
   return tag;
 }
 
+const previewImage = /^(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/;
+
+// Only static glyphs enter the Markdown shadow root. Labels and paths stay text.
+function fileIcon(format: string): SVGSVGElement {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('data-file-icon', format);
+  svg.style.cssText = 'display:inline-block;width:1em;height:1em;vertical-align:-.14em;margin-right:.25em;pointer-events:none';
+  if (previewImage.test(format)) {
+    svg.innerHTML = '<g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">' +
+      '<rect x="2" y="2" width="16" height="16" rx="3"/><circle cx="7" cy="7" r="1.5"/><path d="m3 16 5-5 3 3 3-4 4 4"/></g>';
+    return svg;
+  }
+  const glyph = /^html?$/.test(format) ? '<path fill="var(--td-warning-color)" d="M2 1h16l-1.6 16-6.4 2-6.4-2z"/><path fill="none" stroke="var(--td-bg-color-container)" stroke-width="1.8" d="M14 5H6l.5 4h7l-.5 4-3 1-3-1-.1-1.5"/>'
+    : /^(heic|tiff?)$/.test(format) ? '<circle cx="7" cy="7" r="1.4"/><path d="M4 15l4-5 2 2 2-3 4 6z"/>'
+    : /^(mp4|webm|mov|avi|mkv|m4v|ogv)$/.test(format) ? '<path d="M7 5v10l7-5z"/>'
+    : /^(mp3|wav|flac|m4a|aac|ogg|oga|opus|weba)$/.test(format) ? '<path d="M9 5v7a2.4 2.4 0 1 0 1.5 2V8l4-1V4z"/>'
+    : format === 'code' ? '<path fill="none" stroke="currentColor" stroke-width="1.6" d="m8 7-3 3 3 3m4-6 3 3-3 3"/>'
+    : /^(xlsx?|csv|tsv|ods|numbers)$/.test(format) ? '<path fill="none" stroke="currentColor" d="M5 7h10v7H5zM5 10h10M9 7v7"/>'
+    : /^(zip|7z|rar|tar|gz|tgz|bz2|xz)$/.test(format) ? '<path d="M8 3h2v2H8zm2 2h2v2h-2zM8 7h2v2H8zm2 2h2v2h-2zm-2 3h4v3H8z"/>'
+    : '<path d="M6 7h8v1.6H6zm0 3h8v1.6H6zm0 3h5v1.6H6z"/>';
+  const color = format === 'pdf' ? 'var(--td-error-color)' : /^(xlsx?|csv|tsv|ods)$/.test(format)
+    ? 'var(--td-success-color)' : /^(pptx?|odp)$/.test(format) ? 'var(--td-warning-color)' : 'var(--td-text-color-primary)';
+  svg.innerHTML = /^html?$/.test(format) ? glyph :
+    '<path fill="' + color + '" d="M3 1h10l4 4v14H3z"/><g style="color:var(--td-bg-color-container)" fill="currentColor">' + glyph + '</g>';
+  return svg;
+}
+
 function decorateAnchors(root: ParentNode): void {
   root.querySelectorAll<HTMLAnchorElement>('a[href], a[data-clab-extlink]').forEach(a => {
     // 链接卡是块级元素、自己接管点击，行内那套「图标 + 下划线」对它没有意义 ——
     // 再插一枚外链图标就会在卡里多出一行孤零零的图标
     if (a.hasAttribute('data-answer-link-card')) return;
     const href = a.getAttribute('href');
+    const local = href?.match(/^#clab-file-(\d+)-([a-z0-9]+)(?:-L(\d+))?$/);
+    if (local) {
+      a.removeAttribute('target');
+      a.removeAttribute('data-clab-extlink');
+      a.removeAttribute('data-clab-url');
+      a.removeAttribute('data-clab-link-blocked');
+      a.querySelector('[data-clab-extlink-icon]')?.remove();
+      a.dataset.clabFile = local[1];
+      a.dataset.fileLine = local[3] || '';
+      a.part.add('clab_file');
+      a.part.toggle('clab_image_link', previewImage.test(local[2]));
+      if (a.querySelector('[data-file-icon]')?.getAttribute('data-file-icon') !== local[2]) {
+        a.querySelector('[data-file-icon]')?.remove();
+        a.prepend(fileIcon(local[2]));
+      }
+      return;
+    }
+    a.part.remove('clab_file', 'clab_image_link');
+    a.querySelector('[data-file-icon]')?.remove();
+    a.removeAttribute('data-clab-file');
+    a.removeAttribute('data-file-line');
     const oldIcon = a.querySelector('[data-clab-extlink-icon]');
     if (href === a.getAttribute('data-clab-url') && (oldIcon || a.hasAttribute('data-clab-citation'))) return;
     const safe = sanitizeHttpUrl(href);

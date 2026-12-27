@@ -32,6 +32,7 @@ import { isCloseBehavior, type CloseBehavior } from '../shared/close-behavior.js
 import { isAnswerLanguage, type AnswerLanguage } from '../shared/answer-language.js';
 import { isInterfaceLanguage, type InterfaceLanguage } from '../shared/interface-language.js';
 import { isAccentPreset, type AccentPreset } from '../shared/accent-preset.js';
+import { parseTypography, type Typography } from '../shared/typography.js';
 import { isPureModeAgentEnabled, normalizePureModeAgents } from '../shared/pure-mode.js';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -68,13 +69,7 @@ export interface Prefs {
   glow?: GlowPrefs;
   defaultModel?: string;
   qoderModelOverrides?: Record<string, boolean>;
-  /**
-   * 关闭窗口的行为（A154）。
-   *
-   * 放在服务端而不是只在主进程存一份：设置页与主进程必须读同一个值，
-   * 而主进程与 Express 就在同一个进程里（见 `electron/main.ts` 头注释），
-   * `loadPrefs()` 读到的就是设置页刚 PATCH 进来的那份缓存。
-   */
+  /** 接受旧版偏好，统一按每次询问处理。 */
   closeBehavior?: CloseBehavior;
   /**
    * 正文外链的默认打开方式（A174）。
@@ -101,6 +96,7 @@ export interface Prefs {
   interfaceLanguage?: InterfaceLanguage;
   /** 主题色预设：默认 `graphite`（石墨），缺键等同于未设过、回落默认。 */
   accentPreset?: AccentPreset;
+  typography?: Typography;
   /**
    * 真实健康度检测（canary，P1）的总开关。
    *
@@ -113,7 +109,7 @@ export interface Prefs {
   keepAwakeWhileWorking?: boolean;
   resumeInterruptedRuns?: boolean;
   sendWithModifier?: boolean;
-  /** 仅在用户显式指定后，允许把最近一问一答交给这个共享服务补充预测。 */
+  /** 缺省或 auto 自动选择已配置的共享模型，current 仅限本轮服务，UUID 固定服务。 */
   promptSuggestionProviderId?: string;
   /** 兼容旧客户端读写的过程面板布局。 */
   processPanel?: ProcessPanelPrefs;
@@ -121,6 +117,7 @@ export interface Prefs {
   pureModeAgents?: Record<string, boolean>;
   /** 名片设置的逐 Agent 新会话默认模型（只影响 Clab 新开会话，不改写 CLI 自身配置）。 */
   agentDefaultModels?: Record<string, string>;
+  favoriteExtensions?: string[];
 }
 
 export type LinkOpenMode = 'system' | 'in-app';
@@ -180,6 +177,11 @@ function qoderModelOverridesOf(value: unknown): Record<string, boolean> | undefi
   return Object.fromEntries(entries);
 }
 
+function extensionFavorites(value: unknown): string[] | undefined {
+  if (Array.isArray(value) && value.length <= 2000 && value.every(key =>
+    typeof key === 'string' && key.length <= 512 && /^(plugin|skill|mcp):.+$/.test(key))) return [...new Set(value)];
+}
+
 function agentDefaultModelsOf(value: unknown): Record<string, string> | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const entries = Object.entries(value);
@@ -214,6 +216,10 @@ const isTheme = (v: unknown): v is ThemePreference =>
  * 坏字段**一律当没设过**而不是抛错：这个文件是给人手改的，改坏一个字段
  * 不该让整个服务端起不来（同 `user-profile.ts` / `dismissed-dirs.ts`）。
  */
+function validPredictionChoice(value: string) {
+  return value === 'auto' || value === 'current' || /^[a-f0-9-]{36}$/i.test(value);
+}
+
 export function normalizePrefs(input: unknown): Prefs {
   const o = (input ?? {}) as Record<string, unknown>;
   const out: Prefs = {};
@@ -229,17 +235,19 @@ export function normalizePrefs(input: unknown): Prefs {
   }
   const qoderModelOverrides = qoderModelOverridesOf(o.qoderModelOverrides);
   if (qoderModelOverrides) out.qoderModelOverrides = qoderModelOverrides;
-  if (isCloseBehavior(o.closeBehavior)) out.closeBehavior = o.closeBehavior;
+  if (isCloseBehavior(o.closeBehavior)) out.closeBehavior = 'ask';
   if (isLinkOpenMode(o.linkOpenMode)) out.linkOpenMode = o.linkOpenMode;
   if (isAnswerLanguage(o.answerLanguage)) out.answerLanguage = o.answerLanguage;
   if (isInterfaceLanguage(o.interfaceLanguage)) out.interfaceLanguage = o.interfaceLanguage;
   if (isAccentPreset(o.accentPreset)) out.accentPreset = o.accentPreset;
+  const typography = parseTypography(o.typography);
+  if (typography) out.typography = typography;
   if (typeof o.canaryEnabled === 'boolean') out.canaryEnabled = o.canaryEnabled;
   if (typeof o.keepAwakeWhileWorking === 'boolean') out.keepAwakeWhileWorking = o.keepAwakeWhileWorking;
   if (typeof o.resumeInterruptedRuns === 'boolean') out.resumeInterruptedRuns = o.resumeInterruptedRuns;
   if (typeof o.sendWithModifier === 'boolean') out.sendWithModifier = o.sendWithModifier;
   if (typeof o.promptSuggestionsEnabled === 'boolean') out.promptSuggestionsEnabled = o.promptSuggestionsEnabled;
-  if (typeof o.promptSuggestionProviderId === 'string' && /^[a-f0-9-]{36}$/i.test(o.promptSuggestionProviderId)) {
+  if (typeof o.promptSuggestionProviderId === 'string' && validPredictionChoice(o.promptSuggestionProviderId)) {
     out.promptSuggestionProviderId = o.promptSuggestionProviderId;
   }
   // 过程面板曾经在这里漏判：写入成功、重启后注入值却没有它，偏好看起来「存不上」。
@@ -248,6 +256,8 @@ export function normalizePrefs(input: unknown): Prefs {
   if (pureModeAgents) out.pureModeAgents = pureModeAgents;
   const agentDefaultModels = agentDefaultModelsOf(o.agentDefaultModels);
   if (agentDefaultModels) out.agentDefaultModels = agentDefaultModels;
+  const favorites = extensionFavorites(o.favoriteExtensions);
+  if (favorites) out.favoriteExtensions = favorites;
   const g = o.glow as Record<string, unknown> | undefined;
   if (g && typeof g === 'object') {
     const size = isIntIn(g.size, PREFS_LIMITS.glowSize) ? g.size : null;
@@ -276,8 +286,8 @@ function readPreferenceDocument(): Record<string, unknown> {
   throw new Error('无法读取现有界面偏好，已保留原文件。');
 }
 
-export function loadPrefs(): Prefs {
-  if (!cached) cached = readFromDisk();
+export function loadPrefs(fresh = false): Prefs {
+  if (fresh || !cached) cached = readFromDisk();
   return { ...cached };
 }
 
@@ -323,7 +333,9 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
         else return { ok: false, error: 'promptSuggestionsEnabled 必须是布尔值' };
         break;
       case 'promptSuggestionProviderId':
-        if (v === null || (typeof v === 'string' && /^[a-f0-9-]{36}$/i.test(v))) patch.promptSuggestionProviderId = v;
+        // Older clients send null for “current service only”.
+        if (v === null) patch.promptSuggestionProviderId = 'current';
+        else if (typeof v === 'string' && validPredictionChoice(v)) patch.promptSuggestionProviderId = v;
         else return { ok: false, error: '请选择有效的建议模型服务' };
         break;
       case 'canaryEnabled':
@@ -331,6 +343,13 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
         else if (typeof v === 'boolean') patch.canaryEnabled = v;
         else return { ok: false, error: `canaryEnabled 只能是布尔值，收到 ${JSON.stringify(v)}` };
         break;
+      case 'favoriteExtensions': {
+        if (v === null) { patch.favoriteExtensions = null; break; }
+        const keys = extensionFavorites(v);
+        if (!keys) return { ok: false, error: '扩展收藏列表无效' };
+        patch.favoriteExtensions = keys;
+        break;
+      }
       case 'agentDefaultModels': {
         if (v === null) {
           patch.agentDefaultModels = null;
@@ -400,11 +419,11 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
       }
       case 'closeBehavior':
         if (v === null) patch.closeBehavior = null;
-        else if (isCloseBehavior(v)) patch.closeBehavior = v;
+        else if (isCloseBehavior(v)) patch.closeBehavior = 'ask';
         else {
           return {
             ok: false,
-            error: `closeBehavior 只能是 quit / tray / ask，收到 ${JSON.stringify(v)}`,
+            error: `closeBehavior 只能是 quit / tray / ask / bar / icon，收到 ${JSON.stringify(v)}`,
           };
         }
         break;
@@ -438,6 +457,12 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
           };
         }
         break;
+      case 'typography': {
+        const typography = v === null ? null : parseTypography(v);
+        if (typography === undefined) return { ok: false, error: '无效的字体或字号设置' };
+        patch.typography = typography;
+        break;
+      }
       case 'accentPreset':
         if (v === null) patch.accentPreset = null;
         else if (isAccentPreset(v)) patch.accentPreset = v;

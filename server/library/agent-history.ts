@@ -11,7 +11,7 @@ import { acpEntries, readAcpHistory, type AcpHistoryAgent } from './acp-history.
 import { LocalReceipts, receiptsCurrent } from './local-usage.js';
 import { openChatmemDatabase } from './chatmem-source.js';
 
-async function sources() {
+export async function agentHistorySources() {
   // Preserve the original marker paths when CODEX_HOME points to ~/.codex
   // through a junction. Changing that path would reimport unchanged chats.
   let codex = path.join(os.homedir(), '.codex');
@@ -30,7 +30,7 @@ async function sources() {
   ];
 }
 
-function mirroredSessions(): Map<string, string> {
+export function mirroredSessions(): Map<string, string> {
   const imported = new Set(libraryDb().prepare("SELECT conv_key FROM conv WHERE source = 'chatmem' UNION SELECT conv_key FROM deleted_conversation WHERE conv_key LIKE 'chatmem:%'")
     .all().map(row => row.conv_key));
   const keys = new Map<string, string>();
@@ -143,16 +143,20 @@ async function readTranscript(filename: string, agent: string, fallbackId: strin
   return { id, cwd, title: (title.trim() || first.content.replace(/\s+/g, ' ')).slice(0, 150), created, updated, messages, receipts };
 }
 
-export async function importAgentHistories(usageOnly = false, initialize = false) {
+export async function importAgentHistories(usageOnly = false, initialize = false, review = false,
+  selected?: { agent: string; filename: string }) {
   const mirrored = mirroredSessions();
   const existing = libraryDb().prepare('SELECT updated_at, created_at, title, project_dir, message_count FROM conv WHERE conv_key = ?');
   const totals = [];
-  for (const { agent, roots } of await sources()) {
+  for (const { agent, roots } of await agentHistorySources()) {
+    if (selected && agent !== selected.agent) continue;
     let imported = 0;
     let skipped = 0;
     let failures = 0;
     for (const relative of roots) {
-      for await (const filename of transcriptFiles(path.resolve(os.homedir(), relative))) {
+      const root = path.resolve(os.homedir(), relative);
+      if (selected && !selected.filename.startsWith(root + path.sep)) continue;
+      for await (const filename of selected ? [selected.filename] : transcriptFiles(root)) {
         try {
           const compressed = filename.endsWith('.zst');
           const stem = path.basename(filename, compressed ? '.jsonl.zst' : '.jsonl');
@@ -164,7 +168,7 @@ export async function importAgentHistories(usageOnly = false, initialize = false
           const known = !!existing.get(expected);
           if (isDeletedLibraryConversation(expected) || isDeletedLibraryConversation(key) ||
             (usageOnly && !known) ||
-            (compressed && (agent !== 'codex' || (!initialize && !known) ||
+            (compressed && (agent !== 'codex' || (!initialize && !known && !review) ||
               typeof zlib.createZstdDecompress !== 'function' || await stat(filename.slice(0, -4)).then(() => true, () => false)))) {
             skipped++;
             continue;
@@ -241,6 +245,7 @@ export async function importAgentHistories(usageOnly = false, initialize = false
     }
     totals.push({ source: agent, imported, skipped, error: failures ? `${failures} 份会话日志读取失败` : undefined });
   }
+  if (selected) return totals;
   recoverCodexIndex(mirrored);
   totals.push(...await importAcpHistories(os.homedir(), mirrored, usageOnly, initialize));
   return totals;

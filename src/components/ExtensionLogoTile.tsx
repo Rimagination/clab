@@ -1,9 +1,69 @@
+import { useEffect, useState } from 'react';
+import { Brain, Box, CodeXml, ChartColumn, FileText, Globe, Image, Mail, Map, Presentation, BookOpen, Monitor, FileSearch, Boxes, HardDrive } from 'lucide-react';
+import { api } from '../api';
+import easyGee from '../assets/extension-logos/easygee.png';
+import scanSci from '../assets/extension-logos/scansci-pdf.webp';
 import type { ExtensionItem } from '../types';
 
+function glyph(name: string) {
+  if (/blender/i.test(name)) return Box;
+  if (/memory/i.test(name)) return Brain;
+  if (/cua_repl/i.test(name)) return Monitor;
+  if (/node_repl/i.test(name)) return CodeXml;
+  if (/presentation|slides|ppt/i.test(name)) return Presentation;
+  if (/image|gif|photo|cover|figma|design/i.test(name)) return Image;
+  if (/chart|plot|data|analysis/i.test(name)) return ChartColumn;
+  if (/mail/i.test(name)) return Mail;
+  if (/document|markdown|word|writing|write/i.test(name)) return FileText;
+  if (/pdf|paper|research/i.test(name)) return FileSearch;
+  if (/zotero|books?|library/i.test(name)) return BookOpen;
+  if (/map|qgis|geo/i.test(name)) return Map;
+  if (/browser|web|search/i.test(name)) return Globe;
+  if (/computer|desktop|terminal/i.test(name)) return Monitor;
+  if (/drive|disk|files/i.test(name)) return HardDrive;
+  if (/plugin/i.test(name)) return Boxes;
+}
+
 export function ExtensionLogoTile({ item, className = '' }: {
-  item: Pick<ExtensionItem, 'kind' | 'enabled'>;
+  item: Pick<ExtensionItem, 'kind' | 'enabled' | 'name' | 'logoSrc'>;
   className?: string;
 }) {
+  const { logoSrc, name } = item;
+  const [loaded, setLoaded] = useState<{ path: string; url: string }>();
+  const [failed, setFailed] = useState('');
+  useEffect(() => {
+    if (!logoSrc || logoSrc !== '/api/extensions/skill/' + encodeURIComponent(name) + '/logo') return;
+    const abort = new AbortController();
+    let url: string | undefined;
+    void api.get(logoSrc, { signal: abort.signal }).then(async response => {
+      if (!response.ok) return;
+      const blob = await response.blob();
+      if (abort.signal.aborted || !blob.type.startsWith('image/')) return;
+      url = URL.createObjectURL(blob);
+      setLoaded({ path: logoSrc, url });
+    }).catch(() => {});
+    return () => {
+      abort.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [logoSrc, name]);
+
+  const src = logoSrc && /^data:image\/(?:png|jpe?g|webp|svg\+xml);base64,/i.test(logoSrc) ? logoSrc
+    : loaded && loaded.path === logoSrc ? loaded.url
+    : /^easygee(\/|$)/i.test(name) ? easyGee : /^scansci-pdf(\/|$)/i.test(name) ? scanSci : undefined;
+  if (src && src !== failed) return (
+    <img alt="" data-extension-logo-tile={item.kind} className={'size-8 shrink-0 rounded-lg object-contain ' + className}
+      src={src} onError={() => setFailed(src)} />
+  );
+
+  const Icon = glyph(name);
+  if (Icon) return (
+    <span aria-hidden="true" data-extension-logo-tile={item.kind} className={'ext-tile ' + className}
+      data-tone={Icon === Map || Icon === CodeXml || Icon === BookOpen ? 'green'
+        : Icon === Box || Icon === Presentation || Icon === FileSearch ? 'amber' : 'blue'}>
+      <Icon size={19} />
+    </span>
+  );
   const isSkill = item.kind === 'skill';
   const accent = isSkill ? '#8954d6' : '#199a89';
 

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { cosineSimilarity, embedText } from '../kb/embedding.js';
 import { listKnowledgeSources, openSourceIndex, type KnowledgeSource } from './source-index.js';
+import { readEasyRag } from './easyrag.js';
 
 export type NativeSource = KnowledgeSource['group'];
 export interface NativeHit {
@@ -12,6 +13,7 @@ export interface NativeHit {
   snippet: string;
   locator: string;
   contentHash: string;
+  easyRagEvidenceId?: string;
 }
 export interface NativeSearchResult { hits: NativeHit[]; warnings: string[] }
 interface Row { key: string; title: string; body: string; locator: string }
@@ -60,6 +62,8 @@ export async function searchNativeSources(options: {
   sourceKinds?: readonly string[];
   sourceLabel?: string;
   limit?: number;
+  /** Only explicit chat lookups may launch the optional plugin. */
+  preferEasyRag?: boolean;
 }): Promise<NativeSearchResult> {
   const query = options.query.trim().slice(0,2000).toLowerCase();
   if (!query || (!options.sources?.length && !options.sourceIds?.length)) return {hits:[],warnings:[]};
@@ -81,9 +85,39 @@ export async function searchNativeSources(options: {
   const warnings: string[] = [];
   if (!chosen.length) warnings.push('所选范围尚未绑定资料来源。');
   const candidates: Array<{hit: NativeHit; score: number}> = [];
+  const pluginHits: NativeHit[] = [];
+  const active = chosen.filter(s => !s.paused && s.kind !== 'onenote' && s.kind !== 'feishu');
+  if (options.preferEasyRag && active.length) {
+    const rows = await readEasyRag(active, { query: options.query.trim().slice(0,2000), limit });
+    // A source may have been paused or unbound while the plugin was running.
+    let current: Map<string, KnowledgeSource>;
+    try { current = new Map(listKnowledgeSources().map(s => [s.id, s])); }
+    catch { return { hits: [], warnings: ['Clab 暂时无法读取本机资料来源列表。'] }; }
+    for (const source of chosen.filter(s => !s.paused)) {
+      const now = current.get(source.id);
+      if (!now || now.paused || now.path !== source.path || now.kind !== source.kind || now.label !== source.label) {
+        return { hits: [], warnings: ['检索期间资料来源有变更，请重新查询。'] };
+      }
+    }
+    for (const row of rows) {
+      const source = active.find(s => s.id === row.sourceId);
+      if (!source) continue;
+      pluginHits.push({
+        source: source.group, sourceId: source.id, sourceLabel: source.label + '（EasyRAG）',
+        easyRagEvidenceId: row.id, id: nativeHitId(source.id, 'easyrag:' + row.id),
+        title: row.title, snippet: excerpt(row.text,query,terms), contentHash: evidenceContentHash(row.text),
+        locator: row.page ? 'PDF 第 ' + row.page + ' 页' : 'EasyRAG',
+      });
+    }
+  }
   const vector = embedText(query);
   const match = terms.map(term => '"' + term.replaceAll('"','""') + '"').join(' OR ');
   for (const source of chosen) {
+    if (source.paused) {
+      if (label !== undefined || options.sourceIds || options.sourceKinds) warnings.push(`${source.label} 已暂停检索。`);
+      continue;
+    }
+    if (pluginHits.some(hit => hit.sourceId === source.id)) continue;
     if (!source.indexedAt) { warnings.push(`${source.label} 尚未建立索引。`); continue; }
     let db;
     try {
@@ -119,5 +153,12 @@ export async function searchNativeSources(options: {
     if (!seen.has(key)) { seen.add(key); hits.push(hit); }
     if (hits.length === limit) break;
   }
-  return {hits,warnings};
+  // Scores from the two engines are not comparable. Interleave their ranked
+  // results so a plugin hit cannot crowd out the requested local-only sources.
+  const merged: NativeHit[] = [];
+  for (let i = 0; i < limit; i++) {
+    if (pluginHits[i]) merged.push(pluginHits[i]);
+    if (hits[i]) merged.push(hits[i]);
+  }
+  return {hits: merged.slice(0,limit),warnings};
 }

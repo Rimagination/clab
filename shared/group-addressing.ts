@@ -1,6 +1,18 @@
 export interface GroupReplyTarget {
   agentId: string;
   modelId?: string;
+  reasoningEffort?: string;
+}
+
+/** Multiple addressees are resolved from the text. Only override explicitly selected models. */
+export function groupReplyOptions(targets: GroupReplyTarget[] = []) {
+  const efforts = targets.filter(target => target.reasoningEffort !== undefined);
+  const overrides = targets.length > 1 ? targets.filter(target => target.modelId) : [];
+  return {
+    replyTarget: targets.length === 1 ? { agentId: targets[0].agentId, modelId: targets[0].modelId } : undefined,
+    replyEfforts: efforts.length ? Object.fromEntries(efforts.map(t => [t.agentId, t.reasoningEffort])) : undefined,
+    replyModels: overrides.length ? Object.fromEntries(overrides.map(t => [t.agentId, t.modelId])) : undefined,
+  };
 }
 
 /** 只移除开头真正属于本群的 @ 称呼，支持显示名中的空格。 */

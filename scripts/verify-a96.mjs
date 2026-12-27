@@ -17,7 +17,7 @@ import { extname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_UI_CHECK_DIST || join(ROOT, 'dist');
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();

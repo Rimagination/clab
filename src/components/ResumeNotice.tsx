@@ -166,7 +166,7 @@ function ResumeDialog({
             {info.detail}
           </div>
           <p className="mt-2 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-            {t('chat.resume.recommendBasis')}{info.recommendReason}
+            {t('chat.resume.safeHint')}
           </p>
         </div>
 
@@ -181,19 +181,12 @@ function ResumeDialog({
               type="button"
               className="inline-flex h-8 shrink-0 items-center rounded px-2 text-secondary"
               style={{ color: 'var(--td-text-color-secondary)' }}
-              onClick={() => onChoose('skip')}
+              onClick={() => onChoose('cancel')}
             >
-              {labelOf(t, 'skip')}
+              {t('settings.common.cancel')}
             </button>
           </div>
 
-          {/* 「跳过」的假设当面说清：不藏菜单、不被省略号截断，整段可读 */}
-          <p className="mt-2 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-            {t('chat.resume.skipHint')}
-          </p>
-          <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-            {t('chat.resume.closeHint')}
-          </p>
         </footer>
       </div>
     </div>,

@@ -25,11 +25,19 @@ import { tmpdir } from 'node:os';
 import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import { CHAT_VIDEO_PATH } from '../shared/chat-video.js';
 import { CHAT_AUDIO_PATH } from '../shared/chat-media.js';
+import { handleChatFile } from './chat-file.js';
+import { MAX_PASTED_IMAGE_BYTES } from '../shared/pasted-image.js';
+import { randomUUID } from 'node:crypto';
+import { easyRag } from './easyrag.js';
 import { resolveLocale } from '../shared/interface-language.js';
 import { ACCENT_PRESET_DEFAULT, isAccentPreset, type AccentPreset } from '../shared/accent-preset.js';
 import { loadPrefs } from '../server/preferences.js';
 import { systemLocaleTag } from '../server/system-locale.js';
-import { decideCloseAction } from './close-policy.js';
+import type { CloseChoice, ClosePrompt } from '../shared/close-behavior.js';
+import { buildClosePrompt } from './close-policy.js';
+import { DesktopMonitor } from './desktop-monitor.js';
+import { isStartupMode, type MonitorTask } from '../shared/desktop-monitor.js';
+import { createLightweightShortcut, LIGHTWEIGHT_SWITCH } from './lightweight-shortcut.js';
 import { openComposerDrafts } from './composer-drafts.js';
 import { updater } from './updater/index.js';
 import { browserPanel, normalizeBrowserUrl, runBrowserSmoke } from './browser-view.js';
@@ -142,6 +150,8 @@ function closeWorkspaceTerminals() {
   taskTerminals.clear();
 }
 let startupWindowShown = false;
+// A second launch can arrive before the first renderer is ready.
+let pendingLaunch: 'main' | 'lightweight' | undefined = process.argv.includes(LIGHTWEIGHT_SWITCH) ? 'lightweight' : undefined;
 const conversationWindows = new Set<BrowserWindow>();
 
 /**
@@ -151,6 +161,7 @@ const conversationWindows = new Set<BrowserWindow>();
  * （包括 Agent 通过 CDP 连进来的页面）不该能调 `clab:terminal-*` 这类能力。
  */
 let appOrigin: string | null = null;
+let desktopMonitor: DesktopMonitor | undefined;
 
 /**
  * IPC 来源校验（senderFrame）。
@@ -225,6 +236,7 @@ function rejectUntrustedIpc(
  * 确认之后发起的关闭，都必须能真的关掉。
  */
 let isQuitting = false;
+let stopServiceOnQuit = false;
 
 /** 关闭询问未决时不许叠第二个对话框（连按两次关闭 / Alt+F4 连按） */
 let closePromptOpen = false;
@@ -469,12 +481,65 @@ function pushWindowState() {
  * （主题重复设置看不出来，但窗口按钮会「最大化 → 又还原」）。
  */
 function registerIpc() {
+  desktopMonitor = new DesktopMonitor({
+    getOrigin: () => appOrigin,
+    appearance: () => ({
+      dark: resolvedMode(currentThemeMode) === 'dark', accent: currentAccentPreset, english: isEnglishInterface(),
+    }),
+    async tasks() {
+      const origin = USE_HARNESS && !DEV_URL ? harnessManager.getOrigin() : appOrigin;
+      if (!origin) throw new Error('Waiting for the local service');
+      const token = USE_HARNESS && !DEV_URL ? harnessManager.getToken() : null;
+      const response = await fetch(origin + '/api/desktop-monitor', {
+        headers: token ? { [CLAB_TOKEN_HEADER]: token } : undefined,
+        redirect: 'error', signal: AbortSignal.timeout(2500),
+      });
+      if (!response.ok) throw new Error('Monitor unavailable');
+      const { tasks } = await response.json() as { tasks: MonitorTask[] };
+      if (!Array.isArray(tasks)) throw new Error('Invalid monitor response');
+      return tasks;
+    },
+    open(sessionId) {
+      showMainWindow();
+      if (sessionId) mainWindow?.webContents.send('clab:permission-focus', sessionId);
+    },
+    changed(value) {
+      mainWindow?.webContents.send('clab:monitor-changed', value);
+      if (!value && !tray && !isQuitting && mainWindow && !mainWindow.isVisible()) showMainWindow();
+    },
+  });
+  ipcMain.handle('clab:monitor-preferences', (event, patch) => {
+    if (rejectUntrustedIpc(event, 'clab:monitor-preferences')) return null;
+    return desktopMonitor?.configure(patch) ?? null;
+  });
+  ipcMain.on('clab:monitor-assistant', (event, suggestion: unknown, waiting: unknown) => {
+    if (!isTrustedIpcSender(event) || event.sender !== mainWindow?.webContents) return;
+    if (typeof suggestion === 'boolean' && typeof waiting === 'boolean') desktopMonitor?.assistant(suggestion, waiting);
+  });
+  ipcMain.on('clab:monitor-fold', event => {
+    if (isTrustedIpcSender(event) && !closePromptOpen) foldMainWindow();
+  });
+  ipcMain.handle('clab:monitor-enabled', (event, value?: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:monitor-enabled')) return false;
+    return typeof value === 'boolean' ? desktopMonitor?.setEnabled(value) : desktopMonitor?.isEnabled;
+  });
+  ipcMain.handle('clab:startup-mode', (event, value?: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:startup-mode') || !desktopMonitor) return null;
+    if (value !== undefined && (!isStartupMode(value) || !desktopMonitor.setStartupMode(value))) return null;
+    return desktopMonitor.startupMode;
+  });
+  ipcMain.handle('clab:lightweight-shortcut', event => {
+    if (rejectUntrustedIpc(event, 'clab:lightweight-shortcut')) return false;
+    return createLightweightShortcut();
+  });
   // Only Clab's own top-level windows share drafts. Browser tabs and remote
   // clients never have a route to the desktop profile.
   let drafts: ReturnType<typeof openComposerDrafts> | undefined;
   ipcMain.handle('clab:drafts-load', async event => {
     if (!isTrustedIpcSender(event) && !isConversationWindowSender(event)) return null;
-    if (!app.isPackaged || !USE_HARNESS || DEV_URL) return null;
+    // Both the installed app and `electron .` serve the bundled UI on a
+    // changing port. Never share profile drafts with a dev or external server.
+    if (!USE_HARNESS || DEV_URL) return null;
     try {
       drafts ??= openComposerDrafts(process.env.CLAB_DATA_DIR!);
       return (await drafts).entries();
@@ -655,15 +720,40 @@ function registerIpc() {
     if (rejectUntrustedIpc(_e, 'clab:update-download')) return null;
     return updater.download();
   });
-  ipcMain.handle('clab:update-quit-install', (_e) => {
+  ipcMain.handle('clab:update-quit-install', async (_e) => {
     if (rejectUntrustedIpc(_e, 'clab:update-quit-install')) return null;
-    return updater.quitAndInstall();
+    if (USE_HARNESS && !(await idleForUpdate())) {
+      return { ok: false, error: isEnglishInterface() ? 'Wait until background tasks finish before installing the update.'
+        : '请等后台任务结束后再安装更新。' };
+    }
+    const result = await updater.quitAndInstall();
+    if (result.ok) stopServiceOnQuit = true;
+    return result;
   });
   // 「忽略」只清上一次交接失败的提示与残留；网络/验签/哈希类错误没有这个
   // 入口 —— 它们重试一次就会重新出现，藏起来只会误导用户。
   ipcMain.handle('clab:update-dismiss', (_e) => {
     if (rejectUntrustedIpc(_e, 'clab:update-dismiss')) return null;
     return updater.dismissError();
+  });
+
+  ipcMain.handle('clab:knowledge-notes', async (event, action: unknown, id: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:knowledge-notes')) return false;
+    const notes = await import('../server/knowledge/source-notes.js');
+    if (action === 'page' && typeof id === 'string') return notes.openOneNotePage(id);
+    if (action === 'profile') return notes.feishuProfile();
+    if (action === 'configure') return notes.configureFeishu(id);
+    if (action === 'documents') return notes.listFeishuDocuments(id);
+    if (action === 'authorize' || action === 'authorizeSearch') {
+      return notes.authorizeFeishu(url => shell.openExternal(url), action === 'authorizeSearch');
+    }
+    return false;
+  });
+  ipcMain.handle('clab:easy-rag', (event, action: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:easy-rag') || (action !== 'status' && action !== 'open')) {
+      return { state: 'unavailable' };
+    }
+    return easyRag(action, url => shell.openExternal(url));
   });
 
   // A63：工作区 —— 选目录对话框。
@@ -690,7 +780,8 @@ function registerIpc() {
   ipcMain.handle('clab:reveal-in-folder', (_e, p: unknown) => {
     if (rejectUntrustedIpc(_e, 'clab:reveal-in-folder')) return false;
     if (typeof p !== 'string' || !p) return false;
-    return shell.showItemInFolder(p);
+    shell.showItemInFolder(p);
+    return true;
   });
 
   /**
@@ -803,8 +894,29 @@ function registerIpc() {
     }
   });
 
+  // Pasted and generated images can have no file reference. Only accept a
+  // rendered PNG snapshot, never a URL, renderer-supplied MIME type or path.
+  ipcMain.handle('clab:open-image-tab', async (event, bytes: unknown, name: unknown) => {
+    if (!isTrustedIpcSender(event) || !(bytes instanceof ArrayBuffer) ||
+        bytes.byteLength > MAX_PASTED_IMAGE_BYTES || typeof name !== 'string') return false;
+    const data = Buffer.from(bytes);
+    if (data.toString('hex', 0, 8) !== '89504e470d0a1a0a') return false;
+    return browserPanel.openFile({ key: randomUUID(), type: 'image/png', data,
+      name: name.slice(0, 128) || 'image.png' }, browserPanel.workspaceId).catch(() => false);
+  });
+
+  ipcMain.handle('clab:chat-file-action', async (event, messageId, source, action, editor, line) => {
+    if (!appOrigin || (!isTrustedIpcSender(event) && !isConversationWindowSender(event))) return false;
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    if (!owner || ((action === 'browser' || action === 'image-tab') && owner !== mainWindow)) return false;
+    const token = harnessManager.getToken();
+    const workspace = browserPanel.workspaceId;
+    return handleChatFile(owner, appOrigin, token ? { [CLAB_TOKEN_HEADER]: token } : {},
+      messageId, source, action, file => browserPanel.openFile(file, workspace), editor, line).catch(() => false);
+  });
+
   ipcMain.handle('clab:external-editors', event => {
-    if (rejectUntrustedIpc(event, 'clab:external-editors')) return null;
+    if (!isConversationWindowSender(event) && rejectUntrustedIpc(event, 'clab:external-editors')) return null;
     return listExternalEditors();
   });
   ipcMain.handle('clab:default-external-editor', (event, id: unknown) => {
@@ -1108,6 +1220,7 @@ function registerIpc() {
         }
         if (currentOrigin && currentOrigin !== newOrigin) {
           appOrigin = newOrigin;
+          desktopMonitor?.start();
           void loadWithRetry(win!, newOrigin)
             .then(notify)
             .catch(err => console.error('[Main] 迁移到新 harness 地址失败:', (err as Error).message));
@@ -1226,6 +1339,13 @@ async function createWindow() {
   // 而这件事**只有主进程知道** —— 用户也可能通过双击标题栏、Win+↑、
   // 拖到屏幕顶部来最大化，那些路径都不经过页面里的按钮。
   // 漏了这条推送，按钮图标会与实际状态分叉：窗口已经最大化，图标还画着「最大化」。
+  mainWindow.on('minimize', () => {
+    if (isQuitting || !mainWindow || !desktopMonitor) return;
+    const mode = desktopMonitor.minimizeBehavior;
+    if (mode === 'auto') desktopMonitor.fold();
+    else if (mode === 'tray' && tray) mainWindow.hide();
+  });
+  mainWindow.on('restore', () => desktopMonitor?.restore());
   mainWindow.on('maximize', pushWindowState);
   mainWindow.on('unmaximize', pushWindowState);
   // 全屏/退出全屏不改变 isMaximized，但布局会变（页面铺满整屏），
@@ -1233,16 +1353,7 @@ async function createWindow() {
   mainWindow.on('enter-full-screen', pushWindowState);
   mainWindow.on('leave-full-screen', pushWindowState);
 
-  /**
-   * A154：关闭窗口先问偏好，而不是直接退出。
-   *
-   * 三档行为（直接退出 / 最小化到托盘 / 每次询问）与「还有任务在跑就确认」
-   * 都在 `handleCloseRequest` 里；这里只负责「拦下系统默认的关闭」。
-   *
-   * 为什么**永远**拦一层：用户可能用右上角、Alt+F4、任务栏右键关闭 ——
-   * 那些都不经过页面里的按钮。只在 `quit` 且无任务时放行到底，其余都在
-   * 这里被改写（隐藏窗口或先弹确认）。
-   */
+  // One decision for the caption button, Alt+F4 and taskbar close.
   mainWindow.on('close', event => {
     if (isQuitting) return;
     const win = mainWindow;
@@ -1258,14 +1369,22 @@ async function createWindow() {
   });
 
   mainWindow.once('ready-to-show', () => {
-    mainWindow?.show();
+    const lightweight = pendingLaunch === 'lightweight' ||
+      (!startupWindowShown && !pendingLaunch && desktopMonitor?.startupMode === 'lightweight');
+    pendingLaunch = undefined;
     startupWindowShown = true;
-    recordStartup('window_shown');
+    if (lightweight) showMonitorOnly();
+    else {
+      mainWindow?.show();
+      desktopMonitor?.start();
+    }
+    recordStartup('window_shown', { lightweight });
   });
   mainWindow.on('closed', () => {
     // P4：shell 是一个能执行任意命令的活对象，不能比窗口活得久。
     // 与 browserPanel.destroy() 同一个理由，同一处收尾。
     closeWorkspaceTerminals();
+    desktopMonitor?.stop();
     mainWindow = null;
   });
 
@@ -1310,21 +1429,6 @@ async function createWindow() {
   updater.confirmHealthy();
 }
 
-/**
- * A154：读「关闭窗口」偏好。
- *
- * 与设置页读的是同一份 `preferences.json`（详情见 `src/closeBehavior.ts`）。
- * 读不到 / 值坏了一律按默认 `quit` —— 与界面上的默认选项保持一致，不能让
- * 一个坏字段把用户困在「点了关闭没反应」里。
- */
-function readCloseBehavior() {
-  try {
-    return loadPrefs().closeBehavior ?? 'quit';
-  } catch {
-    return 'quit' as const;
-  }
-}
-
 // Only the desktop owner holds a system sleep inhibitor. Never hold the display on.
 function monitorTaskPower() {
   let blocker: number | undefined;
@@ -1347,6 +1451,17 @@ function monitorTaskPower() {
 }
 
 /** 还在跑的 Agent 任务数。读不到（异常/重启窗口期）就当 0，不因统计失败而挡住关闭。 */
+async function idleForUpdate(): Promise<boolean> {
+  const token = harnessManager.getToken();
+  const origin = harnessManager.getOrigin();
+  if (!token || !origin) return false;
+  try {
+    const res = await fetch(origin + '/api/runs/active?power=1', {
+      headers: { [CLAB_TOKEN_HEADER]: token }, redirect: 'error', signal: AbortSignal.timeout(1500),
+    });
+    return res.ok && (await res.json() as { busy?: boolean }).busy === false;
+  } catch { return false; }
+}
 async function runningTaskCount(powerOnly = false): Promise<number> {
   // This window has no ownership of the existing server or its runs.
   if (EXISTING_SERVER_URL) return 0;
@@ -1372,93 +1487,66 @@ async function runningTaskCount(powerOnly = false): Promise<number> {
   }
 }
 
-/**
- * 真正关闭窗口。
- *
- * 刻意**不是** `app.quit()`：关闭窗口的语义要延续 A154 之前的样子 ——
- * Windows 上 `window-all-closed` 随后退出应用，macOS 上应用留在 Dock。
- * 直接 quit 会把 macOS 的语义一起改掉。
- *
- * `isQuitting` 只在这一下放行：`win.close()` 会同步触发我们自己的 `close`
- * 拦截，不放行就会「确认了退出却弹回对话框」。随即复位，是为了 macOS
- * 上窗口关了但进程还在时，下次开窗仍能正常询问。
- */
-function closeWindowNow() {
-  const win = mainWindow;
-  if (!win || win.isDestroyed()) {
-    app.quit();
-    return;
-  }
-  isQuitting = true;
-  win.close();
-  setImmediate(() => {
-    isQuitting = false;
+// The renderer supplies Clab's themed dialog. If it cannot present one, keep
+// a native path for startup, unresponsive pages and native browser overlays.
+function askWindow(win: BrowserWindow, prompt: ClosePrompt): Promise<CloseChoice | undefined> {
+  const wc = win.webContents;
+  if (!win.isVisible() || win.isMinimized() || wc.isLoadingMainFrame() || wc.isCrashed() ||
+      win.contentView.children.some(view => view.getVisible())) return Promise.resolve(undefined);
+  return new Promise(resolve => {
+    let shown = false;
+    const timeout = setTimeout(() => finish(undefined), 1500);
+    const cancel = () => finish('cancel');
+    const stalled = () => finish(undefined);
+    function finish(choice: CloseChoice | undefined) {
+      clearTimeout(timeout);
+      ipcMain.removeListener('clab:close-response', receive);
+      wc.removeListener('did-start-loading', cancel);
+      wc.removeListener('render-process-gone', stalled);
+      win.removeListener('unresponsive', stalled);
+      win.removeListener('closed', cancel);
+      if (!wc.isDestroyed()) wc.send('clab:close-prompt', null);
+      resolve(choice);
+    }
+    function receive(event: IpcMainEvent, id: unknown, action: unknown) {
+      if (!isTrustedIpcSender(event) || event.sender !== wc || id !== prompt.id) return;
+      if (action === 'shown') { shown = true; clearTimeout(timeout); return; }
+      const selected = prompt.choices.find(choice => choice.action === action);
+      if (shown && selected) finish(selected.action);
+    }
+    ipcMain.on('clab:close-response', receive);
+    wc.once('did-start-loading', cancel);
+    wc.once('render-process-gone', stalled);
+    win.once('unresponsive', stalled);
+    win.once('closed', cancel);
+    wc.send('clab:close-prompt', prompt);
   });
 }
 
-/**
- * A154：关闭窗口前的决策与执行。
- *
- * 分支表在 `electron/close-policy.ts`（纯函数，打靶脚本能穷举）；这里只负责
- * 把「隐藏 / 关闭 / 确认 / 询问」翻译成真实动作。
- *
- * 为什么用**原生**对话框而不是让页面弹 TDesign：这是退出路径，渲染进程
- * 恰好卡住时也必须给出选择；而且用户点的是系统画出来的关闭按钮，原生框
- * 与它属于同一层语义。
- */
 async function handleCloseRequest(win: BrowserWindow) {
   const running = await runningTaskCount();
-  const action = decideCloseAction({
-    behavior: readCloseBehavior(),
-    runningTasks: running,
-    trayAvailable: !!tray,
+  if (win.isDestroyed() || isQuitting) return;
+  const prompt = buildClosePrompt(randomUUID(), {
+    english: isEnglishInterface(), running, detached: USE_HARNESS || !!EXISTING_SERVER_URL,
+    tray: !!tray && !tray.isDestroyed(), monitor: !!desktopMonitor && !!appOrigin,
   });
-
-  if (action === 'hide') {
-    win.hide();
-    return;
-  }
-  if (action === 'close') {
-    closeWindowNow();
-    return;
-  }
-
-  const english = isEnglishInterface();
-  const runningMessage = english
-    ? (running === 1 ? 'One task is still running.' : `${running} tasks are still running.`)
-    : `还有 ${running} 个任务正在运行。`;
-
-  if (action === 'confirm-quit') {
+  let action = await askWindow(win, prompt);
+  if (win.isDestroyed() || isQuitting) return;
+  if (!action) {
+    const cancelId = prompt.choices.findIndex(item => item.action === 'cancel');
     const { response } = await dialog.showMessageBox(win, {
-      type: 'warning',
-      title: english ? 'Tasks still running' : '还有任务在运行',
-      message: runningMessage,
-      detail: english ? 'Quitting stops these tasks immediately and may lose unfinished work.' : '退出会立即中止这些任务，未完成的内容可能丢失。',
-      buttons: english ? ['Quit anyway', 'Cancel'] : ['仍然退出', '取消'],
-      defaultId: 1,
-      cancelId: 1,
-      noLink: true,
+      type: 'question', title: 'Clab', message: prompt.title,
+      detail: [prompt.detail, ...prompt.choices.filter(item => item.hint).map(item => item.label + ' · ' + item.hint)].join('\n'),
+      buttons: prompt.choices.map(item => item.label), defaultId: cancelId, cancelId, noLink: true,
     });
-    if (response === 0) closeWindowNow();
-    return;
+    action = prompt.choices[response]?.action;
   }
-
-  // ask：三选一。带了运行中的任务时，把「直接退出」的代价写在同一句里，
-  // 不另开一个确认框 —— 否则用户要先答「怎么关」再答「确定吗」，很烦。
-  const { response } = await dialog.showMessageBox(win, {
-    type: 'question',
-    title: english ? 'Close window' : '关闭窗口',
-    message: running > 0 ? runningMessage : (english ? 'Quit Clab or minimize it to the tray?' : '要退出应用，还是最小化到托盘？'),
-    detail: english
-      ? (running > 0 ? 'Minimizing to the tray keeps tasks running. Quitting stops them.' : 'Click the tray icon to reopen the window.')
-      : (running > 0 ? '最小化到托盘会继续执行这些任务；直接退出会中止它们。' : '最小化到托盘后，单击托盘图标可以重新打开窗口。'),
-    buttons: english ? ['Minimize to tray', 'Quit', 'Cancel'] : ['最小化到托盘', '直接退出', '取消'],
-    defaultId: 0,
-    cancelId: 2,
-    noLink: true,
-  });
-  if (response === 0) win.hide();
-  else if (response === 1) closeWindowNow();
+  if (win.isDestroyed() || isQuitting) return;
+  if (action === 'float') foldMainWindow();
+  else if (action === 'tray' && tray && !tray.isDestroyed()) {
+    desktopMonitor?.toTray();
+    win.hide();
+  } else if (action === 'quit') app.quit();
 }
 
 function isEnglishInterface() {
@@ -1468,10 +1556,7 @@ function isEnglishInterface() {
 /**
  * 系统托盘（系统提示栏）里的应用图标。
  *
- * 托盘从一开始就有，但「关闭窗口缩到托盘」在 A154 之前是**刻意不做**的：
- * 那会改变退出语义（用户关了窗口却不知道进程还活着）。A154 把它做成
- * 设置里的可选项（默认仍是直接退出），托盘也因此多了一个真实用途。
- * 托盘本身始终只做两件事：单击显示/聚焦窗口，右键菜单（显示 / 退出）。
+ * 单击恢复窗口，右键可切换桌面悬浮窗。
  *
  * 图标用 .ico 而不是 .png：Windows 托盘按 DPI 取 16/20/24/32 四档，
  * ico 是多尺寸容器，系统自己挑最接近的那枚；塞单张 png 会被系统强行
@@ -1482,11 +1567,27 @@ function isEnglishInterface() {
  */
 let tray: Tray | null = null;
 
+function foldMainWindow() {
+  if (!desktopMonitor || !mainWindow || mainWindow.isDestroyed()) return;
+  if (desktopMonitor.fold()) mainWindow.hide();
+}
+
+function showMonitorOnly() {
+  if (!desktopMonitor || !mainWindow || mainWindow.isDestroyed()) return;
+  desktopMonitor.setEnabled(true);
+  mainWindow.hide();
+}
+
 function showMainWindow() {
+  if (!startupWindowShown) {
+    pendingLaunch = 'main';
+    return;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) {
     void createWindow();
     return;
   }
+  desktopMonitor?.restore();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
@@ -1514,8 +1615,29 @@ function createTray() {
     const english = isEnglishInterface();
     tray?.popUpContextMenu(Menu.buildFromTemplate([
       { label: english ? 'Show main window' : '显示主窗口', click: showMainWindow },
+      { label: english ? 'Switch to floating monitor' : '切换到悬浮窗', click: foldMainWindow },
+      { type: 'separator' },
+      { label: english ? 'Desktop monitor' : '桌面悬浮窗', type: 'checkbox',
+        checked: desktopMonitor?.isEnabled, click: item => desktopMonitor?.setEnabled(item.checked) },
       { type: 'separator' },
       { label: english ? 'Quit' : '退出', click: () => app.quit() },
+      ...(USE_HARNESS ? [{
+        label: english ? 'Stop tasks and quit' : '停止任务并退出',
+        click: async () => {
+          if (!(await idleForUpdate())) {
+            const { response } = await dialog.showMessageBox({
+              type: 'warning',
+              message: english ? 'Stop all running tasks and quit Clab?' : '停止所有运行中的任务并退出 Clab？',
+              detail: english ? 'Unfinished work may be lost.' : '未完成的内容可能丢失。',
+              buttons: english ? ['Stop tasks and quit', 'Cancel'] : ['停止任务并退出', '取消'],
+              defaultId: 1, cancelId: 1, noLink: true,
+            });
+            if (response !== 0) return;
+          }
+          stopServiceOnQuit = true;
+          app.quit();
+        },
+      }] : []),
     ]));
   });
 }
@@ -1550,8 +1672,10 @@ if (!ownsInstance) {
     void ensureInlineServer().catch(err => console.error('[Main] 内联 server 启动失败:', err));
   }
 
-  app.on('second-instance', () => {
-    showMainWindow();
+  app.on('second-instance', (_event, argv) => {
+    if (!argv.includes(LIGHTWEIGHT_SWITCH)) return showMainWindow();
+    if (!startupWindowShown) pendingLaunch = 'lightweight';
+    else showMonitorOnly();
   });
 
   app.whenReady().then(async () => {
@@ -1592,7 +1716,7 @@ if (!ownsInstance) {
   app.on('activate', () => {
     // macOS Dock 点击：已有窗口时恢复/聚焦（可能只是被 hide 了），
     // 全关掉时重建 —— 与托盘菜单的 showMainWindow 走同一条路。
-    showMainWindow();
+    if (startupWindowShown) showMainWindow();
   });
 }
 
@@ -1611,12 +1735,11 @@ app.on('before-quit', () => {
   // 置位后 `close` 拦截全部放行 —— 否则「退出」会被自己的确认框挡住，
   // 系统关机时更会变成关不掉的拒绝关机。
   isQuitting = true;
+  desktopMonitor?.stop();
   updater.dispose();
   if (USE_HARNESS) {
-    // M01：agent 子进程的收口在 harness 自己手里（disconnect → shutdown →
-    // registry.disposeAll）。main 只负责断通道 + 兜底 taskkill，不等它 ——
-    // 进程生命周期由 harness 自行结束，这是「一并退出」的实现点。
-    harnessManager.stop();
+    if (stopServiceOnQuit) harnessManager.stop();
+    else harnessManager.detach();
   } else if (!EXISTING_SERVER_URL) {
     // 老路：server 与 main 同进程，agent 子进程仍归主进程回收。
     // 动态 import：harness 模式下绝不加载 server 模块（避免主进程重开 SQLite）。

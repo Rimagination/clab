@@ -160,6 +160,9 @@ const repo2 = makeRepo('conflict');
   await cleanupWorktrees(batch2, new Set(['agent']));
   ok(fs.existsSync(slot.dir), '清理反转：keep 的检出不被删（A225 会把保留现场整个 rm -rf）');
   ok(fs.existsSync(batch2.root), '清理反转：有保留槽位时根目录不删');
+  const nextRound = await createWorktrees(repo2, ['agent'], 'conflict-87654321');
+  await cleanupWorktrees(nextRound);
+  ok(fs.existsSync(path.join(slot.dir, 'base.txt')), '同群下一轮清理时保留前一轮冲突现场');
 }
 
 // ── [5] failed：提交失败 → 检出与改动原样保留（A244 核心） ────────

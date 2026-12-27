@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { Express } from 'express';
 import db, { createSession, getMessagesBySession, getProject, getProjectTask, getSession, updateSession, withTransaction } from './db.js';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { checkoutKey, gitWriting, occupyWorkspace, reserveGitWrite, reserveSessionMove, sessionMoving, workspaceRunning } from './workspace-activity.js';
 import { historySummary } from './history.js';
 import { isSessionWorkActive } from './run-hub.js';
@@ -53,6 +53,15 @@ export function rememberWorktree(owner: Owner, ownerId: string, batch: Pick<Work
     VALUES (?,?,?,?,?,?,?,?)`).run(randomUUID(), owner, ownerId, slot.agentId, slot.dir, batch.baseDir, slot.branch, slot.baseCommit);
   if (scheduleRun) db.prepare(`INSERT OR IGNORE INTO review_schedule_workspaces (workspace_id, run_id)
     SELECT id,? FROM review_workspaces WHERE directory=? AND owner_type=? AND owner_id=?`).run(scheduleRun, slot.dir, owner, ownerId);
+}
+
+export function forgetCleanedWorktrees(batch: WorktreeBatch, runId: string, keep: Set<string>) {
+  const forget = db.prepare(`DELETE FROM review_workspaces WHERE owner_type='group' AND owner_id=?
+    AND directory=? AND session_id IS NULL AND id IN
+      (SELECT workspace_id FROM review_schedule_workspaces WHERE run_id=?)`);
+  for (const [id, slot] of batch.slots) {
+    if (!keep.has(id) && !existsSync(slot.dir)) forget.run(batch.sessionId, slot.dir, runId);
+  }
 }
 
 export async function recoverScheduledWorktrees(sessionId: string, runId: string, baseDir: string, agents: string[]) {

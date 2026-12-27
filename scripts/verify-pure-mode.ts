@@ -73,6 +73,9 @@ async function main(): Promise<void> {
   const piDef = findDef('pi')!;
   const baseCtx = { sessionId: 'pc-args', resumeToken: 'native-sess-1', model: 'deepseek-chat', reasoningEffort: 'medium' };
   const normalArgs = piDef.cli.buildArgs('你好', baseCtx as never);
+  const textArgs = piDef.cli.buildArgs('你好', { ...baseCtx, textOnlyRequest: true } as never);
+  ok(!textArgs.includes('--skill') && textArgs.includes('deepseek-chat') && textArgs.includes('native-sess-1'),
+    '点名纯文字回复时跳过额外技能，保留模型和会话参数');
   const pureArgs = piDef.cli.buildArgs('你好', { ...baseCtx, pureMode: true } as never);
   ok(normalArgs.includes('--skill'), '非纯净 Pi 参数挂载共享技能');
   ok(!pureArgs.includes('--skill'), '纯净 Pi 参数不挂载共享技能');

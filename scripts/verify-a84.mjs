@@ -22,7 +22,7 @@ import { chromium } from 'playwright-core';
 import { isNearNeutral, NEUTRAL_TOLERANCE } from './lib/neutral-color.mjs';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_VERIFY_DIST || join(ROOT, 'dist');
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -45,7 +45,9 @@ const SESSIONS = [
 ];
 const MESSAGES = [
   { id: 'm1', role: 'user', session_id: 's1', created_at: new Date().toISOString(), content: '这段怎么解释？' },
-  { id: 'm2', role: 'assistant', session_id: 's1', model: 'm', created_at: new Date().toISOString(), content: '结论：确实存在两套品牌蓝。' },
+  { id: 'm2', role: 'assistant', session_id: 's1', model: 'm', created_at: new Date().toISOString(), content: '结论：确实存在两套品牌蓝。\n\n[配色表](D:/work/demo/palette.pdf)' },
+  ...Array.from({ length: 12 }, (_, i) => ({ id: 'line' + i, session_id: 's1', role: i % 2 ? 'assistant' : 'user',
+    created_at: new Date(Date.now() + i + 1).toISOString(), content: '第 ' + (i + 1) + ' 条配色说明' })),
 ];
 
 const failures = [];
@@ -92,6 +94,7 @@ await ctx.addInitScript(() => {
     /* 隐私模式下写不进去，默认值本来就是 false */
   }
 });
+let gitReads = 0;
 await ctx.route('**/api/**', route => {
   const url = route.request().url();
   const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
@@ -100,6 +103,20 @@ await ctx.route('**/api/**', route => {
   // ErrorBoundary 把整个三栏换成错误页，于是「展开工作区」看起来像没反应。
   if (/\/api\/fs\/list/.test(url)) return json({ root: CWD, path: '', entries: [] });
   if (/\/api\/fs\//.test(url)) return json({ ok: true });
+  if (url.endsWith('/api/chat')) return route.fulfill({ contentType: 'text/event-stream', body: [
+    { type: 'run_start', sessionId: 's1', agentId: 'wb', messageId: 'next', model: 'm' },
+    { type: 'snapshot', blocks: [{ type: 'text', id: 'next', state: 'done', text: '可按场景区分。' }] },
+    { type: 'run_end', status: 'ok' },
+  ].map((event, i) => 'data: ' + JSON.stringify({ ...event, runId: 'next', seq: i + 1 }) + '\n\n').join('') });
+  if (url.endsWith('/api/sessions/s1/workspace-git/status')) {
+    gitReads++;
+    return json({ branch: 'feature/palette', head: 'a43b51b', stagedFiles: ['palette.ts'], unstagedFiles: ['palette.ts', 'colors.css'],
+      branches: [], commits: [], conflicted: false, revision: '1' });
+  }
+  if (url.endsWith('/api/schedules?sessionId=s1')) return json({ tasks: [
+    { id: 'weekly', sessionId: 's1', name: '每周检查配色', enabled: false, runtime: { running: false }, prompt: '检查配色', cron: '0 9 * * 1' },
+    { id: 'other', sessionId: 's2', name: '其他会话的任务' },
+  ] });
   if (/\/api\/sessions\/[^/]+$/.test(url)) {
     const id = url.split('/api/sessions/')[1].split('?')[0];
     const s = SESSIONS.find(x => x.id === id) ?? SESSIONS[0];
@@ -168,7 +185,8 @@ await go('/chat/s1');
 const controls = page.locator('[data-titlebar] [data-panel-layout-controls]');
 const order = await controls.locator('button').evaluateAll(buttons =>
   buttons.map(button => button.querySelector('svg')?.getAttribute('class')).join(' '));
-ok(/lucide-square-menu.*lucide-panel-bottom-open.*lucide-panel-right-open/.test(order), '从左到右为详情、向上展开终端、向左展开工作区', order);
+ok(await controls.locator('button').count() === 2 && /lucide-panel-bottom-open.*lucide-panel-right-open/.test(order),
+  '标题栏只保留向上展开终端、向左展开工作区', order);
 const expandBtn = await bgOf('[data-workspace-toggle="expand"]');
 const caption = await bgOf('[data-caption-group]');
 ok(expandBtn && caption && expandBtn.rect.right <= caption.rect.x &&
@@ -180,11 +198,38 @@ ok(await side.locator('.lucide-panel-left-close').count() === 1, '左栏展开�
 await side.click();
 ok(await side.locator('.lucide-panel-left-open').count() === 1 && await side.getAttribute('aria-expanded') === 'false', '收起后箭头指向右边');
 await side.click();
-const details = controls.locator('[data-thread-panel-toggle]');
+const details = page.locator('.chat-row [data-panel-header-actions] [data-thread-panel-toggle]');
+ok(await details.count() === 1 && !await page.locator('[data-titlebar] [data-thread-panel-toggle]').count(),
+  '会话详情只在聊天顶栏显示一次');
+const popover = page.locator('#conversation-details');
+ok(!gitReads, '打开详情之前不读取 Git 状态');
 await details.click();
-ok((await page.locator('#conversation-details').innerText()).includes(CWD), '详情显示当前工作目录');
+const branch = popover.getByText('feature/palette');
+await branch.waitFor({ timeout: 5000 });
+await popover.getByText('每周检查配色').waitFor({ timeout: 5000 });
+const content = await popover.innerText();
+ok(content.includes('2 个文件有改动') && content.includes('已暂存 1'), '工作区改动按文件去重并单列暂存数', content);
+ok(content.includes('已暂停') && !content.includes('其他会话的任务'), '定时任务只显示当前会话的状态');
+ok(!content.includes('WorkBuddy') && !content.includes(CWD) && !content.includes('Sonnet'), '不重复会话标题、目录和模型');
+ok(content.includes('palette.pdf') && !content.includes('子对话'), '展示文件链接，隐藏空栏目');
+await popover.screenshot({ path: join(OUT, 'a84-details.png') });
 await page.keyboard.press('Escape');
-ok(await details.getAttribute('aria-expanded') === 'false', 'Esc 收起详情');
+ok(await details.getAttribute('aria-expanded') === 'false' && await details.evaluate(el => document.activeElement === el),
+  'Esc 收起详情并回焦到会话详情按钮');
+await details.click();
+await popover.getByRole('searchbox').fill('怎么解释');
+await popover.getByText('这段怎么解释？').click();
+ok(new URL(page.url()).hash === '#msg-m1' && !await popover.isVisible(), '会话内搜索定位原问题');
+await details.click();
+await popover.getByText('palette.pdf').click({ timeout: 4000 });
+ok(new URL(page.url()).hash === '#msg-m2' && !await popover.isVisible(), '文件定位原回复');
+await page.locator('[data-jump-latest]').click();
+const sender = page.locator('t-chat-sender textarea');
+await sender.fill('继续分析配色');
+await sender.press('Enter');
+await page.getByText('可按场景区分。', { exact: true }).first().waitFor({ timeout: 5000 });
+ok(await page.locator('#msg-m2').evaluate(node => node.getBoundingClientRect().bottom < 0),
+  '回到最新后，新回复不会把视口拉回之前的定位结果');
 const right = controls.locator('[data-right-panel-toggle]');
 await right.click();
 await page.locator('[data-workspace-mode]').waitFor();
@@ -200,6 +245,12 @@ ok(await page.locator('[data-workspace-toggle]').count() === 1 && !await page.lo
 await right.click();
 await page.locator('[data-workspace-mode]').waitFor({state: 'hidden'});
 ok(await right.locator('.lucide-panel-right-open').count() === 1, '点击后收起面板，展开箭头恢复向左');
+await details.click();
+await branch.click();
+await page.locator('[data-workspace-mode] [role=tab][aria-selected=true]').filter({ hasText: '改动' }).waitFor({ timeout: 5000 });
+ok(!await popover.isVisible(), '点击分支直接打开工作区 Git 标签');
+await right.click();
+await page.locator('[data-workspace-mode]').waitFor({state: 'hidden'});
 await page.mouse.move(5, 5);
 await page.waitForTimeout(200);
 

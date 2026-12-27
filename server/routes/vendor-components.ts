@@ -24,7 +24,7 @@ export function registerVendorComponentRoutes(app: Express): void {
   const runtimes = createRuntimeManager({
     busy: () => runHub.activeRuns().length > 0,
     detect: async id => runtimeEvidence((await registry.probeOne(id, true))?.status),
-    probe: async id => runtimeEvidence((await registry.probeOne(id, true))?.status) === 'present',
+    probe: async id => runtimeEvidence(await registry.verifyInstalledRuntime(id)) === 'present',
   });
   app.get('/api/agent-runtimes', (_req, res) => {
     res.json({ runtimes: runtimes.list() });

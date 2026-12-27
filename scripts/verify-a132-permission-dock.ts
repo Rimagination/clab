@@ -179,11 +179,13 @@ ok(/FALLBACK_OPTIONS/.test(src('../src/components/PermissionCard.tsx')), 'Permis
 ok(!/api\/permission-response/.test(uc), 'useChat 不再自己发答复（唯一出口是 store.answer）');
 ok(!/api\/permission-response/.test(ugc), 'useGroupChat 同上');
 // 本轮结束必须清 pending：服务端已按 cancelled 兑现，留着就是永远批不掉的僵尸卡。
-// 窗口写 300 字符而不是紧邻：分支里允许带解释注释（注释正是「为什么」的载体，
-// 不该为了迁就正则而删掉）。
-ok(/case 'run_end':[\s\S]{0,300}?markSessionEnded\(realSessionId\)/.test(uc), 'useChat 在 run_end 收尾时摘 pending');
-ok(/case 'error':[\s\S]{0,300}?markSessionEnded\(realSessionId\)/.test(uc), 'useChat 在 error 收尾时摘 pending');
-ok(/case 'done':[\s\S]{0,400}?markSessionEnded\(opts\.currentSessionId/.test(ugc), 'useGroupChat 在流结束（done）时摘 pending');
+// Bound the check to its own branch regardless of comment or cleanup length.
+function caseBody(source: string, event: string) {
+  return source.split(`case '${event}':`)[1]?.split(/\b(?:case |break;|default:)/)[0] ?? '';
+}
+ok(caseBody(uc, 'run_end').includes('markSessionEnded(realSessionId)'), 'useChat 在 run_end 收尾时摘 pending');
+ok(caseBody(uc, 'error').includes('markSessionEnded(realSessionId)'), 'useChat 在 error 收尾时摘 pending');
+ok(caseBody(ugc, 'done').includes('markSessionEnded(opts.currentSessionId'), 'useGroupChat 在流结束（done）时摘 pending');
 // 反向探针：群聊的 error 是单条 run 级别的，清了会把同会话另一条仍在等授权的卡抹掉
 ok(!/case 'error':[\s\S]{0,300}?markSessionEnded/.test(ugc), 'useGroupChat 的 error 分支不清队列（单 run 报错不牵连别人）');
 

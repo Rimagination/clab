@@ -6,6 +6,10 @@ import { ASSISTANT_SESSION_ID as root } from '../shared/assistant-session.ts';
 
 const {db,headers,local,close,calls}=await collaborationHost();
 const {registry}=await import('../server/agents/registry.ts');
+// The delegated correction runs in plan mode. Use a simulated Pi version that supports it.
+const listAgents = registry.list.bind(registry);
+registry.list = () => listAgents().map(agent => agent.id === 'pi'
+  ? { ...agent, status: { ...agent.status, version: '1.11.0' } } : agent);
 const {setAssistantControlHost}=await import('../server/assistant-control.ts');
 const {setDelegationLink}=await import('../server/assistant/session-links.ts');
 setAssistantControlHost(Number(new URL(local).port),'127.0.0.1');
@@ -18,11 +22,12 @@ const plan={assignments:[
   {id:'c',agentId:'pi',subtask:'独立测试'},
   {id:'d',agentId:'opencode',subtask:'校对初稿',dependsOn:['b']},
 ]};
+let richDelivery = '';
 registry.stream=async function*(agent,ctx) {
   calls.push({agent,prompt:ctx.prompt});
   yield {type:'init',sessionId:ctx.sessionId,model:ctx.model};
   yield {type:'text',content:ctx.prompt.includes('只负责规划')?JSON.stringify(plan):
-    (ctx.prompt.includes('仅修订指定子任务')?'修订稿':'原始交付')+' '+agent+' #'+calls.length};
+    (ctx.prompt.includes('仅修订指定子任务')?'修订稿':'原始交付')+' '+agent+' #'+calls.length+richDelivery};
   yield {type:'done',tokens:10};
 };
 async function request(path,body,expected=200) {
@@ -144,7 +149,9 @@ try {
   assert.equal(outdated.node.status,'stale');
   assert.equal(outdated.canCorrect,true);
   assert.equal(calls.length,start+1);
+  richDelivery = '\n\n## 可检验的判断\n\n**仅凭公开材料**还不足以下结论。\n\n1. 核对原文\n   - 记录出处\n\n> 保留原始证据\n\n```js\nconst count = 2;\n```';
   await revise(outdated.node);
+  richDelivery = '';
   assert.equal(calls.length,start+2);
   assert.ok(!context().includes(outdated.entries.at(-1).text));
   assert.ok(calls.at(-1).prompt.includes(revised.entries[3].text));
@@ -188,8 +195,22 @@ try {
   await act(third.node);
   assert.equal((await get(pick.id)).node.adopted,3);
   await ask('大家怎么看这个方案？');
-  assert.ok((await namedRows()).some(n=>n.title.includes('独立发言')));
-  console.log('PASS solo replies excluded, named members grouped, repeated revisions work, superseded draft rejected, discussion recorded');
+  assert.equal((await namedRows()).length,2);
+  const speech=db.default.prepare("SELECT prompt_id,message_id,agent_id FROM turn_usage WHERE session_id=? AND phase='debate' LIMIT 1").get(named);
+  assert.ok(speech?.message_id);
+  const {groupRecorder}=await import('../server/child-records.ts');
+  groupRecorder(named,speech.prompt_id)({id:'discussion-open-0',subtask:'独立发言',acceptance:'',dependsOn:[],requires:[]},
+    speech.agent_id,'done',{messageId:speech.message_id});
+  const legacy=db.default.prepare("SELECT id FROM child_tracks WHERE session=? AND task='discussion-open-0'").get(named);
+  assert.equal((await namedRows()).length,2);
+  const oldSpeech=await get(legacy.id);
+  assert.equal(oldSpeech.entries[1].id,speech.message_id);
+  await act(oldSpeech.node,'pin',{pinned:true});
+  assert.ok((await namedRows()).some(n=>n.id===legacy.id && n.pinned));
+  await act((await get(legacy.id)).node,'pin',{pinned:false});
+  await revise((await get(legacy.id)).node,{sessionId:named});
+  assert.ok((await namedRows()).some(n=>n.id===legacy.id && n.count===2));
+  console.log('PASS no speech tasks, legacy speeches retained, pins, assignments and revisions remain visible');
 
   if(process.argv.includes('--ui')) {
     const {chromium}=await import('playwright-core');
@@ -220,12 +241,31 @@ try {
     await page.locator('[data-child-matches] [data-child-row="'+b.id+'"] > button').click();
     await dialog.locator('[data-child-compare]').click();
     assert.equal(await dialog.locator('[data-child-entry]').count(),2);
+    const answer = dialog.locator('[data-child-entry] [data-answer-markdown]');
+    await answer.locator('h2').filter({hasText:'可检验的判断'}).first().waitFor();
+    await answer.locator('strong').filter({hasText:'仅凭公开材料'}).first().waitFor();
+    await answer.locator('li').filter({hasText:'记录出处'}).first().waitFor();
+    await answer.locator('blockquote').first().waitFor();
+    await answer.locator('pre').first().waitFor();
+    assert.equal(await answer.locator('li').first().evaluate(n => getComputedStyle(n).fontSize), '14px');
+    assert.equal(await answer.locator('pre code').first().evaluate(n => getComputedStyle(n).fontSize), '12px');
+    const childSearch = dialog.locator('input[type=search]');
+    await childSearch.fill('仅凭公开材料');
+    assert.equal(await dialog.locator('[data-child-entry]').count(),1);
+    if(process.env.CLAB_CHILD_RICH_CAPTURE) await page.screenshot({path:process.env.CLAB_CHILD_RICH_CAPTURE});
+    await page.setViewportSize({width:390,height:780});
+    assert.ok(await dialog.locator('.clab-feature-body').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await page.setViewportSize({width:1240,height:820});
+    await childSearch.fill('');
+    console.log('PASS rich Markdown in child revisions, filtering and narrow viewport');
     const upstream=dialog.locator('[data-child-related="dependencies"]');
     await upstream.locator('summary').click();
     await upstream.locator('button').click();
-    await dialog.locator('[data-child-entry="'+revised.entries[3].id+'"]').waitFor();
-    await page.keyboard.press('Escape');
+    const original = dialog.locator('[data-child-entry="'+revised.entries[3].id+'"]');
+    await original.locator('[data-answer-markdown]').waitFor();
+    await original.getByText('定位原文').click();
     await dialog.waitFor({state:'hidden'});
+    await page.locator('#msg-'+revised.entries[3].id).waitFor();
     await search.fill('');
     await treeButton(group).click();
     await row(d.id).click();

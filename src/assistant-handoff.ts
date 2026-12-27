@@ -13,6 +13,13 @@ export interface AssistantHandoff {
 
 const pending: AssistantHandoff[] = [];
 let sequence = 0;
+// Settings and schedules can open over an already mounted assistant chat.
+const listeners = new Set<() => void>();
+export const handoffSequence = () => sequence;
+export function subscribeHandoffs(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
 
 export function queueAssistantHandoff(prompt: string): AssistantHandoff | null {
   const text = prompt.trim();
@@ -20,6 +27,7 @@ export function queueAssistantHandoff(prompt: string): AssistantHandoff | null {
   sequence += 1;
   const item: AssistantHandoff = { id: `handoff-${Date.now()}-${sequence}`, prompt: text };
   pending.push(item);
+  listeners.forEach(listener => listener());
   return item;
 }
 

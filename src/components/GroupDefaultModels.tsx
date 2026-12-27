@@ -1,60 +1,123 @@
+import { findListedModel, modelName, modelReasoning } from '../modelPresentation';
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, Layers, LoaderCircle, RotateCcw } from 'lucide-react';
+import { ChevronDown, LoaderCircle, RotateCcw } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import { MessagePlugin } from 'tdesign-react';
 import type { RegisteredAgent } from '../types';
-import { ComposerMemberAvatar, loadGroupCatalog, type GroupCatalog } from './GroupComposerMenu';
-import { SettingDisclosure } from './SettingDisclosure';
-import { ModelSelectPopup } from './ModelSelectPopup';
+import { useTranslation } from '../i18n';
+import { ComposerMemberAvatar, loadGroupCatalog, type GroupCatalog, type GroupModelSettings } from './GroupComposerMenu';
+import { agentCatalogKey, probeAgentModel } from '../agentModels';
+import { ModelAvatar } from './ModelAvatar';
+import { ModelEffortButton, ModelSelectPopup } from './ModelSelectPopup';
 import { teamRequest } from './teamTools';
 
-type State = { defaults: Record<string, string> };
+type Selection = { agent: string; model: string; reasoningEffort: string };
 
-export function GroupDefaultModels({ sessionId, members }: { sessionId: string; members: RegisteredAgent[] }) {
-  const url = '/api/team-blueprints/' + encodeURIComponent(sessionId) + '/models';
-  const [opened, setOpened] = useState(false);
-  const [state, setState] = useState<State>();
+// The coordinator shortcut and the collaboration panel edit the same per-member overrides.
+export function useGroupDefaultModels(sessionId: string | undefined, memberIds: string[]) {
+  const url = sessionId ? '/api/team-blueprints/' + encodeURIComponent(sessionId) + '/models' : '';
+  const roster = memberIds.join('\n');
+  const [retry, setRetry] = useState(0);
+  const [state, setState] = useState<GroupModelSettings & { url: string }>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const request = useRef<AbortController>();
+  const queued = useRef<Selection>();
   useEffect(() => {
-    if (!opened) return;
-    const controller = new AbortController();
+    queued.current = undefined;
+    setState(undefined);
+    setSaving(false);
     setError('');
-    void teamRequest<State>(url, undefined, controller.signal)
-      .then(data => { if (!controller.signal.aborted) setState(data); })
+    if (!url) return;
+    const controller = new AbortController();
+    request.current = controller;
+    void teamRequest<GroupModelSettings>(url, undefined, controller.signal)
+      .then(data => {
+        if (controller.signal.aborted) return;
+        if (!data?.defaults) throw new Error('未能读取本群默认模型');
+        setState({ ...data, url });
+      })
       .catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
-  }, [opened, url]);
-  async function save(agent: string, model: string) {
-    if (!state || saving || (state.defaults[agent] || '') === model) return;
+  }, [url, roster, retry]);
+  const defaults = state?.url === url ? state.defaults : undefined;
+  const efforts = state?.url === url ? state.efforts : undefined;
+  async function save(agent: string, model: string, reasoningEffort: string) {
+    const signal = request.current?.signal;
+    if (!defaults || signal?.aborted) return;
+    // The slider stays open while saving. Keep the last keyboard/drag change.
+    queued.current = { agent, model, reasoningEffort };
+    if ((defaults[agent] || '') === model) {
+      setState({ url, defaults, efforts: { ...efforts, [agent]: reasoningEffort } });
+    }
+    if (saving) return;
     setSaving(true);
     setError('');
     try {
-      setState(await teamRequest<State>(url, {agent, model, expected: state.defaults[agent] || ''}));
-    } catch (e) { setError((e as Error).message); }
-    finally { setSaving(false); }
+      let saved: GroupModelSettings = { defaults, efforts };
+      while (queued.current) {
+        const choice: Selection = queued.current;
+        queued.current = undefined;
+        const expected = saved.defaults[choice.agent] || '';
+        const expectedEffort = saved.efforts?.[choice.agent] || '';
+        if (expected === choice.model && expectedEffort === choice.reasoningEffort) continue;
+        saved = await teamRequest<GroupModelSettings>(url, { ...choice, expected, expectedEffort }, signal);
+        if (signal?.aborted) return;
+      }
+      setState({ ...saved, url });
+    } catch (e) {
+      if (signal?.aborted) return;
+      MessagePlugin.error((e as Error).message);
+      setRetry(n => n + 1);
+    } finally { if (!signal?.aborted) setSaving(false); }
   }
-  return <SettingDisclosure className="clab-setting-surface" label="成员默认模型" icon={Layers}
-    onToggle={e => setOpened(e.currentTarget.open)}>
-    <p className="mb-2 text-secondary text-[var(--td-text-color-secondary)]">只对本群生效。本轮点名时选的模型优先。</p>
-    {opened && state && members.map(member => <MemberModel key={member.id} member={member}
-      model={state.defaults[member.id] || ''} disabled={saving} onChange={model => void save(member.id, model)} />)}
-    {!state && !error && <p role="status">正在读取群设置…</p>}
-    {error && <p role="alert" className="text-secondary text-[var(--td-error-color)]">{error}</p>}
-  </SettingDisclosure>;
+  return { defaults, efforts, saving, error, save, reload: () => setRetry(n => n + 1) };
 }
 
-function MemberModel({ member, model, onChange, disabled }: {
-  member: RegisteredAgent; model: string; onChange: (id: string) => void; disabled: boolean;
+export function GroupDefaultModels({ models, members, owner }: {
+  models: ReturnType<typeof useGroupDefaultModels>; members: RegisteredAgent[]; owner?: string;
+}) {
+  const { defaults, saving, error, save, reload } = models;
+  return <section className="clab-setting-surface px-3.5 py-2.5" aria-label="成员与模型">
+    <div className="flex flex-wrap items-center justify-between gap-x-2">
+      <h3 className="clab-setting-row__heading">成员与模型</h3>
+      <span className="text-caption text-[var(--td-text-color-secondary)]">
+        {members.length} 位成员，{members.filter(m => m.status.availability === 'ready').length} 位在线
+      </span>
+    </div>
+    <p className="clab-setting-row__hint mb-1">仅对本群生效，本轮点名时选择的模型优先。</p>
+    {defaults && members.map(member => <MemberModel key={member.id} member={member} coordinator={member.id === owner}
+      model={defaults[member.id] || ''} effort={models.efforts?.[member.id]} disabled={saving}
+      onChange={(model, effort) => void save(member.id, model, effort)} />)}
+    {!defaults && !error && <p role="status">正在读取群设置…</p>}
+    {error && <p role="alert" className="text-secondary text-[var(--td-error-color)]">
+      {error}
+      {!defaults && <button type="button" className="tc-btn-secondary ml-2" onClick={reload}>重试</button>}
+    </p>}
+  </section>;
+}
+
+export function MemberModel({ member, model, effort, onChange, disabled, compact = false, onOpenSettings, composer = false, coordinator }: {
+  member: RegisteredAgent; model: string; effort?: string; onChange: (id: string, effort: string) => void; disabled: boolean;
+  compact?: boolean;
+  composer?: boolean;
+  coordinator?: boolean;
+  onOpenSettings?: () => void;
 }) {
   const navigate = useNavigate();
+  const en = useTranslation().locale === 'en';
   const ref = useRef<HTMLButtonElement>(null);
+  const effortRef = useRef<HTMLButtonElement>(null);
+  const [openEffort, setOpenEffort] = useState(false);
   const [anchor, setAnchor] = useState<DOMRect>();
   const [data, setData] = useState<GroupCatalog>();
   const [generation, setGeneration] = useState(0);
+  const catalogKey = agentCatalogKey(member);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
+  const needsCatalog = composer || !!model || !!effort || generation > 0;
   useEffect(() => {
-    if (!generation && !model) return;
+    if (!needsCatalog) return;
     const ctl = new AbortController();
     setPending(true);
     setError('');
@@ -63,53 +126,84 @@ function MemberModel({ member, model, onChange, disabled }: {
     }).catch(e => { if (!ctl.signal.aborted) { setError(e.message); setAnchor(undefined); } })
       .finally(() => { if (!ctl.signal.aborted) setPending(false); });
     return () => ctl.abort();
-  }, [member, generation, model]);
+  }, [catalogKey, generation, needsCatalog]);
   useEffect(() => {
     if (!anchor) return;
     const dismiss = () => setAnchor(undefined);
-    const scroller = ref.current?.closest('[data-group-collaboration] > .overflow-y-auto');
-    scroller?.addEventListener('scroll', dismiss);
+    const scroller = ref.current?.closest('[data-group-collaboration] > .overflow-y-auto, [data-new-group-dialog]');
+    scroller?.addEventListener('scroll', dismiss, true);
     window.addEventListener('resize', dismiss);
-    return () => { scroller?.removeEventListener('scroll', dismiss); window.removeEventListener('resize', dismiss); };
+    return () => { scroller?.removeEventListener('scroll', dismiss, true); window.removeEventListener('resize', dismiss); };
   }, [anchor]);
-  const label = model ? data?.models.find(m => m.modelId === model)?.name ||
-    data?.configured?.find(m => m.id === model)?.label || model : '跟随助手';
+  const inherit = en ? 'Use agent default' : '跟随助手';
+  const actualId = model || data?.defaultModel || '';
+  const entry = findListedModel(data?.models, actualId);
+  const actualName = actualId ? modelName(actualId, entry?.name ||
+    data?.configured?.find(m => m.id === actualId)?.label) : inherit;
+  const displayId = composer || model ? actualId : '';
+  const label = displayId ? actualName : inherit;
+  const reasoning = data && modelReasoning(member.id, actualId, data.models, en);
+  const activeEffort = reasoning?.levels.find(level => level.value === effort);
   const manual = data?.source === 'manual' && data.manual !== false;
+  const readonly = !manual && data?.selectable === false;
+  const note = data?.sharedProvider && !readonly
+    ? model && !entry ? '当前模型已不可用，请重新选择模型。'
+      : '选择的模型只对本群生效，本轮点名时仍可切换。'
+    : data?.note;
   const reset = '恢复 ' + member.name + ' 的助手默认模型';
   const close = () => setAnchor(undefined);
-  return <div data-group-default-model={member.id} className="py-1">
-    <div className="grid min-w-0 grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center gap-2">
+  function toggle(showEffort = false) {
+    if (!ref.current || disabled) return;
+    if (anchor && showEffort === openEffort) return close();
+    setOpenEffort(showEffort);
+    setAnchor((ref.current.closest('[data-composer-model]') ?? ref.current).getBoundingClientRect());
+    if (!data && !pending) setGeneration(n => n + 1);
+  }
+  const scope = en ? `Group model for ${member.name}` : `${member.name} 的本群模型`;
+  const trigger = <div data-composer-model className="flex min-w-0 items-center rounded-lg text-body">
+    <button type="button" ref={ref} data-model-trigger disabled={disabled} aria-haspopup="dialog" aria-expanded={!!anchor && !openEffort}
+      aria-label={composer ? scope : member.name + ' 的本群默认模型'} data-coordinator-model={composer ? member.id : undefined}
+      title={composer ? [scope, label, !model && displayId && inherit, error].filter(Boolean).join(en ? ', ' : '，') : label}
+      onPointerDown={event => { if (composer && event.button === 0) { event.preventDefault(); toggle(); } }}
+      onClick={event => { if (!composer || event.detail === 0) toggle(); }}
+      className={composer ? 'clab-chip flex h-8 min-w-0 items-center gap-1.5 rounded-lg px-2 text-body disabled:opacity-50'
+        : `clab-chip flex min-w-0 items-center gap-1.5 rounded-lg hover:bg-[var(--tc-fill-hover)] ${compact
+          ? 'min-h-7 px-1 text-secondary' : 'min-h-9 flex-1 justify-end px-2 text-body'}`}>
+      {composer && displayId && <ModelAvatar agentId={member.id} id={displayId} name={label} provider={entry?.providerName} size={17} />}
+      <span className="truncate" style={{color:displayId ? undefined : 'var(--td-text-color-secondary)'}}>{label}</span>
+      {pending && (!composer || anchor) ? <LoaderCircle size={14} className="shrink-0 motion-safe:animate-spin" />
+        : !reasoning && <ChevronDown size={14} className="shrink-0 text-[var(--td-text-color-secondary)]" />}
+    </button>
+    {reasoning && <ModelEffortButton buttonRef={effortRef} composer={composer} disabled={disabled}
+      expanded={!!anchor && openEffort} label={activeEffort?.label} onToggle={() => toggle(true)} />}
+  </div>;
+  const popup = anchor && data && <ModelSelectPopup anchor={anchor} triggerRef={openEffort ? effortRef : ref} onClose={close}
+    modelTitle={composer ? scope : undefined} agentId={member.id} models={data.models} configuredModels={data.configured} value={model}
+    inheritLabel={inherit} manual={manual} readonly={readonly} note={note} currentId={data.defaultModel}
+    reasoningView={openEffort} onReasoningViewChange={setOpenEffort}
+    reasoning={reasoning && { ...reasoning, modelName: actualName, value: activeEffort?.value ?? '',
+      onChange: value => onChange(model, value) }}
+    onChange={id => {
+      const next = modelReasoning(member.id, id || data.defaultModel || '', data.models, en);
+      onChange(id, effort && next?.levels.some(level => level.value === effort) ? effort : '');
+    }} onRefresh={() => setGeneration(n => Math.max(n + 1, 2))} refreshing={pending}
+    onSelectUnverified={id => probeAgentModel(member.id, id)}
+    onAddModel={() => { close(); ref.current?.closest('dialog')?.close(); onOpenSettings?.(); navigate('/settings?section=providers'); }} />;
+  if (composer) return <>{trigger}{popup}</>;
+  return <div data-group-default-model={member.id} className="min-w-0 flex-1 py-1">
+    <div className={compact ? 'grid min-w-0 grid-cols-1 gap-0.5'
+      : 'grid min-w-0 grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-center gap-2'}>
       <div className="flex min-w-0 items-center gap-2 text-body">
         <ComposerMemberAvatar member={member} /><span className="truncate" title={member.name}>{member.name}</span>
+        {coordinator && <span className="group-coordinator-label">{en ? 'Coordinator' : '协调人'}</span>}
       </div>
-      <div className="flex min-w-0 items-center">
-        <button type="button" ref={ref} disabled={disabled} aria-haspopup="dialog" aria-expanded={!!anchor}
-          aria-label={member.name + ' 的本群默认模型'} title={label} onClick={event => {
-            if (anchor) return close();
-            setAnchor(event.currentTarget.getBoundingClientRect());
-            if (!data) setGeneration(1);
-          }}
-          className="flex min-h-9 min-w-0 flex-1 items-center justify-end gap-1.5 rounded-lg px-2 text-body hover:bg-[var(--tc-fill-hover)]">
-          <span className="truncate" style={{color:model ? undefined : 'var(--td-text-color-secondary)'}}>{label}</span>
-          {pending ? <LoaderCircle size={14} className="shrink-0 motion-safe:animate-spin" /> : <ChevronDown size={14} className="shrink-0" />}
-        </button>
-        {model && <button type="button" disabled={disabled} title={reset} aria-label={reset}
-          className="tc-icon-btn shrink-0" onClick={() => onChange('')}><RotateCcw size={14} /></button>}
+      <div className={compact ? 'ml-[26px] flex min-w-0 items-center' : 'flex min-w-0 items-center justify-end'}>
+        {trigger}
+        {(model || effort) && <button type="button" disabled={disabled} title={reset} aria-label={reset}
+          className="tc-icon-btn shrink-0" onClick={() => onChange('', '')}><RotateCcw size={14} /></button>}
       </div>
     </div>
     {error && <p role="alert" className="text-secondary text-[var(--td-error-color)]">{error}</p>}
-    {anchor && data && <ModelSelectPopup anchor={anchor} triggerRef={ref} onClose={close}
-      models={data.models} configuredModels={data.configured} value={model || data.defaultModel || ''}
-      manual={manual} readonly={!manual && data.selectable === false} note={data.note} currentId={data.defaultModel}
-      onChange={onChange} onRefresh={() => setGeneration(n => Math.max(n + 1, 2))} refreshing={pending}
-      onSelectUnverified={async id => {
-        try {
-          const result = await teamRequest<{results: Record<string,{verdict: 'ok'|'routed'|'unknown'|'invalid'; evidence?: string}>}>(
-            '/api/agents/' + encodeURIComponent(member.id) + '/models/probe', { models:[id] });
-          const rec = result.results[id];
-          return { ok: rec?.verdict === 'ok' || rec?.verdict === 'routed', verdict:rec?.verdict, message:rec?.evidence || '暂时无法验证此模型。' };
-        } catch (e) { return {ok:false, message:(e as Error).message}; }
-      }}
-      onAddModel={() => { close(); ref.current?.closest('dialog')?.close(); navigate('/settings?section=providers'); }} />}
+    {popup}
   </div>;
 }

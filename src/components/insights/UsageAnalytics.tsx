@@ -1,3 +1,4 @@
+import { modelName } from '../../modelPresentation';
 import { useEffect, useRef, useState } from 'react';
 import { BarChart3, ChartNoAxesCombined } from 'lucide-react';
 import { isUsageAverage, USAGE_DIMENSIONS, USAGE_METRICS, type UsageAnalysis,
@@ -207,7 +208,7 @@ export function UsageAnalytics({ data, dimension, selectedGroup, onDimension, on
   };
   const groupName = (group: UsageBreakdown) => {
     if (data.dimension === 'agent' && group.agentId) return agentName(group.agentId);
-    const model = group.model || t('insights.usage.unknownModel');
+    const model = group.model ? modelName(group.model) : t('insights.usage.unknownModel');
     if (data.dimension === 'model') return model;
     const provider = group.provider ?? (group.agentId ? t('insights.usage.localRoute', { name: agentName(group.agentId) })
       : t('insights.usage.unknownProvider'));

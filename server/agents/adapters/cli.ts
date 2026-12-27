@@ -12,16 +12,22 @@
 import { ACTIVE_TURN_HARD_CAP_MS, MODEL_IDLE_TIMEOUT_MS } from '../../../shared/timing.js';
 import { ActiveWork } from '../active-work.js';
 import { activeRuntime } from '../runtimeFiles.js';
+import { desktopInstallations } from '../desktopInstallations.js';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { spawn, type ChildProcess, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import { randomUUID } from 'crypto';
+import { advertisesAutoApproval, isQoderCli, nativeRestrictions, openCodeMode } from '../native-modes.js';
+import { modeUnavailable } from '../permissions.js';
 import os from 'os';
 import path from 'path';
 import fs from 'fs';
 import { AsyncQueue, PendingReplies, linkAbort } from '../channel.js';
-import { decideToolAccess } from '../toolPolicy.js';
+import { decideToolAccess, isFileEdit } from '../toolPolicy.js';
 import { evaluateToolCall } from '../permission-gate.js';
 import { currentPermissionRules } from '../../permission-rules.js';
+import { hasPiSession } from '../../dangling.js';
 import { clabControlChildEnv } from '../../assistant-control.js';
 import { isClabMcpTool } from '../../../shared/assistant-control.js';
 // 「该 Agent 永久」的落库查询（2026-11-12 变体 A）。CLI 目录只有 allow/deny
@@ -39,6 +45,8 @@ import {
 } from '../credentialStatus.js';
 import { appendFailureAdvice, recoveryHintFor } from '../recovery.js';
 import { inspectPiDefaultCredential } from '../piConfig.js';
+import { PiRpcTurn } from './pi-rpc.js';
+import { samplePi } from '../prompt-sample.js';
 import { resolveCliCredentialSources } from '../credentialSources.js';
 import { prepareGeminiKeyEnvironment, supportsGeminiAuthOverride } from '../geminiKeyEnvironment.js';
 import { claudeProfileEnv } from '../claudeCredentials.js';
@@ -49,7 +57,6 @@ import { withAnswerLanguagePrefix } from '../../answer-language.js';
 import type { AgentDefinition, CliSpec } from '../definitions.js';
 import {
   findAgentExecutable,
-  findOpenCodeDesktop,
   resolveAnyLaunchTarget,
   isUnresolvedShim,
   isIdeLauncher,
@@ -76,6 +83,7 @@ import {
   buildControlResponse,
   buildControlError,
   buildInterruptRequest,
+  claudeStdioMode,
   type CanUseToolAsk,
   type ControlAsk,
 } from './claude-control.js';
@@ -361,6 +369,23 @@ type CliChild = ChildProcessByStdio<null, Readable, Readable>;
  */
 type BidiChild = ChildProcessByStdio<Writable, Readable, Readable>;
 
+// A prompt can already be in argv. Once a process exists, never spawn a second
+// one for the same turn, even if it exits before writing anything to stdout.
+export async function startCliOnce<T extends ChildProcess>(start: () => T, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      const child = start();
+      if (child.pid == null) await once(child, 'spawn');
+      return child;
+    } catch (error) {
+      const { code, syscall } = error as NodeJS.ErrnoException;
+      if (attempt || !syscall?.startsWith('spawn') || !['EAGAIN', 'EBUSY', 'ETXTBSY'].includes(code ?? '')) throw error;
+      await delay(250, undefined, { signal });
+    }
+  }
+}
+
 /**
  * 给一条「映射器不认识的 JSONL 行」起个通道名（A111）。
  *
@@ -444,6 +469,16 @@ export class CliAdapter implements AgentProvider {
   private target: LaunchTarget | null = null;
   /** 探测结果缓存 */
   private status: AgentStatus | null = null;
+  // Qoder 已用 --list-models 验证过凭据，目录预热可复用同一次输出。
+  // 保持在适配器内，不放进名册 JSON，也不跨探测复用。
+  private probeList?: { at: string; stdout: string };
+
+  takeModelList(status: AgentStatus): string | undefined {
+    if (this.probeList?.at !== status.probedAt) return;
+    const { stdout } = this.probeList;
+    this.probeList = undefined;
+    return stdout;
+  }
   /** 正在运行的子进程：sessionId → child */
   private running = new Map<string, CliChild | BidiChild>();
   /**
@@ -465,6 +500,11 @@ export class CliAdapter implements AgentProvider {
   }
 
   // ============= 可执行文件定位 =============
+
+  private async checkAutoApproval(target: LaunchTarget) {
+    const result = await runCapture(target,['run','--help'],{timeoutMs:6000}).catch(()=>null);
+    return result?.code === 0 && advertisesAutoApproval(result.stdout + '\n' + result.stderr);
+  }
 
   private findBin(): string | null {
     return activeRuntime(this.descriptor.id)?.binary ??
@@ -561,19 +601,19 @@ export class CliAdapter implements AgentProvider {
   async probe(): Promise<AgentStatus> {
     const now = new Date().toISOString();
     const { id } = this.descriptor;
-    const isQoder = id === 'qoder' || id === 'qoder-cn';
+    const isQoder = isQoderCli(id);
     const desktop = isQoder && isQoderDesktopSignedIn(os.homedir(), id)
       ? { desktopSignedIn: true }
       : {};
     const { binPath, blocked } = this.probeTarget(now);
     if (!binPath) {
       this.status = { ...(blocked ?? (this.status as AgentStatus)), ...desktop };
-      if (id === 'opencode' && this.status.availability === 'not-installed') {
-        const path = findOpenCodeDesktop();
-        if (path) {
-          this.status.desktopInstallations = [{ name: 'OpenCode 桌面版', path }];
-          this.status.statusSummary = '已检测到 OpenCode 桌面版';
-          this.status.statusDetail = '当前安装中未找到可供 Clab 调用的 OpenCode CLI。';
+      if (this.status.availability === 'not-installed') {
+        const installations = desktopInstallations(id);
+        if (installations.length) {
+          this.status.desktopInstallations = installations;
+          this.status.statusSummary = '已检测到' + installations.map(i => i.name).join('、');
+          this.status.statusDetail = '当前安装中未找到可供 Clab 调用的 ' + this.descriptor.command + '。';
           this.status.message = this.status.statusDetail;
         }
       }
@@ -602,6 +642,7 @@ export class CliAdapter implements AgentProvider {
         auth = { ok: false, declared: true, hint: 'Qoder CLI 需要登录授权。' };
       } else if (result.code === 0 && result.stdout.trim()) {
         credentialVerified = true;
+        this.probeList = { at: now, stdout: result.stdout };
         auth = { ok: true, declared: true, hint: 'Qoder CLI 已通过模型列表检查' };
       }
     }
@@ -672,8 +713,11 @@ export class CliAdapter implements AgentProvider {
         : `命令可用，但该 Agent 未声明可检测的凭据入口（登录态未校验）${versionText}`;
     }
 
+    const nativeAutoApproval = id === 'deveco' && this.target
+      ? await this.checkAutoApproval(this.target) : undefined;
     this.status = {
       ...desktop,
+      ...(nativeAutoApproval !== undefined ? { nativeAutoApproval } : {}),
       availability,
       installed: true,
       binaryPath: binPath,
@@ -903,7 +947,6 @@ export class CliAdapter implements AgentProvider {
     // A223：简单 stdin 输入。与 bidi 共用「stdin 是管道」的进程形态，
     // 但语义不同：写完 prompt 立即 EOF，没有后续控制协议。
     const stdinPrompt = !bidi && this.spec.stdinPrompt === true;
-    const needsStdin = bidi || stdinPrompt;
     /**
      * A209：多数 CLI **不读 `systemPrompt`** —— 各家 CLI 没有统一的系统提示参数，
      * `CLI_PERMISSION_OPTIONS` 与 `buildArgs` 也只认自己的 flag；少数有原生追加参数
@@ -913,8 +956,12 @@ export class CliAdapter implements AgentProvider {
      * 「自动」档下 `withAnswerLanguagePrefix()` **原样返回 ctx.prompt**，
      * 不多一个字节 —— 这是本项设置「零副作用」的定义方式。
      */
+    if (this.descriptor.id === 'pi' && ctx.groupMember && ctx.resumeToken &&
+        !hasPiSession(ctx.resumeToken, ctx.cwd || process.cwd())) {
+      ctx = { ...ctx, resumeToken: null, prompt: ctx.groupMember.fullPrompt };
+    }
     const promptForCli = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
-    const shared = applyEnvironment ? undefined : providerForTurn(this.descriptor.id, ctx.sharedProviderFallbackId);
+    const shared = applyEnvironment ? undefined : providerForTurn(this.descriptor.id, ctx.sharedProviderFallbackId, ctx.model);
     if (ctx.promptSuggestion && shared) ctx.promptSuggestion.shared = shared;
     if (shared) ctx = { ...ctx, model: shared.model };
     const zcodeModel = this.descriptor.id === 'zcode' && !shared ? parseZcodeModelId(ctx.model) : null;
@@ -924,12 +971,25 @@ export class CliAdapter implements AgentProvider {
         : { source: 'agent', providerName: 'ZCode 本机配置' } };
     }
     let version = this.status?.version;
-    if (!version && this.descriptor.id === 'opencode' && this.spec.bin === 'opencode') {
+    const agentId=this.descriptor.id;
+    if (!version && (agentId === 'opencode' && this.spec.bin === 'opencode' || agentId === 'pi' && ctx.steering ||
+        (isQoderCli(agentId) || agentId === 'pi' || agentId === 'zcode') && ['plan','acceptEdits'].includes(ctx.permissionMode || ''))) {
       const binary = this.status?.binaryPath ?? this.findBin();
       if (binary) version = (await probeVersion(binary, this.def.probeBudgetMs)).version;
     }
     // Only opt into a flag known to be present on the standalone CLI.
     const [major, minor, patch] = (version ?? '').split('.').map(Number);
+    // Use the verified RPC lifecycle (steer receipt + agent_settled) only
+    // for interactive turns. Keep older Pi and internal calls in print mode.
+    const piRpc = agentId === 'pi' && !!ctx.steering && (major > 1 || major === 1 && minor >= 11);
+    const needsStdin = bidi || stdinPrompt || piRpc;
+    const nativeAutoApproval = agentId === 'deveco' && ctx.permissionMode === 'bypassPermissions'
+      ? this.status?.nativeAutoApproval ?? await this.checkAutoApproval(this.target) : undefined;
+    const unavailable=modeUnavailable(this.descriptor,ctx,version,nativeAutoApproval);
+    if (unavailable) {
+      yield {type:'error', message:unavailable};
+      return;
+    }
     const suggestions = this.descriptor.id === 'claude' && bidi &&
       (major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 284)))) ? ctx.promptSuggestion : undefined;
     if (suggestions) suggestions.nativeMode = 'claude';
@@ -1001,17 +1061,28 @@ export class CliAdapter implements AgentProvider {
       }
       const args = output.buildArgs(
         promptForCli,
-        bidi ? { ...ctx, inputFormat: 'stream-json' as const } : ctx
+        bidi ? { ...ctx, inputFormat: 'stream-json' } : piRpc ? { ...ctx, inputFormat: 'pi-rpc' } : ctx
       );
+      if (this.descriptor.id === 'claude' && bidi) {
+        const mode = args.indexOf('--permission-mode');
+        if (mode >= 0 && args[mode + 1] === 'manual') args[mode + 1] = claudeStdioMode(version);
+      }
       if (this.descriptor.id === 'opencode' && args[0] === 'run' && major >= 2) {
         // v2 validates lowercase log levels and otherwise connects to an existing
         // service, whose database and environment may differ from this invocation.
         const level = args.indexOf('--log-level');
         if (level >= 0 && args[level + 1] === 'ERROR') args[level + 1] = 'error';
         args.splice(1, 0, '--standalone');
+        if (nativeRestrictions('opencode', version)) openCodeMode(env, args, ctx.permissionMode);
       }
       if (suggestions) args.push('--prompt-suggestions');
       if (this.descriptor.id === 'gemini') {
+        if (ctx.permissionMode === 'plan' && /[\\/]\.zcode[\\/]agents[\\/]gemini-cli[\\/]/i.test(target.displayPath)) {
+          const help = await runCapture(target, ['--help'], { timeoutMs: 8000, signal: ctx.signal });
+          if (help.code !== 0 || !/--approval-mode\b[^\n]*(?:\n\s+[^\n-]*)?\bplan\b/i.test(help.stdout)) {
+            throw new Error('无法确认此 Gemini CLI 支持只读模式。请更新 Gemini CLI 后重试。');
+          }
+        }
         const auth = prepareGeminiKeyEnvironment(env, cwd);
         if (auth.needsAuthOverride) {
           const binPath = this.status?.binaryPath ?? this.findBin();
@@ -1026,7 +1097,7 @@ export class CliAdapter implements AgentProvider {
       // 类型说明：三元表达式把 stdio 的字面量类型 widen 成了 string[]，
       // spawn 的返回值随之退化成 ChildProcess。两条分支的实际形状分别就是
       // CliChild / BidiChild，这里按事实收窄，别让后面每个调用点都写 `as`。
-      child = spawn(target.command, [...target.prefixArgs, ...args], {
+      child = await startCliOnce(() => spawn(target.command, [...target.prefixArgs, ...args], {
         cwd,
         // POSIX：detached 让 CLI 自成进程组，terminateGracefully 的组信号
         // 才能结束整棵树（CLI 常再拉起自己的子进程）。
@@ -1041,14 +1112,19 @@ export class CliAdapter implements AgentProvider {
         // A106：stdin 需要写 prompt（bidi / stdinPrompt）时走管道；
         // 一次性模式仍是 'ignore' —— 部分 CLI 见 stdin 是 TTY 会进交互模式。
         stdio: needsStdin ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
-      }) as CliChild | BidiChild;
+      }) as CliChild | BidiChild, ctx.signal);
       if (cleanupProvider) {
         child.once('close', cleanupProvider);
         child.once('error', cleanupProvider);
       }
     } catch (err) {
       cleanupProvider?.();
-      yield { type: 'error', message: `启动失败：${(err as Error).message}` };
+      if (ctx.signal?.aborted) return;
+      const failure = err as NodeJS.ErrnoException;
+      yield { type: 'error', message: describeCliFailure({
+        name: this.descriptor.name, code: null, stderrTail: '',
+        spawnError: { message: failure.message, code: failure.code },
+      }) };
       return;
     }
 
@@ -1068,6 +1144,7 @@ export class CliAdapter implements AgentProvider {
       }
     };
 
+    const piTurn = piRpc && ctx.steering ? new PiRpcTurn((child as BidiChild).stdin, ctx.steering, endStdin) : undefined;
     if (needsStdin) {
       // stdin 的 EPIPE 是**异步**事件（进程死了之后一次迟到的 write 才会触发），
       // try/catch 拦不住。不挂监听的话它会以 unhandled 'error' 把整个服务端
@@ -1076,7 +1153,9 @@ export class CliAdapter implements AgentProvider {
         /* 对端没了，忽略 —— 终止链会收尸 */
       });
       try {
-        if (bidi) {
+        if (piTurn) {
+          piTurn.start(promptForCli);
+        } else if (bidi) {
           (child as BidiChild).stdin.write(buildStdinUserMessage(promptForCli) + '\n');
         } else {
           // A223：简单 stdin——写完立即 EOF（stdinPrompt 模式下 buildArgs
@@ -1102,6 +1181,15 @@ export class CliAdapter implements AgentProvider {
     let cancelKill: (() => void) | null = null;
     /** A205：本次 send() 是否已经结算；`close` 与有界兜底只允许结算一次 */
     let settled = false;
+    // Claude Code keeps its stream-json input pipe open during tool calls.
+    // Feed another user frame through that same process, never its interrupt channel.
+    if (bidi && this.descriptor.id === 'claude' && ctx.steering) {
+      ctx.steering.submit = text => new Promise<void | 'unavailable'>((resolve, reject) => {
+        const input = (child as BidiChild).stdin;
+        if (settled || child.killed || !input.writable || ctx.signal?.aborted) return resolve('unavailable');
+        input.write(buildStdinUserMessage(text) + '\n', error => error ? reject(error) : resolve());
+      });
+    }
     /** A205：终止后的有界收尾计时器 */
     let settleTimer: NodeJS.Timeout | null = null;
 
@@ -1183,6 +1271,7 @@ export class CliAdapter implements AgentProvider {
       // 先到先得：超时之后 stderr 又命中判死模式时，原因保持第一次的那个
       if (killed) return;
       killed = reason;
+      piTurn?.close();
       fatalDetail = detail;
       clearTimeout(timer);
       if (idleTimer) {
@@ -1212,6 +1301,7 @@ export class CliAdapter implements AgentProvider {
 
     let stderrBuf = '';
     let zcodeSession: string | undefined;
+    let memberSession: string | undefined;
     let lineBuf = '';
     /** 'json-object' 模式的 stdout 累积区（进程结束时整体解析） */
     let jsonBuf = '';
@@ -1296,7 +1386,8 @@ export class CliAdapter implements AgentProvider {
         return;
       }
 
-      if (ctx.permissionMode === 'bypassPermissions' || verdict.auto) {
+      if (ctx.permissionMode === 'bypassPermissions' || verdict.auto ||
+          (ctx.permissionMode === 'acceptEdits' && isFileEdit(ask.toolName))) {
         respond({ behavior: 'allow', updatedInput: ask.input });
         return;
       }
@@ -1415,6 +1506,21 @@ export class CliAdapter implements AgentProvider {
         return;
       }
       if (readingSuggestion) return;
+      const piError = piTurn?.receive(obj);
+      if (piError) {
+        sawError = true;
+        lastStructuredError = piError;
+        queue.push({ type: 'error', message: piError });
+        return;
+      }
+      if (this.descriptor.id === 'pi' && !shared && ctx.promptSuggestion && frame?.type === 'message_end') {
+        const { role, provider, model } = (obj as { message?: Record<string, unknown> }).message ?? {};
+        if (role === 'assistant' && typeof provider === 'string' && typeof model === 'string' &&
+            /^[\w.-]+$/.test(provider) && /^[\w][\w./:+-]*$/.test(model)) {
+          ctx.promptSuggestion.sample = (signal, user, answer, discussion) =>
+            samplePi(target, provider, model, signal, user, answer, discussion);
+        }
+      }
       // A106：双向模式下控制消息优先分流。它不是普通事件 —— 喂给 mapLine
       // 只会被当成无价值行丢掉，而那个请求就永远挂着（等它的是 8 分钟超时）。
       if (this.descriptor.id === 'zcode') {
@@ -1438,10 +1544,16 @@ export class CliAdapter implements AgentProvider {
         }
         // result 行 = 整轮结束：关 stdin 让 CLI 自己退。
         // 不关的话它会等下一个用户消息直到我们的超时点火。
-        if ((obj as { type?: unknown }).type === 'result') endStdin();
+        if ((obj as { type?: unknown }).type === 'result') {
+          if (ctx.steering) ctx.steering.submit = undefined;
+          endStdin();
+        }
       }
       const token = this.spec.extractResumeToken?.(obj);
-      if (token) {
+      // A tool or child agent may emit its own session envelope later in the stream.
+      // Bind the group member to the top-level session only.
+      if (token && (!ctx.groupMember || (!memberSession && !(obj as { parent_tool_use_id?: unknown })?.parent_tool_use_id))) {
+        memberSession = token;
         queue.push({
           type: 'init',
           sessionId: ctx.sessionId,
@@ -1449,6 +1561,9 @@ export class CliAdapter implements AgentProvider {
           source: output.parse === 'text' ? 'parsed_text' : 'structured_cli',
         });
       }
+      // Session metadata, provider configuration and RPC acknowledgements
+      // are control frames, not raw conversation output.
+      if (piTurn && (frame?.type === 'response' || frame?.type === 'extension_ui_request')) return;
       const mapped = mapLine?.(obj);
       if (suggestions && frame?.type === 'result' && !frame.is_error && sawText && !sawError && !settled) {
         if (mapped && !Array.isArray(mapped) && mapped.type === 'usage') {
@@ -1578,6 +1693,7 @@ export class CliAdapter implements AgentProvider {
     const settle = (code: number | null, forced = false): void => {
       if (settled) return;
       settled = true;
+      piTurn?.close();
       if (settleTimer) {
         clearTimeout(settleTimer);
         settleTimer = null;
@@ -1714,6 +1830,8 @@ export class CliAdapter implements AgentProvider {
     try {
       for await (const ev of queue) yield ev;
     } finally {
+      if (bidi && ctx.steering) ctx.steering.submit = undefined;
+      piTurn?.close();
       unlinkAbort();
       if (!settled && !readingSuggestion) stopAll('abort');
       releaseRun();

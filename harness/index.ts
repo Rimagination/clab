@@ -7,10 +7,8 @@
  *   1. **stdout 握手**：监听成功后打一行 `@@OPC-HARNESS@@ {json}`（真实
  *      端口 + pid）。用前缀而不是裸 JSON，是因为 server 启动横幅与各模块
  *      日志都在往 stdout 打 —— main 只认带前缀的行，其余透传（排障可见）。
- *   2. **父进程死亡监听**：main 经 stdio[3] IPC 通道拉起本进程，通道关闭
- *      （main 正常退出 / 崩溃 / taskkill）→ `disconnect` → 走 shutdown
- *      收口（停调度 + 回收全部 agent 子进程），不留孤儿。这是「主进程
- *      退出时 harness 一并退出」的实现点。
+ *   2. 桌面模式通过 IPC 启动，断开后保留在手工作，空闲后自动停止。
+ *      普通子进程模式继续在父进程断开时立即收口。
  *   3. **退出清理复用**：SIGINT/SIGTERM 已由 server/index.ts 的 import
  *      注册到同一个 `shutdown()`，这里不重复挂。
  *
@@ -24,9 +22,15 @@
 
 import { once } from 'node:events';
 import { startServer, shutdown } from '../server/index.js';
-import { HANDSHAKE_PREFIX, CLAB_STDIN_PIPE_ENV } from '../shared/harness-protocol.js';
+import { CLAB_BACKGROUND_ENV, CLAB_LOCAL_TOKEN_ENV, HANDSHAKE_PREFIX, CLAB_STDIN_PIPE_ENV } from '../shared/harness-protocol.js';
+import { dataDirPath } from '../server/paths.js';
+import { hasActiveWork } from '../server/run-hub.js';
+import { hostBackground } from './background.js';
+import { holdBackgroundPower } from './power.js';
+import { writeTokenFile, removeTokenFile } from './token.js';
 import { recordStartup, startupErrorFields } from '../electron/startup-log.js';
 
+const background = process.env[CLAB_BACKGROUND_ENV] === '1' && !!process.send;
 async function main(): Promise<void> {
   const srv = startServer();
   if (!srv) {
@@ -38,6 +42,16 @@ async function main(): Promise<void> {
 
   const addr = srv.address();
   const port = typeof addr === 'object' && addr ? addr.port : Number(process.env.PORT) || 3000;
+  if (background) {
+    const token = process.env[CLAB_LOCAL_TOKEN_ENV];
+    if (!token || !process.connected) return shutdown('desktop-missing');
+    const host = await hostBackground({ token, pid: process.pid, port, startedAt: new Date().toISOString() },
+      hasActiveWork, shutdown, holdBackgroundPower);
+    writeTokenFile(dataDirPath, host);
+    process.once('exit', () => removeTokenFile(dataDirPath, token));
+    if (process.connected) process.send?.({ type: 'ready', port, controlPort: host.controlPort, pid: process.pid });
+    return;
+  }
   process.stdout.write(
     HANDSHAKE_PREFIX + JSON.stringify({ type: 'ready', port, pid: process.pid }) + '\n'
   );
@@ -52,7 +66,7 @@ async function main(): Promise<void> {
 // 不是脚本的，stdin 同理。所以父死亡检测**只在打包产物**（harness.cjs，纯
 // Node 形态）上生效；闸门因此用 esbuild 现打产物再测，不经 tsx。开发态
 // electron:dev 用 dist-electron/harness.cjs（build:electron 先行），同样成立。
-process.on('disconnect', () => {
+if (!background) process.on('disconnect', () => {
   shutdown('parent-channel-closed');
 });
 

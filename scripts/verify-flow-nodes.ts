@@ -152,16 +152,16 @@ const T0 = 1_700_000_000_000;
 }
 
 
-// ── [7] 图标映射：未知工具名回退 terminal，不报错 ──────────────────
+// ── [7] 图标映射：思考、终端和通用工具 ──────────────────
 {
   const { flowIcon } = await import('../src/trace/icons.js');
-  const { Terminal, FileText, FlaskConical, Bot, Brain } = await import('lucide-react');
-  ok(flowIcon('tool', 'some-unknown-tool-xyz') === Terminal, '图标：未知工具名回退 terminal');
+  const { SquareTerminal, FileText, Plug, Bot, SquareEqual } = await import('lucide-react');
+  ok(flowIcon('tool', 'some-unknown-tool-xyz') === Plug, '图标：未知工具使用通用工具标识');
   ok(flowIcon('tool', 'read') === FileText, '图标：read → file-text');
-  ok(flowIcon('tool', 'bash', 'npm test') === FlaskConical, '图标：验证命令 → flask');
-  ok(flowIcon('tool', 'bash', 'ls -la') === Terminal, '图标：普通命令 → terminal');
+  ok(flowIcon('tool', 'exec_command') === SquareTerminal, '图标：Codex 命令使用方框终端');
+  ok(flowIcon('tool', 'bash') === SquareTerminal, '图标：Shell 命令使用同一终端图标');
   ok(flowIcon('tool', 'task') === Bot, '图标：task → bot');
-  ok(flowIcon('thinking', 'thinking') === Brain, '图标：思考 → brain');
+  ok(flowIcon('thinking', 'thinking') === SquareEqual, '图标：思考使用双横线方框');
 }
 
 // ── [8] 相邻重复正文合并（界面最后一道兜底） ──────────────────────

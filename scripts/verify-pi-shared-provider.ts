@@ -19,12 +19,13 @@ const modelsFile = path.join(nativeDir, 'models.json');
 const authFile = path.join(nativeDir, 'auth.json');
 fs.writeFileSync(settingsFile, JSON.stringify({ defaultProvider: 'native-wrong', defaultModel: 'wrong' }));
 fs.writeFileSync(modelsFile, JSON.stringify({ providers: { 'native-wrong': {
-  baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', apiKey: 'wrong-key', models: ['wrong'],
+  baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', apiKey: 'wrong-key', models: [{ id: 'wrong' }],
 } } }));
 fs.writeFileSync(authFile, '{}');
 const nativeSnapshot = [settingsFile, modelsFile, authFile].map(file => fs.readFileSync(file, 'utf8'));
 
 Object.assign(process.env, {
+  PI_CODING_AGENT_DIR: nativeDir,
   CLAB_DATA_DIR: dir, HOME: dir, USERPROFILE: dir, TEMP: childTemp, TMP: childTemp, TMPDIR: childTemp,
   NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1',
 });
@@ -32,6 +33,9 @@ Object.assign(process.env, {
 const secret = 'pi-loopback-' + randomUUID();
 type Seen = { method?: string; path: string; authorization?: string; xApiKey?: string; body: string };
 const seen: Seen[] = [];
+const steering: NonNullable<SendContext['steering']> = {};
+let steerDuringRequest = false;
+let steeringError: unknown;
 const sse = (res: http.ServerResponse, events: Array<{ event?: string; data: unknown }>) => {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
   for (const item of events) {
@@ -56,6 +60,23 @@ const server = http.createServer(async (req, res) => {
   const model = parsed.model ?? 'fixture-model';
   if (req.method === 'POST' && pathname.endsWith('/chat/completions')) {
     const base = { id: 'chatcmpl-fixture', object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model };
+    if (steerDuringRequest) {
+      steerDuringRequest = false;
+      // Keep the first model response open until the real CLI acknowledges
+      // the steer. Only the second request should contain the new instruction.
+      try {
+        assert.ok(steering.submit, 'Pi exposes a live receiver while generating');
+        await steering.submit('INCLUDE_FOOTNOTES');
+      } catch (error) { steeringError = error; }
+      sse(res, [
+        { data: { ...base, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [
+          { index: 0, id: 'call_read', type: 'function', function: { name: 'read', arguments: '{"path":"example.txt"}' } },
+        ] }, finish_reason: null }] } },
+        { data: { ...base, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] } },
+        { data: '[DONE]' },
+      ]);
+      return;
+    }
     sse(res, [
       { data: { ...base, choices: [{ index: 0, delta: { role: 'assistant', content: 'LOOPBACK_OK' }, finish_reason: null }] } },
       { data: { ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
@@ -136,7 +157,12 @@ try {
         assert.ok(status.message?.includes(`已绑定共享配置「${item.name}」`), status.message);
       }
       seen.length = 0;
-      const events = await send({ model: 'stale-native-model' });
+      const group = { chatKind: 'group' as const, sessionId: randomUUID(), groupMember: { fullPrompt: 'fallback-only' } };
+      if (index === 0) {
+        fs.writeFileSync(path.join(workDir, 'example.txt'), 'READ_FINISHED');
+        steerDuringRequest = true;
+      }
+      const events = await send({ model: item.bindingModel, ...(index === 0 ? { ...group, steering } : {}) });
       const errors = events.filter(event => event.type === 'error').map(event => event.message);
       assert.deepEqual(errors, [], JSON.stringify(events));
       assert.ok(events.some(event => event.type === 'text' && event.content.includes('LOOPBACK_OK')), JSON.stringify(events));
@@ -159,6 +185,46 @@ try {
       } else {
         assert.equal(call.authorization, 'Bearer ' + secret);
         assert.equal(call.xApiKey, undefined);
+      }
+      if (index === 0) {
+        if (steeringError) throw steeringError;
+        const requests = seen.filter(entry => entry.method === 'POST');
+        assert.equal(requests.length, 2);
+        assert.ok(!requests[0].body.includes('INCLUDE_FOOTNOTES'));
+        assert.equal(requests[1].body.match(/INCLUDE_FOOTNOTES/g)?.length, 1);
+        assert.ok(requests[1].body.includes('READ_FINISHED'), 'the original read completes');
+        assert.equal(steering.submit, undefined);
+        console.log('PASS Pi RPC: live steer before first response, read completed, next model step received instruction once');
+        const id = events.find(event => event.type === 'init' && event.resumeToken)?.resumeToken;
+        assert.ok(id, 'Pi returned a native session number');
+        const sessions = () => fs.readdirSync(path.join(nativeDir, 'sessions'), { recursive: true })
+          .filter(name => String(name).endsWith('.jsonl'));
+        const initial = sessions();
+        assert.equal(initial.length, 1);
+        const internal = await send({ ...group, groupMember: undefined, prompt: 'internal-only' });
+        assert.ok(internal.some(event => event.type === 'text' && event.content.includes('LOOPBACK_OK')));
+        assert.deepEqual(sessions(), initial, 'internal calls do not create additional Pi chats');
+        bindProvider('pi', provider.id, 'new-chat-model');
+        seen.length = 0;
+        const { assembleGroupTranscript } = await import('../server/history.js');
+        const transcript = assembleGroupTranscript([
+          { id: 'q', role: 'user', content: 'Reply with LOOPBACK_OK.' },
+          { id: 'a', role: 'assistant', author_agent_id: 'pi', content: 'LOOPBACK_OK' },
+          ...Array.from({ length: 14 }, (_, n) => ({ id: 'm' + n, role: n % 2 ? 'assistant' : 'user',
+            author_agent_id: n % 2 ? 'codex' : null, content: n === 0 ? 'Keep ORIGINAL_IDS.' : 'TEAM_MSG_' + n })),
+          { id: 'next', role: 'user', content: 'followup-only' },
+        ], name => name, { since: { cursor: 0, replyId: 'a' } });
+        const resumed = await send({ ...group, prompt: transcript + '\n\nfollowup-only', resumeToken: id });
+        assert.ok(resumed.some(event => event.type === 'init' && event.resumeToken === id));
+        assert.ok(resumed.some(event => event.type === 'text' && event.content.includes('LOOPBACK_OK')));
+        assert.deepEqual(sessions(), initial, 'two CLI processes share one Pi transcript');
+        const next = seen.find(entry => entry.method === 'POST');
+        assert.equal(JSON.parse(next!.body).model, 'new-chat-model');
+        assert.ok(next?.body.includes('Reply with LOOPBACK_OK.') && next.body.includes('followup-only'));
+        assert.equal(next.body.match(/Reply with LOOPBACK_OK\./g)?.length, 1);
+        assert.ok(next.body.includes('Keep ORIGINAL_IDS.') && next.body.match(/TEAM_MSG_\d+/g)?.length === 13);
+        assert.ok(!next.body.includes('internal-only') && !next.body.includes('fallback-only'));
+        console.log('PASS Pi group: two turns, one native transcript, 14/14 missed messages, isolated internal call');
       }
       const files = fs.existsSync(runtimeDir) ? fs.readdirSync(runtimeDir) : [];
       assert.deepEqual(files, [], 'temporary Pi provider extension is cleaned after the turn');

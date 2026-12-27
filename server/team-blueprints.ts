@@ -1,19 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import type { Express } from 'express';
-import db, { getSession } from './db.js';
+import db, { getSession, updateSession } from './db.js';
 import { registry } from './agents/registry.js';
 import { agentAcceptsModel, findDef } from './agents/definitions.js';
-import { resolveStoredModelForAgent } from './model-routing.js';
-import { canEnforce } from './agents/permissions.js';
+import { readAgentConfigModels } from './agents/agentConfigModels.js';
+import { boundModelForAgent, resolveStoredModelForAgent } from './model-routing.js';
 import { localManagement } from './local-access.js';
-import { groupReplyOwnerOf } from '../shared/group-reply-owner.js';
+import { groupReplyOwnerOf, isGroupReplyOwner } from '../shared/group-reply-owner.js';
 import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
-import { capabilities, type Assignment, type Blueprint, type BlueprintVersion, type FunctionRole, type LabView } from '../shared/team-lab.js';
+import { blueprintReviewPolicy, capabilities, type Assignment, type Blueprint, type BlueprintVersion, type FunctionRole, type LabView } from '../shared/team-lab.js';
 
 db.exec('CREATE TABLE IF NOT EXISTS team_blueprints (id TEXT PRIMARY KEY, family TEXT NOT NULL, version INTEGER NOT NULL, spec TEXT NOT NULL, UNIQUE(family,version));' +
   'CREATE TABLE IF NOT EXISTS team_member_models (session TEXT REFERENCES sessions(id) ON DELETE CASCADE, agent TEXT NOT NULL, model TEXT NOT NULL, PRIMARY KEY(session,agent));' +
   'CREATE TABLE IF NOT EXISTS team_binding (session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, active TEXT, previous TEXT);' +
   'CREATE TABLE IF NOT EXISTS team_role_choices (session TEXT REFERENCES sessions(id) ON DELETE CASCADE, version TEXT, picks TEXT, PRIMARY KEY(session,version));');
+if (!db.prepare('PRAGMA table_info(team_member_models)').all().some(row => row.name === 'reasoning_effort')) {
+  db.exec("ALTER TABLE team_member_models ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''");
+}
 
 function kit(id: string, name: string, roles: [string, FunctionRole['capability'], string][], tools: string[],
   deliverable: string, acceptance: string): BlueprintVersion {
@@ -115,16 +118,47 @@ export function groupMembers(sessionId: string): string[] | undefined {
 }
 
 export function canSetGroupModel(id: string, model: string) {
+  const bound = boundModelForAgent(id, model);
+  if (bound !== undefined) return bound === model;
   const def = findDef(id);
   const selectable = def?.modelSelection === 'client' || def?.models?.length ||
     (def?.descriptor.kind === 'sdk' && (def.sdk?.provider ?? 'tencent') === 'tencent') || agentAcceptsModel(id);
-  return !!selectable && resolveStoredModelForAgent(id, model) === model;
+  // 有些 CLI 通过临时配置切换模型，不接受 --model。只允许当前配置中确实可选的路由。
+  if (!selectable) {
+    const catalog = readAgentConfigModels(id);
+    if (!catalog?.selectable || !catalog.models.some(m => m.modelId === model && m.enabled !== false)) return false;
+  }
+  return resolveStoredModelForAgent(id, model) === model;
 }
 
-export function groupModelDefaults(session: string, members: string[]): Record<string, string> {
-  const rows = db.prepare('SELECT agent, model FROM team_member_models WHERE session=?').all(session);
-  return Object.fromEntries(rows.filter(row => members.includes(String(row.agent)))
-    .map(row => [String(row.agent), String(row.model)]));
+export function validMemberModel(members: string[], agent: string, model: unknown): model is string {
+  return members.includes(agent) && typeof model === 'string' && model.length <= 512 &&
+    model.trim() === model && !/[\x00-\x1F]/.test(model) &&
+    (!model || (!!registry.get(agent) && canSetGroupModel(agent, model)));
+}
+
+export function validMemberEffort(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9_-]{0,40}$/i.test(value);
+}
+
+export function saveGroupModel(session: string, agent: string, model: string, effort: string) {
+  // An effort can be set while the model follows the agent's current default.
+  if (!model && !effort) db.prepare('DELETE FROM team_member_models WHERE session=? AND agent=?').run(session, agent);
+  else db.prepare('INSERT OR REPLACE INTO team_member_models(session,agent,model,reasoning_effort) VALUES(?,?,?,?)')
+    .run(session, agent, model, effort);
+}
+
+export function groupModelSettings(session: string, members: string[]) {
+  const defaults: Record<string, string> = Object.create(null);
+  const efforts: Record<string, string> = Object.create(null);
+  const rows = db.prepare('SELECT agent, model, reasoning_effort FROM team_member_models WHERE session=?').all(session);
+  for (const row of rows) {
+    const id = String(row.agent);
+    if (!members.includes(id)) continue;
+    if (row.model) defaults[id] = String(row.model);
+    if (row.reasoning_effort) efforts[id] = String(row.reasoning_effort);
+  }
+  return { defaults, efforts };
 }
 
 function match(spec: Blueprint, members: string[], available: ReturnType<typeof registry.list>): Assignment[] {
@@ -149,10 +183,11 @@ function picksFor(id: string, version?: string): string[] {
   const row = version && db.prepare('SELECT picks FROM team_role_choices WHERE session=? AND version=?').get(id,version);
   return row ? JSON.parse(String(row.picks)) : [];
 }
-function workersFor(id: string, members: string[]) {
-  const owner = groupReplyOwnerOf(getSession(id)?.group_reply_owner ?? undefined,members);
-  const lead = owner === ASSISTANT_SESSION_ID ? getSession(ASSISTANT_SESSION_ID)?.agent_id : owner;
-  return members.filter(m => m !== lead);
+function groupCoordinator(id: string, members: string[]) {
+  return groupReplyOwnerOf(getSession(id)?.group_reply_owner, members);
+}
+function coordinatorAgent(owner?: string) {
+  return owner === ASSISTANT_SESSION_ID ? getSession(ASSISTANT_SESSION_ID)?.agent_id ?? undefined : owner;
 }
 function roster(ids: string[]) {
   return ids.flatMap(id => {
@@ -202,41 +237,50 @@ export function registerBlueprints(app: Express) {
   app.get(path + '/models', (req,res) => {
     const members = groupMembers(req.params.session);
     if (!members) return res.sendStatus(404);
-    return res.json({ defaults: groupModelDefaults(req.params.session, members) });
+    return res.json(groupModelSettings(req.params.session, members));
   });
   app.post(path + '/models', (req,res) => {
     const id = req.params.session, members = groupMembers(id);
     if (!members) return res.sendStatus(404);
-    const { agent, model, expected } = req.body ?? {};
-    if (!members.includes(agent) || typeof model !== 'string' || model.length > 512 ||
-        model.trim() !== model || /[\x00-\x1F]/.test(model) ||
-        (model && (!registry.get(agent) || !canSetGroupModel(agent, model)))) {
+    const { agent, model, expected, reasoningEffort = '', expectedEffort = '' } = req.body ?? {};
+    if (!validMemberEffort(reasoningEffort)) return res.status(400).json({ error: '所选推理强度无效。' });
+    if (!validMemberModel(members, agent, model)) {
       return res.status(400).json({ error: '该成员或模型不可用，请重新选择。' });
     }
-    const current = groupModelDefaults(id, members);
-    if ((current[agent] || '') !== expected) return res.status(409).json({ error: '本群模型已更新，请重新打开后再试。' });
-    if (!model) db.prepare('DELETE FROM team_member_models WHERE session=? AND agent=?').run(id, agent);
-    else db.prepare('INSERT OR REPLACE INTO team_member_models(session,agent,model) VALUES(?,?,?)').run(id, agent, model);
-    return res.json({ defaults: groupModelDefaults(id, members) });
+    const current = groupModelSettings(id, members);
+    if ((current.defaults[agent] || '') !== expected || (current.efforts[agent] || '') !== expectedEffort) {
+      return res.status(409).json({ error: '本群模型或推理强度已更新，请重新打开后再试。' });
+    }
+    saveGroupModel(id, agent, model, reasoningEffort);
+    return res.json(groupModelSettings(id, members));
   });
-  function home(id: string, members: string[]) {
-    const workers = workersFor(id, members);
-    const agents = roster([...new Set([...workers,...registry.list().map(a => a.id).filter(k => !members.includes(k))])]);
+  function home(id: string, members: string[], preview?: string) {
+    const coordinator = groupCoordinator(id, members);
+    const previewCoordinator = preview ?? coordinator;
+    const owner = coordinatorAgent(previewCoordinator);
+    const agents = roster([...new Set([...members, ...registry.list().map(a => a.id)])]);
     const list = versions().map(v => ({...v}));
     recentResults(id,list);
     const current = binding(id);
-    const lead = groupReplyOwnerOf(getSession(id)?.group_reply_owner ?? undefined,members);
-    const owner = lead === ASSISTANT_SESSION_ID ? getSession(lead)?.agent_id : lead;
-    const reviewers = roster(owner ? [owner,...workers] : workers)
-      .filter(a => registry.supportsIsolatedReview(a.id) || (a.id !== owner && canEnforce(a.id,'plan')))
+    // 与 runTeam 一致，优先让独立成员审阅，协调人只有在隔离上下文中才能验收。
+    const others = members.filter(m => m !== owner);
+    const ready = roster(owner ? [...others, owner] : others);
+    const reviewers = [...ready.filter(a => registry.supportsIsolatedReview(a.id)),
+      ...ready.filter(a => a.id !== owner && !registry.supportsIsolatedReview(a.id) && registry.canEnforce(a.id, 'plan'))]
       .map(({id,name})=>({id,name}));
     return { ...current, members, versions: list, picks: picksFor(id, current.active), reviewers,
-      options: agents.filter(a => workers.includes(a.id)).map(({id,name,capabilities}) => ({id,name,capabilities})),
-      previews: Object.fromEntries(list.map(v => [v.id, match(v.spec, workers, agents)])) };
+      coordinator, previewCoordinator, coordinatorAgent: owner,
+      memberNames: members.map(id => ({ id, name: registry.get(id)?.name ?? id })),
+      options: agents.filter(a => members.includes(a.id)).map(({id,name,capabilities}) => ({id,name,capabilities})),
+      previews: Object.fromEntries(list.map(v => [v.id, match(v.spec, members, agents)])) };
   }
   app.get(path, (req,res) => {
     const members = groupMembers(req.params.session);
     if (!members) return res.sendStatus(404);
+    if (req.query.summary === '1') {
+      const active = activeBlueprint(req.params.session);
+      return res.json({name:active?.spec.name, policy:blueprintReviewPolicy(active)});
+    }
     res.json(home(req.params.session, members));
   });
   app.post(path, (req,res) => {
@@ -256,19 +300,40 @@ export function registerBlueprints(app: Express) {
           (parent?.version ?? 0)+1, JSON.stringify(next));
       } else {
         if ((req.body.expected ?? null) !== (current.active ?? null)) return res.sendStatus(409);
+        const saved = groupCoordinator(id, members);
+        const proposed = req.body.coordinator;
+        if (action === 'preview-coordinator' || (action === 'apply' && proposed !== undefined)) {
+          if (req.body.expectedCoordinator !== saved) return res.status(409).json({error:'本群协调人已变化，请重新加载模板。'});
+          if (!isGroupReplyOwner(proposed, members) || !coordinatorAgent(proposed)) {
+            return res.status(400).json({error:'请从本群成员或已绑定的助理中选择协调人。'});
+          }
+          if (action === 'preview-coordinator') return res.json(home(id, members, proposed));
+          if (req.body.expectedAgent !== coordinatorAgent(proposed)) {
+            return res.status(409).json({error:'协调人绑定的 Agent 已变化，请重新加载模板。'});
+          }
+        }
         const selected = action === 'clear' ? null : action === 'rollback' ? current.previous : action === 'apply' ? version : '';
         if (selected !== null && !list.some(v => v.id === selected)) return res.sendStatus(400);
+        const picks = req.body.picks ?? [];
         if (action === 'apply') {
           const spec = list.find(v => v.id === selected)!.spec;
-          const picks = req.body.picks ?? [];
-          const workers = workersFor(id,members);
           if (!Array.isArray(picks) || picks.length > spec.roles.length || picks.some((p,i) =>
-            typeof p !== 'string' || (p && (!workers.includes(p) || registry.get(p)?.status.availability !== 'ready' ||
+            typeof p !== 'string' || (p && (!members.includes(p) || registry.get(p)?.status.availability !== 'ready' ||
               !registry.get(p)?.capabilities.includes(spec.roles[i].capability))))) return res.status(400).json({error:'指定成员不在可执行范围，请刷新。'});
-          db.prepare('INSERT OR REPLACE INTO team_role_choices VALUES(?,?,?)').run(id, selected, JSON.stringify(picks));
         }
-        db.prepare('INSERT INTO team_binding VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET previous=CASE WHEN active IS excluded.active THEN previous ELSE active END,active=excluded.active')
-          .run(id, selected, current.active ?? null);
+        db.exec('SAVEPOINT apply_blueprint');
+        try {
+          if (action === 'apply') {
+            if (proposed !== undefined && proposed !== saved) updateSession(id, { group_reply_owner: proposed });
+            db.prepare('INSERT OR REPLACE INTO team_role_choices VALUES(?,?,?)').run(id, selected, JSON.stringify(picks));
+          }
+          db.prepare('INSERT INTO team_binding VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET previous=CASE WHEN active IS excluded.active THEN previous ELSE active END,active=excluded.active')
+            .run(id, selected, current.active ?? null);
+          db.exec('RELEASE apply_blueprint');
+        } catch (error) {
+          db.exec('ROLLBACK TO apply_blueprint; RELEASE apply_blueprint');
+          throw error;
+        }
       }
       res.json(home(id, members));
     } catch (e) { res.status(400).json({error: (e as Error).message}); }

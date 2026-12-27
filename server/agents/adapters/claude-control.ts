@@ -74,6 +74,13 @@ export function buildStdinUserMessage(prompt: string): string {
   });
 }
 
+// Claude Code 2.1.200 added "manual" as the new name for "default".
+// The desktop client can still have an earlier Code binary installed.
+export function claudeStdioMode(version?: string) {
+  const match = version?.match(/^2\.1\.(\d+)/);
+  return match && Number(match[1]) < 200 ? 'default' : 'manual';
+}
+
 export const CLAUDE_STDIO_APPROVAL_ARGS = [
   '--input-format', 'stream-json', '--permission-prompt-tool', 'stdio',
   '--setting-sources', '', '--strict-mcp-config',

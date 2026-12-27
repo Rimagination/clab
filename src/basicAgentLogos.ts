@@ -30,6 +30,7 @@ import traeLogo from './assets/agent-logos/trae.svg';
 import piLogo from './assets/agent-logos/pi.png';
 import antigravityLogo from './assets/agent-logos/antigravity.png';
 import deepseekHarnessLogo from './assets/agent-logos/deepseek-harness.svg';
+import mimoDesktopLogo from './assets/agent-logos/mimo-desktop.svg';
 import devecoLogo from './assets/agent-logos/deveco.png';
 
 export interface AgentLogo {
@@ -127,6 +128,7 @@ export const AGENT_LOGOS: Record<string, AgentLogo> = {
   },
   zcode: {
     src: zcodeLogo,
+    mono: true,
     tile: 'light',
     fit: 'contain',
     hex: '#534AB7',
@@ -169,6 +171,10 @@ export const AGENT_LOGOS: Record<string, AgentLogo> = {
     fit: 'contain',
     hex: '#4285F4',
     source: 'https://asvg.app/icons/google-antigravity',
+  },
+  'mimo-desktop': {
+    src: mimoDesktopLogo, tile: 'none', fit: 'cover',
+    source: 'Xiaomi MiMo Desktop / resources/assets/icon-source.svg',
   },
   'deepseek-harness': {
     src: deepseekHarnessLogo,

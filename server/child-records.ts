@@ -5,8 +5,8 @@ import type { ChildNode, ChildEntry, ChildStep } from '../shared/child-chats.js'
 import type { ToolBlock } from '../shared/blocks.js';
 import type { OrchestratorDeps } from './orchestrator.js';
 import { isSessionWorkActive } from './run-hub.js';
-import { canEnforce } from './agents/permissions.js';
 import { registry } from './agents/registry.js';
+import { isPermissionMode } from '../shared/scenarios.js';
 import type { AgentCapability } from './agents/types.js';
 
 // References only. Clearing messages must also erase the corresponding transcripts.
@@ -46,10 +46,12 @@ export interface Track {
  criteria: string; dependencies: string; required:string; status: ChildNode['status']; issue: string | null;
  adopted: string | null; updated: string;
 }
-type Output = { message: string; request: string; valid: number };
+type Output = { message: string; request: string; valid: number; discussionSpeech?: number };
 export function groupedOutputs() {
   const grouped = new Map<string,Output[]>();
-  const rows = db.prepare(`SELECT o.* FROM child_outputs o JOIN child_tracks t ON t.id=o.track
+  const rows = db.prepare(`SELECT o.*, CASE WHEN t.task GLOB 'discussion-*' AND o.request=t.origin THEN EXISTS(
+      SELECT 1 FROM turn_usage u WHERE u.session_id=t.session AND u.message_id=o.message AND u.phase='debate'
+    ) END AS discussionSpeech FROM child_outputs o JOIN child_tracks t ON t.id=o.track
     JOIN sessions s ON s.id=t.session WHERE s.archived_at IS NULL ORDER BY o.rowid`);
   for (const row of rows.iterate()) {
     const output = row as unknown as Output & {track:string};
@@ -121,7 +123,7 @@ export function eligibleMember(session: DbSession, agent: string, track: Track) 
   const candidate = registry.get(agent);
   return session.kind === 'group' && !session.archived_at && !!candidate && JSON.parse(session.agent_ids || '[]').includes(agent)
     && (JSON.parse(track.required) as AgentCapability[]).every(cap=>candidate.capabilities.includes(cap))
-    && (session.permission_mode !== 'plan' || canEnforce(agent,'plan'))
+    && !registry.modeError(agent, isPermissionMode(session.permission_mode) ? session.permission_mode : 'default')
     && !['research','review','blind-review','ai-cross'].includes(session.orchestration || '');
 }
 
@@ -176,7 +178,7 @@ export function commitChild(parent: string, node: ChildNode, source: DbMessage, 
 }
 
 // Keep drafts and replaced versions available in the UI without feeding them to later group turns.
-export function groupHistory(session: string, messages: DbMessage[]) {
+export function groupHistory<T extends Pick<DbMessage, 'id'>>(session: string, messages: T[]) {
   const skip = new Set<string>();
   for (const row of db.prepare(`SELECT o.message,o.request,t.origin,t.adopted,t.status FROM child_outputs o
       JOIN child_tracks t ON t.id=o.track WHERE t.session=?`).iterate(session)) {

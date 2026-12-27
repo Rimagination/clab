@@ -25,9 +25,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { findExecutable, userAgentBinDirs } from './probe.js';
+import { findExecutable, resolveLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
 
 /** SDK 包名（与 package.json / 引导文案一致） */
 export const CLAUDE_SDK_PACKAGE = '@anthropic-ai/claude-agent-sdk';
@@ -83,56 +82,58 @@ export function claudeSdkEntryCandidates(opts: {
   return out;
 }
 
-/** 运行 `npm root -g`，失败/超时返回 null（不抛，探测失败不是错误） */
-function detectGlobalRoot(): string | null {
-  const npm = findExecutable(process.platform === 'win32' ? 'npm.cmd' : 'npm', userAgentBinDirs());
-  if (!npm) return null;
-  try {
-    return execFileSync(
-      npm,
-      ['root', '-g'],
-      { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }
-    ).trim() || null;
-  } catch {
-    return null;
+// Refresh only during a full probe. Discovery can then notice a new sdk.mjs
+// in the same prefix without spawning npm each time the contacts view opens.
+let globalRoot: string | undefined;
+export async function refreshClaudeSdkRoot(): Promise<void> {
+  const windows = process.platform === 'win32';
+  const dirs = userAgentBinDirs();
+  if (windows) {
+    for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)']]) {
+      if (base && path.isAbsolute(base)) dirs.push(path.join(base, 'nodejs'));
+    }
   }
+  const npm = findExecutable(windows ? 'npm.cmd' : 'npm', dirs);
+  if (!npm) return;
+  // Node refuses execFile(npm.cmd) on Windows. Invoke npm's JS entry with
+  // an argument vector, never pass a user-configured prefix through a shell.
+  const entry = windows ? path.join(path.dirname(npm), 'node_modules', 'npm', 'bin', 'npm-cli.js') : npm;
+  if (!findExecutable(entry)) return;
+  const result = await runCapture(resolveLaunchTarget(entry), ['root', '-g'], { timeoutMs: 3000 });
+  const root = result.stdout.trim();
+  if (result.code === 0 && !/[\r\n\0]/.test(root) && path.isAbsolute(root) && path.basename(root) === 'node_modules')
+    globalRoot = root;
 }
 
 /**
  * 定位用户自装的 SDK 入口，返回可用于 import() 的 file:// URL。
  * 找不到返回 null —— 调用方据此给出「请先安装」引导，而非崩溃。
  */
-let cached: { entry: string; url: string } | null | undefined;
-
 export function locateClaudeSdk(): { entry: string; url: string } | null {
-  if (cached !== undefined) return cached;
+  const prefix = process.env.npm_config_prefix || process.env.NPM_CONFIG_PREFIX;
   const candidates = claudeSdkEntryCandidates({
     home: process.env.USERPROFILE || process.env.HOME,
     cwd: process.cwd(),
     explicit: process.env.CLAB_CLAUDE_SDK_PATH,
-    globalRoot: process.platform === 'win32' && process.env.npm_config_prefix
-      ? path.join(process.env.npm_config_prefix, 'node_modules')
-      : detectGlobalRoot(),
+    globalRoot: prefix && path.isAbsolute(prefix)
+      ? path.join(prefix, process.platform === 'win32' ? '' : 'lib', 'node_modules')
+      : globalRoot,
     windowsNpmRoot: process.platform === 'win32' && process.env.APPDATA
       ? path.join(process.env.APPDATA, 'npm', 'node_modules')
       : undefined,
   });
   for (const entry of candidates) {
     try {
-      if (fs.statSync(entry).isFile()) {
-        cached = { entry, url: pathToFileURL(entry).href };
-        return cached;
-      }
+      const file = fs.statSync(entry, { throwIfNoEntry: false });
+      if (file?.isFile() && file.size) return { entry, url: pathToFileURL(entry).href };
     } catch { /* 不存在就试下一个 */ }
   }
-  // 不缓存「未找到」：用户装好 SDK 后无需重启，下一次探测会重新找。
-  // npm root -g 有 3s 超时，但这只发生在真正未安装时，属可接受的探测成本。
   return null;
 }
 
 /** 仅供闸门/测试：清空定位缓存 */
 export function resetClaudeSdkCache(): void {
-  cached = undefined;
+  globalRoot = undefined;
 }
 
 /** 给引导文案用的安装命令（用户在自己机器上执行，应用不代劳） */

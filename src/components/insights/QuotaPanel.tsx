@@ -10,6 +10,7 @@ import { useTranslation } from '../../i18n';
 import { AgentAvatar } from '../AgentAvatar';
 import { UsagePerformancePanel } from './UsagePerformancePanel';
 import './quota.css';
+import { QuotaPace, UntilReset, recordQuota } from '../QuotaPace';
 
 const unavailableText: Record<QuotaUnavailable, string> = {
   'needs-login': '需要登录',
@@ -135,10 +136,11 @@ function QuotaRow({ row, tab, loading, failed, actions }: {
         {mainWindow ? <Remaining window={mainWindow} /> : balances.length ? <span>{balances.join('，')}</span>
           : credits !== null ? <span>{creditFormat.format(Number(credits))} 积分</span>
             : <span className="quota-muted">{label}</span>}
+        {mainWindow && <QuotaPace item={mainWindow} />}
       </span>
       {!modelApi && (
         <span className="quota-reset">
-          {mainWindow ? <ResetTime window={mainWindow} /> : <span className="quota-muted">—</span>}
+          {mainWindow ? <><ResetTime window={mainWindow} /><UntilReset item={mainWindow} /></> : <span className="quota-muted">—</span>}
         </span>
       )}
       {canExpand && <ChevronRight size={15} className="quota-chevron" aria-hidden="true" />}
@@ -158,6 +160,7 @@ function QuotaRow({ row, tab, loading, failed, actions }: {
               <div className="quota-window" key={index}>
                 <Remaining window={window} />
                 <span className="quota-muted">{window.boundary !== 'expires' && '重置 '}<ResetTime window={window} /></span>
+                <QuotaPace item={window} />
               </div>
             ))}
             {pool.credits !== null && (
@@ -234,7 +237,10 @@ function Balances({ agents, tab }: { agents: RegisteredAgent[]; tab: Exclude<Quo
     websiteRead.current = request;
     try {
       const result = await request;
-      if (websiteRead.current === request) setWebsiteQuota(result);
+      if (websiteRead.current === request) {
+        if (result) recordQuota(result);
+        setWebsiteQuota(result);
+      }
     } catch {
       if (websiteRead.current === request) setWebsiteError(true);
     } finally {
@@ -253,6 +259,7 @@ function Balances({ agents, tab }: { agents: RegisteredAgent[]; tab: Exclude<Quo
       if (result) {
         websiteRead.current = null;
         setWebsiteChecking(false);
+        recordQuota(result);
         setWebsiteQuota(result);
       }
     } catch {
@@ -281,13 +288,14 @@ function Balances({ agents, tab }: { agents: RegisteredAgent[]; tab: Exclude<Quo
           complete ||= event.done === true;
           const { group } = event;
           if (!group) return;
+          recordQuota(group);
           received.set(group.id, group);
           setGroups(current => [...current.filter(item => item.id !== group.id), group]);
         });
       } else {
         // Older backend processes return a single JSON response.
         const data: { groups: AgentQuotaGroup[] } = await response.json();
-        for (const group of data.groups) received.set(group.id, group);
+        for (const group of data.groups) { recordQuota(group); received.set(group.id, group); }
         complete = true;
       }
       if (controller.signal.aborted) return;

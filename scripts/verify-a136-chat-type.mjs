@@ -18,7 +18,7 @@
  * ## 这一层盯什么
  *
  * 1. **两边同档**：用户气泡字号 === 助手正文段落字号（这条是核心断言）；
- * 2. **同档于令牌**：等于 `--text-body-lg` 的解析值，而不是某个写死的 px
+ * 2. **同档于令牌**：等于 `--tc-type-reading-size` 的解析值，而不是某个写死的 px
  *    —— 将来整体调档，闸门跟着走，不会变成一条假红；
  * 3. **行高也一致**：字号一样但行高不同，读起来仍是两种节奏；
  * 4. **深浅两套都成立**：深色主题下字号不会因为某条主题规则而不同。
@@ -180,12 +180,13 @@ async function measure(dark) {
     // 用户气泡：取 .tc-bubble-user 自身（文字直接是它的子文本节点）
     const bubble = document.querySelector('.tc-bubble-user');
     const root = document.documentElement;
-    const token = getComputedStyle(root).getPropertyValue('--text-body-lg').trim();
+    const token = getComputedStyle(root).getPropertyValue('--tc-type-reading-size').trim();
     return {
       para,
       bubble: styleOf(bubble),
       bubbleText: bubble ? (bubble.textContent || '').trim().slice(0, 12) : '',
       token,
+      line: parseFloat(getComputedStyle(root).getPropertyValue('--tc-type-reading-line')),
       dark: root.classList.contains('dark'),
     };
   });
@@ -201,7 +202,7 @@ ok(light.errors.length === 0, '控制台无错误', light.errors.slice(0, 2).joi
 
 if (light.para && light.bubble) {
   const tokenPx = parseFloat(light.token);
-  ok(Number.isFinite(tokenPx) && tokenPx > 0, '--text-body-lg 能解析成 px', light.token);
+  ok(Number.isFinite(tokenPx) && tokenPx > 0, '--tc-type-reading-size 能解析成 px', light.token);
 
   ok(
     light.bubble.fontSize === light.para.fontSize,
@@ -210,18 +211,19 @@ if (light.para && light.bubble) {
   );
   ok(
     light.para.fontSize === tokenPx,
-    '助手正文 = --text-body-lg（不写死 px，改档位闸门跟着走）',
+    '助手正文 = --tc-type-reading-size（不写死 px，改档位闸门跟着走）',
     `正文 ${light.para.fontSize}px / 令牌 ${tokenPx}px`
   );
   ok(
     light.bubble.fontSize === tokenPx,
-    '用户气泡 = --text-body-lg',
+    '用户气泡 = --tc-type-reading-size',
     `气泡 ${light.bubble.fontSize}px / 令牌 ${tokenPx}px`
   );
 
   // 行高一致：字号一样但行高不同，读起来仍是两种节奏
   const paraRatio = light.para.lineHeight / light.para.fontSize;
   const bubbleRatio = light.bubble.lineHeight / light.bubble.fontSize;
+  ok(Math.abs(paraRatio - light.line) < 0.02, '正文行高跟随当前对话行距', String(light.line));
   ok(
     Math.abs(paraRatio - bubbleRatio) < 0.02,
     '行高比一致（不会一边松一边紧）',
@@ -253,7 +255,7 @@ console.log('\n[3] 源码契约：别把 16px 又从别处引回来');
   // 14px / var(--leading-loose)」—— 把真规则改回手写值，闸门照样 18/18 全绿。
   // 这是本项目第二次踩同一个坑（A134 那次是 `-webkit-mask-image` 的子串）。
   const css = raw.replace(/\/\*[\s\S]*?\*\//g, '');
-  const tsx = await readFile(join(process.cwd(), 'src/components/ChatMessages.tsx'), 'utf-8');
+  const tsx = await readFile(join(process.cwd(), 'src/components/ChatMessageRows.tsx'), 'utf-8');
 
   // `^` 锚行首：玻璃态覆盖规则写作 `html[data-clab-glass='1'] .tc-bubble-user { }`，
   // 不带锚点会先命中它，于是「基础规则里有没有 font-size」永远测的是另一条。
@@ -263,26 +265,13 @@ console.log('\n[3] 源码契约：别把 16px 又从别处引回来');
   // 所以按「md_p 后面紧跟逗号」定位，避免命中只写 margin 的那条
   const mdPBlock = (css.match(/^\.chat-markdown t-chat-md-content::part\(md_p\),[^}]*\}/m) || [''])[0];
 
-  ok(/font-size:\s*var\(--text-body-lg\)/.test(bubbleRule), '.tc-bubble-user 字号走令牌');
-  ok(
-    /line-height:\s*var\(--leading-loose\)/.test(bubbleRule),
-    '.tc-bubble-user 行高走 --leading-loose（与正文同源）'
-  );
-  ok(
-    /font-size:\s*14px/.test(mdPBlock) && /line-height:\s*var\(--leading-loose\)/.test(mdPBlock),
-    '★ 助手正文那块真的引用了 --leading-loose（不是注释里的字）',
-    mdPBlock ? mdPBlock.replace(/\s+/g, ' ').slice(0, 90) : '没找到规则块'
-  );
-  ok(/--leading-loose:\s*1\.75/.test(css), '令牌 --leading-loose = 1.75（描述现实，不是 1.7）');
-  // `leading-relaxed` 是 1.625，留着会和 CSS 规则抢同一个属性，谁赢看打包顺序
-  ok(
-    !/tc-bubble-user[^"']*leading-relaxed/.test(tsx),
-    '气泡的 JSX 里没有 leading-relaxed（不两处写行高）'
-  );
-  ok(
-    /font-size:\s*var\(--text-body-lg\)/.test(assistantRule),
-    '.tc-bubble-assistant 也钉了字号（纯文本回答那一帧）'
-  );
+  for (const [name, rule] of [['用户气泡', bubbleRule], ['助手纯文本', assistantRule], ['助手 Markdown', mdPBlock]]) {
+    ok(/font-size:\s*var\(--tc-type-reading-size\)/.test(rule), name + '字号使用对话字号');
+    ok(/line-height:\s*var\(--tc-type-reading-line\)/.test(rule), name + '行高使用对话行距');
+  }
+  ok(/--tc-type-reading-size:\s*14px/.test(css), '默认对话字号为 14px');
+  ok(/tc-bubble-user/.test(tsx) && !/tc-bubble-user[^"']*leading-relaxed/.test(tsx),
+    '共用消息行的 JSX 保留用户气泡并由对话样式控制行高');
 }
 
 await browser.close();

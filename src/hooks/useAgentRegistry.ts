@@ -9,7 +9,7 @@ import { api } from '../api';
  * 数据来自后端 /api/agents。后端在进程内缓存探测结果（TTL 5 分钟），
  * 挂载时读取缓存，通讯录的「刷新列表」可强制刷新。安装 Agent 后只刷新对应条目。
  */
-export function useAgentRegistry() {
+export function useAgentRegistry(contactsOpen = false) {
   const [agents, setAgents] = useState<RegisteredAgent[]>([]);
   /**
    * 用户从列表移除的内置 Agent。
@@ -30,13 +30,15 @@ export function useAgentRegistry() {
   /** 避免 StrictMode 下重复请求 */
   const fetchedRef = useRef(false);
   const rosterVersion = useRef(0);
+  const pendingDiscovery = useRef(0);
 
-  const load = useCallback(async () => {
+  const readRoster = useCallback(async (discover: boolean) => {
     const version = ++rosterVersion.current;
-    setLoading(true);
+    if (discover) pendingDiscovery.current++;
+    else setLoading(true);
     setError(null);
     try {
-      const res = await api.get('/api/agents');
+      const res = await api.get(discover ? '/api/agents?discover=1' : '/api/agents');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (version !== rosterVersion.current) return;
@@ -44,11 +46,13 @@ export function useAgentRegistry() {
       setHiddenAgents(Array.isArray(data.hiddenAgents) ? data.hiddenAgents : []);
       setComingSoon(Array.isArray(data.comingSoon) ? data.comingSoon : []);
     } catch (err) {
-      if (version === rosterVersion.current) setError((err as Error).message || '获取 Agent 列表失败');
+      if (!discover && version === rosterVersion.current) setError((err as Error).message || '获取 Agent 列表失败');
     } finally {
+      if (discover) pendingDiscovery.current--;
       if (version === rosterVersion.current) setLoading(false);
     }
   }, []);
+  const load = useCallback(() => readRoster(false), [readRoster]);
 
   useEffect(() => {
     const refresh = () => { void load(); };
@@ -91,16 +95,19 @@ export function useAgentRegistry() {
   );
 
   /** 强制重新探测（会真的去跑 ACP 握手 / 鉴权，耗时约 20 秒） */
-  const probe = useCallback(async () => {
+  const probe = useCallback(async (): Promise<RegisteredAgent[] | undefined> => {
     setProbing(true);
     setError(null);
     try {
       const res = await api.post('/api/agents/probe');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      setAgents(Array.isArray(data.agents) ? data.agents : []);
+      const refreshed = Array.isArray(data.agents) ? data.agents : [];
+      ++rosterVersion.current;
+      setAgents(refreshed);
       setHiddenAgents(Array.isArray(data.hiddenAgents) ? data.hiddenAgents : []);
       setComingSoon(Array.isArray(data.comingSoon) ? data.comingSoon : []);
+      return refreshed;
     } catch (err) {
       setError((err as Error).message || '探测失败');
     } finally {
@@ -130,11 +137,17 @@ export function useAgentRegistry() {
       return;
     }
     if (pollCount.current >= (hasUnknown ? 20 : 50)) return;
-    const timer = setTimeout(() => {
+    const poll = () => {
+      // ACP 握手可能超过 3 秒。此时轮询会读到旧缓存，并让更新的发现结果因版本号失效。
+      if (pendingDiscovery.current) {
+        timer = window.setTimeout(poll, 3000);
+        return;
+      }
       pollCount.current += 1;
       void load();
-    }, 3000);
-    return () => clearTimeout(timer);
+    };
+    let timer = window.setTimeout(poll, 3000);
+    return () => window.clearTimeout(timer);
   }, [agents, load]);
 
   /**
@@ -177,33 +190,25 @@ export function useAgentRegistry() {
     [agents, hiddenAgents]
   );
 
-  /**
-   * 低频重拉（只读缓存，不触发新的探测）。
-   *
-   * 为什么需要：Codex / Claude / Kimi Code 的「用前校验」发生在**发送第一条
-   * 消息时**，结果只写回后端名册缓存；前端不重拉就看不到绿点撤回。
-   * 60 秒只是兜底节奏 —— 用户打开通讯录或手动重新探测都会立刻刷新。
-   */
+  // 打开通讯录或回到窗口时立即检查。合并 focus 和 visibilitychange，
+  // 服务端只复检新装的助手和本地程序、登录或模型配置有变化的空闲助手。
   useEffect(() => {
-    const timer = setInterval(() => { if (!document.hidden) void load(); }, 60_000);
-    return () => clearInterval(timer);
-  }, [load]);
-
-  /**
-   * A222：从系统浏览器登录完回到应用时立刻重拉名册。
-   *
-   * 这里**只重拉、不重新探测**：探测的强制重探已由服务端在登录流
-   * `onSettled` 时做过一次（`configureLoginFlowHooks`），再在前端每个焦点
-   * 事件上 probe 一次只会重新起 CLI、把刚写好的会话又搅一遍。
-   * 后端缓存是新的，重拉就够让绿点回来。
-   */
-  useEffect(() => {
+    let pending: number | undefined;
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void load();
+      window.clearTimeout(pending);
+      if (!document.hidden) pending = window.setTimeout(() => void readRoster(true), 180);
     };
+    if (contactsOpen) onVisible();
+    const timer = window.setInterval(onVisible, 60_000);
+    window.addEventListener('focus', onVisible);
     document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [load]);
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(pending);
+      window.removeEventListener('focus', onVisible);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [readRoster, contactsOpen]);
 
   /** 按状态分组，供通讯录展示 */
   const grouped = useMemo(() => {

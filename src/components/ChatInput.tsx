@@ -1,18 +1,18 @@
-import { useRef, useCallback, useEffect, useMemo, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { findListedModel, modelName, modelReasoning } from '../modelPresentation';
+import { useRef, useImperativeHandle, useCallback, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Select, Tooltip, MessagePlugin, ImageViewer } from 'tdesign-react';
+import { Select, Tooltip, MessagePlugin } from 'tdesign-react';
 import { modifierRequiredForSend } from '../prefs';
 import { ChatSender } from '@tdesign-react/chat';
+import { signalMember } from '../groupMotion';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import {
-  Paperclip,
+  Plus,
   Command,
   FileUp,
   FolderOpen,
-  X,
   Image as ImageIcon,
-  FileVideo,
-  FileText,
+  LoaderCircle,
   // A62：思考强度下拉的前缀图标。与附件菜单同一套图标体系（lucide），
   // 和权限模式的 tdesign 图标粗细才一致。
   // A113：输入框右键菜单的图标。仍走 lucide —— 与附件菜单同一套粗细。
@@ -24,16 +24,16 @@ import {
   TextCursorInput,
   Eraser,
   ChevronDown,
-  Check,
   Lock,
   Unlock,
   PencilLine,
   ListChecks,
   ExternalLink,
-  ListPlus,
+  Square,
   Pause,
   Play,
 } from 'lucide-react';
+import { ComposerAttachments, attachmentButtonAction, composeMessage, type ComposerAttachment as Attachment } from './ComposerAttachments';
 import { v4 as uuidv4 } from 'uuid';
 import type { ChatFollowup } from '../../shared/chat-followups';
 import type { ChatFollowups } from '../hooks/useChatFollowups';
@@ -42,11 +42,12 @@ import { useComposerActions } from './ComposerActions';
 import type { Session } from '../types';
 import { rememberDraftSession, saveDraftFiles } from '../draftStorage';
 import { PromptSuggestion, usePromptSuggestion } from './PromptSuggestion';
-import { Model, PermissionMode, RegisteredAgent, AgentModelSource, CliConfiguredModel, groupModeLabel } from '../types';
+import { Model, PermissionMode, RegisteredAgent, AgentModelSource, CliConfiguredModel } from '../types';
 import { imagePromptFromMessage } from '../imageOptions';
 import { localFilePath } from '../workspace';
+import { isModeGap, supportLimitation } from '../scenarios';
 import { PermissionGapNotice } from './PermissionGapNotice';
-import { ModelSelectPopup } from './ModelSelectPopup';
+import { ModelEffortButton, ModelSelectPopup } from './ModelSelectPopup';
 import { ModelAvatar } from './ModelAvatar';
 import { MENU_ITEM_SM_CLASS } from './menuItem';
 // A93：输入框字号对齐正文。CSS 穿不过 TDesign 的两层 shadow，只能往那层
@@ -56,17 +57,22 @@ import { applySenderTypography } from '../senderTextarea';
 import { applySenderHighlight, findUrlAt } from '../senderHighlight';
 // A113：输入框右键菜单的执行体。穿透两层 shadow 找 textarea、下编辑命令。
 import { findSenderTextarea, senderEdit } from '../senderEdit';
+import { ATTACH_CHAT_FILE, type ChatFileLocation } from '../answer/media';
 import { useTranslation, type MessageKey } from '../i18n';
 import { api } from '../api';
 import {
-  CHAT_ATTACHMENT_ONLY_PROMPT, CHAT_ATTACHMENT_SEPARATOR, MAX_PASTED_IMAGE_BYTES, PASTED_IMAGE_EXTENSIONS,
+  MAX_PASTED_IMAGE_BYTES, PASTED_IMAGE_EXTENSIONS,
 } from '../../shared/pasted-image';
-import { groupMentionName, groupReplyTargets, toggleGroupMention, type GroupReplyTarget } from '../../shared/group-addressing';
-import { ComposerMemberAvatar, GroupComposerMenu, type GroupModelSelection } from './GroupComposerMenu';
+import { groupMentionName, groupReplyTargets, type GroupReplyTarget } from '../../shared/group-addressing';
+import { QuotaHint } from './QuotaPace';
+import { GroupComposerMenu, type GroupModelSelection } from './GroupComposerMenu';
+import { GroupComposerControls, type GroupControls } from './GroupComposerControls';
 import './group-composer.css';
 
 interface ChatInputProps {
   session?: Session;
+  modelAgentId?: string;
+  groupSuggestionRunId?: string;
   inputValue: string;
   selectedModel: string;
   models: Model[];
@@ -100,9 +106,10 @@ interface ChatInputProps {
   agentControls?: ReactNode;
   agentSwitching?: boolean;
   modelSwitching?: boolean;
+  openModelsRef?: React.Ref<() => void>;
   sendBlocked?: boolean;
   draftExtras: ComposerDraftExtras;
-  onSend: (message: string, targets?: GroupReplyTarget[]) => void | false;
+  onSend: (message: string, targets?: GroupReplyTarget[], onAccepted?: () => void) => void | false;
   onStop: () => void;
   onPause?: () => Promise<string | null>;
   pausing?: boolean;
@@ -120,10 +127,9 @@ interface ChatInputProps {
   reasoningEffort?: string;
   /** A62：改档位。控件不渲染时不会被调用 */
   onReasoningEffortChange?: (value: string) => void;
-  /** 群聊点名与成员菜单共用同一份成员列表。 */
+  /** 群聊输入 @ 的候选成员。 */
   mentionMembers?: RegisteredAgent[];
-  defaultReplyName?: string;
-  groupReplyLabel?: string;
+  groupControls?: GroupControls;
   materialOnly?: boolean;
   /**
    * P4-5：会话中的权限强制缺口提示（文案由 ChatPage 算好）。
@@ -132,6 +138,7 @@ interface ChatInputProps {
    * 提示跟它同屏，用户切换后立刻能看到承诺有没有落空。
    */
   permissionGap?: string | null;
+  permissionSupport?: RegisteredAgent['permissionSupport'];
   /**
    * A73：「添加模型」按钮。跳「设置 → 模型清单」去刷新枚举。
    *
@@ -166,21 +173,7 @@ interface ChatInputProps {
  * 所以取第一个文件的完整路径、减去它的 `webkitRelativePath`，反推出目录
  * 绝对路径，只挂一颗 chip。
  */
-type AttachmentKind = 'image' | 'video' | 'file' | 'folder';
-
-interface Attachment {
-  /** 绝对路径（浏览器开发态退化为文件名）—— 同时用作去重键 */
-  path: string;
-  name: string;
-  size: number;
-  kind: AttachmentKind;
-  /**
-   * 图片缩略/点击预览用（`URL.createObjectURL`，2026-11-20 用户拍板做成
-   * 缩略卡）。渲染进程 sandbox 且无 file 协议，本地绝对路径进不了
-   * `<img src>`，必须用 blob URL；随附件移除/清空/发送撤销。
-   */
-  previewUrl?: string;
-}
+type AttachmentKind = Attachment['kind'];
 
 export interface ComposerDraftExtras {
   attachments: Attachment[];
@@ -213,32 +206,12 @@ function kindOf(file: File): AttachmentKind {
   return 'file';
 }
 
-function formatSize(bytes: number): string {
-  if (!bytes) return '';
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)}KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
-}
 
 /** File → 磁盘绝对路径（拿不到就用文件名，绝不编造路径） */
 function filePathOf(file: File): string {
   return localFilePath(file) || file.name;
 }
 
-function iconOf(kind: AttachmentKind) {
-  if (kind === 'image') return ImageIcon;
-  if (kind === 'video') return FileVideo;
-  if (kind === 'folder') return FolderOpen;
-  return FileText;
-}
-
-function attachmentButtonAction(action: () => void): Pick<ButtonHTMLAttributes<HTMLButtonElement>, 'onPointerUp' | 'onClick'> {
-  return {
-    // ChatSender's shadow DOM suppresses pointer-generated clicks on slotted buttons.
-    onPointerUp: event => { if (event.button === 0) action(); },
-    onClick: event => { if (event.detail === 0) action(); },
-  };
-}
 
 // 权限模式配置
 // A115（需求）：「权限图标替换为黑白色，不要彩色」＋「深色模式下那颗锁
@@ -287,6 +260,8 @@ const PERMISSION_MODE_CONFIG: Record<PermissionMode, {
 
 export function ChatInput({
   session,
+  modelAgentId = session?.agentId,
+  groupSuggestionRunId,
   inputValue,
   selectedModel,
   models,
@@ -313,16 +288,17 @@ export function ChatInput({
   compactResearch = false,
   placeholder,
   mentionMembers,
-  defaultReplyName,
-  groupReplyLabel,
+  groupControls,
   materialOnly = false,
   permissionGap,
+  permissionSupport,
   onAddModel,
   onRefreshModelList,
   draftControls,
   agentControls,
   agentSwitching = false,
   modelSwitching = false,
+  openModelsRef,
   sendBlocked = false,
   draftExtras,
 }: ChatInputProps) {
@@ -333,28 +309,23 @@ export function ChatInput({
   const isGroup = !!mentionMembers;
   const agentPicker = draftControls ?? agentControls;
   const [replySelections, setReplySelections] = useState(() => draftExtras.replySelections ?? new Map<string, GroupModelSelection>());
-  const [replyMenu, setReplyMenu] = useState(false);
-  const [mention, setMention] = useState<{ start: number; end: number; query: string }>();
+  const [mention, setMention] = useState<{ start: number; end: number; query: string; modelMemberId?: string }>();
   const [mentionIndex, setMentionIndex] = useState(0);
   const groupComposer = useRef<HTMLDivElement>(null);
   const mentionedMembers = useMemo(() => mentionMembers && /[@＠]/.test(inputValue)
     ? groupReplyTargets(inputValue, mentionMembers) : [], [inputValue, mentionMembers]);
-  const member = mentionedMembers.length === 1 ? mentionedMembers[0] : undefined;
-  const replyModel = member && replySelections.get(member.id)?.displayModel;
-  const defaultGroupLabel = groupModeLabel(session?.orchestration ?? 'dispatch', en);
-  const memberNames = mentionedMembers.map(agent => agent.name);
-  const shortNames = memberNames.slice(0, 2).join(en ? ', ' : '、');
-  const replyLabel = memberNames.length > 2
-    ? (en ? `${shortNames} +${memberNames.length - 2}` : `${shortNames} 等 ${memberNames.length} 人`)
-    : shortNames || groupReplyLabel || defaultGroupLabel;
-  const replyHint = mentionedMembers.length ? [en ? 'Only for this message' : '仅本轮回复', ...mentionedMembers.map(agent => {
-    const selection = replySelections.get(agent.id);
-    const name = selection?.modelId ? selection.displayModel?.name || selection.modelId : (en ? 'Default' : '默认');
-    return `${agent.name} (${name})`;
-  })].join('\n') : (en ? 'Choose who replies to this message' : '点名仅对本条消息生效');
+  const priorMentions = useRef(mentionedMembers);
+  useEffect(() => {
+    if (session?.id && inputValue) {
+      for (const member of mentionedMembers) {
+        if (!priorMentions.current.some(old => old.id === member.id)) signalMember(session.id, member.id);
+      }
+    }
+    priorMentions.current = mentionedMembers;
+  }, [mentionedMembers, session?.id, inputValue]);
   useEffect(() => {
     if (!replySelections.size) return;
-    // 手动删掉 @ 和菜单取消勾选一样，只清除该成员的本轮选择。
+    // 删除点名时只清除该成员的本轮模型。
     const kept = new Map([...replySelections].filter(([id]) => mentionedMembers.some(agent => agent.id === id)));
     if (kept.size === replySelections.size) return;
     draftExtras.replySelections = kept;
@@ -364,16 +335,13 @@ export function ChatInput({
     agent.id.toLowerCase().includes(mention.query) || agent.name.toLowerCase().includes(mention.query)) : [];
 
   useEffect(() => {
-    if (!replyMenu && !mention) return;
+    if (!mention) return;
     const closeOutside = (event: PointerEvent) => {
-      if (replyMenu && event.target instanceof Element && event.target.closest('[data-group-model-menu], [data-group-model-trigger]')) return;
-      if (!replyMenu && groupComposer.current?.contains(event.target as Node)) return;
-      setReplyMenu(false);
-      setMention(undefined);
+      if (!groupComposer.current?.querySelector('[data-composer-mentions]')?.contains(event.target as Node)) setMention(undefined);
     };
     document.addEventListener('pointerdown', closeOutside, true);
     return () => document.removeEventListener('pointerdown', closeOutside, true);
-  }, [replyMenu, mention]);
+  }, [mention]);
 
   useEffect(() => {
     if (!mention) return;
@@ -386,7 +354,6 @@ export function ChatInput({
       setMention(undefined);
       return;
     }
-    setReplyMenu(false);
     setMentionIndex(0);
     setMention({ start: caret - mark[2].length - 1, end: caret, query: mark[2].toLowerCase() });
   }
@@ -402,28 +369,20 @@ export function ChatInput({
     return next;
   }
 
-  function insertMention(agent: RegisteredAgent) {
+  function insertMention(agent: RegisteredAgent, selection?: GroupModelSelection) {
     if (!mention || !mentionMembers) return;
-    replaceComposerText(mention.start, mention.end, `@${groupMentionName(agent, mentionMembers)} `);
+    const rest = inputValue.slice(0, mention.start) + inputValue.slice(mention.end);
+    const alreadyNamed = groupReplyTargets(rest, mentionMembers).some(item => item.id === agent.id);
+    replaceComposerText(mention.start, mention.end, alreadyNamed ? '' : `@${groupMentionName(agent, mentionMembers)} `);
+    if (selection) {
+      draftExtras.replySelections = new Map(replySelections).set(agent.id, selection);
+      setReplySelections(draftExtras.replySelections);
+    }
     setMention(undefined);
   }
 
-  function toggleMember(agent?: RegisteredAgent) {
-    if (mentionMembers) onChange(toggleGroupMention(inputValue, mentionMembers, agent));
-  }
-
-  function closeGroupMenu() {
-    setReplyMenu(false);
-    findSenderTextarea()?.focus();
-  }
-
-  function toggleGroupModelMenu() {
-    setMention(undefined);
-    setReplyMenu(value => !value);
-  }
-
-  const reasoning = !isGroup && onReasoningEffortChange && modelSource?.selectable !== false
-    ? models.find(m => m.modelId === selectedModel)?.reasoning
+  const reasoning = !isGroup && onReasoningEffortChange
+    ? modelReasoning(modelAgentId, modelSource?.selectable === false ? modelSource.currentModel || '' : selectedModel, models, en)
     : undefined;
   const activeEffort = reasoning?.levels.find(level => level.value === reasoningEffort);
 
@@ -442,14 +401,20 @@ export function ChatInput({
   const [permTipVisible, setPermTipVisible] = useState(false);
 
   const modelTrigger = useRef<HTMLButtonElement>(null);
+  const effortTrigger = useRef<HTMLButtonElement>(null);
+  const modelChip = useRef<HTMLDivElement>(null);
+  const [openEffort, setOpenEffort] = useState(false);
   const [modelAnchor, setModelAnchor] = useState<DOMRect | null>(null);
   const closeModelPopup = useCallback(() => setOpenSelect(null), []);
 
-  function toggleModelPopup() {
-    if (openSelect === 'model') {
+  useImperativeHandle(openModelsRef, () => toggleModelPopup);
+
+  function toggleModelPopup(effort = false) {
+    if (openSelect === 'model' && effort === openEffort) {
       closeModelPopup();
-    } else if (modelTrigger.current) {
-      setModelAnchor(modelTrigger.current.getBoundingClientRect());
+    } else if (modelChip.current) {
+      setOpenEffort(effort);
+      setModelAnchor(modelChip.current.getBoundingClientRect());
       setOpenSelect('model');
     }
   }
@@ -457,13 +422,13 @@ export function ChatInput({
   useEffect(() => {
     if (openSelect !== 'model') return;
     const update = () => {
-      if (modelTrigger.current) setModelAnchor(modelTrigger.current.getBoundingClientRect());
+      if (modelChip.current) setModelAnchor(modelChip.current.getBoundingClientRect());
     };
     window.addEventListener('resize', update);
     const observer = new ResizeObserver(update);
     const sender = chatSenderRef.current as HTMLElement | null;
     if (sender) observer.observe(sender);
-    if (modelTrigger.current) observer.observe(modelTrigger.current);
+    if (modelChip.current) observer.observe(modelChip.current);
     return () => {
       window.removeEventListener('resize', update);
       observer.disconnect();
@@ -483,11 +448,6 @@ export function ChatInput({
     saveDraftFiles(session?.id, next);
     setAttachmentState(next);
   }, [draftExtras, session?.id]);
-  /**
-   * 图片附件的点击预览（2026-11-20 用户拍板做成缩略卡 + 预览）。
-   * TDesign ImageViewer 自带遮罩/Esc/缩放，不新造灯箱。
-   */
-  const [previewing, setPreviewing] = useState<string | null>(null);
   /**
    * 撤销 blob URL（缩略/预览的生命周期跟草稿走）。
    * 移除、清空和发送时撤销。切换会话时保留该会话草稿的预览。
@@ -515,6 +475,9 @@ export function ChatInput({
    */
   const [attachMenu, setAttachMenu] = useState<{ left: number; bottom: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
   const dirInputRef = useRef<HTMLInputElement>(null);
   const attachBoxRef = useRef<HTMLDivElement>(null);
   const attachMenuRef = useRef<HTMLDivElement>(null);
@@ -529,11 +492,62 @@ export function ChatInput({
       if (attachMenuRef.current?.contains(t)) return;
       setAttachMenu(null);
     };
+    const closeMenu = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setAttachMenu(null);
+      attachBoxRef.current?.querySelector<HTMLButtonElement>('[data-attach-toggle]')?.focus();
+    };
     document.addEventListener('pointerdown', onDown);
-    return () => document.removeEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', closeMenu);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', closeMenu);
+    };
   }, [attachMenu]);
 
-  const mergeAttachments = useCallback((picked: Attachment[]) => {
+  type DropPoint = { x: number; y: number };
+  const arrivals = useRef(new Map<string, DropPoint | undefined>());
+  useLayoutEffect(() => {
+    const pending = arrivals.current;
+    if (!pending.size) return;
+    const sender = chatSenderRef.current as HTMLElement | null;
+    if (sender && !document.hidden && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      let delay = 0;
+      for (const tile of sender.querySelectorAll<HTMLElement>('[data-attachment]')) {
+        const path = tile.dataset.attachment!;
+        if (!pending.has(path)) continue;
+        const point = pending.get(path);
+        // The strip clips overflow. Only the small icon travels outside it.
+        if (point && delay < 120) {
+          const target = tile.querySelector('.tc-attachment-icon, .tc-attachment-thumb') ?? tile;
+          const rect = target.getBoundingClientRect();
+          const token = document.createElement('span');
+          token.className = 'tc-attachment-flight';
+          token.ariaHidden = 'true';
+          const icon = target.querySelector('svg, img');
+          if (icon) token.append(icon.cloneNode(true));
+          token.style.left = (rect.left + rect.width / 2 - 14) + 'px';
+          token.style.top = (rect.top + rect.height / 2 - 14) + 'px';
+          document.body.append(token);
+          const dx = point.x - rect.left - rect.width / 2, dy = point.y - rect.top - rect.height / 2;
+          const move = token.animate([
+            { translate: dx + 'px ' + dy + 'px', rotate: '8deg', opacity: .85 },
+            { translate: '0 0', rotate: '0deg', opacity: 0 },
+          ], { duration: 300, delay, fill: 'backwards', easing: 'cubic-bezier(.2,.7,.25,1)' });
+          move.onfinish = move.oncancel = () => token.remove();
+        }
+        tile.animate([
+          { translate: '0 6px', scale: '.92', opacity: 0 },
+          { translate: '0 -1px', scale: '1.02', opacity: 1, offset: .75 },
+          { translate: '0 0', scale: '1' },
+        ], { duration: 250, delay: delay + (point ? 90 : 0), fill: 'backwards', easing: 'ease-out' });
+        delay = Math.min(delay + 40, 120);
+      }
+    }
+    pending.clear();
+  }, [attachments]);
+
+  const mergeAttachments = useCallback((picked: Attachment[], point?: DropPoint) => {
     setAttachments(prev => {
       const seen = new Set(prev.map(a => a.path));
       const merged = [...prev];
@@ -544,44 +558,46 @@ export function ChatInput({
         }
         seen.add(attachment.path);
         merged.push(attachment);
+        arrivals.current.set(attachment.path, point);
       }
       return merged;
     });
   }, [revokePreview, setAttachments]);
 
-  const addAttachments = useCallback((files: readonly File[] | FileList | null, fromDir = false) => {
-    if (!files || files.length === 0) return;
-    const picked: Attachment[] = [];
-
-    if (fromDir) {
-      const first = files[0] as File & { webkitRelativePath?: string };
-      const full = filePathOf(first);
-      const rel = first.webkitRelativePath || '';
-      // 相对路径有几段，目录就在完整路径上往前退几段
-      const relDepth = rel ? rel.split('/').length : 1;
-      const sep = full.includes('\\') ? '\\' : '/';
-      const parts = full.split(/[\\/]/);
-      const folderPath =
-        parts.length > relDepth ? parts.slice(0, parts.length - relDepth).join(sep) : full;
-      const name = rel ? rel.split('/')[0] : parts[parts.length - 1] || t('chat.input.folder');
-      let total = 0;
-      for (let i = 0; i < files.length; i++) total += files[i].size;
-      picked.push({ path: folderPath, name, size: total, kind: 'folder' });
-    } else {
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        const kind = kindOf(f);
-        picked.push({
-          path: filePathOf(f),
-          name: f.name,
-          size: f.size,
-          kind,
-          previewUrl: kind === 'image' ? URL.createObjectURL(f) : undefined,
-        });
+  useEffect(() => {
+    if (!session?.id || materialOnly) return;
+    const attach = (event: Event) => {
+      const file = (event as CustomEvent<ChatFileLocation>).detail;
+      if (!file || file.sessionId !== session.id || typeof file.path !== 'string') return;
+      if (!attachmentsRef.current.some(item => item.path === file.path)) {
+        if (attachmentsRef.current.length >= MAX_ATTACHMENTS) return;
+        const image = file.image instanceof Blob && file.image.type.startsWith('image/');
+        mergeAttachments([{ path: file.path, name: file.path.split(/[\\/]/).pop()!, size: file.size,
+          kind: image ? 'image' : file.video ? 'video' : 'file',
+          previewUrl: image ? URL.createObjectURL(file.image!) : undefined }]);
       }
-    }
+      event.preventDefault();
+      requestAnimationFrame(() => findSenderTextarea()?.focus());
+    };
+    window.addEventListener(ATTACH_CHAT_FILE, attach);
+    return () => window.removeEventListener(ATTACH_CHAT_FILE, attach);
+  }, [session?.id, materialOnly, mergeAttachments]);
 
-    mergeAttachments(picked);
+  const addFolder = useCallback((files: FileList | null) => {
+    if (!files?.length) return;
+    const first = files[0] as File & { webkitRelativePath?: string };
+    const full = filePathOf(first);
+    const rel = first.webkitRelativePath || '';
+    // 相对路径有几段，目录就在完整路径上往前退几段
+    const relDepth = rel ? rel.split('/').length : 1;
+    const sep = full.includes('\\') ? '\\' : '/';
+    const parts = full.split(/[\\/]/);
+    const folderPath =
+      parts.length > relDepth ? parts.slice(0, parts.length - relDepth).join(sep) : full;
+    const name = rel ? rel.split('/')[0] : parts[parts.length - 1] || t('chat.input.folder');
+    let total = 0;
+    for (let i = 0; i < files.length; i++) total += files[i].size;
+    mergeAttachments([{ path: folderPath, name, size: total, kind: 'folder' }]);
   }, [mergeAttachments, t]);
 
   // Save an image on the host before giving the Agent and the message history a path to it.
@@ -601,7 +617,9 @@ export function ChatInput({
     return () => window.clearTimeout(t);
   }, [pasteNote]);
 
-  const addImageAttachments = useCallback(async (files: File[], fromClipboard = false) => {
+  const addFiles = useCallback(async (files: File[], fromClipboard = false, folders?: ReadonlySet<File>, point?: DropPoint) => {
+    if (!files.length) return;
+    setAttachMenu(null);
     const signal = pasteLifetime.current?.signal;
     if (!signal || signal.aborted) return;
     const available = MAX_ATTACHMENTS - attachmentsRef.current.length;
@@ -611,12 +629,25 @@ export function ChatInput({
     }
 
     setPasteNote(files.length > available ? t('chat.input.pasteLimit') : null);
-    setPendingPastes(count => count + 1);
+    const uploading = files.some(file => PASTED_IMAGE_EXTENSIONS.has(file.type));
+    if (uploading) setPendingPastes(count => count + 1);
     const picked: Attachment[] = [];
     try {
       for (const file of files.slice(0, available)) {
         if (signal.aborted) break;
         const ext = PASTED_IMAGE_EXTENSIONS.get(file.type);
+        if (folders?.has(file)) {
+          const path = localFilePath(file);
+          if (path) picked.push({ path, name: file.name, kind: 'folder', size: 0 });
+          else setPasteNote(t('chat.input.dropFolderPicker'));
+          continue;
+        }
+        if (!ext && !fromClipboard) {
+          const kind = kindOf(file);
+          picked.push({ path: filePathOf(file), name: file.name, size: file.size, kind,
+            previewUrl: kind === 'image' ? URL.createObjectURL(file) : undefined });
+          continue;
+        }
         if (!ext || file.size > MAX_PASTED_IMAGE_BYTES) {
           setPasteNote(t(ext ? 'chat.input.pasteTooLarge' : 'chat.input.pasteUnsupportedFormat'));
           continue;
@@ -645,10 +676,10 @@ export function ChatInput({
       if (signal.aborted) {
         picked.forEach(revokePreview);
       } else if (picked.length) {
-        mergeAttachments(picked);
+        mergeAttachments(picked, point);
       }
     } finally {
-      if (!signal.aborted) setPendingPastes(count => count - 1);
+      if (uploading && !signal.aborted) setPendingPastes(count => count - 1);
     }
   }, [mergeAttachments, revokePreview, t]);
 
@@ -668,13 +699,13 @@ export function ChatInput({
       // 没有图片 → 不拦，纯文字粘贴走默认行为
       if (files.length === 0) return;
       e.preventDefault();
-      void addImageAttachments(files, true);
+      void addFiles(files, true);
     };
     el.addEventListener('paste', onPaste);
     return () => el.removeEventListener('paste', onPaste);
-  }, [materialOnly, addImageAttachments]);
+  }, [materialOnly, addFiles]);
 
-  // A93：输入框字号 16px → 15px（与正文 md_p 一致）。
+  // 与正文 md_p 共用对话字体和字号。
   // 为什么只能这么做、为什么 CSS 的三条路都不通，见 src/senderTextarea.ts。
   useEffect(() => applySenderTypography(), []);
 
@@ -720,19 +751,11 @@ export function ChatInput({
   }, []);
 
   const runEdit = useCallback(async (action: Parameters<typeof senderEdit>[0]) => {
-    const r = await senderEdit(action, files => addImageAttachments(files, true));
+    const r = await senderEdit(action, files => addFiles(files, true));
     if (!r.ok && r.note) MessagePlugin.warning(r.note);
-  }, [addImageAttachments]);
+  }, [addFiles]);
 
-  /** 把附件路径拼进消息正文：Agent 拿到的是可直接读的绝对路径 */
-  const withAttachments = useCallback(
-    (text: string) => {
-      if (attachments.length === 0) return text;
-      const lines = attachments.map(a => `- ${a.path}`).join('\n');
-      return `${text || CHAT_ATTACHMENT_ONLY_PROMPT}${CHAT_ATTACHMENT_SEPARATOR}${lines}`;
-    },
-    [attachments]
-  );
+  const withAttachments = useCallback((text: string) => composeMessage(text, attachments), [attachments]);
 
   /**
    * 这份清单能不能在这里切（A151）。
@@ -761,12 +784,13 @@ export function ChatInput({
    */
   const modelRequired = !draftControls && !isGroup && canPickModel && imagePromptFromMessage(inputValue) === undefined;
   const modelSelected = Boolean(selectedModel) &&
+    (modelSource?.sharedProvider?.automatic !== false || models.some(model => model.modelId === selectedModel)) &&
     !models.some(model => model.modelId === selectedModel && model.enabled === false);
   const sharedModelUnavailable = !isGroup && modelSource?.sharedProvider?.available === false;
-  const pauseControls = isLoading && !!onPause;
+  const runningControls = isLoading && (!!onPause || (isGroup && !!followups));
   const [guiding, setGuiding] = useState(false);
   const submitting = useRef(false);
-  const guidanceReady = pauseControls && !!followups && !pausing && !guiding && !sendBlocked && !pendingPastes &&
+  const guidanceReady = runningControls && !!followups && !pausing && !guiding && !sendBlocked && !pendingPastes &&
     (!!inputValue.trim() || attachments.length > 0);
   const modelUnavailable = sharedModelUnavailable || canPickModel && !modelSelected;
   const quick = useComposerActions({
@@ -774,13 +798,14 @@ export function ChatInput({
     attachments, maxAttachments: MAX_ATTACHMENTS, busy: !!pendingPastes || guiding || sendBlocked,
     clearAttachments, mergeAttachments, replace: replaceComposerText, openModels: toggleModelPopup,
   });
-  const suggestion = usePromptSuggestion(session?.id, isLoading ? undefined : session?.messages.at(-1)?.suggestionRunId,
-    selectedModel, !quick.visible && !inputValue && !attachments.length && !pendingPastes && !paused && !sendBlocked &&
-      !agentSwitching && !modelSwitching && !pausing && !guiding && !isGroup && !modelUnavailable &&
+  const suggestionRunId = isGroup ? groupSuggestionRunId : session?.messages.at(-1)?.suggestionRunId;
+  const suggestion = usePromptSuggestion(session?.id, isLoading || pausing ? undefined : suggestionRunId,
+    selectedModel, !quick.visible && !inputValue && !attachments.length && !pendingPastes && !sendBlocked &&
+      !agentSwitching && !modelSwitching && !pausing && !guiding && (isGroup || !modelUnavailable) &&
       !followups?.queue.items.length && !followups?.queue.active);
   function acceptSuggestion() {
     const input = findSenderTextarea();
-    if (!suggestion.text || !input || input.value || input.disabled || inputValue) return;
+    if (!suggestion.text || !input || input.disabled || input.value || inputValue) return;
     replaceComposerText(0, 0, suggestion.text);
     suggestion.dismiss();
   }
@@ -806,12 +831,17 @@ export function ChatInput({
     const text = (typeof content === 'string' && content.trim()) || inputValue.trim();
     // A35：只挂了附件、没写正文时也要能发出去
     const hasSomething = !!text || (!materialOnly && attachments.length > 0);
-    if (hasSomething && (pauseControls || !modelRequired || modelSelected)) {
-      if (pauseControls) {
+    if (hasSomething && (runningControls || !modelRequired || modelSelected)) {
+      const targets = !materialOnly && mentionedMembers.length
+        ? mentionedMembers.map(({ id }) => {
+          const choice = replySelections.get(id);
+          return { agentId: id, modelId: choice?.modelId, reasoningEffort: choice?.reasoningEffort };
+        }) : undefined;
+      if (runningControls) {
         if (!followups || submitting.current) return;
         submitting.current = true;
         setGuiding(true);
-        void followups.mutate({ action: 'add', id: uuidv4(), message: withAttachments(text) }).then(saved => {
+        void followups.mutate({ action: 'add', id: uuidv4(), message: withAttachments(text), targets }).then(saved => {
           if (!saved) return;
           clearQueuedDraft?.(inputValue);
           if (attachments.length) setAttachments(previous => previous.filter(file => {
@@ -822,20 +852,24 @@ export function ChatInput({
         }).finally(() => { submitting.current = false; setGuiding(false); });
         return;
       } else {
-        const targets = !materialOnly && mentionedMembers.length
-          ? mentionedMembers.map(({ id }) => ({ agentId: id, modelId: replySelections.get(id)?.modelId })) : undefined;
-        if (onSend(materialOnly ? inputValue : withAttachments(text), targets) === false) return;
+        const clearSentFiles = () => {
+          if (!materialOnly && attachments.length) setAttachments(previous => previous.filter(file => {
+            if (!attachments.includes(file)) return true;
+            revokePreview(file);
+            return false;
+          }));
+        };
+        if (onSend(materialOnly ? inputValue : withAttachments(text), targets, clearSentFiles) === false) return;
         draftExtras.replySelections = undefined;
         if (replySelections.size) setReplySelections(new Map());
       }
       setMention(undefined);
-      setReplyMenu(false);
       if (!materialOnly) setAttachments(prev => {
         for (const a of prev) revokePreview(a);
         return [];
       });
     }
-  }, [inputValue, modelSelected, modelRequired, onSend, attachments, materialOnly, pendingPastes, revokePreview, sendBlocked, sharedModelUnavailable, setAttachments, withAttachments, mentionedMembers, replySelections, draftExtras, pausing, guiding, pauseControls, followups, clearQueuedDraft]);
+  }, [inputValue, modelSelected, modelRequired, onSend, attachments, materialOnly, pendingPastes, revokePreview, sendBlocked, sharedModelUnavailable, setAttachments, withAttachments, mentionedMembers, replySelections, draftExtras, pausing, guiding, runningControls, followups, clearQueuedDraft]);
 
   const handleChange = (e: any) => {
     // Blur may deliver a native change or repeat the last input as focus enters a menu.
@@ -848,21 +882,28 @@ export function ChatInput({
   };
 
   const currentModeConfig = PERMISSION_MODE_CONFIG[permissionMode];
+  const modeGap = permissionSupport && isModeGap(permissionMode, permissionSupport)
+    ? permissionMode === 'default' && permissionSupport.externallyManaged
+      ? supportLimitation(permissionSupport)
+      : t('chat.permissionGap.agent', { mode: t(currentModeConfig.shortKey), reason: supportLimitation(permissionSupport) })
+    : null;
   const sendReady = !isLoading && !agentSwitching && !sendBlocked && !sharedModelUnavailable && !guiding && pendingPastes === 0 && (!modelRequired || modelSelected) &&
     (Boolean(inputValue.trim()) || (!materialOnly && attachments.length > 0));
   const showResume = paused && !sendReady;
-  const taskActionLabel = t(showResume ? 'chat.input.resumeTask' : pausing ? 'chat.input.pausing' : 'chat.input.pauseTask');
+  const taskActionLabel = isGroup ? (en ? 'Stop this round' : '停止本轮')
+    : t(showResume ? 'chat.input.resumeTask' : pausing ? 'chat.input.pausing' : 'chat.input.pauseTask');
 
   // 只读配置不会写入 selectedModel，按钮和菜单共用 Agent 报告的当前模型。
   const shared = modelSource?.sharedProvider;
   const currentModelId = modelSource?.currentModel || (shared?.available ? shared.model : undefined);
   const displayModelId = modelSource?.selectable === false ? currentModelId : selectedModel;
-  const displayModel = models.find(m => m.modelId === displayModelId && m.enabled !== false);
-  const displayModelName = manualModel ? selectedModel || t('chat.input.manualModel')
-    : shared?.available ? `${shared.model}（${shared.name}）`
-    : displayModel?.name || configuredModels?.find(m => m.id === displayModelId)?.label
-      || t(canPickModel || canPickConfigured ? 'chat.input.chooseModel' : 'chat.input.configureModels');
-  const modelSettingsNote = shared ? t(!shared.available ? 'chat.input.sharedModelUnavailable'
+  const listedModel = findListedModel(models, displayModelId);
+  const displayModel = listedModel?.enabled === false ? undefined : listedModel;
+  const desktopModel = session?.agentId === 'mimo-desktop';
+  const displayModelName = desktopModel ? t('mimo.model') : displayModelId
+    ? modelName(displayModelId, shared?.automatic && shared.available ? shared.model : displayModel?.name || configuredModels?.find(m => m.id === displayModelId)?.label)
+    : t(manualModel ? 'chat.input.manualModel' : canPickModel || canPickConfigured ? 'chat.input.chooseModel' : 'chat.input.configureModels');
+  const modelSettingsNote = desktopModel ? t('mimo.modelHint') : shared ? t(!shared.available ? 'chat.input.sharedModelUnavailable' : !modelSelected && !shared.automatic ? 'chat.input.sharedModelNeeded'
     : shared.automatic ? 'chat.input.sharedModelFallback' : 'chat.input.sharedModelBound', { provider: shared.name })
     : models.length || canPickConfigured || manualModel ? modelSource?.note
     : modelSource?.note || t(modelSource?.loading ? 'chat.input.discoveringModels' : 'chat.input.noDiscoveredModels');
@@ -873,30 +914,35 @@ export function ChatInput({
       data-send-ready={sendReady ? '' : undefined}
     >
       {quick.dialog}
+      {!materialOnly && !!inputValue.trim() && <QuotaHint warningOnly agentId={isGroup ? undefined : session?.agentId}
+        targets={!isGroup ? undefined : mentionedMembers.length ? mentionedMembers
+          : mentionMembers?.filter(agent => agent.id === groupControls?.owner)}
+        members={mentionMembers} />}
       {/* A215：内容列宽度与居中规则的唯一来源（.tc-chat-column，见 index.css）。
           流内的「上一轮指令未完成」状态条用的是同一个类，改宽度只改一处。 */}
       <div className="tc-chat-column relative" ref={groupComposer}
         onCompositionStartCapture={suggestion.dismiss}
         onKeyDownCapture={event => {
+          if ((event.target as Element).closest('[data-queued-guidance]')) return;
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (quick.keyDown(event)) return;
-          if (event.key === 'Escape' && (mention || replyMenu)) {
+          if (event.key === 'Escape' && mention) {
             event.stopPropagation();
             event.preventDefault();
             setMention(undefined);
-            setReplyMenu(false);
+            findSenderTextarea()?.focus();
             return;
           }
           if (!event.nativeEvent.composedPath().some(node => node instanceof HTMLTextAreaElement)) return;
-          if (suggestion.text && !mention && !replyMenu && !event.shiftKey && !event.ctrlKey && !event.metaKey &&
-              !event.altKey && (event.key === 'Tab' || event.key === 'Escape')) {
+          if (suggestion.text && !mention && !event.shiftKey && !event.ctrlKey && !event.metaKey &&
+              !event.altKey && (event.key === 'Tab' || event.key === 'ArrowRight' || event.key === 'Escape')) {
             event.preventDefault();
             event.stopPropagation();
-            if (event.key === 'Tab') acceptSuggestion();
-            else suggestion.dismiss();
+            if (event.key === 'Escape') suggestion.dismiss();
+            else acceptSuggestion();
             return;
           }
-          if (!mention && !replyMenu && event.key === 'Enter' && modifierRequiredForSend()) {
+          if (!mention && event.key === 'Enter' && modifierRequiredForSend()) {
             // Keep plain Enter in the textarea. Prevent ChatSender's default send handler.
             event.stopPropagation();
             if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey) {
@@ -919,35 +965,16 @@ export function ChatInput({
           else setMentionIndex(index => (index + (event.key === 'ArrowDown' ? 1 : -1) + mentionChoices.length) % mentionChoices.length);
         }}>
         {quick.menu}
-        {mention && <div className="group-composer-menu group-composer-mentions" data-composer-mentions>
-          <div className="group-composer-menu-heading">{en ? 'For this message' : '本轮点名'}</div>
-          <div className="group-composer-menu-scroll" role="listbox" aria-label={en ? 'Group members' : '可提及的群成员'}>
-            {mentionChoices.map((agent, index) => <button type="button" role="option" className="group-composer-option"
-              aria-selected={index === mentionIndex} data-mention-name={agent.name} key={agent.id}
-              onPointerDown={event => event.preventDefault()} onClick={() => insertMention(agent)}>
-              <ComposerMemberAvatar member={agent} /><span>{agent.name}</span>
-              {mentionedMembers.some(item => item.id === agent.id) && <Check size={15} aria-hidden="true" />}
-            </button>)}
-          </div>
-          {!mentionChoices.length && <p className="group-composer-menu-heading" role="status">{en ? 'No matching members' : '没有匹配的群成员'}</p>}
-        </div>}
-        {!materialOnly && replyMenu && mentionMembers && <div className="group-composer-menu group-composer-models" data-group-model-menu
-          role="dialog" aria-label={en ? 'Choose who replies' : '指定回复成员和模型'}>
-          <GroupComposerMenu sessionId={session?.id} members={mentionMembers} defaultLabel={defaultGroupLabel} defaultReplyName={defaultReplyName}
-            selected={mentionedMembers} selections={replySelections} onToggle={toggleMember} onDone={closeGroupMenu}
-            onSelect={(agent, selection) => {
-              if (!mentionedMembers.some(item => item.id === agent.id)) toggleMember(agent);
-              draftExtras.replySelections = new Map(replySelections).set(agent.id, selection);
-              setReplySelections(draftExtras.replySelections);
-            }} />
-        </div>}
-        <PermissionGapNotice message={permissionGap} testId="live-permission-gap" />
+        {mention && !materialOnly && <GroupComposerMenu sessionId={session?.id}
+          members={mentionChoices} activeIndex={mentionIndex} selected={mentionedMembers} selections={replySelections}
+          modelMemberId={mention.modelMemberId} onModel={modelMemberId => {
+            setMention({ ...mention, modelMemberId });
+            if (!modelMemberId) findSenderTextarea()?.focus();
+          }}
+          onSelect={insertMention} onDone={() => setMention(undefined)} />}
+        <PermissionGapNotice message={permissionGap ?? modeGap} testId="live-permission-gap" />
 
-        {followups && onGuide && <ChatFollowupList followups={followups} pauseControls={pauseControls}
-          paused={paused} guide={(item, resume) => void sendGuidance(item, resume)}
-          disabled={guiding || pausing || modelUnavailable || agentSwitching || sendBlocked || (isLoading && !pauseControls)} />}
-
-        {(pendingPastes > 0 || pasteNote) && (
+        {!pendingPastes && pasteNote && (
           <div
             role="status"
             className="mb-2 rounded-lg px-2.5 py-1.5 text-caption"
@@ -957,121 +984,78 @@ export function ChatInput({
             }}
             data-paste-note
           >
-            {pendingPastes ? t('chat.input.pastePending') : pasteNote}
+            {pasteNote}
           </div>
         )}
 
+        {followups && <ChatFollowupList followups={followups} running={runningControls} group={isGroup}
+          paused={paused} guide={onGuide ? (item, resume) => void sendGuidance(item, resume) : undefined}
+          disabled={guiding || pausing || (!isGroup && modelUnavailable) || agentSwitching || sendBlocked || (isLoading && !runningControls)} />}
+
+        <div className="tc-composer-dropzone"
+          onDragEnterCapture={event => {
+            if (materialOnly || !event.dataTransfer.types.includes('Files')) return;
+            event.preventDefault();
+            dragDepth.current++;
+            setDragging(true);
+          }}
+          onDragOverCapture={event => {
+            if (materialOnly || !event.dataTransfer.types.includes('Files')) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'copy';
+          }}
+          onDragLeaveCapture={() => {
+            dragDepth.current = Math.max(0, dragDepth.current - 1);
+            if (!dragDepth.current) setDragging(false);
+          }}
+          onDropCapture={event => {
+            dragDepth.current = 0;
+            setDragging(false);
+            if (materialOnly || !event.dataTransfer.types.includes('Files')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const files = Array.from(event.dataTransfer.files);
+            const items = Array.from(event.dataTransfer.items).filter(item => item.kind === 'file');
+            const folders = new Set(files.filter((_, i) => items[i]?.webkitGetAsEntry?.()?.isDirectory));
+            void addFiles(files, false, folders, { x: event.clientX, y: event.clientY });
+            findSenderTextarea()?.focus();
+          }}>
+        {dragging && <div className="tc-attachment-drop" role="status">
+          <span className="tc-drop-icons" aria-hidden="true">
+            <FileUp size={19} strokeWidth={1.6} /><ImageIcon size={19} strokeWidth={1.6} />
+          </span>
+          {t('chat.input.dropFiles')}
+        </div>}
         <ChatSender
           ref={chatSenderRef}
           value={inputValue}
-          placeholder={suggestion.text ? ' ' : pauseControls ? t('chat.input.guidancePlaceholder') : placeholder ?? t('chat.input.placeholder')}
-          disabled={agentSwitching || (!pauseControls && modelRequired && !modelSelected)}
+          placeholder={suggestion.text ? ' ' : placeholder ?? t('chat.input.placeholder')}
+          disabled={agentSwitching || (!runningControls && modelRequired && !modelSelected)}
           sendBtnDisabled={!sendReady && !guidanceReady}
-          loading={isLoading && !pauseControls}
+          loading={isLoading && !runningControls}
           autosize={{ minRows: 1, maxRows: 6 }}
           actions={['send']}
           onSend={handleSend}
           onStop={onStop}
           onChange={handleChange}
         >
-          {(pauseControls || showResume) && <div slot="actions" className="flex shrink-0 items-center gap-1">
-            {guidanceReady && <button type="button" className="tc-icon-btn size-8"
-              title={t('chat.input.queueGuidance')} aria-label={t('chat.input.queueGuidance')}
-              {...attachmentButtonAction(() => handleSend(undefined))}><ListPlus size={16} aria-hidden="true" /></button>}
+          {(runningControls || showResume) && <div slot="actions" className="flex shrink-0 items-center gap-1">
             <button type="button" className="tc-btn-brand tc-chat-task-action"
               disabled={showResume ? !onResume || modelUnavailable || agentSwitching || sendBlocked || guiding : pausing}
               title={showResume ? `${t('chat.input.paused')}，${taskActionLabel}` : taskActionLabel}
               aria-label={taskActionLabel}
-              {...attachmentButtonAction(() => showResume ? onResume?.() : void onPause?.())}>
-              {showResume ? <Play size={16} aria-hidden="true" /> : <Pause size={16} aria-hidden="true" />}
+              {...attachmentButtonAction(() => isGroup ? onStop() : showResume ? onResume?.() : void onPause?.())}>
+              {isGroup ? <Square size={11} fill="currentColor" aria-hidden="true" />
+                : showResume ? <Play size={16} aria-hidden="true" /> : <Pause size={16} aria-hidden="true" />}
             </button>
           </div>}
-          {!materialOnly && attachments.length > 0 && (
-            <div
-              slot="inner-header"
-              className="flex max-h-56 flex-wrap items-center gap-2 overflow-y-auto px-3 pb-2 pt-3"
-              data-attachments
-            >
-              {attachments.map(a => {
-                if (a.kind === 'image' && a.previewUrl) {
-                  return (
-                    <span
-                      key={a.path}
-                      title={a.path}
-                      data-attachment={a.path}
-                      data-attachment-kind={a.kind}
-                      className="group relative h-24 w-24 overflow-hidden rounded-xl border bg-[var(--td-bg-color-secondarycontainer)]"
-                      style={{ borderColor: 'var(--td-component-border)' }}
-                    >
-                      <button
-                        type="button"
-                        {...attachmentButtonAction(() => setPreviewing(a.previewUrl ?? null))}
-                        title={t('chat.input.previewImage', { name: a.name })}
-                        aria-label={t('chat.input.previewImage', { name: a.name })}
-                        className="h-full w-full"
-                      >
-                        <img
-                          src={a.previewUrl}
-                          alt={a.name}
-                          className="block h-full w-full object-contain"
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        {...attachmentButtonAction(() => removeAttachment(a.path))}
-                        title={t('chat.input.removeAttachment')}
-                        aria-label={t('chat.input.removeAttachmentNamed', { name: a.name })}
-                        className="absolute right-0 top-0 flex h-8 w-8 items-start justify-end p-1"
-                      >
-                        <span
-                          className="grid h-5 w-5 place-items-center rounded-full shadow-sm hover:bg-[var(--tc-hover-chrome)]"
-                          style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}
-                        >
-                          <X size={14} />
-                        </span>
-                      </button>
-                    </span>
-                  );
-                }
-                const Icon = iconOf(a.kind);
-                return (
-                  <span
-                    key={a.path}
-                    title={a.path}
-                    data-attachment={a.path}
-                    data-attachment-kind={a.kind}
-                    className="flex max-w-[260px] items-center gap-1.5 rounded-lg px-2 py-1 text-secondary"
-                    style={{
-                      backgroundColor: 'var(--td-bg-color-secondarycontainer)',
-                      color: 'var(--td-text-color-secondary)',
-                    }}
-                  >
-                    <Icon size={14} className="shrink-0" />
-                    <span className="min-w-0 truncate">{a.name}</span>
-                    {a.size > 0 && (
-                      <span className="shrink-0 tabular-nums opacity-60">{formatSize(a.size)}</span>
-                    )}
-                    <button
-                      type="button"
-                      {...attachmentButtonAction(() => removeAttachment(a.path))}
-                      title={t('chat.input.removeAttachment')}
-                      aria-label={t('chat.input.removeAttachmentNamed', { name: a.name })}
-                      className="-my-2 -mr-2 ml-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                    >
-                      <X size={14} />
-                    </button>
-                  </span>
-                );
-              })}
-              <button
-                type="button"
-                {...attachmentButtonAction(clearAttachments)}
-                className="inline-flex h-8 items-center text-secondary underline-offset-2 hover:underline"
-                style={{ color: 'var(--td-text-color-placeholder)' }}
-                data-attach-clear
-              >
-                {t('chat.input.clear')}
-              </button>
+          {!materialOnly && (attachments.length > 0 || pendingPastes > 0) && (
+            <div slot="inner-header" data-attachments>
+              {attachments.length > 0 && <ComposerAttachments files={attachments}
+                onRemove={index => removeAttachment(attachments[index].path)} onClear={clearAttachments} />}
+              {pendingPastes > 0 && <span className="tc-attachment-saving" role="status" data-paste-note>
+                <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />{t('chat.input.pastePending')}
+              </span>}
             </div>
           )}
           {/* 模型选择器和权限模式选择器放在 footer-prefix 插槽 */}
@@ -1116,7 +1100,7 @@ export function ChatInput({
                     : 'var(--td-text-color-secondary)',
                 }}
               >
-                <Paperclip size={15} />
+                <Plus size={18} strokeWidth={1.8} aria-hidden="true" />
               </button>
 
               {/* 菜单 portal 到 body：留在 ChatSender 的 slot 里点不动
@@ -1129,7 +1113,7 @@ export function ChatInput({
                     role="menu"
                     className="tc-glass fixed z-[60] overflow-hidden rounded-lg py-1 shadow-popup"
                     style={{
-                      width: en ? 210 : 184,
+                      width: en ? 210 : 204,
                       left: attachMenu.left,
                       bottom: attachMenu.bottom,
                       // A115 续：内联描边会压掉 .tc-glass 的 border-color
@@ -1139,6 +1123,12 @@ export function ChatInput({
                     }}
                     data-attach-menu
                   >
+                    <button type="button" role="menuitem" data-attach-kind="image"
+                      onClick={() => { setAttachMenu(null); imageInputRef.current?.click(); }}
+                      className={MENU_ITEM_SM_CLASS}>
+                      <ImageIcon size={14} style={{ color: 'var(--td-text-color-secondary)' }} />
+                      {t('chat.input.attachImage')}
+                    </button>
                     <button
                       type="button"
                       role="menuitem"
@@ -1177,6 +1167,12 @@ export function ChatInput({
                   document.body
                 )}
 
+              <input ref={imageInputRef} type="file" multiple hidden data-attach-input="image"
+                accept={Array.from(PASTED_IMAGE_EXTENSIONS.keys()).join(',')}
+                onChange={event => {
+                  void addFiles(Array.from(event.target.files ?? []));
+                  event.target.value = '';
+                }} />
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1184,10 +1180,7 @@ export function ChatInput({
                 hidden
                 accept="image/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.md,.json,.csv,.log,.zip"
                 onChange={e => {
-                  const files = Array.from(e.target.files ?? []);
-                  addAttachments(files.filter(file => !PASTED_IMAGE_EXTENSIONS.has(file.type)));
-                  const images = files.filter(file => PASTED_IMAGE_EXTENSIONS.has(file.type));
-                  if (images.length) void addImageAttachments(images);
+                  void addFiles(Array.from(e.target.files ?? []));
                   e.target.value = '';
                 }}
                 data-attach-input="file"
@@ -1201,7 +1194,7 @@ export function ChatInput({
                 // 它是 Chromium 的标准属性，Electron 里可用。
                 {...({ webkitdirectory: '' } as Record<string, string>)}
                 onChange={e => {
-                  addAttachments(e.target.files, true);
+                  addFolder(e.target.files);
                   e.target.value = '';
                 }}
                 data-attach-input="folder"
@@ -1279,45 +1272,35 @@ export function ChatInput({
                 </Select>
               </Tooltip>
             </div>
-            {!isGroup && agentPicker && <div className="flex min-w-0 max-w-full items-center gap-2">
-              <div className="h-5 w-px shrink-0 rounded-full" style={{ backgroundColor: 'var(--td-component-stroke)' }} />
-              {agentPicker}
-            </div>}
-            {!isGroup && <div className="ml-auto flex min-w-0 max-w-full" data-composer-model>
-              <button
-                type="button"
-                ref={modelTrigger}
-                data-model-trigger
-                aria-haspopup="dialog"
-                aria-expanded={openSelect === 'model'}
-                disabled={agentSwitching || modelSwitching}
-                title={displayModelName}
-                onPointerDown={event => {
-                  if (event.button !== 0) return;
-                  event.preventDefault();
-                  toggleModelPopup();
-                }}
-                onKeyDown={event => {
-                  if (event.key !== 'Enter' && event.key !== ' ') return;
-                  event.preventDefault();
-                  toggleModelPopup();
-                }}
-                className={`clab-chip flex h-8 min-w-0 items-center gap-1.5 rounded-lg px-2 text-body ${reasoning?.levels.length ? 'max-w-[min(284px,100%)]' : 'max-w-[min(232px,100%)]'}`}
-                style={{ color: 'var(--td-text-color-primary)' }}
-              >
-                {displayModelId && (
-                  <ModelAvatar id={displayModelId} name={displayModel?.name || displayModelName} provider={displayModel?.providerName ?? shared?.name} size={17} />
-                )}
-                <span className="min-w-0 truncate">{displayModelName}</span>
-                {!!reasoning?.levels.length && (
-                  <span data-model-effort className="shrink-0 rounded px-1.5 py-0.5 text-caption text-[var(--td-text-color-secondary)] bg-[var(--tc-fill-hover)]">
-                    {activeEffort?.label ?? t('chat.input.default')}
-                  </span>
-                )}
-                <ChevronDown size={14} className="shrink-0 text-[var(--td-text-color-secondary)]" />
-              </button>
+            {/* 两个选择器共用剩余空间，窄到放不下时整组换行。不要用未截断的模型名参与外层折行。 */}
+            {!isGroup && <div className="flex min-w-0 flex-[1_1_240px] items-center gap-2" data-composer-pickers>
+              {agentPicker && <>
+                <div data-agent-divider="" className="h-5 w-px shrink-0 rounded-full" style={{ backgroundColor: 'var(--td-component-stroke)' }} />
+                {agentPicker}
+              </>}
+              <div ref={modelChip} data-composer-model
+                className={`ml-auto flex min-w-0 items-center rounded-lg text-body ${reasoning ? 'max-w-[min(284px,100%)]' : 'max-w-[min(232px,100%)]'}`}>
+                <button type="button" ref={modelTrigger} data-model-trigger aria-haspopup="dialog"
+                  aria-expanded={openSelect === 'model' && !openEffort} disabled={agentSwitching || modelSwitching}
+                  title={shared?.available ? displayModelName + '（' + shared.name + '）' : displayModelName}
+                  onPointerDown={event => { if (event.button === 0) { event.preventDefault(); toggleModelPopup(); } }}
+                  onClick={event => { if (event.detail === 0) toggleModelPopup(); }}
+                  className="clab-chip flex h-8 min-w-0 items-center gap-1.5 rounded-lg px-2 text-body text-[var(--td-text-color-primary)]">
+                  {displayModelId && (
+                    <ModelAvatar agentId={modelAgentId} id={displayModelId} name={displayModelName} provider={displayModel?.providerName ?? shared?.name} size={17} />
+                  )}
+                  <span className="min-w-0 truncate">{displayModelName}</span>
+                  {!reasoning && <ChevronDown size={14} className="shrink-0 text-[var(--td-text-color-secondary)]" />}
+                </button>
+                {reasoning && <ModelEffortButton buttonRef={effortTrigger} label={activeEffort?.label}
+                  expanded={openSelect === 'model' && openEffort} disabled={agentSwitching || modelSwitching}
+                  onToggle={() => toggleModelPopup(true)} />}
+              </div>
               {openSelect === 'model' && modelAnchor && (
                 <ModelSelectPopup
+                  agentId={modelAgentId}
+                  reasoningView={openEffort}
+                  onReasoningViewChange={setOpenEffort}
                   models={models}
                   value={selectedModel}
                   configuredModels={configuredModels}
@@ -1331,11 +1314,12 @@ export function ChatInput({
                   onSetModelEnabled={onSetModelEnabled}
                   reasoning={reasoning?.levels.length && onReasoningEffortChange ? {
                     ...reasoning,
+                    modelName: displayModelName,
                     value: activeEffort?.value ?? '',
                     onChange: onReasoningEffortChange,
                   } : undefined}
                   onChange={modelId => {
-                    const next = models.find(model => model.modelId === modelId)?.reasoning;
+                    const next = modelReasoning(modelAgentId, modelId, models, en);
                     if (modelId !== selectedModel && reasoningEffort && !next?.levels.some(level => level.value === reasoningEffort)) {
                       onReasoningEffortChange?.('');
                     }
@@ -1348,33 +1332,17 @@ export function ChatInput({
                     onAddModel?.();
                   }}
                   anchor={modelAnchor}
-                  triggerRef={modelTrigger}
+                  triggerRef={openEffort ? effortTrigger : modelTrigger}
                 />
               )}
             </div>}
               </>
             )}
-            {isGroup && !materialOnly && (
-              <button type="button" className="group-composer-target clab-chip"
-                title={replyHint}
-                aria-label={en ? 'Choose who replies' : '指定回复成员和模型'}
-                aria-haspopup="dialog" aria-expanded={replyMenu} data-group-model-trigger
-                onPointerDown={event => {
-                  if (event.button !== 0) return;
-                  event.preventDefault();
-                  toggleGroupModelMenu();
-                }} onClick={event => { if (event.detail === 0) toggleGroupModelMenu(); }}>
-                {member && <ComposerMemberAvatar member={member} />}
-                <span className={replyModel ? 'max-w-[55%] shrink-0' : undefined}>{replyLabel}</span>
-                {replyModel && <>
-                  <ModelAvatar id={replyModel.modelId} name={replyModel.name} provider={replyModel.providerName} size={17} />
-                  <span title={replyModel.name}>{replyModel.name}</span>
-                </>}
-                <ChevronDown size={14} aria-hidden="true" />
-              </button>
-            )}
+            {mentionMembers && groupControls && <GroupComposerControls controls={groupControls} members={mentionMembers}
+              targets={materialOnly ? [] : mentionedMembers} selections={replySelections} />}
           </div>
         </ChatSender>
+        </div>
         {suggestion.text && <PromptSuggestion text={suggestion.text} accept={acceptSuggestion} />}
       </div>
 
@@ -1420,12 +1388,6 @@ export function ChatInput({
         />
       )}
 
-      {/* 图片附件点击预览（2026-11-20）：缩略卡/消息图共用的 TDesign 灯箱 */}
-      <ImageViewer
-        images={previewing ? [previewing] : []}
-        visible={!!previewing}
-        onClose={() => setPreviewing(null)}
-      />
     </div>
   );
 }

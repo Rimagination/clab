@@ -127,6 +127,16 @@ export function parentOf(sessionId: string): string | undefined {
   return ensureLoaded().get(sessionId);
 }
 
+export function rootTask(sessionId: string): string | undefined {
+  let task: string | undefined;
+  let cursor: string | undefined = sessionId;
+  for (let depth=0; cursor && depth<MAX_DEPTH && tasks.has(cursor); depth++) {
+    task = tasks.get(cursor) || task;
+    cursor = parentOf(cursor);
+  }
+  return task;
+}
+
 export function childrenOf(sessionId: string): string[] {
   const result: string[] = [];
   for (const [child, parent] of ensureLoaded()) {

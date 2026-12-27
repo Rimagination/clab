@@ -7,6 +7,7 @@
  * 只把 providers 换成会记录调用的假探测器。
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentProvider, AgentStatus } from '../server/agents/types.js';
@@ -370,6 +371,93 @@ async function main() {
     const r = await registry.probeSingle('../alpha', { timeoutMs: 1000 });
     assert.equal(r, undefined);
     assert.equal(calls.alpha, 0);
+  });
+
+  await check('外部配置变化只复检对应助手，已就绪时也更新模型清单版本', async () => {
+    const previous = process.env.QWEN_HOME;
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-a177-qwen-'));
+    const settings = path.join(home, 'settings.json');
+    process.env.QWEN_HOME = home;
+    try {
+      const id = 'qwen-code';
+      let ready = false;
+      const calls = installProviders({
+        [id]: { kind: 'acp', probe: async () => ready ? readyStatus() :
+          { ...readyStatus(), availability: 'needs-auth' as const } },
+      });
+      await registry.probeSingle(id);
+      const discover = () => registry.discoverInstalled(new Set());
+      await discover();
+      fs.writeFileSync(settings, '{}');
+      await registry.discoverInstalled(new Set([id]));
+      assert.equal(calls[id], 1);
+      await Promise.all([discover(), discover()]);
+      await discover();
+      assert.equal(calls[id], 2);
+      assert.equal(R.statuses.get(id).availability, 'needs-auth');
+      ready = true;
+      fs.writeFileSync(settings, '{"model":{}}');
+      await discover();
+      assert.equal(R.statuses.get(id).availability, 'ready');
+      const revision = R.statuses.get(id).catalogRevision;
+      fs.unlinkSync(settings);
+      await discover();
+      await discover();
+      assert.equal(calls[id], 4);
+      assert.equal(R.statuses.get(id).catalogRevision, revision + 1);
+    } finally {
+      if (previous === undefined) delete process.env.QWEN_HOME;
+      else process.env.QWEN_HOME = previous;
+      fs.rmSync(settings, { force: true });
+      fs.rmdirSync(home);
+    }
+  });
+
+  await check('外部登录和程序更新等待全部并发发送结束，关闭流后只补检一次', async () => {
+    const previous = process.env.XDG_CONFIG_HOME;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-a177-muse-'));
+    const dir = path.join(root, 'muse');
+    const auth = path.join(dir, 'auth.json');
+    const binaryPath = path.join(root, 'muse');
+    const executable = binaryPath + '.exe';
+    fs.mkdirSync(dir);
+    process.env.XDG_CONFIG_HOME = root;
+    try {
+      const id = 'muse-code';
+      fs.writeFileSync(executable, 'v1');
+      const calls = installProviders({
+        [id]: { kind: 'acp', probe: async () => ({ ...readyStatus(), binaryPath: executable,
+          availability: fs.existsSync(auth) ? 'ready' as const : 'needs-auth' as const }) },
+        alpha: { probe: async () => readyStatus() },
+      });
+      await registry.probeSingle(id);
+      await registry.probeSingle('alpha');
+      const provider = R.providers.get(id);
+      provider.send = async function* () { yield { type: 'text', content: 'test' }; };
+      const first = R.sendWithFallback(id, provider, {});
+      const second = R.sendWithFallback(id, provider, {});
+      await Promise.all([first.next(), second.next()]);
+      fs.writeFileSync(auth, '{}');
+      await first.return();
+      await registry.discoverInstalled(new Set());
+      assert.equal(calls[id], 1);
+      await second.return();
+      await registry.discoverInstalled(new Set());
+      assert.equal(calls[id], 2);
+      assert.equal(R.statuses.get(id).availability, 'ready');
+      fs.writeFileSync(executable, 'updated');
+      await registry.discoverInstalled(new Set());
+      await registry.discoverInstalled(new Set());
+      assert.equal(calls[id], 3);
+      assert.equal(calls.alpha, 1);
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previous;
+      fs.rmSync(auth, { force: true });
+      fs.rmSync(executable, { force: true });
+      fs.rmdirSync(dir);
+      fs.rmdirSync(root);
+    }
   });
 
   console.log(`\nA177 结果：通过 ${passed}，失败 ${failed}`);

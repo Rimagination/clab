@@ -5,6 +5,7 @@
  * 新增一个 Agent = 在 AGENT_DEFS 里加一条 + （若需要新适配器）实现一个 adapter。
  */
 
+import { effortValues, nativeEffort } from '../../shared/model-effort.js';
 import type { AgentDescriptor, AgentEvent, AgentInstall, SendContext } from './types.js';
 import type { VendorComponentId } from './vendorComponents.js';
 import { CLAUDE_SDK_INSTALL_HINT, CLAUDE_SDK_PACKAGE } from './claudeSdkLocator.js';
@@ -341,7 +342,7 @@ export interface SdkSpec {
  *
  * 现在 Qoder 只走 CLI 通道：用户自己装 `qodercli`、自己登录，我们只按子进程调用
  * 本机已安装的可执行文件 —— 不分发其 SDK，也不在进程内加载它。
- * 代价写清楚：plan（只读）档对 Qoder 不再可用，事件粒度退到纯文本。
+ * 支持的 CLI 版本通过工具限制实现只读，结构化事件由 createQoderMapper 解析。
  */
 
 /** 一个 Agent 的完整定义 */
@@ -571,10 +572,8 @@ function geminiApproval(mode: PermissionMode | undefined): string {
  * 五个取值全部来自 `qodercli --help`（1.1.73 实测）：
  *   default / accept_edits / bypass_permissions / dont_ask / auto。
  *
- * ⚠️ 它**没有只读沙箱**（不像 codex 的 `-s read-only`、gemini 的 `plan`）。
- * `plan` 档退化为 `dont_ask`：不发起审批询问、需要授权的工具一律不放行，
- * 结果是「改不了文件」—— 行为上近似只读，但不是沙箱级保证。
- * 因此 `permissions.ts` 的矩阵里 **不把 plan 记为已强制**，UI 会如实提示缺口。
+ * dont_ask 仅拒绝需要审批的操作。只读还要在下方限定工具并关闭额外 MCP，
+ * 由 nativeRestrictions 按版本启用。两个发行版使用相同的参数规则。
  */
 function qoderPermission(mode: PermissionMode | undefined): string {
   switch (mode) {
@@ -611,7 +610,7 @@ function qoderPermission(mode: PermissionMode | undefined): string {
  * 按目标 Agent 分别汇成 `mcp-<agentId>.json`（两者的配置文件、
  * 各自已有的服务名都不一样），硬编码一个 id 会把两个通道搞混。
  */
-function makeQoderCliArgs(agentId: string) {
+function makeQoderCliArgs(agentId: 'qoder' | 'qoder-cn') {
   return function qoderCliArgs(prompt: string, ctx: SendContext): string[] {
     // `--output-format stream-json` 不是为了「更好看」，而是**续接的前提**：
     // 纯文本模式拿不到 `session_id`，没有它下一轮就无从 `-r`。
@@ -628,6 +627,7 @@ function makeQoderCliArgs(agentId: string) {
      * 这里用 `-r`，首轮 id 由 qodercli 自己生成、我们从 init 事件里读。
      */
     if (ctx.resumeToken) args.push('-r', ctx.resumeToken);
+    else if (ctx.chatKind === 'group' && !ctx.groupMember) args.push('--no-session-persistence');
     args.push('--permission-mode', qoderPermission(ctx.permissionMode));
     if (ctx.model) args.push('-m', ctx.model);
     // 思考强度（A62）：官方 IDE 的模型面板上有「思考强度：低/中/高/最大/超高」，
@@ -636,11 +636,17 @@ function makeQoderCliArgs(agentId: string) {
     //   "Invalid reasoning effort: bogus. Valid values are: auto, none, low,
     //    medium, high, xhigh, max, ultracode."
     if (ctx.reasoningEffort) args.push('--reasoning-effort', ctx.reasoningEffort);
+    if (ctx.permissionMode === 'plan') {
+      // "dont_ask" alone still allows pre-approved tools. Limit both the
+      // built-in toolset and MCP, and terminate the variadic flag explicitly.
+      args.push('--strict-mcp-config', '--tools', 'Read', 'Glob', 'Grep', '--', prompt);
+      return args;
+    }
     /* P2：把 OPC 库里从**别的** Agent 共享过来的 MCP 服务指给 qoder。
        零写入 —— 文件生成在 `data/extensions/mcp-<agentId>.json`，只经启动参数传入。
        没有可共享的条目时 `mcpArgsFor` 返回空数组，argv 与改动前完全一致。
        不加 `--strict-mcp-config`：那会忽略用户自己配的、还没导入 OPC 的 MCP。 */
-    args.push(...mcpArgsFor(agentId));
+    if (!ctx.textOnlyRequest) args.push(...mcpArgsFor(agentId));
     /* A176：知识库 kb.search。与扩展分发同机制（`--mcp-config`），
        但配置文件单独命名，避免两条线程互相覆盖；sessionId 由 CLI 子进程
        继承的环境变量注入，不落盘。 */
@@ -648,7 +654,7 @@ function makeQoderCliArgs(agentId: string) {
     /* P5-D：OPC 共享技能。零写入 —— 技能只在共享库保存一份，
        qoder 的 plugin view 用硬链接指向共享库，经 `--plugin-dir` 传入。
        qoder-cli 会自动扫描 plugin 内的 skills/ 子目录。纯净模式不挂载。 */
-    if (!ctx.pureMode) args.push(...skillArgsFor(agentId));
+    if (!ctx.pureMode && !ctx.textOnlyRequest) args.push(...skillArgsFor(agentId));
     args.push(prompt);
     return args;
   };
@@ -1033,7 +1039,7 @@ function mapKimiLine(obj: unknown): AgentEvent | AgentEvent[] | null {
 }
 
 /** pi 的 `--thinking` 取值（`pi --help` 实测：off,minimal,low,medium,high,xhigh,max） */
-const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const PI_THINKING_LEVELS: readonly string[] = effortValues.pi;
 
 // ============= 定义表 =============
 
@@ -1164,6 +1170,14 @@ export function createCodexLineageMapper(errorLabel: string): (obj: unknown) => 
           content,
           isError: item.status === 'failed',
         };
+      }
+      // 部分运行组件会把生图作为原生事件返回。避免把图像正文写入工具日志。
+      case 'image_generation':
+      case 'image_generation_call': {
+        if (started) return { type: 'tool', id, name: 'ImageGeneration', input: {} };
+        if (!done) return null;
+        const failed = item.status === 'failed' || !!item.error;
+        return { type: 'tool_result', toolId: id, isError: failed, content: failed ? '图像生成失败' : '图像生成步骤已结束' };
       }
       case 'web_search': {
         if (started) {
@@ -1638,6 +1652,11 @@ const RAW_DEFS: AgentDefinition[] = [
       // A157：改走 SDK 后 CLI 由平台包自带，全局安装不再是前置条件
       installHint: 'SDK 自带 codex 可执行文件，无需全局安装；运行 codex login 或设置 OPENAI_API_KEY',
     },
+    login: {
+      command: 'codex', args: ['login'],
+      note: '在浏览器中完成 OpenAI 账号授权。',
+      checkedAt: '2026-12-27', checkedFrom: 'Codex CLI 0.166.0 login --help',
+    },
     /**
      * A156：改走官方 `@openai/codex-sdk`（SDK 自带平台二进制，不依赖 PATH）。
      *
@@ -1751,14 +1770,16 @@ const RAW_DEFS: AgentDefinition[] = [
           '--approval-mode',
           geminiApproval(ctx.permissionMode),
         ];
+        // Only an exact session UUID is stable across new chats in this project.
+        if (ctx.groupMember && ctx.resumeToken) {
+          if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(ctx.resumeToken)) {
+            throw new Error('Gemini 会话编号无效，已停止续接。');
+          }
+          args.push('--resume', ctx.resumeToken);
+        }
         if (ctx.model) args.push('-m', ctx.model);
         return args;
       },
-      // A106：gemini **不接** resume，理由是本机 `gemini --help` 实测：
-      // `-r, --resume` 只认 "latest" 或 `--list-sessions` 打出来的**序号**，
-      // 不认 init 事件里的 session_id UUID。硬传 UUID 只会失败；要映射得
-      // 先跑一次 --list-sessions 按项目反查序号，脆弱且 gemini 本机网络
-      // 阻塞无法实测。宁可每轮新开会话，也不接一条跑不通的续接。
       parse: 'jsonl',
       extractResumeToken: (obj) => {
         const o = obj as { type?: string; session_id?: unknown };
@@ -1884,16 +1905,17 @@ cli: {
         // blocks`），没有传的话映射器里那条 `case 'reasoning'` 永远收不到
         // 事件 —— 这正是「descriptor 声明了 eventCapabilities: ['thinking']、
         // 前端却有思考面板」的根因：清单在撒谎。
-        // 它是纯布尔开关，不带取值；`opencode` 没有 reasoning-effort 参数，
-        // 所以 `ctx.reasoningEffort` 在这里没有落点。若某个模型本身不支持
-        // 思考，CLI 不会报错，只是不发事件 —— 前端据此什么都不渲染。
+        // --thinking 仅控制思考内容展示。当前 CLI 在 -m 的 provider/model#variant 中接收推理档位。
         const args = ['run', '--format', 'json', '--thinking'];
         // OpenCode run --auto still honors explicit provider denials.
         if (ctx.permissionMode === 'bypassPermissions' && !ctx.conversationOnly &&
             (!ctx.allowedTools || !restrictsDangerousTools(ctx.allowedTools))) args.push('--auto');
         if (isOpenCodeFreeModel(ctx.model)) args.push('--print-logs', '--log-level', 'ERROR');
         if (ctx.resumeToken) args.push('--session', ctx.resumeToken);
-        if (ctx.model) args.push('-m', ctx.model);
+        if (ctx.model) {
+          const variant = nativeEffort('opencode', ctx.reasoningEffort);
+          args.push('-m', variant ? ctx.model.split('#')[0] + '#' + variant : ctx.model);
+        }
         args.push(prompt);
         return args;
       },
@@ -2009,10 +2031,13 @@ cli: {
         args.push('--permission-mode', claudeApproval(bidi && ctx.permissionMode !== 'plan' ? 'default' : ctx.permissionMode));
         if (ctx.systemPrompt) args.push('--append-system-prompt', ctx.systemPrompt);
         if (ctx.model) args.push('--model', ctx.model);
+        const effort = nativeEffort('claude', ctx.reasoningEffort);
+        if (effort) args.push('--effort', effort);
         // A106：`-r/--resume <session-id>`（claude --help 实测）。
         // 位置有讲究：必须在 --allowedTools **之前** —— 那是 variadic，
         // 会把后面的参数全当成工具名吃掉。
         if (ctx.resumeToken) args.push('--resume', ctx.resumeToken);
+        else if (ctx.chatKind === 'group' && !ctx.groupMember) args.push('--no-session-persistence');
         /* A176：知识库 MCP。双向模式下靠 can_use_tool 放行；非双向靠
            --allowedTools，见下面的追加。 */
         if (ctx.historySearchTool) args.push(...kbMcpArgsFor('claude'));
@@ -2076,6 +2101,11 @@ cli: {
       color: '#5F5E5A',
       command: 'hermes-acp',
       installHint: 'Hermes 通过 ACP（stdio JSON-RPC）接入，需 hermes-acp 可执行文件',
+    },
+    login: {
+      command: 'hermes-acp', args: ['--setup'], ptyRequired: true,
+      note: '选择模型服务并按提示授权。',
+      checkedAt: '2026-12-27', checkedFrom: 'hermes-acp 0.19.0 --help',
     },
     // Hermes 的 bin 目录不在 PATH 中，需要显式加入搜索
     extraPaths: ['%LOCALAPPDATA%\\hermes\\bin', '~/.hermes/bin', '~/.hermes/hermes-agent/venv/bin', '~/.hermes/hermes-agent/venv/Scripts'],
@@ -2166,16 +2196,18 @@ cli: {
       // 本机 2026-10-18 实测确认可用（见下方 cli.buildArgs 的注释）。
       installHint: '安装 Cursor Agent CLI：在 Cursor 官网下载安装器（会落到 %LOCALAPPDATA%\\cursor-agent）',
     },
+    login: {
+      command: 'cursor-agent', args: ['login'],
+      checkedAt: '2026-12-27', checkedFrom: 'Cursor 2026.12.23 login --help',
+    },
     cli: {
       // 二进制名不是 `cursor`。`cursor` 是 **IDE 启动器**（--help 全是开窗口 /
       // diff / 加文件夹，没有 agent 模式），真正的 Agent CLI 叫
       // `cursor-agent`（同目录有别名 `agent`），装在 %LOCALAPPDATA%\cursor-agent。
       // PATH 里两者都有，取错就只是个「能打开 IDE 的按钮」。
       //
-      // A210：`agent` 是同一份安装里确证存在的别名（本机实测），补进数组
-      // 让「只装了新版 / PATH 里只有别名」的用户也能被探测到。顺序不能反：
-      // `cursor-agent` 优先，别名兜底。
-      bin: ['cursor-agent', 'agent'],
+      // 短别名 agent 只在 Cursor 专属目录中查找，避免启动其他同名程序。
+      bin: 'cursor-agent',
       buildArgs: (prompt, ctx) => {
         // 全部开关来自 2026-10-18 本机 `cursor-agent --help` 实测，
         // 并用一次真实调用验证过 stream-json 的行结构（见 mapLine）。
@@ -2222,7 +2254,7 @@ cli: {
       },
     },
     // cursor-agent 装在 PATH 之外（%LOCALAPPDATA%\cursor-agent），必须显式加搜索路径
-    extraPaths: ['%LOCALAPPDATA%\\cursor-agent'],
+    extraPaths: ['%LOCALAPPDATA%\\cursor-agent', '~/.cursor/bin', '~/.local/share/cursor-agent'],
     authEnvs: ['CURSOR_API_KEY'],
     // 登录态在 ~/.cursor 下（实测 apiKeySource="login" 时该目录有这两个文件）
     authFiles: ['.cursor/agent-cli-state.json', '.cursor/cli-config.json'],
@@ -2303,7 +2335,7 @@ cli: {
     // 只走 CLI 通道。曾经这里有 `sdk: { flavor: 'qoder-intl' }`（A76），
     // 2026-10-30 因授权依据不足移除，理由见上面 `SdkSpec` 那段注释。
     // qodercli 装在 PATH 之外，必须显式加搜索目录（目录名与可执行名同名）
-    extraPaths: ['%USERPROFILE%\\.qoder\\bin\\qodercli', '%USERPROFILE%\\.qoder\\bin'],
+    extraPaths: ['%USERPROFILE%\\.qoder\\bin\\qodercli', '%USERPROFILE%\\.qoder\\bin', '~/.qoder-cli/bin'],
     probeBudgetMs: 8_000,
     authEnvs: ['QODER_PERSONAL_ACCESS_TOKEN'],
     login: {
@@ -2327,16 +2359,8 @@ cli: {
      * 实测 `product="qodercn"`、未登录。一个子进程只能持一份凭据，合并成一条
      * 就是「切了等于没切」的假控件。
      *
-     * ## 诚实边界：本机验不了
-     *
-     * 这台机器上：`~/.qoder-cn` 存在但**未登录**，`bin/` 下**没有 `qoderclicn`**
-     * （只有 7zr.exe 与 qoder-cn-computer-use）。所以这条只能做到
-     * 「接得上、验不了」：
-     *   - 包名 / CLI 名 / PAT 变量名三处差异来自官方 npm 包元数据与 README
-     *     （`@qodercn-ai/qodercn-agent-sdk` 1.0.55 确实存在，两份 README 逐节同构）；
-     *   - **但 `qoderclicn` 的实际安装路径、配置根目录没有实测**，下面
-     *     `extraPaths` / `authFiles` 按国际版同构推断，两个候选目录都搜。
-     * 等有 CN 账号时先 `qoderclicn --help` 核对一遍，再把这行注释改掉。
+     * qoderclicn 1.2.6 在隔离配置下验证过参数解析，账号、配置和历史独立。
+     * https://docs.qoder.cn/cli/cli-reference
      */
     descriptor: {
       id: 'qoder-cn',
@@ -2351,30 +2375,19 @@ cli: {
       authScope: 'qoder.cn',
       authScopeName: 'Qoder CN 账号',
       capabilities: ['chat', 'code', 'write', 'tools'],
-      // 与国际版同步（A163）。同样是**推断**：CN 版没有可执行文件可测，
-      // 依据是两份 README 参数表同构。若哪天实测发现 CN 版不给
-      // thinking / tool 事件，把这里退回 `[]`，别让它画出空的折叠条。
       eventCapabilities: ['thinking', 'tool', 'usage'],
       description:
-        '阿里 Qoder 国内版（qoder.cn），账号与积分独立；经本机 qoderclicn 接入，本机无 CN 账号未实测',
+        '通过本机 Qoder CN CLI 聊天，使用独立的国内账号和积分。',
       // 与国际版同一个品牌，复用同一套 logo 资源（不另画一个不存在的图形）
       icon: 'qoder',
       color: '#444441',
       command: 'qoderclicn',
-      installHint:
-        '安装 Qoder CN 桌面端后使用其自带 CLI（qoderclicn）登录；' +
-        '本机尚未检测到该命令，安装路径按国际版同构推断（未实测）',
-      // A71 要求每条都给结构化获取方式。这里只能是 `unknown`：
-      // 官方没有给 CN 版 CLI 一个独立的下载页/安装命令（桌面端装完自带），
-      // 我们也没核实到 —— 那就**不画按钮**，只写说明。
-      // 画一个「去下载」按钮指向猜出来的地址，比不画更糟。
-      install: {
-        method: 'unknown',
-        note: '安装 Qoder CN 桌面端后，用其自带 CLI（qoderclicn）登录；本机未检测到该命令',
-        checkedAt: '2026-10-22',
-        checkedFrom:
-          '本机 ~/.qoder-cn 目录实查 + npm 包 @qodercn-ai/qoderclicn 元数据；官方独立安装入口未核实，故 method=unknown',
-      },
+      installHint: '安装官方 Qoder CN CLI，然后在 Clab 重新探测并使用国内账号授权。',
+    },
+    login: {
+      command: 'qoderclicn', args: ['login'],
+      note: '使用 Qoder 国内账号完成授权。',
+      checkedAt: '2026-12-27', checkedFrom: 'Qoder CN 1.2.6 login --help',
     },
     cli: {
       // CN 版 CLI 的可执行名是 `qoderclicn`（npm 包 @qodercn-ai/qoderclicn
@@ -2384,19 +2397,14 @@ cli: {
       // 它同样可能是 CN 版 IDE 启动器，未经真机 `-p` 验证不写死。
       bin: 'qoderclicn',
       buildArgs: makeQoderCliArgs('qoder-cn'),
-      // A163：与国际版同步改 jsonl + `-r` 续接。**这一条是推断，不是实测** ——
-      // 本机没有 CN 账号、也没有 `qoderclicn` 可执行文件，无法验证
-      // `--output-format stream-json` 与 `-r` 在 CN 版上是否同构。
-      // 依据是两份 README 逐节同构、参数表一致（见上面 buildArgs 的说明）。
-      // 判据留在这里：哪天装上 CN 版，第一件事跑
-      //   `qoderclicn -p -o stream-json "say hi"`
-      // 看有没有 `system/init` + `session_id`；没有就把这两行退回 `text`。
+      // 复用流式解析，续接令牌仍属于当前发行版的账号。
       parse: 'jsonl',
       createMapper: createQoderMapper,
       extractResumeToken: qoderResumeToken,
       // 与国际版同口径：走默认 6 小时总墙钟兜底 + 15 分钟静默看门狗。
     },
     // 只走 CLI 通道（理由同国际版，见 `SdkSpec` 那段注释）。
+    probeBudgetMs: 8_000,
     // 两个候选目录都搜：`~/.qoder-cn/bin/qoderclicn`（与 `~/.qoder/bin/qodercli`
     // 同构）以及 `~/.qoder-cn/bin`。哪个都不在就是没装，不做更多猜测。
     extraPaths: ['%USERPROFILE%\\.qoder-cn\\bin', '%USERPROFILE%\\.qoder-cn\\bin\\qoderclicn'],
@@ -2435,13 +2443,12 @@ cli: {
       // 模型名这一栏容易踩坑：方舟的「模型」既可以是模型名，也可以是你在
       // 控制台创建的**推理接入点 ID**（ep-xxxx）。用接入点才能带上你自己
       // 调的并发与计费配置，所以优先引导用户填 ep-。
-      installHint: '设置环境变量 ARK_API_KEY（火山方舟控制台获取）。模型名填推理接入点 ID（ep-xxxx）或模型名，如 doubao-1.5-pro-32k',
+      installHint: '配置火山方舟 API Key 后刷新模型，选择当前账号的对话模型。',
     },
     http: {
       dialect: 'openai',
       url: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
       host: 'ark.cn-beijing.volces.com',
-      defaultModel: 'doubao-1.5-pro-32k',
     },
     authEnvs: ['ARK_API_KEY', 'DOUBAO_API_KEY'],
     backendHosts: ['ark.cn-beijing.volces.com'],
@@ -2450,7 +2457,7 @@ cli: {
       keyEnv: ['ARK_API_KEY', 'DOUBAO_API_KEY'],
       // A105：同 Kimi —— 豆包桌面 App 的登录态与方舟 API Key 是两套东西，
       // 用户装了 App、登了号，看到「未登录」只会更困惑。
-      hint: '火山方舟控制台创建 API Key（与豆包桌面 App 的登录态不通用）；模型可填推理接入点 ID（ep-xxxx）或 doubao-1.5-pro-32k',
+      hint: '在火山方舟控制台创建 API Key，配置后刷新模型。豆包桌面 App 的登录状态不通用。',
     },
   },
   {
@@ -2477,6 +2484,11 @@ cli: {
       command: 'zcode',
       installHint:
         '安装 ZCode 桌面版后可使用它的本机配置，或到 Clab 设置 → 登录配置绑定第三方共享配置。',
+    },
+    login: {
+      command: 'zcode', args: ['login'],
+      note: '选择 Z.AI 或 BigModel，再到浏览器授权。',
+      checkedAt: '2026-12-27', checkedFrom: 'ZCode 桌面版内置引擎 0.18.4 --help',
     },
     cli: {
       bin: 'zcode',
@@ -2555,13 +2567,12 @@ cli: {
       icon: 'kimicode',
       color: '#26215C',
       command: 'Moonshot API',
-      installHint: '设置环境变量 MOONSHOT_API_KEY（platform.moonshot.cn 获取）。默认模型 kimi-k2-0905-preview，可在会话中改',
+      installHint: '配置 Moonshot 开放平台 API Key 后刷新模型，选择当前账号的对话模型。',
     },
     http: {
       dialect: 'openai',
       url: 'https://api.moonshot.cn/v1/chat/completions',
       host: 'api.moonshot.cn',
-      defaultModel: 'kimi-k2-0905-preview',
     },
     authEnvs: ['MOONSHOT_API_KEY', 'KIMI_API_KEY'],
     backendHosts: ['api.moonshot.cn'],
@@ -2601,6 +2612,11 @@ cli: {
       installHint:
         'npm i -g @earendil-works/pi-coding-agent，然后在交互模式用 /login 或设置 provider 的 API Key（如 DEEPSEEK_API_KEY）',
     },
+    login: {
+      command: 'pi', args: ['--no-session'], ptyRequired: true,
+      note: '启动后点「选择服务商」，再选择账号。',
+      checkedAt: '2026-12-27', checkedFrom: 'Pi 1.11.0 --help 和交互登录菜单',
+    },
     // P5：实测 `pi --version` 冷启动 2992ms（热态 1974ms），默认 3s 预算
     // 卡边缘——放宽到 10s，让这个能用的 Agent 不再被误标「存在异常」。
     // 2026-11-21 实活复测：探测全链 7487ms（.cmd shim → node 冷启动），
@@ -2609,17 +2625,23 @@ cli: {
     cli: {
       bin: 'pi',
       buildArgs: (prompt, ctx) => {
-        // `--mode json`：JSONL 事件流（session 头 + message_update / tool_execution_*）。
-        // `-p`：非交互单次执行。
-        //
-        // ⚠️ 实测（0.82.1）：pi **会读 stdin**。终端里直接跑会停在等输入，
-        //    只有 stdin 被关闭时才正常退出。我们的 CLI 适配器固定
-        //    stdio=['ignore',...]，等价于 /dev/null，所以这里不需要额外参数；
-        //    但**不要**为了「喂 stdin」改成 pipe —— 那会让 pi 永久挂住。
-        const args = ['-p', '--mode', 'json'];
+        // Only RPC keeps stdin open. Both modes use the same tool limits,
+        // provider, session and model arguments.
+        const rpc = ctx.inputFormat === 'pi-rpc';
+        const args = rpc ? ['--mode', 'rpc'] : ['-p', '--mode', 'json'];
+        if (ctx.permissionMode === 'plan' || ctx.permissionMode === 'acceptEdits' ||
+            ctx.conversationOnly || ctx.allowedTools?.length === 0) {
+          // Pi's --tools alone retains MCP servers. Disable discovery and
+          // project extensions too. Explicit provider-only extensions still load.
+          args.push('--no-mcp', '--no-extensions', '--no-approve');
+          if (ctx.conversationOnly || ctx.allowedTools?.length === 0) args.push('--no-tools');
+          else args.push('--tools', ctx.permissionMode === 'plan'
+            ? 'read,grep,find,ls' : 'read,grep,find,ls,edit,write');
+        }
         // 续接：session 头里的 id 就是它自己的项目会话 id，
         // `--session-id` 的语义是「用这个 id，没有就新建」—— 幂等，正好适合我们。
         if (ctx.resumeToken) args.push('--session-id', ctx.resumeToken);
+        else if (ctx.chatKind === 'group' && !ctx.groupMember) args.push('--no-session');
         if (ctx.piProviderRuntime && ctx.model) {
           args.push('--extension', ctx.piProviderRuntime.extensionPath, '--provider', ctx.piProviderRuntime.providerId);
         }
@@ -2631,8 +2653,8 @@ cli: {
         }
         // 共享技能库：pi 原生支持 --skill <dir>（可重复，直接指向共享库），
         // 不往用户 ~/.pi 目录复制任何文件。纯净模式不挂载。
-        if (!ctx.pureMode) args.push(...skillArgsFor('pi'));
-        args.push(prompt);
+        if (!ctx.pureMode && !ctx.textOnlyRequest) args.push(...skillArgsFor('pi'));
+        if (!rpc) args.push(prompt);
         return args;
       },
       parse: 'jsonl',
@@ -2642,7 +2664,9 @@ cli: {
       // 到 20 分钟，其余 CLI 仍吃全局 15 分钟默认。
       idleTimeoutMs: 20 * 60 * 1000,
       extractResumeToken: obj => {
-        const o = obj as { type?: string; id?: unknown };
+        const o = obj as { type?: string; id?: unknown; command?: string; data?: { sessionId?: unknown } };
+        if (o.type === 'response' && o.command === 'get_state' && o.id === 'state' &&
+            typeof o.data?.sessionId === 'string') return o.data.sessionId;
         return o.type === 'session' && typeof o.id === 'string' ? o.id : null;
       },
     },
@@ -2739,6 +2763,11 @@ cli: {
       command: 'kimi',
       installHint:
         'irm https://code.kimi.com/kimi-code/install.ps1 | iex（落到 %USERPROFILE%\\.kimi-code\\bin），然后 kimi login 完成登录',
+    },
+    login: {
+      command: 'kimi', args: ['login'],
+      note: '在 Kimi Code 授权页确认设备码。',
+      checkedAt: '2026-12-27', checkedFrom: 'Kimi Code CLI 2.11.0 login --help',
     },
     cli: {
       bin: 'kimi',
@@ -2914,8 +2943,10 @@ cli: {
     cli: {
       bin: 'deveco',
       buildArgs: (prompt, ctx) => {
-        // `deveco run --help` 与 `opencode run --help` 逐字一致（0.3.1-stable 实测）。
+        // CliAdapter checks the actual binary's run --help before launching.
         const args = ['run', '--format', 'json', '--thinking'];
+        if (ctx.permissionMode === 'bypassPermissions' && !ctx.conversationOnly &&
+            (!ctx.allowedTools || !restrictsDangerousTools(ctx.allowedTools))) args.push('--auto');
         if (ctx.resumeToken) args.push('--session', ctx.resumeToken);
         if (ctx.model) args.push('-m', ctx.model);
         if (ctx.reasoningEffort) args.push('--variant', ctx.reasoningEffort);
@@ -2955,6 +2986,10 @@ cli: {
       command: 'grok',
       installHint:
         '官方安装脚本为 Unix 版（curl -fsSL https://x.ai/cli/install.sh | bash）；Windows 官方命令未核实到，装好后运行 grok login',
+    },
+    login: {
+      command: 'grok', args: ['login'],
+      checkedAt: '2026-12-27', checkedFrom: 'Grok 1.0.116 login --help',
     },
     cli: {
       bin: 'grok',
@@ -3047,6 +3082,11 @@ cli: {
       installHint:
         'CodeBuddy 官网 www.codebuddy.cn 或官方仓库 cnb.cool/codebuddy/codebuddy-code 获取 CLI（命令 codebuddy / cbc）',
     },
+    login: {
+      command: 'codebuddy', ptyRequired: true,
+      note: '确认专用空目录后，按提示选择账号。也可在 Clab 填写 API Key。',
+      checkedAt: '2026-12-27', checkedFrom: 'CodeBuddy Code 2.192.0 首次运行引导',
+    },
     acp: { args: ['--acp'], probeSession: true },
     authEnvs: ['CODEBUDDY_API_KEY'],
     credential: {
@@ -3054,9 +3094,30 @@ cli: {
       baseUrlEnv: 'CODEBUDDY_BASE_URL',
       hint: 'BYOK 模型通道会同时写入 models.json 模型清单并注入这两个变量；单独填写 Key 时请一并填 API 地址',
     },
-    extraPaths: ['%LOCALAPPDATA%\\codebuddy\\bin', '%LOCALAPPDATA%\\Programs\\codebuddy\\bin'],
+    extraPaths: ['%LOCALAPPDATA%\\codebuddy\\bin', '%LOCALAPPDATA%\\Programs\\codebuddy\\bin', '~/.codebuddy/bin'],
     modelSelection: 'client',
     probeBudgetMs: 45_000,
+  },
+  {
+    descriptor: {
+      id: 'mimo-desktop',
+      name: 'MiMo',
+      vendor: '小米',
+      kind: 'mcp',
+      family: 'xiaomi-mimo',
+      familyName: '小米 MiMo',
+      surface: 'desktop',
+      region: 'cn',
+      regionName: '中国站',
+      authScope: 'mimo-desktop',
+      authScopeName: 'MiMo Desktop 登录账号',
+      capabilities: ['chat', 'write'],
+      eventCapabilities: [],
+      description: '通过 MiMo Desktop 收发单聊和群聊消息。模型和工具权限由桌面会话管理。',
+      icon: 'mimo-desktop',
+      color: '#151515',
+      installHint: '打开并登录 MiMo Desktop，创建专用会话后回到这里选择。',
+    },
   },
   {
     descriptor: {
@@ -3230,8 +3291,8 @@ cli: {
  * 拆成结构化字段后，每段只有一个用途：`command` 整行可复制、`note` 是装完之后
  * 的动作、`url` 是核实过的官方页。**只复制不代跑**的理由见 PLAN-AGENT-INSTALL §3。
  *
- * 单独放一张表还有个实际好处：这张表是"往用户机器装东西"的唯一入口，
- * 审计时只看这一处就够；散在 14 个长块里，改一次要翻 1600 行。
+ * 本表仅用于手动指引。受管安装源见 runtimeFiles 和 vendorComponents，
+ * 受管安装不读取或执行这些指引中的命令。
  *
  * ## 核实记录（2026-10-22）
  *
@@ -3251,9 +3312,7 @@ cli: {
  *
  * ## 宁可缺，不许假
  *
- * `zcode` 与 `hermes` **没有 `url`**：zcode 只通过 ZCode 桌面版分发（本应用不代管
- * 它的引擎与模型配置），hermes 我们没核实到可信的公开下载页。这两条界面上
- * **不画按钮**，只写说明 —— 画一个点下去 404 的按钮比不画更糟。
+ * ZCode 使用官方桌面版，Hermes 的 ACP 组件由 Clab 在专用目录内安装。
  */
 const CHECKED = '2026-10-22';
 
@@ -3300,6 +3359,16 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
   },
 
   // ── npm 全局包：要求本机有 Node ──────────────────────────────
+  'qoder-cn': {
+    method: 'npm',
+    pkg: '@qodercn-ai/qoderclicn',
+    command: 'npm i -g @qodercn-ai/qoderclicn',
+    url: 'https://docs.qoder.cn/cli/installation',
+    requires: 'node',
+    note: '安装后运行 qoderclicn login 登录国内账号。',
+    checkedAt: '2026-12-27',
+    checkedFrom: 'Qoder CN 安装与升级文档及 @qodercn-ai/qoderclicn 1.2.6 的命令入口',
+  },
   codex: {
     method: 'npm',
     pkg: '@openai/codex',
@@ -3392,29 +3461,26 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
   zcode: {
     method: 'installer',
     requires: 'none',
-    // 故意不给 url：ZCode 只随桌面版分发，本应用不代管它的引擎与模型配置。
-    // 核实不到可信的独立下载页，就不画按钮（画一个 404 比不画更糟）。
-    note: '随 ZCode 桌面版分发。安装后把引擎加入 PATH，可沿用本机配置，或在 Clab 的登录配置中绑定共享配置。',
-    checkedAt: CHECKED,
-    checkedFrom: '本机 ~/.zcode 为桌面版留下的配置；未找到可核实的独立下载页',
+    url: process.platform === 'win32' && process.arch === 'x64'
+      ? 'https://cdn-zcode.z.ai/zcode/electron/releases/4.2.1/windows-x64/ZCode-4.2.1-win-x64.exe'
+      : 'https://zcode.z.ai/cn/docs/install',
+    note: '从官网安装 ZCode 桌面版，回到 Clab 即可检测内置引擎并登录。也可以在 Clab 绑定共享模型。',
+    checkedAt: '2026-12-27',
+    checkedFrom: 'ZCode 官方安装页及 4.2.1 Windows x64 安装包，实测 SHA-512 匹配且 Windows 签名有效',
   },
   'deepseek-harness': {
     method: 'installer',
     requires: 'none',
-    // 不给 url：没有核实到可写进白名单的独立下载页，界面不画「去下载」。
-    // 本机桌面版已实测能作为 node 解释器跑内置 cli.js 的 ACP profile
-    // （2026-11-24 探针）；安装目录由官方安装器决定，OPC 从快捷方式反推。
-    note: '安装 DeepSeek Harness 桌面版后，Clab 会通过桌面快捷方式找到安装目录，并通过 ACP 接入',
-    checkedAt: '2026-11-24',
-    checkedFrom:
-      '本机桌面版实测：exe 以 ELECTRON_RUN_AS_NODE=1 启动 dsh-desktop-host 内置 cli.js 的 ACP profile；未核实到可公开给出的独立下载页，故不画按钮',
+    note: '可复用 DeepSeek Harness 桌面版，或在 Clab 安装独立组件并绑定共享模型。',
+    checkedAt: '2026-12-27',
+    checkedFrom: '桌面版内置入口及 @deepseek-ai/dsh 0.3.0-rc.5 均实测通过 ACP 握手',
   },
   hermes: {
     method: 'unknown',
     requires: 'none',
-    note: '需要 hermes-acp 可执行文件；本应用未收录可核实的官方安装入口',
-    checkedAt: CHECKED,
-    checkedFrom: '定义里只有 extraPaths（%LOCALAPPDATA%\\hermes\\bin），没有官方 URL',
+    note: 'Clab 可安装 Hermes 的 ACP 组件，并在应用内连接模型服务。',
+    checkedAt: '2026-12-27',
+    checkedFrom: 'PyPI hermes-agent[acp] 0.19.0 实装和 ACP 握手',
   },
 
   // ── 2026-12 补齐：对齐 OPC 生态调研 / ACP Registry ─────────────
@@ -3453,6 +3519,14 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     checkedAt: '2026-12-23',
     checkedFrom:
       'npm view @tencent-ai/codebuddy-code（2.191.6，homepage cnb.cool/codebuddy/codebuddy-code）；官网 https://www.codebuddy.cn/ 与仓库页直连 200；本机 codebuddy.exe 2.191.1 实测 --acp 跑通 BYOK',
+  },
+  'mimo-desktop': {
+    method: 'installer',
+    url: 'https://mimo.xiaomimimo.com/desktop/',
+    requires: 'none',
+    note: '打开并登录 MiMo Desktop，创建专用会话，然后回到 MiMo 名片选择单聊和群聊对应的会话。',
+    checkedAt: '2026-12-27',
+    checkedFrom: 'https://mimo.mi.com/docs/zh-CN/integration/mimo-desktop',
   },
   'mimo-code': {
     method: 'installer',
@@ -3589,13 +3663,17 @@ export const INSTALL_HOSTS = [
   'antigravity.google',
   'code.kimi.com',
   'cursor.com',
+  'zcode.z.ai',
+  'cdn-zcode.z.ai',
   'qoder.com',
+  'docs.qoder.cn',
   'www.trae.com.cn',
   'docs.github.com',
   'gitcode.com',
   'static.devin.ai',
   'www.codebuddy.cn',
   'mimo.xiaomi.com',
+  'mimo.xiaomimimo.com',
   'www.minimaxi.com',
   'dev.meta.ai',
   ...PROVIDER_CONTACT_HOSTS,
@@ -3691,6 +3769,7 @@ export function eventSourceOf(def: AgentDefinition | undefined): EventSource | u
   if (
     def.descriptor.kind === 'sdk' ||
     def.descriptor.kind === 'acp' ||
+    def.descriptor.kind === 'mcp' ||
     def.descriptor.kind === 'http'
   ) {
     return 'native';

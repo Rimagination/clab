@@ -8,6 +8,7 @@ import { v4 as uuidv4 } from "uuid";
 import path from "path";
 import { registerLocalWorkspaceGit } from './workspace-git.js';
 import { registerWorkbenchRoutes } from './workbench.js';
+import { desktopMonitorTasks } from './desktop-monitor.js';
 import { registerSessionOrganizer } from './session-organizer.js';
 import { registerFleetRoutes } from './fleet.js';
 import { registerSessionTransferRoutes } from './session-transfer.js';
@@ -193,7 +194,7 @@ import { registerAgentCredentialRoutes } from "./routes/agent-credentials.js";
 import { registerSharedProviderRoutes } from "./routes/shared-providers.js";
 import { serviceContacts } from "./agents/serviceContacts.js";
 import { contactAgentId } from "../shared/shared-providers.js";
-import { boundProvider, sharedModelValue } from "./shared-providers.js";
+import { boundModelValue } from "./shared-providers.js";
 import { registerUserProfileRoutes } from "./routes/user-profile.js";
 import { registerAvatarRoutes } from "./routes/avatars.js";
 import { registerPreferencesRoutes } from "./routes/preferences.js";
@@ -207,6 +208,7 @@ import { registerImBindings, registerImIngress } from './im-bridge.js';
 import { createWechatChannel } from './wechat-channel.js';
 import { registerSessionRoutes } from "./routes/sessions.js";
 import { registerCustomAgentRoutes } from "./routes/custom-agents.js";
+import { registerNativeActivity } from './library/native-activity.js';
 import { registerLibraryRoutes } from "./routes/library.js";
 import { startUsageBackfill } from "./library/usage-bootstrap.js";
 import { registerKnowledgeRoutes } from "./routes/knowledge.js";
@@ -218,6 +220,7 @@ import { localBindAddress, localManagement } from './local-access.js';
 import { createHostedConnect } from './hosted-connect.js';
 import { listResearchAttention, startResearchQueue, stopResearchQueue } from './research-queue.js';
 import { startAssistantWatch } from './assistant-attention.js';
+import { startDailyReview } from './assistant/review.js';
 import { recheckUpdatedCredentials, startAgentHealthChecks, stopAgentHealthChecks } from './agents/canary.js';
 import { startA2AFromConfig } from "./a2a/server.js";
 import { registerRagRoutes } from "./routes/rag.js";
@@ -367,6 +370,7 @@ const PORT = process.env.PORT !== undefined ? Number(process.env.PORT) : 3000;
 
 // Middleware
 //
+app.use(['/api/agents/login-terminal', '/api/agent-runtimes', '/api/vendor-components'], localManagement);
 app.use(['/api/remote-access', '/api/fleet', '/api/session-transfer', '/api/ssh-schedules', '/api/ssh-workspace', '/api/session-organizer'], localManagement);
 // IM callbacks authenticate their own binding. Parse larger payloads only after local authentication.
 app.use('/api/im/replies', express.json());
@@ -948,6 +952,7 @@ registerCustomAgentRoutes(app, {
 
 // 统一会话库 + 项目记忆读接口（Clab v1）。
 registerLibraryRoutes(app);
+registerNativeActivity(app);
 // 统一只读知识查询网关（论文证据 / 会话知识库 / 记忆）。
 registerKnowledgeRoutes(app);
 // A2A 协作节点：本机设置/启停接口（对端只走独立 A2A server）。
@@ -1026,6 +1031,9 @@ registerModelRouteRoutes(app);
 registerSessionRoutes(app);
 registerLocalWorkspaceGit(app);
 registerWorkbenchRoutes(app);
+app.get('/api/desktop-monitor', localManagement, (_req, res) => {
+  res.set('Cache-Control', 'no-store').json({ tasks: desktopMonitorTasks() });
+});
 registerFleetRoutes(app, sshHosts.fleet);
 const organizer = registerSessionOrganizer(app, sshHosts.fleet);
 registerSessionTransferRoutes(app, sshHosts.fleet);
@@ -1216,10 +1224,7 @@ try {
 //  2) 后台预热一次（CLI 枚举约 2 秒），让第一次打开模型菜单不必等。
 setCatalogModelLookup(isCatalogModel);
 setStaleCatalogModelLookup(isStaleCatalogModel);
-setBoundModelLookup(id => {
-  const provider = boundProvider(id);
-  return provider && sharedModelValue(id, provider);
-});
+setBoundModelLookup(boundModelValue);
 ensureCatalogLoaded();
 
 server = app.listen(PORT, HOST, () => {
@@ -1249,6 +1254,7 @@ server = app.listen(PORT, HOST, () => {
   startScheduler({ port: actualPort, host: HOST });
   startResearchQueue(actualPort, localToken);
   srv.once('close', startAssistantWatch(listResearchAttention));
+  srv.once('close', startDailyReview());
   srv.once('close', startPullRequestWatch(checkPullRequestWatches));
   srv.once('close', organizer.start());
   srv.once('close', startUsageBackfill());

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Copy, Download, Pause, Play, RotateCw } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
-import { CHAT_AUDIO_PATH, chatAudioFile } from '../../shared/chat-media';
+import { chatFileUrl } from '../../shared/chat-files';
+import { chatAudioFile } from '../../shared/chat-media';
 import { mediaTime, saveChatFile } from '../answer/media';
 import { copyText } from '../clipboard';
 import { useTranslation } from '../i18n';
@@ -27,7 +28,7 @@ export function AnswerAudio({ source, label, note, messageId }: AudioProps) {
   const filename = path.split('/').at(-1) || label;
   const name = label || filename;
   const format = filename.split('.').pop()?.toUpperCase();
-  const url = CHAT_AUDIO_PATH + '?' + new URLSearchParams({ messageId, source });
+  const url = chatFileUrl(messageId, source, 'audio');
   const failed = status === 'failed';
   const button = failed ? t('chat.answer.retryVideo') : t(playing ? 'chat.answer.audioPause' : 'chat.answer.audioPlay', { name });
   const timestamp = mediaTime(time) + ' / ' + mediaTime(duration);
@@ -43,6 +44,8 @@ export function AnswerAudio({ source, label, note, messageId }: AudioProps) {
     observer.observe(element.parentElement);
     return () => observer.disconnect();
   }, []);
+
+  if (!url) return null;
 
   function toggle() {
     const element = player.current;
@@ -61,6 +64,7 @@ export function AnswerAudio({ source, label, note, messageId }: AudioProps) {
   }
 
   async function save() {
+    if (!url) return;
     setSaving(true);
     try {
       await saveChatFile(url, filename, 'audio/');

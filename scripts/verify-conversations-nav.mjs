@@ -7,6 +7,7 @@
  *   3. 筛选弹层「项目」页签支持项目搜索与选择，生效后显示可移除筛选标签；
  *   4. 旧 `/projects` 落到 `/`；`/projects/:id` 重定向到带 `?project=<path>` 的会话列表；
  *      带 `task` 的旧任务链接直接进入任务会话工作区，返回键回到项目筛选后的会话列表。
+ *   5. 来回切换本机会话时，正文和输入框一起切换，草稿互不串用。
  *
  * 运行：node scripts/verify-conversations-nav.mjs（需先 npm run build）
  */
@@ -57,12 +58,12 @@ const SESSIONS = [
   {
     id: 's1', title: '重构会话导航', agent_id: 'a1', model: 'm1', kind: 'chat',
     project_id: 'p-clab', cwd: CLAB_DIR, created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(), messageCount: 0,
+    updated_at: new Date(Date.now() - 38 * 60000).toISOString(), messageCount: 1,
   },
   {
     id: 's2', title: '整理研究资料', agent_id: 'a1', model: 'm1', kind: 'chat',
     project_id: 'p-assistant', cwd: ASSISTANT_DIR, created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(), messageCount: 0,
+    updated_at: new Date().toISOString(), messageCount: 2, preview: '已核对三份研究资料。',
   },
 ];
 const LOCAL_ROWS = [
@@ -72,7 +73,12 @@ const LOCAL_ROWS = [
   },
   {
     conv_key: 'lc2', title: '本机历史论文笔记', agent: 'zcode', project_dir: ASSISTANT_DIR,
+    preview: '已核对三份研究资料。',
     archived: 0, updated_at: new Date().toISOString(),
+  },
+  {
+    conv_key: 'lc3', title: '归档的讨论', agent: 'zcode', project_dir: CLAB_DIR,
+    archived: 1, updated_at: new Date().toISOString(),
   },
 ];
 const TASK = { id: 't-1', title: '任务一', status: 'running', runs: [{ id: 'r1', sessionId: 's1' }] };
@@ -99,14 +105,27 @@ const browser = await chromium.launch({ executablePath: CHROME, headless: true }
 
 async function newPage({ viewport = { width: 1440, height: 900 }, theme = 'light' } = {}) {
   const ctx = await browser.newContext({ viewport, deviceScaleFactor: 1 });
+  const sessions = [...SESSIONS, { ...SESSIONS[0], id: 's3', title: '整理发版清单',
+    archived_at: new Date().toISOString(), preview: '已核对本次更新和回滚步骤。' }];
+  const localRows = structuredClone(LOCAL_ROWS);
   await ctx.addInitScript(value => { localStorage.setItem('theme', value); }, theme);
   await ctx.route('**/api/**', async route => {
     const u = new URL(route.request().url());
     const p = u.pathname;
     const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
-    if (p === '/api/sessions') return json({ sessions: SESSIONS });
-    if (p === '/api/sessions/s1' || p === '/api/sessions/s2') {
-      const s = SESSIONS.find(item => p.endsWith(`/${item.id}`));
+    const includePreview = u.searchParams.get('includePreview') === '1';
+    if (p === '/api/sessions') return json({ sessions: includePreview ? sessions : sessions.map(({ preview, ...s }) => s) });
+    if (p === '/api/sessions/s3/archive' && route.request().method() === 'PATCH') {
+      const s = sessions.find(row => row.id === 's3');
+      s.archived_at = route.request().postDataJSON().archived ? new Date().toISOString() : null;
+      return json({ archivedAt: s.archived_at });
+    }
+    if (p === '/api/sessions/s1/preview') return json({ at: SESSIONS[0].updated_at,
+      text: '已将**项目筛选**合并到会话列表。现在可以按照项目名称、工作目录和最近的聊天内容快速查找会话。' });
+    if (p === '/api/library/live') return json({ enabled: [], items: [] });
+    if (p === '/api/library/conversations/lc1/preview') return json({ text: '本机历史的最近一条消息' });
+    if (p === '/api/sessions/s1' || p === '/api/sessions/s2' || p === '/api/sessions/s3') {
+      const s = sessions.find(item => p.endsWith(`/${item.id}`));
       return json({ session: s, messages: [] });
     }
     if (p === '/api/projects') return json({ projects: PROJECTS });
@@ -120,10 +139,35 @@ async function newPage({ viewport = { width: 1440, height: 900 }, theme = 'light
     if (p === '/api/library/conversations') {
       const project = u.searchParams.get('project');
       const q = (u.searchParams.get('q') || '').toLowerCase();
-      const rows = LOCAL_ROWS.filter(row =>
+      const archived = u.searchParams.get('archived');
+      const rows = localRows.filter(row =>
+        (row.conv_key !== 'lc3' || archived === '1' || u.searchParams.get('localHistory') === '1') &&
+        (archived === null || row.archived === Number(archived)) &&
         (!project || (project === '__unassigned__' ? !row.project_dir : row.project_dir === project)) &&
         (!q || row.title.toLowerCase().includes(q) || (row.project_dir || '').toLowerCase().includes(q)));
-      return json({ conversations: rows, total: rows.length });
+      return json({ conversations: includePreview ? rows : rows.map(({ preview, ...s }) => s), total: rows.length });
+    }
+    const local = localRows.find(row => p === '/api/library/conversations/' + row.conv_key ||
+      p === '/api/library/conversations/' + row.conv_key + '/continue');
+    if (local) {
+      if (route.request().method() === 'PATCH') {
+        local.archived = Number(route.request().postDataJSON().archived);
+        return json({ conversation: local });
+      }
+      if (p.endsWith('/continue')) return json({
+        key: local.conv_key, draftId: 'local-' + local.conv_key, agentId: 'a1',
+        cwd: local.project_dir, native: true, missingCwd: false,
+      });
+      const messages = [{ seq: 1, role: 'user', content: '**内容 ' + local.conv_key + '**', ts: Date.now() },
+        { seq: 2, role: 'assistant', content: '请看 [演示](demo.html) 和 [同一份文件](demo.html)。', ts: Date.now() }];
+      if (local.conv_key === 'lc1') {
+        for (let i = 3; i < 15; i += 2) {
+          messages.push({ seq: i, role: 'user', content: '下一步做什么？', ts: Date.now() },
+            { seq: i + 1, role: 'assistant', content: '接下来核对项目清单。', ts: Date.now() });
+        }
+      }
+      return json({ conversation: { ...local, message_count: messages.length }, messages,
+        page: { olderBefore: null, newerFrom: null } });
     }
     if (p === '/api/runs/active') return json({ runs: [] });
     if (p.includes('/api/agents')) return json({ agents: AGENTS });
@@ -160,6 +204,45 @@ try {
     ok(labels.length === 8, '导航共八个入口', `实得 ${labels.length}`);
     ok(errors.length === 0, '控制台与页面无错误', errors.slice(0, 2).join(' | '));
     await page.screenshot({ path: join(OUT, '01-light-home.png') });
+    const row = page.locator('[data-conversation-item="s1"]');
+    const card = page.locator('[data-conversation-preview]');
+    const requests = [];
+    page.on('request', req => {
+      if (req.url().includes('/api/sessions/s1')) requests.push(new URL(req.url()).pathname);
+    });
+    const before = page.url();
+    await row.locator('.tc-sidebar-row-title').hover();
+    await page.mouse.move(800, 500);
+    await page.waitForTimeout(400);
+    ok(!requests.length && !await card.count(), '快速经过不预取消息也不闪卡');
+    await row.locator('.tc-sidebar-row-title').hover();
+    await card.getByText('已将项目筛选', { exact: false }).waitFor({ timeout: 5000 });
+    const box = await card.boundingBox();
+    const item = await row.boundingBox();
+    const text = await card.innerText();
+    ok(box.x >= item.x + item.width && box.x + box.width <= page.viewportSize().width &&
+      ['重构会话导航', '分钟前', 'clab', '本地'].every(s => text.includes(s)), '预览在行右侧，展示标题、相对时间、项目和设备');
+    ok(requests.join() === '/api/sessions/s1/preview' && page.url() === before,
+      '预览只请求摘要，不打开会话');
+    await page.waitForTimeout(200);
+    await page.screenshot({ path: join(OUT, '05-hover.png'), clip: {
+      x: Math.max(0, item.x - 12), y: Math.max(0, item.y - 105), width: box.x + box.width - item.x + 52, height: box.height + 160,
+    } });
+    await page.keyboard.press('Escape');
+    await card.waitFor({ state: 'detached' });
+    await row.locator('[data-agent-hover-anchor]').hover();
+    await page.waitForTimeout(440);
+    ok(!await card.count() && !!await page.locator('[role="tooltip"][aria-label*="资料卡"]').count(), '头像只显示 Agent 名片');
+    await row.locator('.tc-sidebar-row-title').hover();
+    await card.waitFor();
+    await row.locator('.tc-conversation-row-actions button').first().hover();
+    await card.waitFor({ state: 'detached' });
+    ok(!await card.count(), '移到行内操作按钮后预览收起');
+    await row.locator('.tc-sidebar-row-title').hover();
+    await card.waitFor();
+    await row.locator('.tc-sidebar-row-title').click({ button: 'right' });
+    await page.locator('[data-menu-item="pin"]').waitFor({ timeout: 5000 });
+    ok(!await card.count(), '右键菜单与悬停预览不重叠');
     await ctx.close();
   }
 
@@ -176,6 +259,14 @@ try {
     const ids = await liveIds(page);
     ok(ids.length === 1 && ids[0] === 's2', '在线会话只保留该项目目录下的 s2', JSON.stringify(ids));
     const localText = await page.locator('[data-local-conversations]').innerText();
+    for (const selector of ['[data-conversation-item="s2"]', '[data-local-conversation="lc2"]']) {
+      const item = page.locator(selector);
+      const summary = item.locator('.tc-sidebar-row-summary');
+      const visible = await item.innerText();
+      ok(await summary.count() === 1 && await summary.innerText() === '已核对三份研究资料。' &&
+        !/WorkBuddy|zcode|assistant-workspace/i.test(visible),
+        `${selector} 未打开时就有正文摘要，不拼接 Agent 或目录`, visible.replace(/\n/g, ' / '));
+    }
     ok(localText.includes('本机历史论文笔记') && !localText.includes('本机历史 Clab 讨论'),
       '本机历史同样按项目目录关键词收敛', localText.replace(/\n/g, ' / '));
 
@@ -267,7 +358,165 @@ try {
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     ok(overflow <= 1, '390px 窄屏无横向溢出', `超出 ${overflow}px`);
     await page.screenshot({ path: join(OUT, '04-narrow-dark-390.png') });
+    const target = page.locator('[data-conversation-item="s1"] .tc-sidebar-row-title');
+    await target.hover({ timeout: 5000 });
+    const card = page.locator('[data-conversation-preview]');
+    await card.getByText('已将项目筛选', { exact: false }).waitFor({ timeout: 5000 });
+    await page.waitForTimeout(200);
+    const bb = await card.boundingBox();
+    ok(bb.x >= 0 && bb.y >= 0 && bb.x + bb.width <= 390 && bb.y + bb.height <= 800,
+      '深色窄窗的会话卡片保持在视口内');
+    await page.screenshot({ path: join(OUT, '06-hover-narrow-dark.png') });
     ok(errors.length === 0, '控制台与页面无错误', errors.slice(0, 2).join(' | '));
+    await ctx.close();
+  }
+  console.log('\n[6] 反复切换本机会话');
+  {
+    const { ctx, page, errors } = await newPage();
+    await page.goto(base + '/', { waitUntil: 'networkidle' });
+    await page.getByRole('button', { name: '本机会话', exact: true }).click();
+    const detail = page.locator('[data-library-detail]');
+    await page.screenshot({ path: join(OUT, '07-local-summaries.png') });
+    await page.locator('[data-local-conversation="lc1"] .tc-sidebar-row-title').hover();
+    await page.locator('[data-conversation-preview]').getByText('本机历史的最近一条消息').waitFor();
+    ok(!await detail.count(), '悬停本机历史只显示摘要');
+    const composer = page.locator('[data-local-composer]');
+    const input = composer.locator('t-chat-sender textarea');
+    for (const [i, key] of ['lc1', 'lc2', 'lc1', 'lc2'].entries()) {
+      await page.locator(`[data-local-conversation="${key}"] .tc-task-row`).click();
+      await detail.locator('[data-library-message]').filter({ hasText: '内容 ' + key }).first().waitFor();
+      await composer.getByText('将接续原会话').first().waitFor();
+      ok(await detail.count() === 1 && await composer.count() === 1 &&
+        await detail.locator('[data-panel-header-title] h1').innerText() === LOCAL_ROWS.find(r => r.conv_key === key).title,
+        `第 ${i + 1} 次打开只显示 ${key} 的正文和输入框`);
+      ok(await input.inputValue() === (i < 2 ? '' : '草稿 ' + key), `${key} 使用自己的草稿`);
+      if (i < 2) await input.fill('草稿 ' + key);
+    }
+    ok(await input.getAttribute('placeholder') === '输入消息...', '本机续聊沿用单聊占位文案');
+    const sidebar = page.locator('[data-sidebar-toggle]');
+    await page.setViewportSize({ width: 945, height: 780 });
+    await sidebar.click();
+    await page.locator('[data-local-conversations]').waitFor({ state: 'hidden' });
+    const localBox = await composer.locator('t-chat-sender').boundingBox();
+    ok(localBox.width === 720 && await sidebar.getAttribute('aria-expanded') === 'false',
+      '收起左栏后本机输入框使用完整聊天列宽');
+    await sidebar.click();
+    await page.locator('[data-local-conversations]').waitFor();
+    ok(await input.inputValue() === '草稿 lc2', '展开左栏保留本机草稿');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    ok(await detail.locator('[data-answer-markdown]').count() === 2 &&
+      await detail.locator('[data-answer-document-card]').count() === 1, '本机问答渲染富文本，同一路径只显示一张文件卡');
+    ok(await detail.locator('[data-chat-status]').count() === 1 && await detail.locator('[data-chat-more]').count() === 1 &&
+      await detail.locator('.tc-bubble-user').count() === 1 && await detail.locator('[data-msg-header]').count() === 1 &&
+      await detail.locator('.tc-actions [data-msg-time]').count() === 2, '本机顶栏、气泡、署名和时间沿用普通会话组件');
+    const tab = name => page.getByRole('group', { name: '会话列表', exact: true }).getByRole('button', { name, exact: true });
+    // A late reply to the previous selection must not replace the visible thread.
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/library/conversations/lc1**', async route => { await gate; await route.fallback(); });
+    const pending = page.waitForRequest(req => req.url().endsWith('/lc1/continue'));
+    await page.locator('[data-local-conversation="lc1"] .tc-task-row').click();
+    await pending;
+    await page.locator('[data-local-conversation="lc2"] .tc-task-row').click();
+    await detail.locator('[data-library-message]').filter({ hasText: '内容 lc2' }).waitFor();
+    release();
+    await page.waitForLoadState('networkidle');
+    ok(await detail.count() === 1 && await input.inputValue() === '草稿 lc2', '快速切换后忽略上条会话的延迟响应');
+    const panel = page.locator('[data-conversation-panel]');
+    ok(await tab('会话').count() === 1 && await tab('本机会话').count() === 1 && !await tab('已归档').count() &&
+      !await panel.locator('[data-local-conversation="lc3"]').count(), '侧栏只有会话和本机会话，本机列表排除归档记录');
+    const openArchive = async () => {
+      await page.locator('[data-nav-rail] button[aria-label="设置"]').click();
+      await page.locator('[data-settings-section="archived"]').click();
+    };
+    const archive = page.locator('[data-archived-chats]');
+    const saved = archive.locator('[data-conversation-item="s3"]');
+    const native = archive.locator('[data-local-conversation="lc3"]');
+    await openArchive();
+    await saved.waitFor();
+    await native.waitFor();
+    ok(await archive.locator('[data-conversation-item], [data-local-conversation]').count() === 2 &&
+      !await archive.locator('[data-conversation-panel]').count(), '设置统一列出两类归档记录');
+    await page.screenshot({ path: join(OUT, '08-settings-archive.png') });
+    const search = archive.getByRole('textbox', { name: '搜索已归档会话' });
+    await search.fill('归档的讨论');
+    await native.waitFor();
+    ok(!await saved.count(), '归档内搜索只显示匹配的记录');
+    await native.locator('.tc-task-row').click();
+    await detail.getByText('归档的讨论', { exact: true }).waitFor();
+    ok(await detail.count() === 1 && !await archive.count() && !await panel.locator('[data-local-conversation="lc3"]').count(),
+      '查看已归档本机记录时关闭设置，侧栏仍隐藏该记录');
+    await tab('会话').click();
+    await page.locator('[data-local-conversation="lc1"]').waitFor();
+    ok(await detail.count() === 0 && await composer.count() === 0, '回到会话列表时一并卸载正文和输入框');
+    await openArchive();
+    await native.waitFor();
+    await page.setViewportSize({ width: 390, height: 780 });
+    await page.screenshot({ path: join(OUT, '09-settings-archive-narrow.png') });
+    ok(await archive.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '窄窗归档列表无横向溢出');
+    await saved.getByRole('button', { name: '取消归档' }).click();
+    await saved.waitFor({ state: 'hidden' });
+    await native.getByRole('button', { name: '取消归档' }).click();
+    await archive.getByText('没有已归档的会话').waitFor();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator('[data-settings-close]').click();
+    await panel.locator('[data-conversation-item="s3"]').waitFor();
+    ok(!await panel.locator('[data-local-conversation="lc3"]').count(), '恢复本机导入记录后不挤入普通会话列表');
+    await tab('本机会话').click();
+    await panel.locator('[data-local-conversation="lc3"]').waitFor();
+    ok(!await archive.count(), '取消归档后两类记录都回到各自的列表');
+    ok(errors.length === 0, '切换时没有页面错误', errors.slice(0, 2).join(' | '));
+    await ctx.close();
+  }
+  console.log('\n[7] 会话底色与滚动');
+  for (const [theme, transparency] of [['light', 0], ['dark', 0], ['light', 50], ['dark', 50]]) {
+    const { ctx, page, errors } = await newPage({ theme });
+    await ctx.addInitScript(t => localStorage.setItem('clab.transparency', String(t)), transparency);
+    const pane = page.locator('[data-tc-column="chat"]');
+    const color = () => pane.evaluate(el => getComputedStyle(el).backgroundColor);
+    const glass = transparency ? 'glass=1' : '';
+    await page.goto(base + '/chat/s1?' + glass, { waitUntil: 'networkidle' });
+    await pane.locator('[data-chat-composer]').waitFor();
+    const expected = await color();
+    await page.goto(base + '/?conversation=lc1&' + glass, { waitUntil: 'networkidle' });
+    await pane.locator('[data-local-composer] t-chat-sender').waitFor();
+    const bottomGap = () => pane.locator('[data-chat-scroll]').evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+    ok(await bottomGap() <= 1, '续聊输入框加载后可看到最后的回答');
+    const flat = await pane.evaluate(col => {
+      const scroll = col.querySelector('[data-chat-scroll]');
+      const composer = col.querySelector('[data-chat-composer]');
+      const clear = node => {
+        for (; node && node !== col; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (style.backgroundColor !== 'rgba(0, 0, 0, 0)' || style.backgroundImage !== 'none') return false;
+        }
+        return node === col;
+      };
+      return clear(scroll) && clear(composer.querySelector('[role=status]')) && clear(composer.querySelector('.tc-chat-composer')) &&
+        scroll.getBoundingClientRect().bottom === composer.getBoundingClientRect().top &&
+        col.querySelector('[data-msg-list]').clientWidth === composer.querySelector('t-chat-sender').clientWidth;
+    });
+    ok(flat && expected.startsWith(transparency ? 'rgba(' : 'rgb(') && await color() === expected,
+      `${theme} 透明度 ${transparency}% 正文、提示和输入区共用普通聊天底色与列宽`, await color());
+    if (!transparency) await pane.screenshot({ path: join(OUT, 'local-' + theme + '.png') });
+    if (theme === 'light' && !transparency) {
+      await pane.getByRole('button', { name: '跳转问答轮次' }).click();
+      await pane.getByRole('button', { name: '跳到第 1 轮问答' }).click();
+      const jump = pane.locator('[data-jump-latest]');
+      await jump.waitFor();
+      const button = await jump.boundingBox();
+      const box = await pane.boundingBox();
+      ok(Math.abs(button.x + button.width / 2 - box.x - box.width / 2) < 1, '本机轮次跳转后回到最新按钮水平居中');
+      await jump.click();
+      await jump.waitFor({ state: 'hidden' });
+      await page.setViewportSize({ width: 1440, height: 705 });
+      await page.waitForFunction(() => {
+        const el = document.querySelector('[data-chat-scroll]');
+        return el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+      }, undefined, { timeout: 3000 });
+      ok(await bottomGap() <= 1, '回到最新后改变窗口高度仍贴底');
+    }
+    ok(!errors.length, '切换会话没有渲染错误', errors[0]);
     await ctx.close();
   }
 } finally {

@@ -1,284 +1,293 @@
-/**
- * 单聊过程流样式（2026-11-22 改版）——按 HTML 参考页移植，`pf-*` 命名空间。
- *
- * 颜色只用项目 --td-* / --tc-* 变量（参考页的 --t1/t2/t3/--brand/--ok/--err
- * 一一映射到 text-color-primary/secondary/placeholder、brand、success、error），
- * 亮暗两套自动跟随；prefers-reduced-motion 下停掉全部动效。
- * 与旧方案零共用类名（旧 .tc-* 规则随 AgentTrace v2 封存，互不影响）。
- */
-
+/* 单聊和群聊共用的活动摘要、步骤及详情。 */
 .pf {
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
-  margin: 8px 0;
+  margin: 4px 0;
   font-size: var(--text-body-lg);
-  line-height: 1.7;
+  line-height: 1.5;
 }
 
-.pf-chev {
-  flex-shrink: 0;
-  color: var(--td-text-color-placeholder);
-  transition: transform 0.15s var(--ease-tencent);
-}
-
-.pf-chev.open {
-  transform: rotate(90deg);
-}
-
-.pf-steps-bar {
-  display: inline-flex;
+.pf-activity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 8px;
   align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  align-self: flex-start;
-  min-height: 30px;
-  padding: 3px 6px 3px 2px;
-  text-align: left;
-  font-size: var(--text-secondary);
-  border-radius: 6px;
-  color: var(--td-text-color-secondary);
-  cursor: pointer;
-  transition: background-color var(--duration-fast) var(--ease-tencent);
-}
-
-.pf-steps-bar:hover {
-  background-color: var(--tc-hover-chrome);
-}
-
-.pf-steps-bar:focus-visible {
-  outline: 2px solid var(--td-brand-color);
-  outline-offset: 2px;
-}
-
-.pf-trace-summary {
-  flex: 0 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  container: activity / inline-size;
 }
 
-.pf-time {
-  flex-shrink: 0;
-  color: var(--td-text-color-placeholder);
-  font-variant-numeric: tabular-nums;
-}
-
-.pf-count {
-  flex-shrink: 0;
-  font-size: var(--text-secondary);
-  color: var(--td-text-color-placeholder);
-  font-variant-numeric: tabular-nums;
-}
-
-.pf-diff {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-family: var(--font-mono);
-  font-size: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-  opacity: 0.65;
-  transition: opacity var(--duration-fast) var(--ease-standard);
-}
-
-.pf-steps-bar:hover .pf-diff {
-  opacity: 1;
-}
-
-.pf-diff-add {
-  color: var(--td-success-color);
-}
-
-.pf-diff-del {
-  color: var(--td-error-color);
-}
-
-.pf-diff-none {
-  color: var(--td-text-color-placeholder);
-  opacity: 0.75;
-}
-
-/* ── 步骤流（参考页 tc-trace / tc-step） ───────────────────────── */
-
-.pf-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-  margin-inline-start: 7px;
-  padding-inline-start: 10px;
-  border-inline-start: 1px solid var(--tc-hairline);
-}
-
-.pf-step-head[data-clickable='1']:hover { background-color: var(--tc-hover-chrome); }
-.pf-step-head[data-clickable='1']:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: -2px; }
-
-.pf-disclosure {
-  flex: none;
-  color: var(--td-text-color-placeholder);
-}
-
-.pf-step-head[aria-expanded='true'] > .pf-disclosure { transform: rotate(90deg); }
-
-.pf-step {
-  position: relative;
-  padding-left: 24px;
-  min-width: 0;
-}
-
-/* 节点图标（2026-11-22，参考页 §4）：替换 7px 圆点，14px / stroke 1.75。
-   颜色只表达状态（完成灰 / 运行中品牌脉冲 / 失败红 / 等待确认琥珀），
-   类型靠形状（图标映射见 trace/icons.tsx）。 */
-.pf-ico {
-  position: absolute;
-  left: -1px;
-  top: 7px;
-  width: var(--tc-icon-inline);
-  height: var(--tc-icon-inline);
-  stroke-width: var(--tc-icon-stroke);
-  color: var(--td-text-color-placeholder);
-  transition: color var(--duration-base) var(--ease-tencent);
-}
-
-.pf-step.is-running .pf-ico {
-  color: var(--td-brand-color);
-  animation: pf-pulse 1.4s ease-in-out infinite;
-}
-
-.pf-step.is-error .pf-ico {
-  color: var(--td-error-color);
-}
-
-/* 等待确认：琥珀（参考页 is-wait） */
-.pf-step.is-wait .pf-ico {
-  color: var(--td-warning-color);
-  animation: pf-pulse 1.4s ease-in-out infinite;
-}
-
-/* 结果未回传：placeholder 灰（不冒充完成/失败） */
-.pf-step.is-interrupted .pf-ico {
-  color: var(--td-text-color-placeholder);
-  opacity: 0.6;
-}
-
+.pf-steps-bar,
 .pf-step-head {
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
   min-width: 0;
   min-height: 28px;
-  padding: 2px 6px 2px 4px;
-  margin-left: -4px;
+  padding: 2px 4px 2px 0;
   border-radius: 6px;
-  transition: background-color var(--duration-fast) var(--ease-tencent);
-}
-
-.pf-step-head[data-clickable='1'] {
-  width: calc(100% + 4px);
+  font-size: var(--text-body-lg);
+  font-weight: 400;
   text-align: start;
-  cursor: pointer;
-}
-
-.pf-verb {
-  flex-shrink: 0;
   color: var(--td-text-color-secondary);
 }
 
-/* 思考的「摘要」角标（A126）：厂商只给了摘要时标注，不让用户误以为是完整思维链 */
-.pf-badge {
-  flex-shrink: 0;
-  font-size: 11px;
-  line-height: 1.6;
-  padding: 0 5px;
-  border-radius: 4px;
-  background-color: color-mix(in srgb, var(--td-brand-color) 10%, transparent);
-  color: var(--td-brand-color);
+.pf-steps-bar {
+  justify-self: start;
+  width: fit-content;
+  max-width: 100%;
 }
 
-.pf-target {
+.pf [aria-expanded]:is(.pf-steps-bar, .pf-step-head):hover,
+.pf-show-more:hover {
+  color: var(--td-text-color-primary);
+}
+
+.pf :is(.pf-steps-bar, .pf-step-head, .pf-show-more, .pf-path, .pf-copy):focus-visible {
+  outline: 2px solid var(--td-brand-color);
+  outline-offset: 2px;
+}
+
+.pf-activity-icon,
+.pf-ico,
+.pf-chev {
+  flex: none;
+  stroke-width: var(--tc-icon-stroke);
+}
+
+.pf-chev {
+  margin-inline-start: -2px;
+  color: var(--td-text-color-placeholder);
+}
+
+[aria-expanded='true'] > .pf-chev {
+  transform: rotate(90deg);
+}
+
+.pf-trace-summary,
+.pf-target,
+.pf-outcome {
   min-width: 0;
-  flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--td-text-color-primary);
 }
 
-.pf-meta {
-  flex-shrink: 0;
-  margin-left: auto;
-  color: var(--td-text-color-placeholder);
+.pf-time,
+.pf-count,
+.pf-diff,
+.pf-meta,
+.pf-badge {
+  flex: none;
+  font-size: var(--text-secondary);
+  color: var(--td-text-color-secondary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
-.pf-step.is-error .pf-meta {
-  color: var(--td-error-color);
+.pf-meta,
+.pf-count,
+.pf-time {
+  color: var(--td-text-color-placeholder);
 }
 
-/* 详情（参考页 tc-step-detail）：mono、浅底、行内着色 */
+.pf-step-head > .pf-meta {
+  margin-inline-start: auto;
+}
+
+.pf-step-head > .pf-verb,
+.pf-outcome {
+  flex: none;
+  white-space: nowrap;
+}
+
+.pf-badge {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--tc-fill-hover);
+}
+
+.pf-diff {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--tc-type-code-font);
+}
+
+.pf-diff-add { color: var(--td-success-color); }
+.pf-diff-del { color: var(--td-error-color); }
+.pf-diff-none { color: var(--td-text-color-placeholder); }
+
+/* 压缩冗余数字，失败状态、展开按钮和实时计时始终可见。 */
+@container activity (max-width: 420px) {
+  .pf-steps-bar :is(.pf-count, .pf-diff) { display: none; }
+}
+
+@container activity (max-width: 300px) {
+  .pf-activity:not([data-stream-status]) > .pf-time {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+  .pf-step-head .pf-diff { display: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .pf-chev {
+    transition: transform 0.15s var(--ease-tencent);
+  }
+
+  @supports (background-clip: text) {
+    .pf-activity[data-stream-status]:not([data-reconnecting]) .pf-trace-summary {
+      background: linear-gradient(105deg, currentColor 35%, var(--td-text-color-placeholder) 50%, currentColor 65%) 100% 0 / 250% 100% no-repeat;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+      animation: pf-live-step 2.4s linear infinite;
+    }
+  }
+}
+
+@keyframes pf-live-step {
+  to { background-position: 0 0; }
+}
+
+/* 步骤与摘要共用左边缘。只有长工具输出独立滚动。 */
+.pf-steps {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  border-top: 1px solid var(--tc-edge-strong);
+  padding-top: 6px;
+  margin-top: 2px;
+}
+
+.pf-step { min-width: 0; }
+.pf-step-head[aria-expanded='true'] .pf-verb,
+.pf-step-head[aria-expanded='true'] .pf-target { color: var(--td-text-color-primary); }
+.pf-step.is-error :is(.pf-ico, .pf-meta, .pf-tool-result) { color: var(--td-error-color); }
+.pf-step.is-wait :is(.pf-ico, .pf-meta) { color: var(--td-warning-color); }
+
 .pf-detail {
   margin: 3px 0 5px;
-  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--tc-edge-strong);
+  background: color-mix(in srgb, var(--tc-fill-hover) 55%, transparent);
+  color: var(--td-text-color-primary);
+  font: var(--tc-type-code-size)/1.5 var(--tc-type-code-font);
+  overflow-wrap: anywhere;
+}
+
+.pf-tool-head,
+.pf-tool-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 5px 1px 10px;
+  font: 400 var(--text-secondary)/1.5 var(--font-ui);
+  color: var(--td-text-color-secondary);
+}
+
+.pf-tool-head { justify-content: space-between; }
+.pf-tool-head h4 { margin: 0; font: inherit; }
+.pf-tool-foot { padding: 0 10px 2px 5px; }
+.pf-tool-foot:empty { display: none; }
+.pf-copy {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
   border-radius: 6px;
-  background-color: color-mix(in srgb, var(--td-text-color-primary) 3%, transparent);
-  font-family: var(--font-mono, 'SF Mono', Consolas, 'Courier New', monospace);
-  font-size: var(--text-secondary);
-  line-height: 1.55;
+  color: var(--td-text-color-secondary);
+}
+
+.pf-copy:hover { background: var(--tc-fill-hover); color: var(--td-text-color-primary); }
+.pf-path {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 28px;
+  gap: 4px;
+  text-align: start;
+  font: var(--tc-type-code-size)/1.5 var(--tc-type-code-font);
+  overflow-wrap: anywhere;
+}
+
+.pf-path-short { display: flex; min-width: 0; }
+.pf-path-dir, .pf-path-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pf-path-dir { flex: 0 2 auto; }
+.pf-path-name { flex: none; max-width: 100%; }
+.pf-path:hover, .pf-path:hover .pf-chev { color: var(--td-text-color-primary); }
+
+.pf-tool-body,
+.pf-detail [data-flow-command] {
+  padding: 4px 10px;
+  max-height: min(36vh, 9rem);
+  overflow: auto;
+  scrollbar-width: thin;
+  white-space: pre-wrap;
+}
+
+.pf-tool-body:first-child { padding-top: 8px; }
+.pf-tool-body:has(.pf-line) { max-height: min(50vh, 28rem); }
+.pf-detail [data-flow-command] {
+  padding-top: 0;
+  padding-bottom: 6px;
+  color: var(--td-text-color-secondary);
+}
+
+.pf-line.is-add { color: var(--td-success-color); }
+.pf-line.is-del { color: var(--td-error-color); }
+.pf-line-more { color: var(--td-text-color-placeholder); }
+
+.pf-tool-part + .pf-tool-part { margin-top: 8px; }
+
+.pf-tool-part p {
+  margin: 0;
+  font: 400 var(--text-secondary)/1.5 var(--font-ui);
+  color: var(--td-text-color-secondary);
+}
+
+.pf-detail pre {
+  margin: 0;
+  font: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 14rem;
-  overflow-y: auto;
-  color: var(--td-text-color-primary);
-  scrollbar-width: thin;
-  scrollbar-color: var(--td-component-stroke) transparent;
 }
 
-.pf-detail .pf-line.is-add {
-  color: var(--td-success-color);
-}
-
-.pf-detail .pf-line.is-del {
-  color: var(--td-error-color);
-}
-
-.pf-detail .pf-line-more {
+.pf-detail [data-flow-command]::before {
+  content: '$ ';
   color: var(--td-text-color-placeholder);
 }
 
-.pf-tool-part + .pf-tool-part {
-  margin-top: 7px;
-  padding-top: 7px;
-  border-top: 1px solid var(--tc-divider);
+.pf-tool-result {
+  display: flex;
+  align-items: center;
+  margin-inline-start: auto;
+  min-height: 24px;
+  gap: 4px;
 }
 
-.pf-tool-part h4,
-.pf-tool-part p {
-  margin: 0 0 3px;
-  font-family: var(--font-body, inherit);
-  font-size: var(--text-caption);
-  color: var(--td-text-color-secondary);
+@media (pointer: coarse) {
+  .pf-copy { width: 44px; height: 44px; }
+  .pf-path { min-height: 44px; }
 }
 
-.pf-tool-part pre {
-  margin: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.pf-step.is-error [data-flow-output] { color: var(--td-error-color); }
-
-/* 思考正文（参考页 tc-think-note-body）：左竖线 + 次级灰 */
+/* 修改实际 Markdown 节点继承的阅读令牌，不影响同条消息里的答案。 */
 .pf-think-note {
-  margin: 3px 0 5px;
-  padding-left: 8px;
-  border-left: 2px solid var(--td-component-stroke);
+  --tc-type-reading-size: var(--text-body);
+  --tc-type-reading-line: 1.6;
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 2px 0 6px 8px;
+  padding-inline-start: 13px;
+  border-inline-start: 1px solid var(--tc-hairline);
   color: var(--td-text-color-secondary);
-  font-size: var(--text-body);
-  white-space: pre-wrap;
+  font-size: var(--tc-type-reading-size);
+  line-height: var(--tc-type-reading-line);
   overflow-wrap: anywhere;
 }
 
@@ -287,50 +296,29 @@
   --tc-markdown-align: start;
 }
 
-.pf-prose {
-  padding-block: 3px;
+.pf-show-more {
+  font-size: var(--text-body);
+  color: var(--td-text-color-secondary);
+  text-decoration: underline;
 }
+
+.pf-prose { padding-block: 3px; }
 
 .pf-caret {
   display: inline-block;
   width: 2px;
   height: 1em;
-  background-color: var(--td-text-color-secondary);
-  vertical-align: -2px;
   margin-left: 2px;
+  vertical-align: -2px;
+  background-color: var(--td-text-color-secondary);
   animation: pf-caret-blink 1s steps(1) infinite;
 }
 
-@keyframes pf-pulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(0.72);
-  }
-}
-
 @keyframes pf-caret-blink {
-  0%,
-  49% {
-    opacity: 1;
-  }
-  50%,
-  100% {
-    opacity: 0;
-  }
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pf-step.is-running .pf-dot,
-  .pf-caret {
-    animation: none;
-  }
-
-  .pf-caret {
-    width: 2px;
-  }
+  .pf-caret { animation: none; }
 }

@@ -9,6 +9,7 @@ import { citationPdfLocation, zoteroAnnotationLocator } from '../../shared/kb-lo
 import type { KbCitationRef } from '../../shared/blocks.js';
 import { listKnowledgeSources, openSourceIndex, SourceInputError, type KnowledgeSource } from './source-index.js';
 import { columns, openSourceDb } from './source-utils.js';
+import { readEasyRag } from './easyrag.js';
 
 function unavailable() { return new SourceInputError('原页已不在可读取的资料源中，可以继续核对保存的片段。', 404); }
 
@@ -73,6 +74,22 @@ function zoteroPdf(source: KnowledgeSource, locator: string) {
   } finally { db.close(); }
 }
 
+/** A linked Zotero PDF can be outside storage/. Require the exact live
+ * attachment under the cited parent, never grant access to its directory. */
+function linkedZoteroFile(source: KnowledgeSource, file: string, parent: string) {
+  if (source.kind !== 'zotero' || !/^[A-Z0-9]{8}$/.test(parent) ||
+      !samePath(file, fs.realpathSync(file)) || !samePath(source.path, fs.realpathSync(source.path))) return;
+  const database = fs.statSync(source.path).isDirectory() ? path.join(source.path, 'zotero.sqlite') : source.path;
+  if (!samePath(database, fs.realpathSync(database))) return;
+  const db = openSourceDb(database);
+  try {
+    const attachment = db.prepare(`SELECT 1 FROM itemAttachments a JOIN items p ON p.itemID=a.parentItemID
+      WHERE p.key=? AND a.linkMode=2 AND a.path=?
+      AND NOT EXISTS (SELECT 1 FROM deletedItems WHERE itemID IN (a.itemID,p.itemID))`).get(parent, file);
+    if (attachment) return file;
+  } finally { db.close(); }
+}
+
 export function savedKnowledgeCitation(sessionId: string, messageId: string, citationId: string) {
   const message = getMessage(messageId);
   if (message?.role !== 'assistant' || message.session_id !== sessionId || !message.kb_refs) throw unavailable();
@@ -89,7 +106,7 @@ function citationBinding(ref: KbCitationRef, bindings: KnowledgeSource[]) {
   return source;
 }
 
-async function openPdf(ref: KbCitationRef, source: KnowledgeSource, bindings: KnowledgeSource[]) {
+async function openPdf(ref: KbCitationRef, source: KnowledgeSource, bindings: KnowledgeSource[], zoteroKey?: string) {
   // A bibliography database's directory can contain unrelated PDFs. Only
   // attachment records actually indexed from that database may be opened.
   if (ref.sourceId && (source.kind === 'mendeley' || source.kind === 'endnote') && !indexedCitation(ref,source)) throw unavailable();
@@ -105,6 +122,7 @@ async function openPdf(ref: KbCitationRef, source: KnowledgeSource, bindings: Kn
       .map(item => boundFile(item, canonical)).find(Boolean);
   } else if (['papers', 'folder', 'zotero', 'endnote', 'mendeley'].includes(source.kind)) {
     file = boundFile(source, location.file);
+    if (!file && zoteroKey) file = linkedZoteroFile(source, location.file, zoteroKey);
   }
   if (!file) throw unavailable();
   const { handle, size } = await openBoundFile(file, 256);
@@ -152,6 +170,20 @@ export async function openKnowledgeOriginal(ref: KbCitationRef) {
   if (ref.sourceType !== 'native' || !ref.locator) throw unavailable();
   const bindings = listKnowledgeSources();
   const source = citationBinding(ref, bindings);
+  if (ref.easyRagEvidenceId) {
+    const id = ref.easyRagEvidenceId;
+    if (ref.citationId !== nativeCitationId(source.group, nativeHitId(source.id, 'easyrag:' + id))) throw unavailable();
+    const [item] = await readEasyRag([source], { id });
+    if (item?.id !== id || evidenceContentHash(item.text) !== ref.sourceContentHash) throw unavailable();
+    if (item.page && item.file && ref.locator === 'PDF 第 ' + item.page + ' 页') {
+      // Only a freshly checked, bound PDF may be opened. Never accept a
+      // path from the saved message, a client, or the model.
+      const location = { ...ref, locator: item.file + ' · 第 ' + item.page + ' 页' };
+      try { return { kind: 'pdf' as const, ...await openPdf(location, source, bindings, item.zoteroKey) }; }
+      catch { /* Other library formats can still show the verified text. */ }
+    }
+    return { kind: 'indexed' as const, text: item.text };
+  }
   const body = indexedCitation(ref, source);
   if (!body) throw unavailable();
   if (citationPdfLocation(ref) || zoteroAnnotationLocator(ref.locator)) {

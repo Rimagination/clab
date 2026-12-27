@@ -28,7 +28,7 @@ export function usePromptSuggestion(sessionId: string | undefined, runId: string
         const path = `/api/sessions/${encodeURIComponent(sessionId)}/prompt-suggestion/${encodeURIComponent(runId)}`;
         const result = await api.post(path, { signal: controller.signal });
         const text = result.ok && (await result.json()).text;
-        if (!controller.signal.aborted && typeof text === 'string' && text && !findSenderTextarea()?.value) {
+        if (!controller.signal.aborted && typeof text === 'string' && text && (findSenderTextarea()?.value ?? '') === '') {
           setOffer({ runId, model, text });
         }
       } catch { /* Suggestions are optional. */ }
@@ -74,7 +74,7 @@ export function PromptSuggestion({ text, accept }: { text: string; accept: () =>
   return (
     <div ref={ref} className="tc-prompt-suggestion" data-prompt-suggestion>
       <span className="min-w-0 truncate" aria-live="polite">{text}</span>
-      <button type="button" aria-keyshortcuts="Tab" aria-label={label} title={label}
+      <button type="button" aria-keyshortcuts="Tab ArrowRight" aria-label={label} title={label}
         onPointerDown={e => e.preventDefault()} onClick={accept}>
         <kbd><ArrowRightToLine size={14} aria-hidden="true" />Tab</kbd>
       </button>

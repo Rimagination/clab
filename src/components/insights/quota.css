@@ -538,6 +538,10 @@
 
 .quota-agent-name { font-weight: 550; }
 .quota-value { min-width: 0; }
+.quota-pace { display: flex; flex-wrap: wrap; gap: 2px 8px; color: var(--td-text-color-secondary); font-variant-numeric: tabular-nums; }
+.quota-pace[data-risk=true] { color: var(--td-warning-color-active); }
+.quota-value .quota-pace { margin-top: 4px; }
+.quota-value .quota-pace > span:first-child { order: 2; width: 100%; color: var(--td-text-color-secondary); }
 .quota-reset { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .quota-chevron { color: var(--td-text-color-secondary); }
 .quota-details[open] .quota-chevron { transform: rotate(90deg); }

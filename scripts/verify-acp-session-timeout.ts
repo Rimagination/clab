@@ -70,6 +70,7 @@ let mode = 'ok';
 try { mode = fs.readFileSync(path.join(dir, 'mode.txt'), 'utf8').trim(); } catch {}
 let sessionSeq = 0;
 let permissionSeq = 0;
+let currentPrompt;
 const promptsWaiting = new Map();
 
 function send(obj) { try { process.stdout.write(JSON.stringify(obj) + '\\n'); } catch {} }
@@ -93,8 +94,10 @@ rl.on('line', line => {
   }
   if (msg.method === 'initialize') {
     if (mode === 'hang-init') return; // 永不回复，进程保持存活
-    respond(msg.id, { protocolVersion: 1, agentInfo: { name: 'fake-hermes', version: '1.0.0-test' },
-      agentCapabilities: mode === 'resume' ? { sessionCapabilities: { resume: {} } } : {} });
+    respond(msg.id, { protocolVersion: 1, agentInfo: { name: 'fake-hermes', version: mode.startsWith('agy-') ? '1.6.4' : '1.0.0-test' },
+      ...(mode === 'extension-steer' && { _meta: { steering: { supported: true } } }),
+      agentCapabilities: mode === 'resume' ? { sessionCapabilities: { resume: {} } } :
+        mode === 'load' ? { loadSession: true } : {} });
     return;
   }
   if (msg.method === 'session/new') {
@@ -146,11 +149,45 @@ rl.on('line', line => {
     }
     respond(msg.id, {
       sessionId: 'fake-session-' + process.pid + '-' + sessionSeq,
-      models: { availableModels: [{ modelId: 'fake-model', name: 'Fake Model' }] },
+      models: { currentModelId: 'fake-model', availableModels: [{ modelId: 'fake-model', name: 'Fake Model' }] },
     });
     return;
   }
+  if (mode.endsWith('-steer') && ['session/prompt', '_session/steering'].includes(msg.method)) {
+    const {sessionId, prompt, _meta} = msg.params;
+    const text = prompt[0].text;
+    const update = update => notify('session/update', { sessionId, update });
+    const chunk = text => update({ sessionUpdate:'agent_message_chunk', content:{type:'text',text} });
+    if (!currentPrompt) {
+      currentPrompt = msg;
+      update({ sessionUpdate:'tool_call', toolCallId:'job', title:'original', status:'in_progress' });
+      return;
+    }
+    if (sessionId !== currentPrompt.params.sessionId) return;
+    if (mode === 'extension-steer') {
+      if (msg.method !== '_session/steering' || _meta?.steering?.idleBehavior !== 'promptRequired') return;
+      respond(msg.id, { outcome: text === 'busy' ? 'promptRequired' : 'injected' });
+      if (text === 'busy') return;
+    } else {
+      if (text === 'busy') {
+        send({jsonrpc:'2.0', id:msg.id, error:{code:-32603, message:'busy'}});
+        return;
+      }
+      respond(currentPrompt.id, {stopReason:'end_turn'});
+      currentPrompt = msg;
+      chunk('trailing');
+    }
+    chunk(text);
+    if (text === 'second') {
+      update({ sessionUpdate:'tool_call_update', toolCallId:'job', status:'completed' });
+      respond(currentPrompt.id, {stopReason:'end_turn', usage:{totalTokens:15}});
+    }
+    return;
+  }
   if (msg.method === 'session/prompt') {
+    if (mode === 'resume') {
+      fs.appendFileSync(path.join(dir, 'config-set.jsonl'), JSON.stringify({ configId: 'prompt', value: msg.params.prompt[0].text }) + '\\n');
+    }
     if (mode === 'agy-work') {
       const text = msg.params.prompt[0].text;
       const update = update => notify('session/update', { sessionId: msg.params.sessionId, update });
@@ -204,7 +241,7 @@ rl.on('line', line => {
       promptsWaiting.set(id, msg);
       send({ jsonrpc: '2.0', id, method: 'session/request_permission', params: {
         sessionId: msg.params.sessionId,
-        toolCall: { kind: 'execute', title: 'Fixture command' },
+        toolCall: { kind: msg.params.prompt[0].text === 'edit' ? 'edit' : 'execute', title: 'Fixture command' },
         options: [
           { optionId: 'reject', kind: 'reject_once', name: 'Deny' },
           { optionId: 'always', kind: 'allow_always', name: 'Always allow' },
@@ -254,7 +291,12 @@ rl.on('line', line => {
     send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Session not found' } });
     return;
   }
-  if (msg.method === 'session/close' || msg.method === 'session/resume') {
+  if (msg.method === 'session/load') {
+    notify('session/update', { sessionId: msg.params.sessionId, update: {
+      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'old-output' },
+    } });
+  }
+  if (msg.method === 'session/close' || msg.method === 'session/resume' || msg.method === 'session/load') {
     try { fs.appendFileSync(path.join(dir, 'config-set.jsonl'), JSON.stringify({ configId: msg.method, ...msg.params }) + '\\n'); } catch {}
     respond(msg.id, {});
     return;
@@ -263,7 +305,7 @@ rl.on('line', line => {
     respond(msg.id, { outcome: { outcome: 'cancelled' } });
     return;
   }
-  if (msg.method === 'session/cancel' && mode === 'agy-work') {
+  if (msg.method === 'session/cancel' && (mode === 'agy-work' || mode.endsWith('-steer'))) {
     fs.appendFileSync(path.join(dir, 'cancelled.jsonl'), JSON.stringify(msg.params.sessionId) + '\\n');
   }
   // 模拟尚未确认取消的进程，保留旧 prompt 的 RPC ID。
@@ -279,7 +321,7 @@ const launchesPath = path.join(tmpDir, 'launches.jsonl');
 const modePath = path.join(tmpDir, 'mode.txt');
 const configSetPath = path.join(tmpDir, 'config-set.jsonl');
 
-function setMode(mode: 'resume' | 'ok' | 'hang-new' | 'hang-init' | 'dsh-config' | 'slow-prompt' | 'silent-prompt' | 'agy-auth' | 'agy-config' | 'agy-permission' | 'agy-work'): void {
+function setMode(mode: 'load' | 'resume' | 'ok' | 'hang-new' | 'hang-init' | 'dsh-config' | 'slow-prompt' | 'silent-prompt' | 'agy-auth' | 'agy-config' | 'agy-permission' | 'agy-work' | 'agy-steer' | 'extension-steer'): void {
   fs.writeFileSync(modePath, mode, 'utf8');
 }
 function readLaunches(): number[] {
@@ -555,6 +597,7 @@ console.log('[S] 基线：session/new 正常回包时行为不变');
     say('S3', '只拉起 1 个进程（不多不少）', readLaunches().length === 1, `launches=${readLaunches().length}`);
     say('S4', '正常路径不引入额外等待（< 5s）', !timedOut && elapsedMs < 5000, `elapsed=${elapsedMs}ms`);
     say('S5', 'session/new 的模型清单进入 availableModels', okAdapter.availableModels.length > 0, `models=${okAdapter.availableModels.length}`);
+    say('S5', '兼容旧版 ACP 的 currentModelId', okAdapter.defaultModel === 'fake-model');
   } finally {
     okAdapter?.dispose();
   }
@@ -572,6 +615,35 @@ console.log('[S] 基线：session/new 正常回包时行为不变');
     const failed = await collect(adapter, { ...makeCtx('invalid-session'), resumeToken: 'missing' }, WATCHDOG_MS);
     say('CAP2', '原会话不存在时报告失败，不在新会话重放指令', /Session not found/.test(errorMessage(failed.events)) &&
       !failed.events.some(e => e.type === 'init' || e.type === 'text'));
+    const prior = readConfigSets().length;
+    const recovered = await collect(adapter, { ...makeCtx('member'), chatKind: 'group', resumeToken: 'missing',
+      prompt: 'delta-only', groupMember: { fullPrompt: 'bounded-history' } }, WATCHDOG_MS);
+    const prompts = readConfigSets().slice(prior).filter(p => p.configId === 'prompt');
+    say('CAP3', '群成员的原生编号失效时仅发送一次带完整近期背景的请求',
+      prompts.length === 1 && String(prompts[0].value).includes('bounded-history') &&
+      recovered.events.some(e => e.type === 'done') && !errorMessage(recovered.events));
+  } finally {
+    adapter.dispose();
+  }
+}
+
+{
+  setMode('load');
+  resetLaunches();
+  const adapter = new AcpAdapter(buildDef(), { requestTimeoutMs: INJECTED_TIMEOUT, initTimeoutMs: INJECTED_TIMEOUT });
+  try {
+    const ctx = { ...makeCtx('member'), chatKind: 'group' as const, resumeToken: 'native-loaded',
+      prompt: 'delta-only', groupMember: { fullPrompt: 'bounded-history' } };
+    const { events } = await collect(adapter, ctx, WATCHDOG_MS);
+    say('CAP4', '仅支持 load 的成员按原编号加载，回放历史不混入新回答',
+      events.some(e => e.type === 'init' && e.resumeToken === ctx.resumeToken && e.nativeResumeSupported) &&
+      events.some(e => e.type === 'text') && !events.some(e => e.type === 'text' && e.content.includes('old-output')));
+    await collect(adapter, { ...ctx, groupMember: undefined, resumeToken: null }, WATCHDOG_MS);
+    const again = await collect(adapter, ctx, WATCHDOG_MS);
+    const operations = readConfigSets().filter(row => row.sessionId === ctx.resumeToken);
+    say('CAP5', '临时任务不替换或关闭群成员的原生会话',
+      operations.length === 1 && operations[0].configId === 'session/load' &&
+      again.events.some(e => e.type === 'init' && e.resumeToken === ctx.resumeToken));
   } finally {
     adapter.dispose();
   }
@@ -886,6 +958,37 @@ console.log('[Antigravity] 探测登录、原生参数和 ACP 会话续接');
   }
 }
 
+for (const mode of ['agy-steer', 'extension-steer'] as const) {
+  setMode(mode);
+  resetLaunches();
+  const def = buildDef();
+  if (mode === 'agy-steer') def.descriptor.id = 'antigravity';
+  const adapter = new AcpAdapter(def, { requestTimeoutMs: INJECTED_TIMEOUT, promptHardCapMs: 5000 });
+  const steering: NonNullable<SendContext['steering']> = {};
+  const events: AgentEvent[] = [];
+  const cancels = path.join(tmpDir, 'cancelled.jsonl');
+  fs.writeFileSync(cancels, '');
+  try {
+    for await (const event of adapter.send({ ...makeCtx(mode), steering })) {
+      events.push(event);
+      if (event.type === 'tool') {
+        say('AS1', mode + ' 未接收的引导可继续排队，原工具继续', await steering.submit?.('busy') === 'unavailable');
+        await steering.submit?.('first');
+      }
+      if (event.type === 'text' && event.content === 'first') await steering.submit?.('second');
+    }
+    const text = events.map(e => e.type === 'text' ? e.content : '').join('');
+    say('AS2', mode + ' 连续两次引导，保留迟到的正文和工具结果，仅最后一次回包结束本轮',
+      text === (mode === 'agy-steer' ? 'trailingfirsttrailingsecond' : 'firstsecond') &&
+      events.filter(e => e.type === 'tool_result').length === 1 &&
+      events.filter(e => e.type === 'done').length === 1 && events.some(e => e.type === 'done' && e.tokens === 15) &&
+      !events.some(e => e.type === 'error') && !steering.submit &&
+      !fs.readFileSync(cancels, 'utf8') && readLaunches().length === 1, JSON.stringify(events));
+  } finally {
+    adapter.dispose();
+  }
+}
+
 console.log('[DeepSeek Harness] 单次放行、拒绝和切换权限');
 {
   setMode('agy-permission');
@@ -941,8 +1044,24 @@ console.log('[通用 ACP] 全放行、场景工具限制及手动授权等待');
       ambiguous.push(event);
       if (event.type === 'permission_request') adapter.resolvePermission(event.requestId, { behavior: 'deny' });
     }
-    say('AP6', '仅有永久授权或文字疑似允许一次时不会代替用户决定',
-      ambiguous.some(e => e.type === 'permission_request') && ambiguous.some(e => e.type === 'text' && e.content === 'reject'));
+    say('AP6', '完全访问遇到永久授权或模糊选项时拒绝并说明原因，不弹审批卡',
+      !ambiguous.some(e => e.type === 'permission_request') &&
+      ambiguous.some(e => e.type === 'note' && e.level === 'warn' && e.text.includes('单次授权')) &&
+      ambiguous.some(e => e.type === 'text' && e.content === 'reject'));
+    const edits = await collect(adapter, {
+      ...makeCtx('agy-edit'), prompt: 'edit', allowedTools: ['file'], permissionMode: 'acceptEdits',
+    }, WATCHDOG_MS);
+    say('AP7', '自动编辑只批准本次文件编辑', edits.events.some(e => e.type === 'text' && e.content === 'once') &&
+      !edits.events.some(e => e.type === 'permission_request' || e.type === 'error'));
+    const commands: AgentEvent[] = [];
+    for await (const event of adapter.send({
+      ...makeCtx('agy-command'), allowedTools: ['shell'], permissionMode: 'acceptEdits',
+    })) {
+      commands.push(event);
+      if (event.type === 'permission_request') adapter.resolvePermission(event.requestId, { behavior: 'deny' });
+    }
+    say('AP8', '自动编辑仍询问命令权限', commands.some(e => e.type === 'permission_request') &&
+      commands.some(e => e.type === 'text' && e.content === 'reject'));
     const restricted = await collect(adapter, {
       ...makeCtx('agy-restricted'), permissionMode: 'bypassPermissions',
     }, WATCHDOG_MS);
@@ -1012,9 +1131,11 @@ console.log('[Antigravity] 运行中保存代理和空闲后重连');
   saveAntigravityProxySettings({ mode: 'direct', address: '', bypass: '' });
   try {
     const events: AgentEvent[] = [];
-    for await (const event of adapter.send({ ...makeCtx('agy-old-proxy'), allowedTools: ['shell'], permissionMode: 'default' })) {
+    const steering: NonNullable<SendContext['steering']> = {};
+    for await (const event of adapter.send({ ...makeCtx('agy-old-proxy'), steering, allowedTools: ['shell'], permissionMode: 'default' })) {
       events.push(event);
       if (event.type !== 'permission_request') continue;
+      say('AGP0', '审批未决时保留排队，不发送重叠请求', await steering.submit?.('hold') === 'unavailable');
       saveAntigravityProxySettings({ mode: 'custom', address: 'http://127.0.0.1:17321', bypass: '.proxy-test.example' });
       const waiting = await collect(adapter, makeCtx('agy-proxy-pending'), WATCHDOG_MS);
       say('AGP1', '已有请求继续，新请求等待代理切换', /新的网络代理/.test(errorMessage(waiting.events)) && readLaunches().length === 1);

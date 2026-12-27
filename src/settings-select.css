@@ -113,10 +113,8 @@
   max-width: 100%;
   height: 36px;
   margin-left: auto;
-  /* 填充式（参考图亮/暗两张都是浅灰底、看不到描边，圆角 6px）：
-     亮色取 rgb(245,246,247)、深色取比内容底亮一档的灰 —— 正好是
-     --td-bg-color-component（#f5f5f5 / #262626），不新增色值。
-     1px 透明边框只用来占位：聚焦切到「只加环」时尺寸不跳动。 */
+  /* 设置页把控件底色映射到实色 raised-2，悬停时用 raised-3。
+     1px 透明边框只用于占位，聚焦时尺寸不跳动。 */
   border: 1px solid transparent;
   border-radius: var(--td-radius-default);
   background-color: var(--td-bg-color-component);
@@ -148,7 +146,7 @@
   cursor: default;
 }
 /* 悬停只压深填充，不加描边 —— 与填充式形态一致 */
-.clab-select:hover {
+.clab-select:not([data-disabled]):hover {
   background-color: var(--td-bg-color-component-hover);
 }
 

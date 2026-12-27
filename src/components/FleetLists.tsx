@@ -4,6 +4,7 @@ import { conversationAgent, matchesConversationProject } from '../../shared/conv
 import { refKey } from '../../shared/session-organizer';
 import type { ConversationScope } from './ConversationFilters';
 import { openWorkspace, refreshFleet, useFleet, type WorkspaceHost } from '../fleet';
+import { ConversationHoverRow } from './ConversationHoverRow';
 import { useTranslation } from '../i18n';
 import { EnumSelect } from './EnumSelect';
 import { CompactButton } from './CompactButton';
@@ -64,19 +65,19 @@ export function FleetSessions({ list }: { list: HostList }) {
       <h2 className="tc-task-section truncate" title={host.name}>{host.name}</h2>
       {!host.data && <p className="px-2.5 py-1 text-caption text-[var(--td-text-color-secondary)]" role="status">
         {host.error ? en ? 'Workspace unavailable. Reconnect or update Clab.' : host.error : en ? 'Loading…' : '正在同步…'}</p>}
-      {rows.slice(0, limit).map(s => <div key={s.id} className="tc-list-item flex min-w-0 items-center gap-1 px-2 py-1"
+      {rows.slice(0, limit).map(s => <ConversationHoverRow key={s.id} className="tc-list-item flex min-w-0 items-center gap-1 px-2 py-1"
+        preview={{ title: s.title, updated: s.updated, host: host.name, cwd: s.cwd, text: [states[s.priority], s.agent].filter(Boolean).join('  ') }}
         data-fleet-session={s.id}>
-        <button type="button" onClick={() => void openWorkspace(host, { sessionId: s.id })} className="grid min-w-0 flex-1 gap-0.5 py-1 text-left"
-          title={[host.name, s.title, s.cwd].filter(Boolean).join('\n')}>
+        <button type="button" onClick={() => void openWorkspace(host, { sessionId: s.id })} className="grid min-w-0 flex-1 gap-0.5 py-1 text-left">
           <span className="flex min-w-0 items-center gap-1 text-body"><span className="truncate">{s.title}</span>
             <ExternalLink className="shrink-0" size={14} aria-hidden="true" /></span>
           <span className="truncate text-caption text-[var(--td-text-color-secondary)]">
             {[states[s.priority], s.agent, s.cwd].filter(Boolean).join('  ') || host.name}</span>
         </button>
-        {!s.archived && <CompactButton variant="text" theme="default" disabled={s.running}
+        {!s.archived && <CompactButton data-preview-ignore="" variant="text" theme="default" disabled={s.running}
           onClick={() => showDialog({ kind: 'transfer', hostId: host.id, sessionId: s.id })}>
           {en ? 'Move' : '迁移'}</CompactButton>}
-      </div>)}
+      </ConversationHoverRow>)}
       {rows.length > limit && <CompactButton theme="default" variant="text" onClick={() => setPages({ ...pages, [host.id]: limit + 30 })}>
         {en ? 'Show more' : '显示更多'} ({rows.length - limit})</CompactButton>}
     </section>;

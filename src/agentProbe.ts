@@ -1,6 +1,22 @@
 import type { AgentStatus, RegisteredAgent } from './types';
 import { api } from './api';
 
+/** 始终指名单个助手。批量测试排队期间，服务端会再次检查可用性。 */
+export async function testAgentConnection(agentId: string, batch = false): Promise<'ok' | 'busy' | 'failed'> {
+  try {
+    const res = await api.post('/api/agents/canary', {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentId, wait: true, ...(batch && { batch: true }) }),
+    });
+    if (res.status === 409) return 'busy';
+    return res.ok && (await res.json()).ok ? 'ok' : 'failed';
+  } catch {
+    return 'failed';
+  } finally {
+    window.dispatchEvent(new Event('clab:agent-runtime-settled'));
+  }
+}
+
 /** 与 server/agents/registry.ts 的 `ProbeFailureReason` 同源（四类，不含凭据态） */
 export type AgentProbeReason = 'timeout' | 'not-found' | 'permission' | 'unknown';
 

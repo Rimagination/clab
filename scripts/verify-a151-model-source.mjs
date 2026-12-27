@@ -226,6 +226,7 @@ const fixtureChild = spawn('npx tsx server/index.ts', {
     CLAB_DATA_DIR: FIXTURE_DATA,
     USERPROFILE: FIXTURE_HOME,
     HOME: FIXTURE_HOME,
+    ARK_API_KEY: '', DOUBAO_API_KEY: '', MOONSHOT_API_KEY: '', KIMI_API_KEY: '',
     PATH: cleanPath,
     NODE_OPTIONS: '',
   },
@@ -402,16 +403,15 @@ try {
       /cleanupProvider = native\.cleanup/.test(cliSrc),
     '[2] CLI 适配器清掉 BUNDLED 变量，按次挂上选中的模型 overlay 并在子进程结束时清理');
 
-  // 对照：既没目录也没配置文件时，必须维持 unknown（不许假装有清单）。
-  //
-  // ⚠️ 这里原来用的是 gemini。P3 之后 gemini 归到 `manual`（它接受 --model，
-  // 只是没有枚举命令），这条就红了 —— 红的是**断言的前提**，不是代码：
-  // 该断言要守的是「不许编一份清单出来」，所以换一个真的既不接受 model
-  // 也没有 cli 通道的 Agent（doubao）来对照，判据仍是「列表为空 + 不假装有来源」。
-  const doubao = await json(await fetch(`${fixtureBase}/api/agents/doubao/models`));
-  ok(doubao.source === 'unknown' && (doubao.models ?? []).length === 0,
-    '[2] 既无目录也无配置的 Agent 维持 unknown（不编清单）',
-    `${doubao.source}/${doubao.models?.length ?? 0}`);
+  const empty = await json(await fetch(`${fixtureBase}/api/agents/fixture-no-catalog/models`));
+  ok(empty.source === 'unknown' && empty.models.length === 0 && !empty.selectable,
+    '[2] 既无目录也无配置的 Agent 维持 unknown（不编清单）');
+  for (const id of ['doubao', 'kimicode']) {
+    const result = await json(await fetch(`${fixtureBase}/api/agents/${id}/models`));
+    ok(result.source === 'unknown' && !result.models.length && !result.defaultModel &&
+      !result.selectable && result.note.includes('API Key'),
+      `[2] ${id} 未授权时说明凭据要求，不显示旧预设`);
+  }
 
   /* 本机真实状态只嗅探、只打印（同 [4] 的 live 文件嗅探）：
      明确这轮绿的是**代码契约**，不是「这台机器恰好装了 cursor-agent / 有 ~/.zcode」。 */
@@ -578,12 +578,15 @@ try {
     .join(path.delimiter);
   // 先放一份「官方表也为空」的夹具：两个来源都空，才能验 manual 回退。
   writeFixtureHome(fixtureHome, { ...fixture, locales: { 'zh-CN': {} } });
-  const epChild = spawn('npx tsx server/index.ts', {
+  // npx 会把本机 npm 全局目录重新注入子进程。使用本项目的 tsx，
+  // 同时隔离 userAgentBinDirs 查找的 npm 前缀，确保此夹具确实没有 CLI。
+  const isolatedEnv = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^(path|npm_config_prefix|pnpm_home|volta_home|bun_install|cargo_home|nvm_symlink|scoop)$/i.test(key)));
+  const epChild = spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], {
     cwd: ROOT,
-    shell: true,
     windowsHide: true,
     env: {
-      ...process.env,
+      ...isolatedEnv,
       PORT: String(epPort),
       CLAB_DATA_DIR: path.join(TMP, 'endpoint-data'),
       USERPROFILE: fixtureHome,
@@ -623,6 +626,37 @@ try {
         '[4b] 官方条目真的进了响应且仍可切换',
         `${ids.length} 条 / selectable=${withOfficial.selectable}`
       );
+
+      // 进程启动后外部安装 CLI，安装前的空缓存不能遮住新模型。
+      const before = await json(await fetch(epBase + '/api/agents/qoder/probe', { method: 'POST' }));
+      ok(before.status?.availability === 'not-installed', '[4c] 用户目录最初没有 Qoder CLI');
+      const bin = path.join(fixtureHome, '.qoder', 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      const win = process.platform === 'win32';
+      const entry = path.join(bin, win ? 'models.cjs' : 'qodercli');
+      const enumerations = path.join(bin, 'list-count');
+      const fake = [
+        '#!/usr/bin/env node',
+        'if (process.argv.includes("--list-models")) import("node:fs").then(fs => fs.appendFileSync(' + JSON.stringify(enumerations) + ', "1"));',
+        'if (process.argv.includes("--list-models")) console.log("MODEL\\nQwen99-Flash\\nNewTier");',
+        'else if (process.argv.includes("--version")) console.log("9.8.7");',
+        'else process.exit(1);',
+      ].join('\n');
+      fs.writeFileSync(entry, fake, { mode: 0o755 });
+      if (win) fs.writeFileSync(path.join(bin, 'qodercli.cmd'), '@node "%dp0%\\models.cjs" %*\r\n');
+      const discover = async () => {
+        const roster = await json(await fetch(epBase + '/api/agents?discover=1'));
+        return roster.agents?.find(a => a.id === 'qoder')?.status;
+      };
+      const [first, second] = await Promise.all([discover(), discover()]);
+      ok(first?.installed && first.probedAt === second?.probedAt, '[4c] 多窗口合并新安装探测',
+        [first?.availability, second?.availability].join('/'));
+      const after = await json(await fetch(epBase + '/api/agents/qoder/models'));
+      ok(after.models?.some(m => m.modelId === 'Qwen99-Flash') &&
+        after.models.some(m => m.modelId === 'NewTier') && !after.unverified?.length,
+        '[4c] 不带 refresh 立即读到新 CLI 实际清单，移除旧文案回退');
+      ok(fs.existsSync(enumerations) && fs.readFileSync(enumerations, 'utf8') === '1',
+        '[4c] 登录检查、模型菜单和并发发现复用同一次枚举');
     }
   } finally {
     killTree(epChild);
@@ -1017,11 +1051,12 @@ try {
   // ② 谁**不**该进（没有 cli 通道的，填了也传不下去）；
   // ③ 三种标定结论的处置必须分开：ok/routed 选中、invalid 拦住、unknown 交用户。
   console.log('\n[6] 模型清单来源：能枚举的给清单、能读配置的按次切换、都没有才手填');
-  /* 只剩两家手填：gemini 45s 挂起、claude 没有枚举命令
-     （实测理由见 verify-model-catalog 的 NO_ENUMERATION）。
-     antigravity 已迁官方 ACP（modelSelection: 'client'），由 session/new 提供
-     模型清单，不接受 --model，单独在下面断言（与 verify-model-catalog 一致）。 */
-  const MANUAL_EXPECT = ['gemini', 'claude'];
+  const gemini = await json(await fetch(`${base}/api/agents/gemini/models`));
+  ok(gemini.source === 'catalog'
+    ? gemini.models.length > 0 && gemini.selectable && !gemini.manual
+    : gemini.source === 'manual' && gemini.manual && !gemini.models.length,
+    '[6] Gemini 优先用 CLI 枚举，失败时才提供手填');
+  const MANUAL_EXPECT = ['claude'];
   for (const id of MANUAL_EXPECT) {
     const r = await json(await fetch(`${base}/api/agents/${id}/models`));
     ok(r.source === 'manual' && r.manual === true && r.selectable === true,
@@ -1041,7 +1076,7 @@ try {
   // 反面对照①：没有 cli 通道的 Agent 绝不能给输入框 —— 填了也传不下去
   for (const id of ['doubao', 'hermes', 'kimicode']) {
     const r = await json(await fetch(`${base}/api/agents/${id}/models`));
-    ok(r.source === 'unknown' && !r.manual,
+    ok(!r.manual && (!r.selectable || (id !== 'hermes' && r.source === 'catalog' && r.models.length > 0)),
       `[6] ${id} 没有 cli 通道 ⇒ 不给手动输入框`, `${r.source}/${r.models?.length ?? 0} 条`);
   }
 
@@ -1091,6 +1126,10 @@ try {
   ok(!!gSid, '[6] 建 gemini 会话成功', String(gSid));
 
   const page3 = await ctx.newPage();
+  // 固定旧版 Gemini 未能枚举的情形，避免手填流程依赖本机 CLI 版本。
+  await page3.route('**/agents/gemini/models*', route => route.fulfill({
+    json: { models: [], configured: [], source: 'manual', manual: true, selectable: true },
+  }));
   const page3Errors = [];
   page3.on('pageerror', e => page3Errors.push(e.message));
 
@@ -1247,8 +1286,10 @@ try {
 
   ok((await page4.locator('[data-model-popup-add]').count()) === 1,
     '★ [7] 底部有「添加模型」（只读清单才把它换成解释文案）');
-  ok((await page4.locator('[data-model-popup-note]').count()) === 0,
-    '★ [7] 底部不是「只能读取，不能切换」那句');
+  // WorkBuddy 正在刷新或暂用 Auto 时也有提示，只读判断要看提示内容和选项行为。
+  const wbNote = (await page4.locator('[data-model-popup-note]').allTextContents()).join(' ');
+  ok(!wbNote || /^(正在读取模型|模型清单暂不可用)/.test(wbNote),
+    '★ [7] 可选择的清单不显示只读说明', wbNote.slice(0, 28));
 
   // 点一行：能选的清单点了就该选中并关浮层（只读清单点了浮层不动）
   const wbFirst = wbRows.first();

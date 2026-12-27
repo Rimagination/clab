@@ -29,7 +29,7 @@ import { extname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_UI_CHECK_DIST || join(ROOT, 'dist');
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -254,15 +254,20 @@ ok(dot.headH === 28, '行高 28px（流程行单行）', `实测 ${dot.headH}px`
 ok(dot.off <= 1.5, '图标中心与行头中心重合', `偏差 ${dot.off.toFixed(1)}px`);
 
 console.log('\n[6] 整轮状态条同层级');
-/* 旧 AgentTrace v2 的「汇总行 + 验证条 + 核对条」在 2026-11-22 流程流改版中
-   合成一条摘要行；状态胶囊按用户定版删除，这里守「时钟 / 摘要行都在场且同层」。 */
-const bars = await page.evaluate(() =>
-  ['.pf-hdr', '.pf-steps-bar'].map(s => {
-    const el = document.querySelector(s);
-    return el ? Math.round(el.getBoundingClientRect().height) : 0;
-  }));
-ok(bars.every(h => h > 0), '时钟 / 摘要行两段都在', bars.join(' / '));
-ok(Math.max(...bars) - Math.min(...bars) <= 12, '同层级高度差不超过 12px', bars.join(' / '));
+const bars = await page.evaluate(() => {
+  const center = selector => {
+    const rect = document.querySelector(selector).getBoundingClientRect();
+    return rect.top + rect.height / 2;
+  };
+  return ['[data-flow-clock]', '.pf-steps-bar', '.pf-activity-icon', '.pf-steps-bar .pf-chev'].map(center);
+});
+ok(Math.max(...bars) - Math.min(...bars) <= 1, '计时、摘要、图标、箭头垂直居中', bars.join(' / '));
+const geometry = await page.locator('.pf-step-head').first().evaluate(head => {
+  const rect = selector => head.querySelector(selector).getBoundingClientRect();
+  return [rect('.pf-ico').width, rect('.pf-verb').left - rect('.pf-ico').right,
+    rect('.pf-chev').width, rect('.pf-chev').left - rect('.pf-target').right];
+});
+ok(geometry.join(',') === '16,6,14,4', '图标 16px、间距 6px、箭头 14px、距文字 4px', geometry.join(' / '));
 ok((await page.locator('.pf-pill').count()) === 0, '状态胶囊已删（不再有可见完成/等待胶囊）');
 
 console.log('\n[7] A100 目标文本不回退（流程流形态）');

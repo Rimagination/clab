@@ -126,11 +126,11 @@ try {
   finishReview();
   await page.getByRole('button', { name: '智能体协作', exact: true }).click();
   const collaboration = page.getByRole('dialog', { name: '智能体协作' });
-  const mode = collaboration.getByRole('combobox', { name: '协作模式' });
+  const mode = collaboration.getByRole('combobox', { name: '协作方式' });
   assert.equal(await mode.getAttribute('data-value'), 'research');
   await pickEnum(mode, 'review');
   await pickEnum(collaboration.getByRole('combobox', { name: '评审方式' }), 'blind-review');
-  await collaboration.getByRole('button', { name: '切换模式' }).waitFor();
+  await collaboration.getByRole('button', { name: '确认切换' }).waitFor();
   assert.equal(db.getSession(id).orchestration, 'research');
   await pickEnum(mode, 'research');
   await collaboration.getByRole('button', { name: '当前分工' }).click();

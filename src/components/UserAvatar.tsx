@@ -182,9 +182,11 @@ export interface GroupAvatarMember {
 }
 
 export function GroupAvatar({
+  sessionId,
   avatar,
   image,
   members,
+  activeMembers,
   className,
   title,
   onMemberClick,
@@ -199,6 +201,8 @@ export function GroupAvatar({
   image?: string;
   /** 群成员（调用方按 session.agentIds 从注册表映射）；取前 9 位做拼贴 */
   members?: GroupAvatarMember[];
+  sessionId?: string;
+  activeMembers?: string[];
   className?: string;
   title?: string;
   /**
@@ -297,6 +301,7 @@ export function GroupAvatar({
         aria-label={title}
         data-group-avatar="collage"
         data-group-avatar-collage=""
+        data-collage-session={sessionId}
       >
         {rows.map(row => (
           <span key={row[0].id} className="flex gap-px">
@@ -318,14 +323,15 @@ export function GroupAvatar({
                   type="button"
                   onClick={() => onMemberClick(member.id)}
                   data-group-avatar-cell={member.id}
+                  data-working={activeMembers?.includes(member.id) || undefined}
                   data-member-avatar={member.id}
                   aria-label={`查看 ${member.name} 的详情`}
-                  className="shrink-0 rounded-[2px] focus-visible:outline-1 focus-visible:outline-inset"
+                  className="flex shrink-0 rounded-[2px] focus-visible:outline-1 focus-visible:outline-inset"
                 >
                   {tile}
                 </button>
               ) : (
-                <span key={member.id} data-group-avatar-cell={member.id}>
+                <span className="flex" key={member.id} data-group-avatar-cell={member.id} data-working={activeMembers?.includes(member.id) || undefined}>
                   {tile}
                 </span>
               );

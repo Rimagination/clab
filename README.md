@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Clab</h1>
 <p align="center">和不同 Agent 单聊，或把它们拉进同一个群里分工。</p>
-<p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.2.0-x64-setup.exe?build=55b00e77">下载 Windows 版</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS 预览版</a> · <a href="./README.en.md">English</a></p>
+<p align="center"><a href="https://www.clab.work/">官网</a> · <a href="https://www.clab.work/download/Clab-0.2.1-x64-setup.exe?build=77d7949f">下载 Windows 版</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS 预览版</a> · <a href="./README.en.md">English</a></p>
 <p align="center"><a href="#这是什么">这是什么</a> · <a href="#能做什么">能做什么</a> · <a href="#快速开始">快速开始</a> · <a href="#数据与隐私">数据与隐私</a> · <a href="#进阶参考">进阶参考</a> · <a href="#致谢">致谢</a></p>
 
 [![Clab 群聊实录，点名 Codex 和 Claude Code，为其中一位选择模型，两位成员各写一版客户通知](docs/screenshots/clab-team.gif)](website/assets/product-team.mp4)
@@ -45,15 +45,15 @@ Clab 把 Codex、Claude Code、Gemini CLI 等 Agent 放进同一个本地桌面�
 
 ## 快速开始
 
-1. 下载 [Windows x64 安装包](https://www.clab.work/download/Clab-0.2.0-x64-setup.exe?build=55b00e77) 或 [Apple Silicon 预览版](https://www.clab.work/download/Clab-0.1.0-arm64.dmg)。macOS 预览版未经 Apple 公证，首次打开可能被系统拦截。
+1. 下载 [Windows x64 安装包](https://www.clab.work/download/Clab-0.2.1-x64-setup.exe?build=77d7949f) 或 [Apple Silicon 预览版](https://www.clab.work/download/Clab-0.1.0-arm64.dmg)。macOS 预览版未经 Apple 公证，首次打开可能被系统拦截。
 2. 打开「通讯录」，选一位已登录的 Agent 开始单聊。点「＋」可以添加 Agent，在名片里完成安装或配置。
 3. 在会话列表点「＋ → 发起群聊」，选好成员，保留「智能协作」。试着问「周五 20:00 到 20:30 暂停导出，报表仍可查看。请分别写一版邮件通知和一条页面提示。」
 
-**Windows 0.2.0 模型倍率修复版已上线。** 已安装首发版的用户请先另存草稿，从托盘退出 Clab，再下载当前安装包覆盖原目录。版本号不变，应用内不会提示本次更新。
+**Windows 0.2.1 已发布。** 0.2.0 用户可在「设置 → 关于与隐私」中检查更新。请先另存重要草稿，等待任务结束后再重启。升级会保留已有配置和聊天记录。
 
-**Windows 0.1.0 用户需要手动升级一次。** 请先另存草稿，从托盘退出 Clab，再用 0.2.0 安装包覆盖原目录，无需卸载。详见[升级步骤](https://github.com/Rimagination/clab/releases/tag/v0.2.0)。
+**Windows 0.1.0 用户需要手动升级一次。** 请先另存草稿，从托盘退出 Clab，再用 0.2.1 安装包覆盖原目录，无需卸载。详见[升级步骤](https://github.com/Rimagination/clab/releases/tag/v0.2.1)。
 
-Windows 版为 0.2.0，macOS 预览版为 0.1.0。上图展示开发中的功能，部分界面可能还未进入公开源码或安装包。登录、额度和费用由各服务管理，工具和模型取决于 Agent 的配置。
+Windows 版为 0.2.1，macOS 预览版为 0.1.0。上图展示开发中的功能，部分界面可能还未进入公开源码或安装包。登录、额度和费用由各服务管理，工具和模型取决于 Agent 的配置。
 
 ## 进阶参考
 
@@ -75,6 +75,8 @@ Windows 版为 0.2.0，macOS 预览版为 0.1.0。上图展示开发中的功能
 | Qoder CN | 豆包 | ZCode | Kimi |
 | Pi | Antigravity CLI | Kimi Code CLI | DeepSeek Harness |
 | MiMo Code | Qwen Code | Devin CLI | CodeBuddy Code |
+
+**MiMo** 通过 [MiMo Desktop](https://mimo.xiaomimimo.com/desktop/) 自带的网关参与单聊和群聊。打开客户端并登录，分别新建两条专用会话并完成一次对话。在 Clab 的「通讯录 → MiMo」中选择单聊和群聊对应的会话。同类聊天共用所选会话，消息在桌面端可见。MiMo Code 仍可独立使用。
 
 **Antigravity CLI** 通过 Google 官方 ACP 接入。在 Windows 上，从「通讯录 → ＋」选择 Antigravity CLI，在名片中安装并校验运行组件。也可直接使用本机已安装的 `agy`（1.5.0 或更新版本）。完成探测后，使用资料页的登录入口按 Google 提示授权。 [Google ACP 文档](https://antigravity.google/docs/cli/acp)
 

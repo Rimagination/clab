@@ -12,8 +12,8 @@
  * ## 数据从哪来（两层，职责不同）
  *
  * 1. **能跑什么** —— CLI 自己枚举（`opencode models` / `qodercli --list-models` /
- *    `codex debug models`）。这是唯一诚实的事实来源：它只列出**当前凭据真正
- *    可路由**的模型。拿 models.dev 的 129 个 Zen 模型直接铺上去是不对的 ——
+ *    `codex debug models`）。清单表示 CLI 识别这些模型，账号授权仍要单独检查。
+ *    拿 models.dev 的 129 个 Zen 模型直接铺上去是不对的 ——
  *    那里面有大量本机没配 provider / 没有额度的模型，选中后调用必失败。
  *
  * 2. **长什么样** —— `https://models.dev/api.json`（OpenCode 官方同源目录）。
@@ -96,8 +96,9 @@ export interface ModelOption {
    *     `supported_reasoning_levels` + `default_reasoning_level`，per-model 权威；
    *   - qoder：CLI 只吐名字，档位是全局一套（见 `QODER_REASONING_LEVELS`）。
    *
-   * **没有档位信息就不填这个字段**（前端据此隐藏控件），绝不给一个猜的值。
+   * 未上报档位时允许使用适配器支持的档位。明确不支持时保留 supportsReasoning: false。
    */
+  supportsReasoning?: boolean;
   reasoning?: ReasoningConfig;
 }
 
@@ -129,6 +130,7 @@ export interface ModelDetail {
   description?: string;
   multiplier?: string;
   /** 同上：没有档位信息就不填，前端据此隐藏控件 */
+  supportsReasoning?: boolean;
   reasoning?: ReasoningConfig;
 }
 
@@ -166,7 +168,7 @@ interface CatalogSource {
    * - `codex-json`：`codex debug models` 的 JSON（含 display_name / 描述 / 上下文 / 优先级）
    * - `cursor`：一行一个 `id - 显示名`，当前/默认模型在行尾带 `(current, default)`
    */
-  format?: 'provider-model' | 'qoder' | 'codex-json' | 'cursor' | 'pi-table';
+  format?: 'provider-model' | 'qoder' | 'codex-json' | 'gemini-json' | 'cursor' | 'pi-table';
   /**
    * 二进制不在 PATH 里时的额外搜索目录（与 `definitions.ts` 的 `extraPaths` 同义）。
    * 目录枚举也走子进程，找不到二进制就等于没有清单 —— 不能只靠 PATH。
@@ -179,20 +181,18 @@ interface CatalogSource {
 /**
  * 目录来源表。
  *
- * 三条 CLI 有「自己枚举模型」的能力，其余没有 —— 这个区别是本文件的核心纪律：
+ * 通过 CLI 自己枚举模型的来源：
  *
  * | Agent | 枚举命令 | 形态 |
  * |---|---|---|
  * | opencode | `opencode models` | `provider/model` + models.dev 元数据 |
  * | qoder | `qodercli --list-models` | 裸名字（含自定义模型的 modelID） |
  * | codex | `codex debug models` | JSON（官方模型目录，含 hide/list 可见性） |
+ * | gemini | `gemini models list --output-format json` | JSON 数组，含 Auto |
  * | cursor | `cursor-agent models` | `id - 显示名`（含 `(current, default)` 标记） |
  * | pi | `pi --list-models` | 六列表格（provider / model / context / max-out / thinking / images） |
  *
- * gemini / claude / zcode / kimi 的 CLI **没有可用的枚举命令**
- * （2026-11-15 逐个实测复核）：
- *   - gemini 有 `--list-models` 与 `models` 子命令，但本机跑 45 秒仍无任何输出
- *     （挂起），接进目录只会让「刷新模型」跟着卡死 ⇒ 不接；
+ * 其他来源：
  *   - Antigravity 模型由 ACP `session/new` 返回，见 AcpAdapter；
  *   - claude / zcode / kimi 确实没有枚举命令（kimi 只有 `-m`，默认值在
  *     config.toml；zcode 的模型在 provider_config.json，由配置读取层接入，
@@ -210,6 +210,11 @@ interface CatalogSource {
  * 必须在 `CATALOG_SOURCES` 里，或在显式的 `NO_ENUMERATION` 名单里说明原因。
  */
 const CATALOG_SOURCES: Record<string, CatalogSource> = {
+  gemini: {
+    cli: { bin: 'gemini', args: ['models', 'list', '--output-format', 'json'] },
+    format: 'gemini-json',
+    fallbackProviders: [],
+  },
   opencode: {
     cli: { bin: 'opencode', args: ['models'] },
     format: 'provider-model',
@@ -220,7 +225,7 @@ const CATALOG_SOURCES: Record<string, CatalogSource> = {
   qoder: {
     cli: { bin: 'qodercli', args: ['--list-models'] },
     format: 'qoder',
-    extraDirs: ['%USERPROFILE%\\.qoder\\bin\\qodercli', '%USERPROFILE%\\.qoder\\bin'],
+    extraDirs: ['%USERPROFILE%\\.qoder\\bin\\qodercli', '%USERPROFILE%\\.qoder\\bin', '~/.qoder-cli/bin'],
     fallbackProviders: [],
   },
   // 国内版（A76）：命令名是 `qoderclicn`（@qodercn-ai/qoderclicn 的 bin 名）。
@@ -260,7 +265,7 @@ const CATALOG_SOURCES: Record<string, CatalogSource> = {
   cursor: {
     cli: { bin: 'cursor-agent', args: ['models'] },
     format: 'cursor',
-    extraDirs: ['%LOCALAPPDATA%\\cursor-agent'],
+    extraDirs: ['%LOCALAPPDATA%\\cursor-agent', '~/.cursor/bin', '~/.local/share/cursor-agent'],
     fallbackProviders: [],
   },
   // `pi --list-models`（2026-11-15 实测：输出完整的六列表）。
@@ -485,7 +490,9 @@ interface CatalogState {
  * 不升版本的后果是旧缓存读回来所有模型都没有 `reasoning`，
  * 前端控件会「莫名消失」——而原因在磁盘里，排查时根本看不出异常。
  */
-const CACHE_VERSION = 4;
+// 4 → 5：旧缓存可能在只安装 SDK 或桌面端的机器上保留空 Codex 清单。
+// 5 → 6：保留模型明确声明的不支持状态，区别于未上报档位。
+const CACHE_VERSION = 6;
 
 let state: CatalogState | null = null;
 let memFetchedAt = 0;
@@ -676,6 +683,7 @@ export function parseCodexModels(
       id: m.slug as string,
       name: m.display_name || (m.slug as string),
       description: describeCodexModel(m),
+      ...(m.supported_reasoning_levels?.length === 0 ? { supportsReasoning: false } : {}),
       reasoning: codexReasoningOf(m),
     }));
 }
@@ -774,7 +782,8 @@ export function parsePiModels(stdout: string): CatalogEntry[] {
     if (context) bits.push(`上下文 ${context}`);
     if (maxOut) bits.push(`输出 ${maxOut}`);
     if (/^yes$/i.test((thinking ?? '').trim())) bits.push('支持思考');
-    out.push({ id, name: model, ...(bits.length ? { description: bits.join('，') } : {}) });
+    out.push({ id, name: model, ...(bits.length ? { description: bits.join('，') } : {}),
+      ...(/^no$/i.test(thinking?.trim() ?? '') ? { supportsReasoning: false } : {}) });
   }
   return out;
 }
@@ -817,6 +826,7 @@ export function buildListOptions(
       name: d?.name || id,
       description: d?.description,
       ...(d?.multiplier ? { multiplier: d.multiplier } : {}),
+      ...(d?.supportsReasoning === false ? { supportsReasoning: false } : {}),
       reasoning: d?.reasoning,
     };
   });
@@ -905,6 +915,7 @@ export function buildModelOptions(
       modelId: ref,
       name: raw?.name || id,
       description: raw ? describeModel(raw) : undefined,
+      ...(raw?.reasoning === false ? { supportsReasoning: false } : {}),
       tag: free === null ? undefined : free ? '免费' : '付费',
       provider,
       providerName: providerLabel(provider),
@@ -971,11 +982,34 @@ function resolveCatalogTarget(spec: NonNullable<CatalogSource['cli']>, extraPath
   return target;
 }
 
+/** Gemini CLI 0.71 的清单包含 Auto。保留 CLI 的顺序和原始 ID，不把显示名传给 -m。 */
+export function parseGeminiModels(stdout: string): CatalogEntry[] {
+  let rows: unknown;
+  try {
+    rows = JSON.parse(stdout.trim());
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(rows)) return [];
+  const seen = new Set<string>();
+  const entries: CatalogEntry[] = [];
+  for (const row of rows) {
+    const id = typeof row?.modelId === 'string' ? row.modelId.trim() : typeof row?.id === 'string' ? row.id.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = [row.displayName, row.name].find(value => typeof value === 'string' && value.trim());
+    entries.push({ id, name: name?.trim() || id,
+      ...(typeof row.description === 'string' && row.description.trim() ? { description: row.description.trim() } : {}) });
+  }
+  return entries;
+}
+
 /** 跑一次 CLI 枚举，返回 stdout；失败（未安装 / 非 0 退出）返回 null */
 async function runCliEnumeration(spec: NonNullable<CatalogSource['cli']>, target: ReturnType<typeof resolveCatalogTarget>): Promise<string | null> {
   if (!target) return null;
   const res = await runCapture(target, spec.args, {
-    timeoutMs: CLI_TIMEOUT_MS,
+    // 旧版 Gemini 的枚举可能挂起，超时后保留手动输入。
+    timeoutMs: spec.bin === 'gemini' ? 10_000 : CLI_TIMEOUT_MS,
     env: childEnv(),
   });
   if (res.code !== 0) {
@@ -994,10 +1028,11 @@ async function runCliEnumeration(spec: NonNullable<CatalogSource['cli']>, target
  * 认不出就当没有（返回 undefined，由上层决定怎么选），**不猜**。
  */
 function readCodexDefaultModel(): string | undefined {
-  const home = process.env.USERPROFILE || process.env.HOME || '';
-  if (!home) return undefined;
+  const home = process.env.USERPROFILE || process.env.HOME;
+  const dir = process.env.CODEX_HOME || (home && path.join(home, '.codex'));
+  if (!dir) return undefined;
   try {
-    const raw = fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8');
+    const raw = fs.readFileSync(path.join(dir, 'config.toml'), 'utf8');
     const m = raw.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
     return m?.[1];
   } catch {
@@ -1065,166 +1100,161 @@ function isPiCatalogStale(st: CatalogState): boolean {
   return stored !== piConfigFingerprint();
 }
 
-let piRefreshing: Promise<boolean> | null = null;
+type AgentSource = { refs: string[]; detail?: Record<string, ModelDetail>; defaultModel?: string; fingerprint?: string };
+// 预热、选模型和首次发送共享本成员的枚举任务，不等待其他 CLI 和远程描述。
+const sourceJobs = new Map<string, Promise<AgentSource | null>>();
+const refreshed = new Map<string, number>();
+const installRefreshes = new Map<string, Promise<CatalogState>>();
 
-/**
- * 只重新枚举 Pi，并把它合并回现有目录。
- *
- * Pi 的模型清单直接由 `~/.pi/agent` 的配置决定；用户换 provider、改默认模型
- * 或开关 Key 后，24h 的整目录缓存还在，但 Pi 的真实清单已经变了。整目录刷新
- * 要把 qoder 等慢 CLI 一起跑一遍，这里只跑 `pi --list-models`（实测约 1s）。
- */
-async function refreshPiCatalog(): Promise<boolean> {
-  if (piRefreshing) return piRefreshing;
-  piRefreshing = (async () => {
-    if (loading) {
-      try { await loading; } catch { /* fall through to a targeted refresh */ }
-    }
-    const src = CATALOG_SOURCES.pi;
-    if (!src.cli) return false;
-    const stdout = await runCliEnumeration(src.cli, resolveCatalogTarget(src.cli, src.extraDirs));
-    if (stdout === null) return false;
-    const parsed = parsePiModels(stdout);
-    const allowed = new Set(filterPiModelRefsForConfig(parsed.map(e => e.id)));
-    const entries = parsed.filter(e => allowed.has(e.id));
-    const refs = entries.map(e => e.id);
-    const detail: Record<string, ModelDetail> = {};
-    for (const e of entries) {
-      detail[e.id] = { name: e.name, description: e.description, reasoning: e.reasoning };
-    }
-    const base: CatalogState = state ?? readDiskCache({ allowStale: true }) ?? {
-      version: CACHE_VERSION,
-      fetchedAt: Date.now(),
-      agents: {},
-      providers: {},
-      details: {},
-      defaults: {},
-      fingerprints: {},
-    };
-    const defaults = { ...(base.defaults ?? {}) };
-    const declared = readPiDefaultModel();
-    if (declared) defaults.pi = declared;
-    else delete defaults.pi;
-    const next: CatalogState = {
-      ...base,
-      version: CACHE_VERSION,
-      fetchedAt: Date.now(),
-      agents: { ...base.agents, pi: refs },
-      providers: base.providers ?? {},
-      details: { ...(base.details ?? {}), pi: detail },
-      defaults,
-      fingerprints: { ...(base.fingerprints ?? {}), pi: piConfigFingerprint() },
-    };
-    state = next;
-    memFetchedAt = next.fetchedAt;
-    writeDiskCache(next);
-    return true;
-  })().catch(e => {
-    console.warn('[ModelCatalog] Pi 目录刷新失败（继续用旧目录）：', String(e));
-    return false;
-  }).finally(() => {
-    piRefreshing = null;
-  });
-  return piRefreshing;
+export async function waitForInstalledModels(): Promise<void> {
+  await Promise.allSettled(installRefreshes.values());
 }
 
-/** 真正去拿一次数据：CLI 枚举 + （仅 opencode）models.dev 元数据 */
+/** 安装前的空清单也可能还在 24 小时有效期内。只重新枚举刚出现的 CLI。 */
+export function discoverInstalledModels(id: string, binary: string | undefined, changed: boolean, probeList?: string): void {
+  if (!Object.hasOwn(CATALOG_SOURCES, id)) return;
+  if (!changed) {
+    const cache = state ?? readDiskCache({ allowStale: true });
+    // 冷启动没有缓存时，沿用全量预热。存在旧磁盘缓存时检查关机期间的安装。
+    if (!cache && loading) return;
+    if (cache?.agents[id]?.length) {
+      let modified = 0;
+      try {
+        const info = binary && fs.statSync(binary, { throwIfNoEntry: false });
+        if (info) modified = Math.max(info.mtimeMs, info.ctimeMs, info.birthtimeMs);
+      } catch { /* 适配器已经验证过程序，无法 stat 时保留可用清单 */ }
+      if (modified <= (refreshed.get(id) ?? cache.fetchedAt)) return;
+    }
+  }
+  // 若安装或登录前已有一次枚举在途，等旧任务落地后再读。此时打开菜单也等新结果。
+  const prior = installRefreshes.get(id) ?? sourceJobs.get(id);
+  if (!changed && prior) return;
+  const job = Promise.resolve(prior).catch(() => undefined).then(() => catalogForAgent(id, true, probeList))
+    .finally(() => { if (installRefreshes.get(id) === job) installRefreshes.delete(id); });
+  installRefreshes.set(id, job);
+  void job.catch(() => console.warn('[ModelCatalog] 安装后枚举失败：', id));
+}
+
+async function enumerateSource(agentId: string, src: CatalogSource, probeList?: string): Promise<AgentSource | null> {
+  if (!src.cli) return null;
+  let target: ReturnType<typeof resolveCatalogTarget> = null;
+  if (agentId === 'codex') {
+    // SDK 内置组件与 Microsoft Store 版可能均不在 PATH 上。
+    const { resolveCodexBinary } = await import('./adapters/codex-sdk.js');
+    const binary = await resolveCodexBinary();
+    if (binary) target = resolveAnyLaunchTarget(binary);
+  }
+  target ??= resolveCatalogTarget(src.cli, src.extraDirs);
+  if (!target || target.problem) return null;
+  const fingerprint = agentId === 'pi' ? piConfigFingerprint() : undefined;
+  const [stdout, rates] = await Promise.all([
+    probeList ?? runCliEnumeration(src.cli, target),
+    agentId === 'qoder' ? readQoderRates(target).catch(() => undefined) : undefined,
+  ]);
+  if (stdout === null) return null;
+  const format = src.format ?? 'provider-model';
+  if (format === 'provider-model') return { refs: parseCliModelRefs(stdout) };
+  const parsed = {
+    qoder: parseQoderModels,
+    cursor: parseCursorModels,
+    'pi-table': parsePiModels,
+    'codex-json': parseCodexModels,
+    'gemini-json': parseGeminiModels,
+  }[format](stdout);
+  const keepRefs = format === 'pi-table'
+    ? new Set(filterPiModelRefsForConfig(parsed.map(e => e.id)))
+    : null;
+  const entries = keepRefs ? parsed.filter(e => keepRefs.has(e.id)) : parsed;
+
+  // qoder 的 CLI 只吐 Default + Custom（见 QODER_VERIFIED_EXTRA 的说明），
+  // 把实测路由通过的 New Models 补上。只在 qoder 分支做，别的影响不到 codex。
+  //
+  // ⚠️ 必须按 **agentId** 收窄到国际版，不能只判 `format === 'qoder'`：
+  // `qoder-cn` 也用同一个解析器，但它是**独立账号体系**，
+  // 那些「实测路由通过」的结论全是在国际版账号上得到的 ——
+  // 搬到 CN 上就是编数据。档位表同理（见 CATALOG_SOURCES 的说明）。
+  if (format === 'qoder' && agentId === 'qoder') {
+    mergeQoderVerifiedExtras(entries);
+    // 档位表是全局一套（见 QODER_REASONING_LEVELS 的说明），
+    // 给**全部** qoder 模型挂上：解析出来的、补充进来的、以及
+    // 「CLI 解析失败但补充项仍然在」的场景，一视同仁。
+    // 用 ??= 而不是 =：将来若官方开始在 CLI 里吐 per-model 档位，
+    // 解析器给的值优先，这里只兜底。
+    for (const e of entries) {
+      e.reasoning ??= qoderReasoning();
+    }
+  }
+
+  const refs = entries.map(e => e.id);
+  const detail: Record<string, ModelDetail> = {};
+  for (const e of entries) {
+    const multiplier = rates?.get(e.id.toLowerCase());
+    detail[e.id] = {
+      name: e.name,
+      description: e.description,
+      ...(multiplier ? { multiplier } : {}),
+      ...(e.supportsReasoning === false ? { supportsReasoning: false } : {}),
+      reasoning: e.reasoning,
+    };
+  }
+  let defaultModel: string | undefined;
+
+  if (format === 'gemini-json') {
+    const home = process.env.USERPROFILE || process.env.HOME;
+    if (home) {
+      try {
+        const settings = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8'));
+        const name = settings?.model?.name;
+        if (typeof name === 'string' && refs.includes(name)) defaultModel = name;
+      } catch { /* 没有个人设置时保留 CLI 的顺序。 */ }
+    }
+  }
+
+  if (format === 'codex-json') {
+    // codex 不传 `-m` 时用的是 config.toml 里的 model —— 那是它自己声明的默认值。
+    const declared = readCodexDefaultModel();
+    if (declared) defaultModel = declared;
+  }
+
+  if (format === 'cursor') {
+    // cursor 把「当前 / 默认」写在枚举输出的行尾，不用另外读配置文件。
+    const declared = parseCursorDefaultModel(stdout);
+    if (declared) defaultModel = declared;
+  }
+
+  if (format === 'pi-table') {
+    // pi 不带 --model 时用 settings.json 的 defaultProvider/defaultModel。
+    const declared = readPiDefaultModel();
+    if (declared) defaultModel = declared;
+  }
+  return { refs, detail, defaultModel, fingerprint };
+}
+
+function readSource(id: string, probeList?: string): Promise<AgentSource | null> {
+  const running = sourceJobs.get(id);
+  if (running) return running;
+  const job = enumerateSource(id, CATALOG_SOURCES[id], probeList).catch(() => {
+    console.warn('[ModelCatalog] 枚举失败：', id);
+    return null;
+  }).finally(() => { if (sourceJobs.get(id) === job) sourceJobs.delete(id); });
+  sourceJobs.set(id, job);
+  return job;
+}
+
 async function refreshCatalog(): Promise<CatalogState> {
-  // 1) 先枚举：知道「能跑什么」，才知道要去 models.dev 取哪些 provider。
-  //    三个 CLI **并行**跑：qodercli 7.5s、codex 7.2s、opencode 1.9s（实测），
-  //    串行冷启动要 16s+，并行压到 8s 左右，而且每个都拿到完整的超时预算。
+  const started = Date.now();
   const refsByAgent: Record<string, string[]> = {};
   const details: Record<string, Record<string, ModelDetail>> = {};
   const defaults: Record<string, string> = {};
-
-  const enumerated = await Promise.all(
-    Object.entries(CATALOG_SOURCES).map(async ([agentId, src]) => {
-      if (!src.cli) return null;
-      const target = resolveCatalogTarget(src.cli, src.extraDirs);
-      if (!target) return null;
-      // Only enrich the CLI list. The SDK catalog can include extra models
-      // that are unavailable in a CLI session, and never applies to Qoder CN.
-      const [stdout, rates] = await Promise.all([
-        runCliEnumeration(src.cli, target),
-        agentId === 'qoder' ? readQoderRates(target).catch(() => undefined) : undefined,
-      ]);
-      return stdout === null ? null : { agentId, src, stdout, rates };
-    })
-  );
-
-  for (const hit of enumerated) {
-    if (!hit) continue;
-    const { agentId, src, stdout } = hit;
-    const format = src.format ?? 'provider-model';
-
-    if (format === 'provider-model') {
-      refsByAgent[agentId] = parseCliModelRefs(stdout);
-      continue;
-    }
-
-    const parsed: CatalogEntry[] =
-      format === 'qoder'
-        ? parseQoderModels(stdout)
-        : format === 'cursor'
-          ? parseCursorModels(stdout)
-          : format === 'pi-table'
-            ? parsePiModels(stdout)
-            : parseCodexModels(stdout);
-    const keepRefs = format === 'pi-table'
-      ? new Set(filterPiModelRefsForConfig(parsed.map(e => e.id)))
-      : null;
-    const entries = keepRefs ? parsed.filter(e => keepRefs.has(e.id)) : parsed;
-
-    // qoder 的 CLI 只吐 Default + Custom（见 QODER_VERIFIED_EXTRA 的说明），
-    // 把实测路由通过的 New Models 补上。只在 qoder 分支做，别的影响不到 codex。
-    //
-    // ⚠️ 必须按 **agentId** 收窄到国际版，不能只判 `format === 'qoder'`：
-    // `qoder-cn` 也用同一个解析器，但它是**独立账号体系**，
-    // 那些「实测路由通过」的结论全是在国际版账号上得到的 ——
-    // 搬到 CN 上就是编数据。档位表同理（见 CATALOG_SOURCES 的说明）。
-    if (format === 'qoder' && agentId === 'qoder') {
-      mergeQoderVerifiedExtras(entries);
-      // 档位表是全局一套（见 QODER_REASONING_LEVELS 的说明），
-      // 给**全部** qoder 模型挂上：解析出来的、补充进来的、以及
-      // 「CLI 解析失败但补充项仍然在」的场景，一视同仁。
-      // 用 ??= 而不是 =：将来若官方开始在 CLI 里吐 per-model 档位，
-      // 解析器给的值优先，这里只兜底。
-      for (const e of entries) {
-        e.reasoning ??= qoderReasoning();
-      }
-    }
-
-    refsByAgent[agentId] = entries.map(e => e.id);
-    const detail: Record<string, ModelDetail> = {};
-    for (const e of entries) {
-      const multiplier = hit.rates?.get(e.id.toLowerCase());
-      detail[e.id] = {
-        name: e.name,
-        description: e.description,
-        ...(multiplier ? { multiplier } : {}),
-        reasoning: e.reasoning,
-      };
-    }
-    details[agentId] = detail;
-
-    if (format === 'codex-json') {
-      // codex 不传 `-m` 时用的是 config.toml 里的 model —— 那是它自己声明的默认值。
-      const declared = readCodexDefaultModel();
-      if (declared) defaults[agentId] = declared;
-    }
-
-    if (format === 'cursor') {
-      // cursor 把「当前 / 默认」写在枚举输出的行尾，不用另外读配置文件。
-      const declared = parseCursorDefaultModel(stdout);
-      if (declared) defaults[agentId] = declared;
-    }
-
-    if (format === 'pi-table') {
-      // pi 不带 --model 时用 settings.json 的 defaultProvider/defaultModel。
-      const declared = readPiDefaultModel();
-      if (declared) defaults[agentId] = declared;
-    }
-  }
+  const fingerprints: Record<string, string> = {};
+  await Promise.all(Object.keys(CATALOG_SOURCES).map(async id => {
+    const hit = await readSource(id);
+    if (!hit) return;
+    refsByAgent[id] = hit.refs;
+    if (hit.detail) details[id] = hit.detail;
+    if (hit.defaultModel) defaults[id] = hit.defaultModel;
+    if (hit.fingerprint) fingerprints[id] = hit.fingerprint;
+  }));
 
   const providerIds = new Set<string>();
   for (const [agentId, refs] of Object.entries(refsByAgent)) {
@@ -1267,8 +1297,17 @@ async function refreshCatalog(): Promise<CatalogState> {
     providers,
     details,
     defaults,
-    fingerprints: { pi: piConfigFingerprint() },
+    fingerprints,
   };
+  // 慢速全量刷新不得覆盖同期已经完成的单成员刷新。
+  for (const [id, at] of refreshed) {
+    if (at < started || !state?.agents[id]) continue;
+    agents[id] = state.agents[id];
+    if (state.details?.[id]) details[id] = state.details[id];
+    if (state.defaults?.[id]) defaults[id] = state.defaults[id];
+    else delete defaults[id];
+    if (state.fingerprints?.[id]) fingerprints[id] = state.fingerprints[id];
+  }
   state = next;
   memFetchedAt = next.fetchedAt;
   writeDiskCache(next);
@@ -1351,6 +1390,7 @@ export function ensureCatalogLoaded(): void {
  * 磁盘缓存也一起删掉：只清内存会让下一次 loadCatalog 又把旧的读回来。
  */
 export function invalidateCatalog(): void {
+  refreshed.clear();
   state = null;
   memFetchedAt = 0;
   try {
@@ -1370,18 +1410,37 @@ export function invalidateCatalog(): void {
  * - qoder / codex：`buildListOptions` 只用 CLI 自己给的显示名与描述，
  *   **保持来源顺序、不标角标**（没有价格数据就不标）。
  */
+async function catalogForAgent(id: string, force = false, probeList?: string): Promise<CatalogState> {
+  const cached = state ?? readDiskCache({ allowStale: true });
+  const stalePi = id === 'pi' && cached && isPiCatalogStale(cached);
+  if (!force && !stalePi && cached?.agents[id] && Date.now() - (refreshed.get(id) ?? cached.fetchedAt) < TTL_MS) {
+    state ??= cached;
+    return cached;
+  }
+  const hit = await readSource(id, probeList);
+  const base = state ?? cached;
+  if (!hit && base?.agents[id] && !stalePi) return base;
+  const providers = base?.providers ?? { opencode: OPENCODE_CATALOG_SNAPSHOT };
+  const refs = hit?.refs.length ? hit.refs : CATALOG_SOURCES[id].fallbackProviders.flatMap(p =>
+    Object.keys(providers[p] ?? {}).map(name => p + '/' + name));
+  const defaults = { ...base?.defaults };
+  if (hit?.defaultModel) defaults[id] = hit.defaultModel;
+  else delete defaults[id];
+  const next: CatalogState = {
+    version: CACHE_VERSION, fetchedAt: base?.fetchedAt ?? 0, providers,
+    agents: { ...base?.agents, [id]: refs }, details: { ...base?.details, [id]: hit?.detail ?? {} }, defaults,
+    fingerprints: hit?.fingerprint ? { ...base?.fingerprints, [id]: hit.fingerprint } : base?.fingerprints,
+  };
+  state = next;
+  if (hit) refreshed.set(id, Date.now());
+  if (base?.fetchedAt && hit) writeDiskCache(next);
+  return next;
+}
+
 export async function getModelsForAgent(agentId: string, force = false): Promise<ModelOption[]> {
   const src = CATALOG_SOURCES[agentId];
   if (!src) return [];
-  if (agentId === 'pi') {
-    const cached = state ?? readDiskCache({ allowStale: true });
-    if (force || (cached ? isPiCatalogStale(cached) : false)) {
-      await refreshPiCatalog();
-    }
-  } else if (force) {
-    await loadCatalog(true);
-  }
-  const st = await loadCatalog();
+  const st = await (installRefreshes.get(agentId) ?? catalogForAgent(agentId, force));
   const rawRefs = st.agents[agentId] ?? [];
   const refs = agentId === 'pi' ? filterPiModelRefsForConfig(rawRefs) : rawRefs;
   if ((src.format ?? 'provider-model') !== 'provider-model') {
@@ -1398,18 +1457,14 @@ export async function getModelsForAgent(agentId: string, force = false): Promise
  * 返回 undefined，前端会退化成「列表第一条」，不会瞎填一个模型名。
  */
 export async function getDefaultModelForAgent(agentId: string): Promise<string | undefined> {
-  if (agentId === 'pi') {
-    const declared = readPiDefaultModel();
-    if (declared) return declared;
-  }
   if (!CATALOG_SOURCES[agentId]) return undefined;
-  const st = await loadCatalog();
-  return st.defaults?.[agentId];
+  if (agentId !== 'cursor') return getCachedDefaultModelForAgent(agentId);
+  return (await (installRefreshes.get(agentId) ?? catalogForAgent(agentId))).defaults?.[agentId];
 }
 
 export function getCachedDefaultModelForAgent(agentId: string): string | undefined {
-  if (agentId === 'pi') {
-    const declared = readPiDefaultModel();
+  if (agentId === 'pi' || agentId === 'codex') {
+    const declared = agentId === 'pi' ? readPiDefaultModel() : readCodexDefaultModel();
     if (declared) return declared;
   }
   return state?.defaults?.[agentId] ?? readDiskCache({ allowStale: true })?.defaults?.[agentId];
@@ -1496,6 +1551,7 @@ export function getCatalogSummary(): {
 
 /** 仅测试用：直接注入目录状态 */
 export function __setCatalogStateForTest(next: CatalogState | null): void {
+  refreshed.clear();
   state = next;
   memFetchedAt = next?.fetchedAt ?? 0;
 }

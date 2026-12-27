@@ -18,21 +18,28 @@ import {
 } from './db.js';
 import { createMemory } from './memstore/store.js';
 import { isGroupSmallTalk } from '../shared/group-intent.js';
+import type { TurnPhase } from './orchestrator.js';
 
 export interface BlackboardReport {
   agentId: string;
+  phase?: TurnPhase;
   name: string;
   status: 'ok' | 'error' | 'aborted';
   text: string;
   envelopeId?: string;
 }
 
-const DECISION_RE = /(决定|采用|定为|选用|就用|统一用|方案是|敲定|拍板|确定用|最终用)/;
-const QUESTION_RE = /(待确认|未决|需要确认|待定|阻塞|阻塞在|下一步需要|TODO|待办)/;
+const PENDING_RE = /待确认|未决|待定|阻塞|下一步需要|TODO|待办|(?:请|需要|还需|等待|等)(?:你|您|用户|我)?确认|尚未决定|未敲定/;
+const QUESTION_RE = /是否|能否|要不要|可否|[？?]$/;
+const CONFIRMATION_RE = /(?:确认|采用|同意|选用|选择|就用|定为)/;
+const TENTATIVE_RE = /建议|推荐|考虑|倾向|假如|如果|假设|可以|可能|暂不|不采用|未决定|还没|不确定|再决定|再确认|确认后|还是用|例如|比如|[吗呢吧][。！!]?$/;
+// A participant can propose or ask for a decision. Only the user's explicit
+// choice (or a manual pin) establishes one. Never infer approval from a reply.
+const CHOICE_RE = /^(?:那|这次|本次)?(?:我们?)?(?:已经?|最终|正式|明确)?(?:确认|确定|决定|同意|就)?(?:采用|选用|选择|定为|统一用|敲定|拍板|就用|就按|我选|决定用|确定用|确认用|最终用|同意用)\s*[^，,。！!；;\s]/;
 
 const SENTENCE_SPLIT = /(?<=[。！？!?；;\n])/;
 
-function sentencesOf(text: string): string[] {
+function sentencesOf(text: string, minLength = 6): string[] {
   return String(text ?? '')
     .split(SENTENCE_SPLIT)
     .map(s =>
@@ -42,7 +49,7 @@ function sentencesOf(text: string): string[] {
         .replace(/[`*]{1,2}/g, '')
         .trim()
     )
-    .filter(s => s.length >= 6 && s.length <= 120)
+    .filter(s => s.length >= minLength && s.length <= 120)
     // 代码块、表格行、标题说明不是任务状态
     .filter(s => !s.includes('```') && !/^\|/.test(s) && !/^(示例|例如|比如)[:：]/.test(s));
 }
@@ -75,7 +82,15 @@ export interface DistillInput {
 
 export function getTaskBlackboard(sessionId: string): GroupStateRow | null {
   const latest = getLatestGroupState(sessionId);
-  return latest?.plan && isGroupSmallTalk(latest.plan) ? null : latest;
+  if (!latest || (latest.plan && isGroupSmallTalk(latest.plan))) return null;
+  // Earlier versions treated “请确认是否采用…” as settled. Correct the view
+  // used for follow-ups and archiving without rewriting saved versions.
+  if (latest.updated_by === 'orchestrator') {
+    const pending = latest.decisions.filter(s => PENDING_RE.test(s) || QUESTION_RE.test(s));
+    latest.decisions = latest.decisions.filter(s => !pending.includes(s) && !TENTATIVE_RE.test(s));
+    uniqPush(latest.open_questions, pending, 8);
+  }
+  return latest;
 }
 
 /**
@@ -107,15 +122,22 @@ export function updateBlackboard(
   const goal = input.userMessage.trim().split(/(?<=[。！？!?])|\n/u).find(line => line.trim()) ?? input.userMessage;
   const plan = latest?.plan ?? clip(goal || '（未命名任务）', 120);
 
-  // 决策候选：用户消息 + 成功汇报
+  // Keep authorship explicit even if a member repeats the user's words.
   const decisionCandidates: string[] = [];
   const questionCandidates: string[] = [];
-  const sources = [input.userMessage, ...input.reports.filter(r => r.status === 'ok').map(r => r.text)];
-  for (const src of sources) {
-    const fromUser = src === input.userMessage;
-    for (const s of sentencesOf(src)) {
-      if (DECISION_RE.test(s)) decisionCandidates.push(clip(s, 80));
-      else if (QUESTION_RE.test(s) || (fromUser && /[？?]$/.test(s))) questionCandidates.push(clip(s, 80));
+  for (const s of sentencesOf(input.userMessage, 3)) {
+    if (PENDING_RE.test(s) || QUESTION_RE.test(s)) questionCandidates.push(clip(s, 80));
+    else {
+      const choice = s.replace(/^(?:好[的啊]?|行|可以)[，,]\s*/, '');
+      if (CHOICE_RE.test(choice) && !TENTATIVE_RE.test(choice)) decisionCandidates.push(clip(choice, 80));
+    }
+  }
+  // Cross-examination is addressed to another member. The closing report
+  // carries any outstanding request for the user.
+  for (const report of input.reports) {
+    if (report.status !== 'ok' || report.phase === 'debate') continue;
+    for (const s of sentencesOf(report.text)) {
+      if (PENDING_RE.test(s) || (QUESTION_RE.test(s) && CONFIRMATION_RE.test(s))) questionCandidates.push(clip(s, 80));
     }
   }
   let changed = false;

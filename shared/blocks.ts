@@ -309,6 +309,8 @@ export interface KbCitationRef {
   sourceId?: string;
   /** Detects changes to the indexed evidence behind a saved excerpt. */
   sourceContentHash?: string;
+  /** Existing plugin evidence, scoped to sourceId. Never a file path. */
+  easyRagEvidenceId?: string;
   locator?: string;
   role: string;
   agentId?: string | null;
@@ -355,6 +357,7 @@ export type RunEvent = Seq &
         status: RunStatus;
         /** This live run has an optional, one-time prediction to request separately. */
         canSuggestPrompt?: boolean;
+        tokensPerSecond?: number;
         providerReceipt?: TurnProviderReceipt;
         /** Present when this run saves or clears a paused task. */
         pausedMessageId?: string | null;

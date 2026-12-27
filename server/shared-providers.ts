@@ -5,11 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { routeToValue } from '../shared/model-route.js';
 import { dataDirPath } from './paths.js';
 import { listProfiles, readSavedClaudeProfile } from './agent-credentials.js';
-import { sharedProviderProtocols, sharedProviderAgents } from '../shared/shared-providers.js';
+import { activeModels, modelSelection, sharedProviderProtocols, sharedProviderAgents, soleModel } from '../shared/shared-providers.js';
 import { contactEndpoint, endpointForAgent, providerEndpoints } from '../shared/provider-endpoints.js';
-import type { ProviderEndpoint, ProviderView, ProviderSource, ProviderSettings, ProviderProtocol, SharedAgent } from '../shared/shared-providers.js';
+import type { ProviderBinding, ProviderEndpoint, ProviderView, ProviderSource, ProviderSettings, ProviderProtocol, SharedAgent } from '../shared/shared-providers.js';
 
-type PrivateProvider = ProviderView & { key: string };
+type PrivateProvider = ProviderView & { key: string; enabledModels?: string[] };
 type Store = Omit<ProviderSettings, 'providers'> & { providers: PrivateProvider[] };
 const file = path.join(dataDirPath, 'shared-providers.json');
 
@@ -35,8 +35,9 @@ function write(store: Store) {
   } finally { fs.rmSync(tmp, { force: true }); }
 }
 
-function publicProvider({ id, name, baseUrl, protocol, model, authType, endpoints, contactModels }: PrivateProvider): ProviderView {
-  return { id, name, baseUrl, protocol, model, authType, ...(endpoints && { endpoints }), ...(contactModels && { contactModels }) };
+function publicProvider({ id, name, baseUrl, protocol, model, authType, endpoints, contactModels, savedModels, disabledModels }: PrivateProvider): ProviderView {
+  return { id, name, baseUrl, protocol, model, authType, ...(endpoints && { endpoints }), ...(contactModels && { contactModels }),
+    ...(savedModels && { savedModels }), ...(disabledModels && { disabledModels }) };
 }
 
 export type SharedProviderWithSecret = PrivateProvider;
@@ -52,7 +53,8 @@ export const sharedProviderForTest = sharedProviderById;
 
 export function providerSettings(): ProviderSettings {
   const store = read();
-  return { providers: store.providers.map(publicProvider), bindings: store.bindings, fallbackProviderId: store.fallbackProviderId };
+  return { providers: store.providers.map(publicProvider), bindings: store.bindings, fallbackProviderId: store.fallbackProviderId,
+    fallbackModel: store.fallbackModel };
 }
 
 function field(value: unknown, label: string, max = 256): string {
@@ -104,9 +106,12 @@ function zcodeSources() {
       || !cfg.api?.baseUrl || typeof rule.providerId !== 'string') continue;
     let baseUrl: string;
     try { baseUrl = endpoint(cfg.api.baseUrl); } catch { continue; }
+    const ids = Array.isArray(cfg.personalModelIds) ? [...new Set<string>(cfg.personalModelIds
+      .filter((m: unknown) => typeof m === 'string' && m.trim().length && m.length <= 256)
+      .map((m: string) => m.trim()))] : [];
     results.push({ source: 'zcode', sourceId: rule.providerId, name: rule.providerName || rule.providerId,
       key: cfg.access.apiKey, baseUrl, protocol: cfg.api.type, authType: 'api-key',
-      model: cfg.personalModelIds?.find((m: unknown) => typeof m === 'string') || '' });
+      model: ids[0] || '', ...(ids.length > 1 && { savedModels: ids.slice(1, 50) }) });
   }
   return results;
 }
@@ -182,18 +187,64 @@ export function providerDraftConnection(input: Record<string, unknown>) {
   return connection(input, old);
 }
 
+function checkedModels(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 50) throw new Error('每个服务最多添加 50 个模型。');
+  return value.map(m => field(m, '模型'));
+}
+
+// Store each enabled ID once, preserving the legacy contactModels representation.
+function setModels(provider: PrivateProvider, active: string[], disabled: string[], direct: boolean) {
+  const all = [...active, ...disabled];
+  if (all.length > 50) throw new Error('每个服务最多添加 50 个模型。');
+  if (new Set(all).size !== all.length) throw new Error('模型 ID 重复。');
+  if (!active.includes(provider.model)) provider.model = '';
+  const listed = active.filter(id => id !== provider.model);
+  delete provider.contactModels;
+  delete provider.savedModels;
+  delete provider.disabledModels;
+  if (direct) provider.contactModels = listed;
+  else if (listed.length) provider.savedModels = listed;
+  if (disabled.length) provider.disabledModels = disabled;
+}
+
+export function saveProviderModels(id: string, input: Record<string, unknown>) {
+  const store = read();
+  const provider = store.providers.find(p => p.id === id);
+  if (!provider) throw new Error('模型服务不存在。');
+  const current = modelSelection(provider);
+  if (JSON.stringify(input.previous) !== JSON.stringify(current)) throw new Error('模型列表已变更，请重新打开模型服务。');
+  const active = checkedModels(input.active);
+  const disabled = checkedModels(input.disabled);
+  // Retain the service link. Never substitute another model or the agent's own credentials.
+  for (const binding of Object.values(store.bindings)) {
+    if (binding?.providerId !== id) continue;
+    const selected = binding.model ?? provider.model;
+    if (selected && !active.includes(selected) && (current.active.includes(selected) || disabled.includes(selected)))
+      binding.model = '';
+  }
+  if (store.fallbackProviderId === id && !active.includes(store.fallbackModel || provider.model)) {
+    store.fallbackProviderId = null;
+    delete store.fallbackModel;
+  }
+  setModels(provider, active, disabled, !!provider.contactModels);
+  write(store);
+  return publicProvider(provider);
+}
+
 export function saveProvider(input: Record<string, unknown>, id?: string) {
   const store = read();
   const old = id ? store.providers.find(p => p.id === id) : undefined;
   if (id && !old) throw new Error('共享配置不存在。');
+  if (old && input.previous !== undefined && JSON.stringify(input.previous) !== JSON.stringify(modelSelection(old)))
+    throw new Error('模型列表已变更，请重新打开模型服务。');
   const config = connection(input, old);
   const name = field(input.name, '名称', 80);
-  const model = field(input.model, '模型');
+  const model = input.model === undefined || input.model === '' ? old?.model ?? '' : field(input.model, '模型');
   const provider: PrivateProvider = { id: old?.id ?? randomUUID(), name, ...config, model };
-  if (old?.contactModels) {
-    if (!contactEndpoint(provider)) throw new Error('请先关闭直接对话，或保留一个兼容的接口。');
-    provider.contactModels = old.contactModels.filter(m => m !== model);
-  }
+  if (old?.contactModels && !contactEndpoint(provider)) throw new Error('请先关闭直接对话，或保留一个兼容的接口。');
+  const added = checkedModels(input.addModels ?? []);
+  const active = [...new Set([model, ...(old ? activeModels(old) : []), ...added].filter(Boolean))];
+  setModels(provider, active, (old?.disabledModels ?? []).filter(m => !active.includes(m)), !!old?.contactModels);
   for (const agent of Object.keys(sharedProviderAgents) as SharedAgent[]) {
     if (id && store.bindings[agent]?.providerId === id && !endpointForAgent(agent, provider)) throw new Error('请先解除不兼容的 Agent 绑定。');
   }
@@ -207,7 +258,10 @@ export function removeProvider(id: string) {
   const store = read();
   if (store.providers.find(p => p.id === id)?.contactModels) throw new Error('请先关闭此服务的直接对话。');
   if (Object.values(store.bindings).some(b => b?.providerId === id)) throw new Error('请先解除使用此配置的 Agent。');
-  if (store.fallbackProviderId === id) store.fallbackProviderId = null;
+  if (store.fallbackProviderId === id) {
+    store.fallbackProviderId = null;
+    delete store.fallbackModel;
+  }
   store.providers = store.providers.filter(p => p.id !== id);
   write(store);
 }
@@ -219,7 +273,15 @@ function setBinding(store: Store, agent: string, providerId: unknown, model: unk
   else {
     const provider = store.providers.find(p => p.id === providerId);
     if (!provider || !endpointForAgent(id, provider)) throw new Error('该 Agent 与所选配置不兼容。');
-    store.bindings[id] = { providerId: provider.id, ...(model ? { model: field(model, '模型') } : {}) };
+    const binding: ProviderBinding = { providerId: provider.id };
+    if (model) {
+      binding.model = field(model, '模型');
+      if (provider.disabledModels?.includes(binding.model)) throw new Error('请先在模型列表中启用此模型。');
+    } else if (model === undefined && provider.model && !soleModel(provider)) {
+      // A new link must not inherit a multi-model service's legacy first pick.
+      binding.model = '';
+    }
+    store.bindings[id] = binding;
   }
 }
 
@@ -230,21 +292,26 @@ export function bindProvider(agent: string, providerId: unknown, model: unknown)
 }
 
 // Validate the full selection against the values shown to the user, then write once.
-export function changeBindings(changes: unknown, contact?: unknown): SharedAgent[] {
+export function changeBindings(changes: unknown, contact?: unknown, catalog?: { id: string; previous: unknown }): SharedAgent[] {
   if (!Array.isArray(changes) || (!changes.length && !contact) || changes.length > Object.keys(sharedProviderAgents).length)
     throw new Error('请选择要修改的助手。');
   const store = read();
+  if (catalog) {
+    const provider = store.providers.find(p => p.id === catalog.id);
+    if (!provider || JSON.stringify(modelSelection(provider)) !== JSON.stringify(catalog.previous))
+      throw new Error('模型列表已变更，请重新打开模型服务。');
+  }
   if (contact !== undefined) {
     if (!contact || typeof contact !== 'object') throw new Error('联系人配置无效。');
     const { providerId, previous, models } = contact as Record<string, unknown>;
     const provider = store.providers.find(p => p.id === providerId);
     if (!provider || JSON.stringify(previous) !== JSON.stringify(provider.contactModels ?? null))
       throw new Error('联系人配置已变更，请重新打开模型服务。');
-    if (models === null) delete provider.contactModels;
+    if (models === null) setModels(provider, activeModels(provider), provider.disabledModels ?? [], false);
     else {
       if (!contactEndpoint(provider)) throw new Error('直接对话需要 Chat Completions、Messages 或 Gemini 接口。');
-      if (!Array.isArray(models) || models.length > 49) throw new Error('最多添加 49 个其他模型。');
-      provider.contactModels = [...new Set(models.map(m => field(m, '模型')))].filter(m => m !== provider.model);
+      const active = [...new Set([provider.model, ...checkedModels(models)].filter(Boolean))];
+      setModels(provider, active, provider.disabledModels ?? [], true);
     }
   }
   const agents = new Set<SharedAgent>();
@@ -271,15 +338,27 @@ export function boundProvider(agent: string): PrivateProvider | undefined {
   const provider = store.providers.find(p => p.id === binding.providerId);
   const route = provider && endpointForAgent(agent as SharedAgent, provider);
   if (!provider || !route) throw new Error('共享配置不可用，请检查绑定。');
-  return { ...provider, ...route, model: binding.model || provider.model };
+  // Snapshot the catalog before applying the legacy preference. Older bindings
+  // may have a private, manually entered model that other agents must not see.
+  const enabledModels = activeModels(provider);
+  if (binding.model && !enabledModels.includes(binding.model) && !provider.disabledModels?.includes(binding.model))
+    enabledModels.push(binding.model);
+  return { ...provider, ...route, enabledModels, model: binding.model ?? (provider.model || soleModel(provider)) };
 }
 
-export function saveProviderFallback(value: unknown) {
+export function saveProviderFallback(value: unknown, selected?: unknown) {
   const store = read();
+  delete store.fallbackModel;
   if (value === 'auto') delete store.fallbackProviderId;
-  else if (value === null || (typeof value === 'string' && store.providers.some(provider => provider.id === value))) {
+  else if (value === null) store.fallbackProviderId = null;
+  else {
+    const provider = store.providers.find(p => p.id === value);
+    if (!provider || typeof value !== 'string') throw new Error('请选择有效的备用配置。');
+    const model = selected === undefined ? provider.model || soleModel(provider) : field(selected, '备用模型');
+    if (!activeModels(provider).includes(model)) throw new Error('请选择已启用的备用模型。');
     store.fallbackProviderId = value;
-  } else throw new Error('请选择有效的备用配置。');
+    store.fallbackModel = model;
+  }
   write(store);
 }
 
@@ -292,21 +371,45 @@ export function fallbackProvider(agent: string): PrivateProvider | undefined {
     const route = endpointForAgent(id, provider);
     return route ? [{ ...provider, ...route }] : [];
   });
-  if (store.fallbackProviderId) return compatible.find(provider => provider.id === store.fallbackProviderId);
-  if (compatible.length === 1) return compatible[0];
+  const selected = store.fallbackProviderId ? compatible.find(p => p.id === store.fallbackProviderId)
+    : compatible.length === 1 ? compatible[0] : undefined;
+  if (!selected) return;
+  const model = store.fallbackModel || selected.model || soleModel(selected);
+  if (activeModels(selected).includes(model)) return { ...selected, model };
 }
 
-export function providerForTurn(agent: string, fallbackId?: string): PrivateProvider | undefined {
-  if (!fallbackId) return boundProvider(agent);
+export function providerForTurn(agent: string, fallbackId?: string, requested?: string): PrivateProvider | undefined {
+  if (!fallbackId) {
+    const provider = boundProvider(agent);
+    if (!provider) return;
+    const value = requested || sharedModelValue(agent, provider);
+    const selected = sharedModelOptions(agent, provider).find(m => m.modelId === value);
+    if (!selected) throw new Error('请在对话框中重新选择「' + provider.name + '」已启用的模型。');
+    return { ...provider, model: selected.name };
+  }
   const provider = fallbackProvider(agent);
   if (provider?.id !== fallbackId) throw new Error('备用模型配置已变更，请重新选择模型后再试。');
   return provider;
 }
 
 export function sharedModelValue(agent: string, provider: ProviderView): string {
+  if (!provider.model) return '';
   return agent === 'deepseek-harness'
     ? routeToValue({ providerId: dshProviderId(provider.id), modelId: provider.model, origin: 'user' })
     : provider.model;
+}
+
+export function sharedModelOptions(agent: string, provider: PrivateProvider) {
+  return (provider.enabledModels ?? [provider.model]).filter(Boolean).map(name => ({
+    modelId: sharedModelValue(agent, { ...provider, model: name }), name, providerName: provider.name,
+  }));
+}
+
+export function boundModelValue(agent: string, requested?: string) {
+  const provider = boundProvider(agent);
+  if (!provider) return;
+  const value = requested || sharedModelValue(agent, provider);
+  return sharedModelOptions(agent, provider).some(m => m.modelId === value) ? value : '';
 }
 
 function dshProviderId(id: string) { return 'clab-' + id.replaceAll('-', ''); }
@@ -317,7 +420,8 @@ export function dshProviderPatch(provider: PrivateProvider) {
   const api = provider.protocol === 'openai-chat-completions' ? 'openai-completions' : provider.protocol;
   const apiKeyEnv = 'CLAB_DSH_PROVIDER_KEY';
   const config = { providers: { [dshProviderId(provider.id)]: {
-    displayName: provider.name, apiKeyEnv, api, baseURL: provider.baseUrl, models: [{ id: provider.model }],
+    displayName: provider.name, apiKeyEnv, api, baseURL: provider.baseUrl,
+    models: (provider.enabledModels ?? [provider.model]).filter(Boolean).map(id => ({ id })),
   } } };
   fs.mkdirSync(dataDirPath, { recursive: true, mode: 0o700 });
   fs.writeFileSync(filename, JSON.stringify([{ id: 'llm-pi-ai', config }]), { mode: 0o600, flag: 'wx' });

@@ -10,6 +10,12 @@ import type { ConnectedSource, SourceRecord, SourceWarning } from './source-util
 // string must never be interpreted as a file path or passed to this reader.
 export async function* readConnectedSource(source: ConnectedSource, signal?: AbortSignal, onWarning?: SourceWarning): AsyncGenerator<SourceRecord> {
   signal?.throwIfAborted();
+  if (source.kind === 'onenote' || source.kind === 'feishu') {
+    const { readOneNote, readFeishu } = await import('./source-notes.js');
+    if (source.kind === 'onenote') yield* readOneNote(source.path, signal);
+    else yield await readFeishu(source.path, signal);
+    return;
+  }
   if (!path.isAbsolute(source.path)) throw new Error('资料源需要绝对路径');
   switch (source.kind) {
     case 'zotero':

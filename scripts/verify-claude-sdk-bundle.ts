@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   claudeSdkEntryCandidates,
+  locateClaudeSdk, refreshClaudeSdkRoot, resetClaudeSdkCache,
   CLAUDE_SDK_INSTALL_HINT,
   CLAUDE_SDK_PACKAGE,
 } from '../server/agents/claudeSdkLocator.js';
@@ -119,6 +120,34 @@ ok(
     const c3 = claudeSdkEntryCandidates({ cwd, globalRoot: null, windowsNpmRoot });
     ok(c3[0] === path.join(windowsNpmRoot, CLAUDE_SDK_PACKAGE, 'sdk.mjs'),
       '桌面进程拿不到 npm root 时仍查找 Windows 全局 SDK');
+    if (process.platform === 'win32') {
+      const saved = { ...process.env }, before = process.cwd();
+      try {
+        const prefix = path.join(tmp, '自定义 npm 目录');
+        const sdk = path.join(prefix, 'node_modules', CLAUDE_SDK_PACKAGE, 'sdk.mjs');
+        fs.mkdirSync(path.dirname(sdk), {recursive:true});
+        process.chdir(cwd);
+        process.env.APPDATA = home;
+        process.env.USERPROFILE = home;
+        process.env.npm_config_userconfig = path.join(home, '.npmrc');
+        delete process.env.npm_config_prefix;
+        delete process.env.CLAB_CLAUDE_SDK_PATH;
+        fs.writeFileSync(process.env.npm_config_userconfig, 'prefix=' + prefix.replaceAll('\\','/') + '\n');
+        await refreshClaudeSdkRoot();
+        ok(!locateClaudeSdk(), '空目录不能认作 SDK');
+        fs.writeFileSync(sdk, 'export const query = () => {};');
+        ok(locateClaudeSdk()?.entry === sdk, '全局自定义目录安装后无需重启即可识别');
+        fs.unlinkSync(sdk);
+        ok(!locateClaudeSdk(), '卸载后不沿用过期的 SDK 路径');
+      } finally {
+        process.chdir(before);
+        for (const key of ['APPDATA','USERPROFILE','npm_config_userconfig','npm_config_prefix','CLAB_CLAUDE_SDK_PATH']) {
+          const old = Object.entries(saved).find(([k]) => k.toLowerCase() === key.toLowerCase())?.[1];
+          if (old === undefined) delete process.env[key]; else process.env[key] = old;
+        }
+        resetClaudeSdkCache();
+      }
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

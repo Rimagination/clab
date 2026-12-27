@@ -106,6 +106,13 @@ const ANSWER = [
   '',
   '其余内容保持行内，不做任何转换。',
   '',
+  '### 期刊',
+  '',
+  '![期刊排版](sample (1).png)',
+  '',
+  '1. **另见 *Nature***',
+  '2. ***Heliyon*（Elsevier，2024-06）**',
+  '',
   '### 行内代码',
   '',
   '1. **官方 `A\\` 图标精确矢量还原**：尺寸 `24×24`，末尾是反斜杠 `\\`。',
@@ -240,6 +247,15 @@ async function newPage(browser, opts = {}) {
     const url = route.request().url();
     const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
     if (url.includes('/api/runs/active')) return json({ runs: [] });
+    if (url.includes('/api/chat/image?')) return route.fulfill({
+      contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="45"><text x="8" y="26" font-style="italic">Heliyon</text></svg>',
+    });
+    if (url.includes('/api/verify/results?')) return json({ verifications: [], reviewableMessageIds: ['m2'],
+      reviewRounds: [{ id: 'm2', roundId: 'sample' }] });
+    if (url.endsWith('/turn-records/edits/sample')) return json({ partial: false, files: [
+      { id: 'script', path: 'src/answer/renderPlan.ts', added: 47, removed: 8 },
+      { id: 'test', path: 'scripts/verify-a174-answer-render.ts', added: 16, removed: 0 },
+    ] });
     if (url.includes('/api/chat')) return route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'data: {"type":"done"}\n' });
     if (url.includes('/api/permission-response')) return json({ ok: true });
     if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
@@ -359,6 +375,30 @@ try {
       { strong: '官方 A\\ 图标精确矢量还原', code: ['A\\', '24×24', '\\'], rawMarkers: false },
       { strong: '官方 ANTHROP\\C 几何字标', code: ['ANTHROP\\C', 'I', 'A\\'], rawMarkers: false },
     ]), '反斜杠保留在行内代码，列表的粗体与普通正文不会串位', JSON.stringify(items));
+
+    const journals = page.locator('[data-answer-markdown] t-chat-md-content ol').filter({ hasText: 'Heliyon' });
+    const titles = await journals.locator('li').evaluateAll(rows => rows.map(row => {
+      const name = row.querySelector('strong em');
+      return [row.textContent.trim(), row.querySelector('strong')?.textContent, name?.textContent,
+        name && getComputedStyle(name).fontStyle];
+    }));
+    ok(JSON.stringify(titles) === JSON.stringify([
+      ['另见 Nature', '另见 Nature', 'Nature', 'italic'],
+      ['Heliyon（Elsevier，2024-06）', 'Heliyon（Elsevier，2024-06）', 'Heliyon', 'italic'],
+    ]), '粗体开头和结尾的期刊名显示为斜体，正文不残留星号', JSON.stringify(titles));
+    await journals.screenshot({ path: join(OUT, 'a174-journals.png') });
+    const figure = page.locator('[data-answer-markdown] .tc-answer-figure img[alt="期刊排版"]');
+    await figure.evaluate(img => img.decode());
+    ok(await figure.evaluate(img => Math.abs(img.clientWidth - img.closest('figure').clientWidth) <= 2 &&
+      Math.abs(img.clientHeight - img.clientWidth * img.naturalHeight / img.naturalWidth) < 1), '单张截图占据正文列宽且保持原始比例');
+    const edits = page.locator('[data-turn-edits="m2"]');
+    await edits.waitFor();
+    ok((await edits.locator('[data-edit-file]').count()) === 2 && /\+63\s*-8/.test(await edits.innerText()),
+      '改动卡列出两个文件，合计取自真实的增删行字段');
+    await edits.locator('[data-edit-undo]').click();
+    await edits.locator('[data-edit-confirm]').waitFor();
+    await page.keyboard.press('Escape');
+    ok(await edits.locator('[data-edit-confirm]').count() === 0, '撤销前可用 Escape 取消');
 
     // —— 链接卡视觉口径：2 列等宽、11px 域名、13px 标题
     const grid = await page.evaluate(() => {

@@ -30,9 +30,10 @@ export function selectedKnowledgeRefs(sessionId: unknown, tokens: unknown): KbCi
     if (!entry) throw new Error('所选资料已失效，请从当前会话重新检索并勾选。');
     return entry;
   });
-  const sources = entries.some(e => e.ref.sourceId) ? new Set(listKnowledgeSources().map(s => s.id)) : undefined;
+  const sources = entries.some(e => e.ref.sourceId) ? new Map(listKnowledgeSources().map(s => [s.id, s])) : undefined;
   for (const { ref, historyScope } of entries) {
     if (ref.sourceId && !sources?.has(ref.sourceId)) throw new Error('所选资料源已解除绑定。');
+    if (ref.sourceId && sources?.get(ref.sourceId)?.paused) throw new Error('所选资料源已暂停检索。');
     if (historyScope) {
       const scope = buildScopeWhere(historyScope, resolveScopeContext(sessionId), getScopePolicy());
       const available = getKbDb().prepare(`SELECT 1 FROM kb_chunks c LEFT JOIN kb_sessions s ON s.session_id=c.session_id

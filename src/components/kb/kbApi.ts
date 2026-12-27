@@ -84,6 +84,20 @@ export function addKnowledgeSource(options: {kind: string; path: string; label?:
   });
 }
 
+export function fetchOneNoteSections() {
+  return request<{ sections: {id: string; name: string}[] }>('/api/knowledge/onenote/sections');
+}
+
+export function fetchFeishuStatus() {
+  return request<{ desktop: boolean; state: import('../../../shared/knowledge-notes').FeishuAccessState }>('/api/knowledge/feishu/status');
+}
+
+export function pauseKnowledgeSource(id: string, paused: boolean) {
+  return request<{source: KnowledgeBinding}>(`/api/knowledge/sources/${encodeURIComponent(id)}`, {
+    method: 'PATCH', body: JSON.stringify({ paused }),
+  });
+}
+
 export function removeKnowledgeSource(id: string) {
   return request<unknown>(`/api/knowledge/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }

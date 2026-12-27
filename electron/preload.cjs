@@ -108,6 +108,12 @@ contextBridge.exposeInMainWorld('clab', {
   pickDirectory() {
     return ipcRenderer.invoke('clab:pick-directory');
   },
+  easyRag(action) {
+    return ipcRenderer.invoke('clab:easy-rag', action);
+  },
+  knowledgeNotes(action, id) {
+    return ipcRenderer.invoke('clab:knowledge-notes', action, id);
+  },
 
   /**
    * A63：在系统资源管理器（macOS Finder / Windows 资源管理器）里露出
@@ -120,8 +126,8 @@ contextBridge.exposeInMainWorld('clab', {
    * @param {string} path 目录或文件的绝对路径
    */
   revealInFolder(path) {
-    if (typeof path !== 'string' || !path) return;
-    ipcRenderer.invoke('clab:reveal-in-folder', path);
+    if (typeof path !== 'string' || !path) return Promise.resolve(false);
+    return ipcRenderer.invoke('clab:reveal-in-folder', path);
   },
 
   /**
@@ -167,6 +173,12 @@ contextBridge.exposeInMainWorld('clab', {
 
   listExternalEditors() {
     return ipcRenderer.invoke('clab:external-editors');
+  },
+  chatFileAction(messageId, source, action, editor, line) {
+    return ipcRenderer.invoke('clab:chat-file-action', messageId, source, action, editor, line);
+  },
+  openImageTab(bytes, name) {
+    return ipcRenderer.invoke('clab:open-image-tab', bytes, name);
   },
   setDefaultExternalEditor(id) {
     return ipcRenderer.invoke('clab:default-external-editor', id);
@@ -414,6 +426,28 @@ contextBridge.exposeInMainWorld('clab', {
     const handler = (_e, state, id) => { if (sessionId === id) cb(state); };
     ipcRenderer.on('clab:terminal-state', handler);
     return () => ipcRenderer.removeListener('clab:terminal-state', handler);
+  },
+
+  desktopMonitor: process.argv.includes('--clab-conversation-window') ? undefined : {
+    assistant: (suggestion, waiting) => ipcRenderer.send('clab:monitor-assistant', suggestion, waiting),
+    fold: () => ipcRenderer.send('clab:monitor-fold'),
+    get: () => ipcRenderer.invoke('clab:monitor-enabled'),
+    set: enabled => ipcRenderer.invoke('clab:monitor-enabled', enabled),
+    preferences: patch => ipcRenderer.invoke('clab:monitor-preferences', patch),
+    onClosePrompt(listener) {
+      const receive = (_event, prompt) => listener(prompt);
+      ipcRenderer.on('clab:close-prompt', receive);
+      return () => ipcRenderer.removeListener('clab:close-prompt', receive);
+    },
+    respondToClose: (id, action) => ipcRenderer.send('clab:close-response', id, action),
+    startupMode: () => ipcRenderer.invoke('clab:startup-mode'),
+    setStartupMode: mode => ipcRenderer.invoke('clab:startup-mode', mode),
+    createShortcut: process.platform === 'win32' ? () => ipcRenderer.invoke('clab:lightweight-shortcut') : undefined,
+    subscribe(callback) {
+      const handler = (_event, enabled) => callback(enabled);
+      ipcRenderer.on('clab:monitor-changed', handler);
+      return () => ipcRenderer.removeListener('clab:monitor-changed', handler);
+    },
   },
 
   windowControl: process.argv.includes('--clab-conversation-window') ? undefined : {

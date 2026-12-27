@@ -3,6 +3,8 @@ import { FileSearch, Minus, Plus, X } from 'lucide-react';
 import type { PDFDocumentLoadingTask } from 'unpdf/pdfjs';
 import type { KbCitationRef } from '../../../shared/blocks';
 import { citationPageLabel } from '../../../shared/kb-location';
+import { noteDestination } from '../../../shared/knowledge-notes';
+import { notesBridge } from '../../workspace';
 import { api } from '../../api';
 import { useTranslation } from '../../i18n';
 import './kb-original-page.css';
@@ -114,9 +116,13 @@ export function KbOriginalPage({ visible = true, ...props }: Props & { visible?:
   const [open, setOpen] = useState(false);
   useEffect(() => { if (!visible) setOpen(false); }, [visible]);
   if (!citation.locator) return null;
+  const { url, pageId } = noteDestination(citation.locator);
   const notion = /^https:\/\/www\.notion\.so\/[a-f\d]{32}(?:#[a-f\d]{32})?(?=$| · )/i.exec(citation.locator);
   if (notion) return <a className="kb-link" href={notion[0]} target="_blank" rel="noopener noreferrer">{t('chat.kb.original.openNotion')}</a>;
   return <>
+    {url && <a className="kb-link" href={url} target="_blank" rel="noopener noreferrer">{t('settings.kb.feishu.open')}</a>}
+    {pageId && notesBridge() && <button className="kb-link" type="button"
+      onClick={async () => { if (!(await notesBridge()?.('page', pageId))) setOpen(true); }}>{t('settings.kb.onenote.open')}</button>}
     <button type="button" className="kb-link kb-original-trigger" aria-haspopup="dialog" onClick={() => setOpen(true)}>
       <FileSearch size={14} aria-hidden="true"/>{t('chat.kb.original.view')}
     </button>

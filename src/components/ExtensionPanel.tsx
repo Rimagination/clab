@@ -1,19 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Download, RefreshCw, Search, ShieldAlert, Pencil } from 'lucide-react';
+import { AlertCircle, Download, RefreshCw, Search, ShieldAlert, Pencil, ArrowLeftRight, BookOpen, ChevronRight, Star, X, Link2 } from 'lucide-react';
+import { MessagePlugin } from 'tdesign-react';
+import { api } from '../api';
+import { FeatureDialog } from './FeatureDialog';
 import { ExtensionSwitch } from './ExtensionSwitch';
-import { ExtensionIcon } from './ExtensionIcon';
 import { ExtensionLogoTile } from './ExtensionLogoTile';
 import { ExtensionDriftDialog } from './ExtensionDriftDialog';
-import { EmptyState } from './EmptyState';
+import { SkillSyncDialog, type SkillBatch } from './SkillSyncDialog';
+import { SkillManagerDialog } from './SkillManagerDialog';
+import { CompactButton } from './CompactButton';
+import { EasyRagPanel } from './EasyRagPanel';
+import { EnumSelect } from './EnumSelect';
+import { bootPref, pushPrefs } from '../prefs';
+import { useOverflowY } from '../hooks/useOverflowY';
+import './extension-library.css';
 import { InfoHint, type InfoHintItem } from './InfoHint';
 import {
   type ExtensionKind,
   type ExtensionListItem,
   type ExtensionStats,
+  type ExtensionTargetSpec,
+  type RegisteredAgent,
 } from '../types';
 import { useExtensionDrift } from '../hooks/useExtensions';
 
-/** 来源 chip 的短名；注册表之外的新目录原样显示 id，不猜。 */
+/** 来源 的短名；注册表之外的新目录原样显示 id，不猜。 */
 const EXT_SOURCE_LABEL: Record<string, string> = {
   agents: '共享',
   zcode: 'ZCode',
@@ -25,6 +36,7 @@ const EXT_SOURCE_LABEL: Record<string, string> = {
   cursor: 'Cursor',
   opencode: 'OpenCode',
   workbuddy: 'WorkBuddy',
+  pi: 'Pi',
   qwen: 'Qwen',
   doubao: '豆包',
   kimicode: 'Kimi',
@@ -33,60 +45,128 @@ const EXT_SOURCE_LABEL: Record<string, string> = {
 
 interface ExtensionPanelProps {
   items: ExtensionListItem[];
+  targets: ExtensionTargetSpec[];
+  agents: RegisteredAgent[];
+  detailOpen: boolean;
   stats: ExtensionStats | null;
   loading: boolean;
   importing: boolean;
   error: string | null;
-  /** 当前选中的扩展；`null` = 没选（右侧给空态） */
-  selected: { kind: ExtensionKind; name: string } | null;
   onSelect: (kind: ExtensionKind, name: string) => void;
   onImport: () => void;
   onRefresh: () => void;
   onToggleEnabled: (kind: ExtensionKind, name: string, enabled: boolean) => void;
   onToggleKindEnabled: (kind: ExtensionKind, enabled: boolean) => void;
   onHandoffToAssistant: (prompt: string) => void;
-  compact?: boolean;
 }
 
-/**
- * 扩展列表栏（A164）。
- *
- * ## 一个入口、两个分组
- *
- * 「Agent 技能」（SKILL.md）和「MCP 服务」（各家 mcp.json / config.toml）在
- * 数据层是两张不同的表，但在用户眼里是同一件事：「我给 Agent 装了哪些能力」。
- * 所以不做两个导航项、不做 Tab —— Tab 会让「一共装了多少」永远看不全，
- * 而这一栏的核心价值恰恰是那份总量。分组标题 + 各自的计数就够。
- *
- * ## 为什么每行都要显示来源数
- *
- * 这个功能的整个卖点是「同一份内容被 5 个 Agent 各存了一遍，我们收成 1 份」。
- * 如果行上不显示 `×5`，用户看不出合并发生过 —— 他会以为自己多了 5 个技能，
- * 而实际上导入前确实是 5 份。来源数就是这个功能的**证据**。
- *
- * ## 三个角标的语义不能混
- *
- * - `×N`（次要色）＝ 从几个 Agent 目录里找到了同一份 —— 信息，不是问题
- * - 盾牌（警告色）＝ 命中敏感内容，正文没落库 —— 提醒，需要用户知情
- * - 铅笔（品牌色）＝ 本地改过，源更新不会自动覆盖 —— 状态，说明「你改的还在」
- */
+type View = 'all' | 'plugin' | 'skill' | 'mcp' | 'starred';
+type Side = 'left' | 'both' | 'right';
+const views = { all: '全部', plugin: '插件', skill: '技能', mcp: 'MCP', starred: '收藏' } as const;
+const sourceLabel = (id: string) => Object.prototype.hasOwnProperty.call(EXT_SOURCE_LABEL, id) ? EXT_SOURCE_LABEL[id] : id;
+const keyOf = (item: ExtensionListItem) => item.kind + ':' + item.name;
+const sourceNames = (items: ExtensionListItem[]) =>
+  [...new Set(items.flatMap(item => item.sources.map(s => s.agentId)))].map(sourceLabel);
+const displayName = (it: ExtensionListItem) => it.title?.trim() || it.name;
+
+// 常见插件的中文用途。未知扩展沿用包内简介，不执行其中的指令或展示连接参数。
+const packageLabels = new Map([
+  ['blender', ['Blender', '创建或编辑 Blender 场景，调整模型、材质和渲染效果。']],
+  ['browser-use', ['Browser Use', '浏览网页、填写表单、截图，检查页面交互。']],
+  ['computer-use', ['Computer Use', '操作桌面应用，查看窗口并与界面控件交互。']],
+  ['document-skills', ['Document Skills', '处理文档、表格、幻灯片和 PDF 文件。']],
+  ['documents', ['Documents', '编写和编辑文档，检查排版与修订。']],
+  ['pdf', ['PDF', '阅读 PDF、查看原页，针对文档内容提问。']],
+  ['easyslides', ['EasySlides', '将资料整理成演示文稿，制作与检查幻灯片。']],
+  ['presentations', ['Presentations', '创建、编辑幻灯片，调整内容与版式。']],
+  ['plugin-creator', ['Plugin Creator', '创建和更新插件，维护插件包与本地目录。']],
+  ['scansci-pdf', ['ScanSci PDF', '查找文献，获取、整理与核对论文原文。']],
+  ['skill-creator', ['Skill Creator', '把常用操作整理成可复用的技能，更新已有技能。']],
+]);
+const serviceLabels = new Map([
+  ['clab_memory', '让助手按权限查找 Clab 中保存的记忆。'],
+  ['cua_repl', '通过界面操作浏览器和桌面应用。'],
+  ['node_repl', '在同一个 Node.js 环境中分步执行 JavaScript。'],
+  ['easygee', '使用 Google Earth Engine 检索和分析遥感数据。'],
+  ['qgis', '在 QGIS 中查看图层、处理空间数据和制作地图。'],
+  ['scansci-pdf', '检索论文并查看可用的 PDF 原文。'],
+]);
+
+function summary(it: ExtensionListItem) {
+  if (it.kind === 'mcp') return serviceLabels.get(it.name) ?? '查看服务配置、来源与可用的助手。';
+  if (it.blocked) return '含疑似密钥或本机路径，查看详情了解限制。';
+  const desc = it.description?.trim();
+  if (desc && !/^[>|][-+]?$/.test(desc) && desc !== displayName(it) && desc !== it.name) {
+    return desc.replace(/\s+/g, ' ');
+  }
+  // 老副本可能只保存了 YAML 标记。仅从已获准保留的技能正文中取简介。
+  const intro = it.body?.slice(0, 1600).split(/\r?\n/).find(line =>
+    /^[\p{Letter}]/u.test(line) && line.length > 12 && !line.includes('://') && !line.includes('\\'));
+  return intro?.replace(/[*_]/g, '') || '查看技能说明、来源与可用的助手。';
+}
+
+interface Plugin {
+  id: string;
+  title: string;
+  description: string;
+  skills: ExtensionListItem[];
+}
+
+function pluginLibrary(items: ExtensionListItem[]): Plugin[] {
+  const groups = new Map<string, ExtensionListItem[]>();
+  for (const item of items) {
+    if (item.kind !== 'skill' || !item.name.includes('/') ||
+        !item.sources.some(s => /[\\/]plugins[\\/]cache[\\/]/i.test(s.path))) continue;
+    const id = item.name.split('/')[0];
+    const group = groups.get(id) ?? [];
+    group.push(item);
+    groups.set(id, group);
+  }
+  const plugins: Plugin[] = [{
+    id: 'easyrag', title: 'EasyRAG', description: '查找文献、笔记中的原文证据，核对引用和出处。',
+    skills: groups.get('easyrag') ?? [],
+  }];
+  groups.delete('easyrag');
+  for (const [id, skills] of groups) {
+    const title = id.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+    const sample = skills.find(it => !it.blocked && it.description?.trim());
+    const description = sample ? summary(sample) : skills.map(it => it.name.slice(id.length + 1)).join('、');
+    const label = packageLabels.get(id);
+    plugins.push({ id, title: label?.[0] ?? title, description: label?.[1] ?? description, skills });
+  }
+  return plugins;
+}
+
 export function ExtensionPanel({
   items,
+  targets,
+  agents,
+  detailOpen,
   stats,
   loading,
   importing,
   error,
-  selected,
   onSelect,
   onImport,
   onRefresh,
   onToggleEnabled,
   onToggleKindEnabled,
   onHandoffToAssistant,
-  compact = false,
 }: ExtensionPanelProps) {
   const [keyword, setKeyword] = useState('');
-  /** 来源 Agent 过滤：skills-manager 的「按 Agent 看装了哪些」 */
+  const [view, setView] = useState<View>('all');
+  const [pluginId, setPluginId] = useState('');
+  const [favorites, setFavorites] = useState(() => bootPref('favoriteExtensions') ?? []);
+  const [status, setStatus] = useState('');
+  const [pair, setPair] = useState<string[]>([]);
+  const [side, setSide] = useState<Side>('left');
+  const [linking, setLinking] = useState('');
+  const [batch, setBatch] = useState<SkillBatch | null>(null);
+  const [manager, setManager] = useState(false);
+  const [sharedSkills, setSharedSkills] = useState<string[]>([]);
+  const linkPending = useRef(false);
+  const { ref, el, overflowing } = useOverflowY<HTMLDivElement>();
+  const pluginScroll = useOverflowY<HTMLDivElement>();
   const [agentFilter, setAgentFilter] = useState('');
   /**
    * 差异检测（A168 / P4）。面板挂载时才轮询，切走就停 —— 见 `useExtensionDrift`。
@@ -107,6 +187,7 @@ export function ExtensionPanel({
 
   /** 栏头的「重新读取」= 列表 + 差异一起刷新。分开两个按钮只会让人猜哪个管什么。 */
   const handleRefresh = () => {
+    setSharedSkills([]);
     onRefresh();
     void drift.reload();
   };
@@ -141,24 +222,6 @@ export function ExtensionPanel({
       .sort((a, b) => b.count - a.count || a.agentId.localeCompare(b.agentId));
   }, [items]);
 
-  const visible = useMemo(() => {
-    const k = keyword.trim().toLowerCase();
-    return items.filter(it => {
-      if (agentFilter && !it.sources.some(s => s.agentId === agentFilter)) return false;
-      if (!k) return true;
-      return (
-        it.name.toLowerCase().includes(k) ||
-        (it.title ?? '').toLowerCase().includes(k) ||
-        (it.description ?? '').toLowerCase().includes(k)
-      );
-    });
-  }, [items, keyword, agentFilter]);
-
-  const skills = visible.filter(it => it.kind === 'skill');
-  const mcps = visible.filter(it => it.kind === 'mcp');
-  const total = items.length;
-
-  /* 页脚常驻的长句收进 ⓘ；标题行只留「N 个技能 · M 个 MCP」这一句摘要。 */
   const statHintItems: InfoHintItem[] = stats
     ? [
         {
@@ -183,217 +246,358 @@ export function ExtensionPanel({
           : []),
         {
           term: '开关',
-          definition: '关闭后这条不再参与分发或提示词注入，随时可以开回来。',
+          definition: '只控制 Clab 的扩展分发和提示词注入，助手自行加载的原文件保持不变。',
         },
       ]
     : [];
 
-  const renderRow = (it: ExtensionListItem) => {
-    const active = selected?.kind === it.kind && selected.name === it.name;
-    /* disabled 的条目让视觉退化：文字灰 30%、图标轮廓，告诉用户「这条不参与
-       分发/注入」但它还在库里（一键能开回来）。不是删除，只是停用。 */
-    const rowDisabled = !it.enabled;
-    /* 老后端不下发 `distributable` 时按「可分发」处理，避免把开关误锁死。 */
-    const noTargets = it.distributable === false;
+  const plugins = useMemo(() => pluginLibrary(items), [items]);
+  const activePlugin = plugins.find(plugin => plugin.id === pluginId);
+  const query = keyword.trim().toLowerCase();
+  const sourceOptions = sourceAgents.map(({ agentId, count }) => ({
+    value: agentId, label: sourceLabel(agentId), hint: String(count),
+  }));
+  const compareOptions = [...sourceOptions, ...targets
+    .filter(t => t.canLinkSkills && !sourceAgents.some(s => s.agentId === t.agentId))
+    .map(t => ({ value: t.agentId, label: sourceLabel(t.agentId), hint: '0' }))];
+  const comparing = pair.length === 2 && pair.every(id => compareOptions.some(o => o.value === id));
+  const filtered = !!(query || agentFilter || status || comparing || view === 'starred');
+  const starred = new Set(favorites);
+  const matches = (it: ExtensionListItem) => !query ||
+    [it.name, it.title, summary(it), ...sourceNames([it])].some(v => v?.toLowerCase().includes(query));
+  const visible = items.filter(it => {
+    if (view === 'starred' && !starred.has(keyOf(it))) return false;
+    if (view === 'skill' || view === 'mcp') {
+      if (it.kind !== view) return false;
+    }
+    if (!matches(it) || (!comparing && agentFilter && !it.sources.some(s => s.agentId === agentFilter))) return false;
+    if (status === 'modified') return it.locallyModified;
+    if (status === 'blocked') return it.blocked;
+    if (status === 'disabled') return !it.enabled;
+    if (status === 'enabled') return it.enabled;
+    return true;
+  });
+  const sides: Record<Side, ExtensionListItem[]> = { left: [], both: [], right: [] };
+  if (comparing) {
+    for (const it of visible) {
+      const left = it.sources.some(s => s.agentId === pair[0]);
+      const right = it.sources.some(s => s.agentId === pair[1]);
+      if (left || right) sides[left && right ? 'both' : left ? 'left' : 'right'].push(it);
+    }
+  }
+  const results = comparing ? sides[side] : visible;
+  const skills = results.filter(it => it.kind === 'skill');
+  const mcps = results.filter(it => it.kind === 'mcp');
+  const packages = comparing || status || view === 'skill' || view === 'mcp' ? [] : plugins.filter(p =>
+    (view !== 'starred' || starred.has('plugin:' + p.id)) &&
+    (!agentFilter || p.skills.some(it => it.sources.some(s => s.agentId === agentFilter))) &&
+    (!query || [p.id, p.title, p.description].some(v => v.toLowerCase().includes(query)) || p.skills.some(matches)));
+  const preview = view === 'all' && !filtered && packages.length > 3;
+
+  useEffect(() => { el?.scrollTo(0, 0); }, [el, view, keyword, agentFilter, status, pair, side]);
+
+  function favorite(key: string, name: string) {
+    const saved = starred.has(key);
+    const label = (saved ? '取消收藏 ' : '收藏 ') + name;
+    return <button type="button" className="tc-icon-btn" aria-pressed={saved}
+      aria-label={label} title={label} data-ext-favorite={key} onClick={() => {
+        const next = saved ? favorites.filter(k => k !== key) : [...favorites, key];
+        setFavorites(next);
+        pushPrefs({ favoriteExtensions: next });
+      }}><Star size={15} fill={saved ? 'currentColor' : 'none'} /></button>;
+  }
+
+  const from = pair[side === 'left' ? 0 : 1];
+  const to = pair[side === 'left' ? 1 : 0];
+  const showSync = comparing && side !== 'both' && view !== 'mcp';
+  const canReceive = targets.some(t => t.agentId === to && t.canLinkSkills);
+
+  function syncChoice(it: ExtensionListItem) {
+    const sources = it.sources.filter(s => s.agentId === from);
+    const reason = to === 'agents' ? '共享目录会影响多个助手，无法作为同步目标'
+      : !canReceive ? '目标助手没有可用的个人技能目录'
+      : it.name.includes('/') ? '随插件管理，不能单独同步'
+      : it.blocked ? '含敏感内容，暂不支持同步'
+      : it.linkProtected ? '受保护的技能，暂不支持同步'
+      : sources.length !== 1 ? '请先核对多个同名来源'
+      : sharedSkills.includes(to + ':' + sources[0].contentHash) ? '共享目录已提供，无需再同步'
+      : '';
+    return { name: it.name, sourceHash: sources[0]?.contentHash, reason };
+  }
+  const choices = showSync ? skills.map(syncChoice) : [];
+  const eligible = choices.filter(choice => !choice.reason);
+
+  function refreshAfterSync(target: string, shared: string[]) {
+    if (shared.length) setSharedSkills(keys => [...new Set([...keys, ...shared.map(hash => target + ':' + hash)])]);
+    onRefresh();
+    void drift.reload(true);
+  }
+
+  async function syncSkill(it: ExtensionListItem, sourceHash: string) {
+    if (linkPending.current) return;
+    linkPending.current = true;
+    setLinking(it.id);
+    try {
+      const res = await api.post('/api/extensions/skill/' + encodeURIComponent(it.name) + '/link', {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from, to, sourceHash }),
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || '同步失败，请刷新扩展。');
+      const label = sourceLabel(to);
+      if (result.outcome === 'shared') {
+        MessagePlugin.info(label + ' 可通过共享目录读取这项技能，无需重复安装。');
+      } else if (result.outcome === 'linked' || result.outcome === 'present') {
+        MessagePlugin.success(result.outcome === 'linked'
+          ? it.name + ' 已同步到 ' + label + '，两个助手共用原文件。'
+          : label + ' 已有这项技能，已更新来源清单。');
+      } else throw new Error('未能确认同步结果，请刷新扩展。');
+      refreshAfterSync(to, result.outcome === 'shared' ? [sourceHash] : []);
+    } catch (e) {
+      MessagePlugin.warning((e as Error).message || '同步失败，请刷新后重试。');
+    } finally {
+      setLinking('');
+      linkPending.current = false;
+    }
+  }
+
+  function syncAction(it: ExtensionListItem) {
+    if (!showSync || it.kind !== 'skill') return null;
+    const { reason, sourceHash } = syncChoice(it);
+    return <div className="ext-sync">
+      {reason ? <span>{reason}</span> :
+        <button type="button" className="ext-link" data-ext-sync={to} disabled={!!linking || importing || loading}
+          aria-label={'将 ' + it.name + ' 同步到 ' + sourceLabel(to)}
+          title={'在 ' + sourceLabel(to) + ' 的技能目录创建链接，共用 ' + sourceLabel(from) + ' 的原文件'}
+          onClick={() => void syncSkill(it, sourceHash)}>
+          <Link2 size={14} />{linking === it.id ? '正在同步…' : '同步到 ' + sourceLabel(to)}
+        </button>}
+    </div>;
+  }
+
+  function renderRow(it: ExtensionListItem) {
+    const key = keyOf(it);
+    const unavailable = it.distributable === false;
+    const sources = sourceNames([it]).join('、');
+    const name = displayName(it);
     return (
-      <button
-        key={`${it.kind}:${it.name}`}
-        type="button"
-        onClick={() => onSelect(it.kind, it.name)}
-        aria-current={active ? 'page' : undefined}
-        aria-disabled={rowDisabled || undefined}
-        className="mb-0.5 flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--tc-hover-chrome)]"
-        /* A75 的同一条教训：未选中项不能写内联 transparent 底色，否则
-           Tailwind 的 hover:bg 被内联样式压死，整栏只有当前项会变色。 */
-        style={active ? { backgroundColor: 'var(--tc-fill-selected)' } : undefined}
-        data-ext-row={`${it.kind}:${it.name}`}
-      >
-        <ExtensionLogoTile item={it} className="mt-0.5" />
-        <span className="min-w-0 flex-1">
-          <span className="flex items-center gap-1.5">
-            <span
-              className="truncate text-body"
-              style={{
-                color: rowDisabled
-                  ? 'var(--td-text-color-placeholder)'
-                  : active
-                    ? 'var(--td-brand-color)'
-                    : 'var(--td-text-color-primary)',
-              }}
-            >
-              {it.title || it.name}
-            </span>
-            {it.locallyModified && !rowDisabled && (
-              <Pencil
-                size={14}
-                className="shrink-0"
-                style={{ color: 'var(--td-brand-color)' }}
-                data-ext-badge-local
-              />
-            )}
-            {/* 敏感内容：图标 + 行内「敏感」短标记。风险告知不能只说一个图标，
-                更不能只藏在 hover 里 —— 详情收进页脚的 ⓘ 浮层。 */}
-            {it.blocked && (
-              <span
-                className="flex shrink-0 items-center gap-0.5"
-                style={{ color: 'var(--tc-status-warn)' }}
-              >
-                <ShieldAlert size={14} data-ext-badge-blocked />
-                <span className="text-caption" data-ext-badge-blocked-text>
-                  敏感
-                </span>
-              </span>
-            )}
+      <article key={key} className="ext-card" data-ext-row={key} data-disabled={it.enabled ? undefined : '1'}>
+        <button type="button" className="ext-open" onClick={() => onSelect(it.kind, it.name)}>
+          <ExtensionLogoTile item={it} />
+          <span className="ext-title" title={it.name}>{name}</span>
+          <span className="ext-desc">{summary(it)}</span>
+        </button>
+        <div className="ext-foot">
+          {it.blocked && <span className="ext-warning" data-ext-badge-blocked-text>
+            <ShieldAlert size={13} data-ext-badge-blocked />敏感
+          </span>}
+          {it.locallyModified && <span title="已在 Clab 编辑"><Pencil size={13} data-ext-badge-local /></span>}
+          <span className="truncate" title={sources} data-ext-source-count={it.sourceCount > 1 ? it.sourceCount : undefined}>
+            {sources || '本地副本'}{it.sourceCount > 1 && '（' + it.sourceCount + ' 份）'}
           </span>
-          <span
-            className="mt-0.5 block truncate text-caption"
-            style={{ color: rowDisabled ? 'var(--td-text-color-placeholder)' : 'var(--td-text-color-secondary)' }}
-            title={it.description ?? it.name}
-          >
-            {it.description || it.name}
-          </span>
-        </span>
-        {/* 来源数：同一份内容被几个 Agent 目录各存了一遍。>1 才显示 ——
-            全是 1 的时候显示「×1」是噪声，反而看不出「合并过」。 */}
-        {it.sourceCount > 1 && (
-          <span
-            className="mt-1 shrink-0 text-caption tabular-nums"
-            style={{ color: 'var(--td-text-color-secondary)' }}
-            title={`在 ${it.sourceCount} 个 Agent 目录里找到同一份：${it.sources
-              .map(s => s.agentId)
-              .join('、')}`}
-            data-ext-source-count={it.sourceCount}
-          >
-            ×{it.sourceCount}
-          </span>
-        )}
-        {/* 单条开关：统一到 ExtensionSwitch（绿色开启 / 敏感条目琥珀）。
-            `distributable === false` 时置灰 —— 这条没有任何 Agent 能收到，
-            置灰比「点了没反应」诚实；两种禁用语义分开说（见下方短标记）。 */}
-        <span className="mt-0.5 flex shrink-0 flex-col items-end gap-0.5">
-          <ExtensionSwitch
-            checked={it.enabled}
+          {unavailable && !showSync && <span className="shrink-0" data-ext-no-target>无自动分发目标</span>}
+          {favorite(key, name)}
+          <ExtensionSwitch checked={it.enabled} disabled={unavailable}
+            label={unavailable ? '无可分发目标，开关不可用' : (it.enabled ? '关闭 ' : '启用 ') + name}
+            title={unavailable ? '本机没有可接收的助手' : it.enabled ? '停止分发或注入' : '启用分发或注入'}
             onClick={() => onToggleEnabled(it.kind, it.name, !it.enabled)}
-            label={noTargets ? '无可分发目标，开关不可用' : it.enabled ? '关闭此条扩展' : '启用此条扩展'}
-            title={
-              noTargets
-                ? '无可分发目标：本机没有能接收这一条的 Agent（目标目录不存在或没有挂载通道），或这些 Agent 自己已经有了'
-                : it.enabled
-                  ? '关闭后此条扩展不再参与分发或提示词注入，节省 token'
-                  : '重新启用此条扩展'
-            }
             tone={it.blocked ? 'warn' : 'on'}
-            disabled={noTargets}
-            dataAttrs={{ 'data-ext-row-toggle': '', 'data-enabled': it.enabled ? '1' : '0' }}
-          />
-          {/* 短标记常驻：说明「不是开关坏了」。口径（为什么没有目标）在 title / 详情浮层。 */}
-          {noTargets && (
-            <span
-              className="text-caption leading-none"
-              style={{ color: 'var(--td-text-color-placeholder)' }}
-              title="本机没有能接收这一条的 Agent（目标目录不存在或没有挂载通道）"
-              data-ext-no-target
-            >
-              无可分发
-            </span>
-          )}
-        </span>
-      </button>
+            dataAttrs={{ 'data-ext-row-toggle': '', 'data-enabled': it.enabled ? '1' : '0' }} />
+        </div>
+        {syncAction(it)}
+      </article>
     );
-  };
+  }
 
+  function group(kind: ExtensionKind, rows: ExtensionListItem[], bulk: boolean) {
+    if (!rows.length) return null;
+    const label = kind === 'skill' ? '技能' : 'MCP 服务';
+    const available = rows.filter(it => it.distributable !== false);
+    return (
+      <section data-ext-group={kind}>
+        <div className="ext-heading">
+          <h2>{label} <span>{rows.length}</span></h2>
+          {kind === 'skill' && eligible.length > 1 &&
+            <CompactButton theme="default" variant="outline" data-ext-batch={to}
+              disabled={!!linking || importing || loading}
+              onClick={() => setBatch({ from, to, fromLabel: sourceLabel(from), toLabel: sourceLabel(to), choices })}>
+              <Link2 size={14} className="mr-1" />批量同步到 {sourceLabel(to)}
+            </CompactButton>}
+          {bulk && <GroupSwitch label={label} kind={kind} onToggleKindEnabled={onToggleKindEnabled}
+            distributableCount={available.length}
+            distributableDisabledCount={available.filter(it => !it.enabled).length} />}
+        </div>
+        <div className="ext-grid">{rows.map(renderRow)}</div>
+      </section>
+    );
+  }
+
+  function clearFilters() {
+    setKeyword('');
+    setView('all');
+    setAgentFilter('');
+    setStatus('');
+    setPair([]);
+  }
+
+  const noResults = !packages.length && (view === 'plugin' || !results.length);
   return (
-    <div
-      className={`flex flex-col ${compact ? 'w-full' : 'shrink-0'}`}
-      style={{
-        backgroundColor: 'var(--tc-surface-chrome)',
-        width: compact ? undefined : 'var(--tc-sidebar-width)',
-        borderRadius: 'var(--tc-column-radius)',
-      }}
-      data-ext-panel
-    >
-      <header className="flex shrink-0 items-center justify-end gap-1 px-3 py-2">
-        {total > 0 && (
-          <div className="tc-sidebar-search flex h-9 min-w-0 flex-1 items-center gap-2 px-3">
-            <Search size={14} className="shrink-0 text-[var(--td-text-color-placeholder)]" aria-hidden="true" />
-            <input
-              value={keyword}
-              onChange={e => setKeyword(e.target.value)}
-              placeholder="搜索名称或描述"
-              aria-label="搜索名称或描述"
-              className="min-w-0 flex-1 bg-transparent text-body text-[var(--td-text-color-primary)] outline-none"
-              data-ext-search
-            />
+    <div className="ext-library" data-ext-panel>
+      <div className="ext-scroll tc-scroll-fade" ref={ref} data-fade={overflowing ? '1' : undefined}>
+        <div className="ext-body">
+          <div className="ext-tools">
+            <header className="ext-header">
+              <div className="ext-heading">
+                <h1>扩展</h1>
+                {stats && <InfoHint label="扩展统计说明" title="扩展统计" items={statHintItems} />}
+              </div>
+              <div className="ext-actions">
+                <div className="ext-search">
+                  <Search size={16} />
+                  <input aria-label="搜索扩展" placeholder="搜索名称、用途或来源" value={keyword}
+                    onChange={e => setKeyword(e.target.value)} data-ext-search />
+                  {keyword && <button className="tc-icon-btn" aria-label="清空搜索" onClick={() => setKeyword('')}><X size={14} /></button>}
+                </div>
+                <button className="tc-icon-btn" aria-label="重新读取列表" title="刷新列表和本机变化"
+                  onClick={handleRefresh} disabled={loading || importing} data-ext-refresh>
+                  <RefreshCw size={16} className={loading ? 'animate-spin' : undefined} />
+                </button>
+                <button type="button" className="tc-btn-secondary shrink-0" data-ext-updates
+                  disabled={loading || importing || !!linking} onClick={() => setManager(true)}>更新</button>
+                <button className="tc-btn-brand flex h-8 items-center gap-1.5 rounded-lg px-3 text-secondary"
+                  title="从本机 Agent 导入技能和 MCP" onClick={onImport} disabled={loading || importing} data-ext-import>
+                  <Download size={15} />{importing ? '导入中' : '导入'}
+                </button>
+              </div>
+            </header>
+            <div className="ext-bar">
+              <div className="ext-tabs" role="group" aria-label="扩展类型">
+                {(Object.keys(views) as View[]).map(id => (
+                  <button key={id} aria-pressed={view === id} data-ext-view={id} onClick={() => {
+                    setView(id);
+                    if (id === 'plugin') { setPair([]); setStatus(''); }
+                  }}>{id === 'starred' && <Star size={13} />}{views[id]}</button>
+                ))}
+              </div>
+              <div className="ext-filters" data-ext-agent-filter>
+                {!comparing && sourceOptions.length > 0 && <EnumSelect size="compact" label="筛选来源" align="end"
+                  value={agentFilter} onChange={setAgentFilter} showHints
+                  triggerAttrs={{ 'data-ext-sources': '' }} optionAttrs={value => ({ 'data-ext-agent': value })}
+                  options={[{ value: '', label: '全部来源' }, ...sourceOptions]} />}
+                {view !== 'plugin' && <EnumSelect size="compact" label="筛选状态" align="end"
+                  value={status} onChange={setStatus} triggerAttrs={{ 'data-ext-status': '' }}
+                  options={[{ value: '', label: '全部状态' }, { value: 'enabled', label: '已启用' },
+                    { value: 'disabled', label: '已关闭' }, { value: 'modified', label: '本地修改' },
+                    { value: 'blocked', label: '含敏感内容' }]} />}
+                {sourceOptions.length > 0 && compareOptions.length > 1 && <button className="ext-link" data-ext-compare aria-pressed={comparing}
+                  onClick={() => {
+                    if (comparing) { setPair([]); return; }
+                    if (view === 'plugin') setView('all');
+                    const first = agentFilter || sourceOptions[0].value;
+                    setPair([first, compareOptions.find(o => o.value !== first && o.value !== 'agents')?.value
+                      ?? compareOptions.find(o => o.value !== first)!.value]);
+                    setAgentFilter('');
+                    setSide('left');
+                  }}><ArrowLeftRight size={15} />{comparing ? '结束对比' : '对比来源'}</button>}
+              </div>
+            </div>
           </div>
-        )}
-        <button
-          type="button"
-          onClick={handleRefresh}
-          title="重新读取列表并检查本机源文件有没有变化"
-          aria-label="重新读取列表"
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
-          style={{ color: 'var(--td-text-color-secondary)' }}
-          data-ext-refresh
-        >
-          <RefreshCw size={16} className={loading ? 'animate-spin' : undefined} />
-        </button>
-        <button
-          type="button"
-          onClick={onImport}
-          disabled={importing}
-          title="从本机 Agent 目录导入技能和 MCP 到 Clab"
-          aria-label="从本机 Agent 导入"
-          className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-60"
-          style={{ color: 'var(--td-brand-color)' }}
-          data-ext-import
-        >
-          <Download size={14} className={importing ? 'animate-pulse' : undefined} />
-          {importing ? '导入中' : '导入'}
-        </button>
-      </header>
-
-      {/* ── 差异提示（A168 / P4）──────────────────────────────────────
-          只在「真扫到了变化」时出现。没有变化时一个字都不占 ——
-          常驻一条「一切正常」的横幅会把真正要紧的提示淹掉。
-          侧栏只放摘要与审阅入口，清单进了弹层（长清单在窄栏里铺不开）。 */}
-      {driftCounts && driftCounts.total > 0 && (
-        <div className="shrink-0 px-3 pt-2" data-ext-drift data-ext-drift-total={driftCounts.total}>
-          <div
-            className="rounded-xl px-2.5 py-2"
-            style={{
-              backgroundColor: 'var(--td-bg-color-component)',
-              border: '1px solid var(--tc-divider)',
-            }}
-          >
-            <div className="flex items-center gap-1.5">
-              <AlertCircle size={14} className="shrink-0" style={{ color: 'var(--tc-status-warn)' }} />
-              <span
-                className="min-w-0 flex-1 truncate text-body"
-                style={{ color: 'var(--td-text-color-primary)' }}
-                title={`可直接同步 ${safeCount} 条，需要你决定 ${decisionCount} 条`}
-                data-ext-drift-summary
-              >
-                {driftCounts.total} 处变化
-              </span>
-              <button
-                type="button"
-                onClick={() => setDriftOpen(true)}
-                className="inline-flex h-8 shrink-0 items-center rounded-md px-2 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                style={{ color: 'var(--td-brand-color)' }}
-                data-ext-drift-toggle
-              >
-                审阅
+          {comparing && <div className="ext-compare">
+            <div className="ext-bar">
+              <div className="ext-actions">
+                {pair.map((id, i) => (
+                  <EnumSelect key={i} size="compact" label={i ? '第二个来源' : '第一个来源'}
+                    value={id} triggerAttrs={{ 'data-ext-pair': String(i) }}
+                    options={compareOptions.map(o => ({ ...o, disabled: o.value === pair[1-i] }))}
+                    onChange={value => setPair(pair.map((v, j) => j === i ? value : v))} />
+                ))}
+              </div>
+              <div className="ext-tabs" role="group" aria-label="对比结果">
+                {(['left', 'both', 'right'] as const).map(id =>
+                  <button key={id} data-ext-side={id} aria-pressed={side === id} onClick={() => setSide(id)}>
+                    {id === 'both' ? '共同拥有' : '仅 ' + sourceLabel(pair[id === 'left' ? 0 : 1])} {sides[id].length}
+                  </button>)}
+              </div>
+            </div>
+            <p>{showSync && skills.length && canReceive
+              ? '同步会在 ' + sourceLabel(to) + ' 的技能目录创建链接，共用 ' + sourceLabel(from) + ' 的原文件。后续修改两边可见，已有技能不会被覆盖。'
+              : '按已导入的技能和 MCP 来源对比。助手还可能通过共享目录或 Clab 获取扩展。'}</p>
+          </div>}
+          {driftCounts && driftCounts.total > 0 && (
+            <div className="ext-change" data-ext-drift data-ext-drift-total={driftCounts.total}>
+              <AlertCircle size={15} />
+              <span data-ext-drift-summary>{driftCounts.total} 处变化</span>
+              <span data-ext-drift-breakdown>可直接同步 {safeCount} 条{decisionCount > 0 && '，需要你决定 ' + decisionCount + ' 条'}</span>
+              <button className="ext-link" onClick={() => setDriftOpen(true)} data-ext-drift-toggle>
+                审阅<ChevronRight size={14} />
               </button>
             </div>
-            <p
-              className="mt-1 pl-5 text-caption"
-              style={{ color: 'var(--td-text-color-secondary)' }}
-              data-ext-drift-breakdown
-            >
-              {decisionCount > 0 ? `可直接同步 ${safeCount} 条，需要你决定 ${decisionCount} 条` : `可直接同步 ${safeCount} 条`}
-            </p>
+          )}
+          {error && <p className="ext-warning" role="alert">{error}</p>}
+          <div data-ext-list>
+            {packages.length > 0 && <section>
+              <div className="ext-heading">
+                <h2>插件 <span>{packages.length}</span></h2>
+                {preview && <button className="ext-link" onClick={() => setView('plugin')}>查看全部<ChevronRight size={14} /></button>}
+              </div>
+              <div className="ext-grid">
+                {(preview ? packages.slice(0, 3) : packages).map(p => (
+                  <article key={p.id} className="ext-card ext-package">
+                    <button className="ext-open" data-ext-plugin={p.id} onClick={() => setPluginId(p.id)}>
+                      {p.id === 'easyrag'
+                        ? <span className="ext-tile" data-tone="green"><BookOpen size={21} /></span>
+                        : <ExtensionLogoTile item={p.skills.find(it => it.logoSrc) ?? p.skills[0]} />}
+                      <span className="ext-title">{p.title}<ChevronRight size={15} /></span>
+                      <span className="ext-desc">{p.description}</span>
+                    </button>
+                    <div className="ext-foot">
+                      <span className="truncate">{p.id === 'easyrag' ? '按需连接' :
+                        sourceNames(p.skills).join('、') + '，' + p.skills.length + ' 个技能'}</span>
+                      {favorite('plugin:' + p.id, p.title)}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </section>}
+            {loading && !items.length ? (
+              <div className="tc-ext-skeleton" role="status" aria-label="正在读取扩展…" data-ext-skeleton>
+                {[0,1,2].map(i => <div key={i} className="tc-ext-skel-row"><span className="tc-ext-skel-avatar" /></div>)}
+              </div>
+            ) : !items.length && view === 'all' && !filtered ? (
+              <div className="ext-empty" data-ext-empty>
+                <h2>还没有导入技能和 MCP</h2>
+                <p>从本机助手读取扩展，保留原始文件。</p>
+                <button className="tc-btn-secondary" disabled={importing} onClick={onImport}>从本机导入</button>
+              </div>
+            ) : noResults ? (
+              <div className="ext-empty" data-ext-search-empty>
+                <p>{view === 'starred' && !query && !comparing && !status && !agentFilter
+                  ? '点扩展上的星标，把常用项放在这里。' : '没有符合条件的扩展'}</p>
+                <button className="ext-link" onClick={clearFilters} data-ext-clear-search>查看全部扩展</button>
+              </div>
+            ) : view !== 'plugin' && <>
+              {group('mcp', mcps, !filtered)}
+              {group('skill', skills, !filtered)}
+            </>}
           </div>
         </div>
+      </div>
+      {batch && <SkillSyncDialog batch={batch} onClose={() => setBatch(null)} onRefresh={refreshAfterSync} />}
+      {manager && <SkillManagerDialog agents={agents} onClose={() => setManager(false)} onRefresh={handleRefresh} />}
+      {activePlugin && !detailOpen && (
+        <FeatureDialog title={activePlugin.title} width={760} height={420} anchor="data-ext-plugin-detail"
+          subtitle={activePlugin.id === 'easyrag' ? activePlugin.description :
+            '来自 ' + sourceNames(activePlugin.skills).join('、') + '。打开技能查看详情和可用助手'}
+          onClose={() => setPluginId('')}>
+          <div className="ext-library">
+            <div className="ext-scroll tc-scroll-fade" ref={pluginScroll.ref} data-fade={pluginScroll.overflowing ? '1' : undefined}>
+              <div className="ext-body">
+                {activePlugin.id === 'easyrag' && <EasyRagPanel />}
+                {group('skill', activePlugin.skills, false)}
+              </div>
+            </div>
+          </div>
+        </FeatureDialog>
       )}
       {driftOpen && drift.report && (
         <ExtensionDriftDialog
@@ -412,224 +616,25 @@ export function ExtensionPanel({
           }}
         />
       )}
-
-      {total > 0 && sourceAgents.length > 1 && (
-        <div
-          className="scrollbar-none flex shrink-0 gap-1.5 overflow-x-auto px-3 pb-2"
-          data-ext-agent-filter
-        >
-          <button
-            type="button"
-            aria-pressed={agentFilter === ''}
-            onClick={() => setAgentFilter('')}
-            className="inline-flex h-8 shrink-0 items-center rounded-full px-3 text-secondary"
-            style={{
-              backgroundColor: agentFilter === '' ? 'var(--tc-fill-selected)' : 'transparent',
-              color: agentFilter === '' ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
-              border: `1px solid ${agentFilter === '' ? 'transparent' : 'var(--tc-divider)'}`,
-            }}
-          >
-            全部 {items.length}
-          </button>
-          {sourceAgents.slice(0, 10).map(s => (
-            <button
-              key={s.agentId}
-              type="button"
-              aria-pressed={agentFilter === s.agentId}
-              onClick={() => setAgentFilter(s.agentId)}
-              className="inline-flex h-8 shrink-0 items-center rounded-full px-3 text-secondary"
-              style={{
-                backgroundColor:
-                  agentFilter === s.agentId ? 'var(--tc-fill-selected)' : 'transparent',
-                color:
-                  agentFilter === s.agentId
-                    ? 'var(--td-text-color-primary)'
-                    : 'var(--td-text-color-secondary)',
-                border: `1px solid ${
-                  agentFilter === s.agentId ? 'transparent' : 'var(--tc-divider)'
-                }`,
-              }}
-              data-ext-agent={s.agentId}
-            >
-              {EXT_SOURCE_LABEL[s.agentId] ?? s.agentId} {s.count}
-            </button>
-          ))}
-        </div>
-      )}
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3" data-ext-list>
-        {error ? (
-          <p className="px-3 py-6 text-body" style={{ color: 'var(--td-error-color)' }}>
-            {error}
-          </p>
-        ) : loading && total === 0 ? (
-          /* D3：读取扩展要扫描本机多个 Agent 目录，冷启时列表会空 1–2 秒。
-             原先只有一行灰字，看起来像「加载失败后的残留」；骨架屏先把
-             列表的形态给出来（头像 + 两行 + 右侧开关），再被真实行替换。 */
-          <div className="tc-ext-skeleton" role="status" aria-label="正在读取扩展…" data-ext-skeleton>
-            {[0, 1, 2, 3].map(index => (
-              <div className="tc-ext-skel-row" aria-hidden="true" key={index}>
-                <span className="tc-ext-skel-avatar" />
-                <span className="tc-ext-skel-lines">
-                  <span className="tc-ext-skel-line" />
-                  <span className="tc-ext-skel-line is-short" />
-                </span>
-                <span className="tc-ext-skel-toggle" />
-              </div>
-            ))}
-          </div>
-        ) : total === 0 ? (
-          /* 空态必须说清「这些条目从哪来」。用户第一反应会是「怎么装」，
-             而这里的正确答案是「装在你自己的 Agent 里，然后点导入」。
-             S5-1 / 共性 3：改用统一 EmptyState 组件并垂直居中；
-             S5-2：按钮文案与顶栏统一为「导入」，指向同一个动作 ——
-             同一件事在一个应用里只有一种说法。 */
-          <div className="flex min-h-full items-center justify-center" data-ext-empty>
-            <EmptyState
-              icon={ExtensionIcon}
-              title="还没有导入任何扩展"
-              description="这一栏读的是你本机各家 Agent 已有的技能与 MCP，不往它们的目录里写任何东西。"
-              action={importing ? '正在扫描…' : '导入'}
-              actionIcon={Download}
-              actionDisabled={importing}
-              onAction={onImport}
-            />
-          </div>
-        ) : visible.length === 0 ? (
-          /* 搜出空态要给出口（A139 的同一条教训）：只写「没有匹配」的话，
-             用户得自己回去把搜索框的字删掉。 */
-          <div className="px-3 py-6" data-ext-search-empty>
-            <p className="text-body" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              没有匹配「{keyword}」的扩展
-            </p>
-            <button
-              type="button"
-              onClick={() => setKeyword('')}
-              className="mt-1.5 inline-flex h-8 items-center text-secondary underline"
-              style={{ color: 'var(--td-brand-color)' }}
-              data-ext-clear-search
-            >
-              清除搜索
-            </button>
-          </div>
-        ) : (
-          <>
-            {skills.length > 0 && (
-              <div data-ext-group="skill">
-                <GroupLabel
-                  label="Agent 技能"
-                  count={skills.length}
-                  disabledCount={skills.filter(s => !s.enabled).length}
-                  distributableCount={skills.filter(s => s.distributable !== false).length}
-                  distributableDisabledCount={
-                    skills.filter(s => s.distributable !== false && !s.enabled).length
-                  }
-                  kind="skill"
-                  onToggleKindEnabled={onToggleKindEnabled}
-                />
-                {skills.map(renderRow)}
-              </div>
-            )}
-            {mcps.length > 0 && (
-              <div data-ext-group="mcp">
-                <GroupLabel
-                  label="MCP 服务"
-                  count={mcps.length}
-                  disabledCount={mcps.filter(s => !s.enabled).length}
-                  distributableCount={mcps.filter(s => s.distributable !== false).length}
-                  distributableDisabledCount={
-                    mcps.filter(s => s.distributable !== false && !s.enabled).length
-                  }
-                  kind="mcp"
-                  onToggleKindEnabled={onToggleKindEnabled}
-                />
-                {mcps.map(renderRow)}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-
-      {/* 页脚：标题行只留精简摘要，明细（合并 / 敏感 / 开关）收进右侧 ⓘ 浮层。
-          摘要仍在，统计不会「整行消失」。 */}
-      {total > 0 && (
-        <div
-          className="flex shrink-0 items-center gap-1 px-4 py-2 text-caption"
-          style={{ color: 'var(--td-text-color-placeholder)', borderTop: '1px solid var(--tc-divider)' }}
-          data-ext-footer
-        >
-          <span className="min-w-0 flex-1 truncate" data-ext-footer-summary>
-            {stats ? `${stats.skillCount} 个技能，${stats.mcpCount} 个 MCP` : `${total} 条`}
-          </span>
-          {stats && <InfoHint label="扩展统计说明" title="扩展统计" items={statHintItems} />}
-        </div>
-      )}
     </div>
   );
 }
 
-/**
- * 分组标题 + kind 级整批开关。
- *
- * 开关的三态：
- * - 全部启用 → 正常色
- * - 部分停用 → 绿色描边 + 半填充（mixed）+ `disabledCount/N` 徽章
- * - 全部停用 → 占位色
- *
- * **三态只按「可分发」的那几条算**：批量操作会跳过零目标条目，
- * 拿全组算会让组头显示 mixed（还有几条没开），可点下去却什么都变不了。
- * `· 关 N` 徽章仍报全组真实关闭数，不隐藏任何一条的状态。
- *
- * 点击开关 = 反向：可分发条目全部启用时关掉；否则全部打开（零目标自动跳过并提示）。
- */
-function GroupLabel({
-  label,
-  count,
-  disabledCount,
-  distributableCount,
-  distributableDisabledCount,
-  kind,
-  onToggleKindEnabled,
+function GroupSwitch({
+  label, kind, distributableCount, distributableDisabledCount, onToggleKindEnabled,
 }: {
   label: string;
-  count: number;
-  /** 全组已关闭条数（含零目标条目，只用于徽章） */
-  disabledCount: number;
-  /** 这一组里还有分发目标的条目数；整组为 0 时组头开关置灰（不是 mixed） */
-  distributableCount: number;
-  /** 可分发条目里已关闭的条数 —— 组头三态只看它 */
-  distributableDisabledCount: number;
   kind: ExtensionKind;
-  onToggleKindEnabled: (kind: ExtensionKind, enabled: boolean) => void;
+  distributableCount: number;
+  distributableDisabledCount: number;
+  onToggleKindEnabled: ExtensionPanelProps['onToggleKindEnabled'];
 }) {
   const allEnabled = distributableDisabledCount === 0;
-  const someDisabled = disabledCount > 0 && disabledCount < count;
   const allDisabled = distributableDisabledCount === distributableCount;
-  /* 整组都没有可接收的 Agent：一键开关同样没有对象，置灰而不是半填充 ——
-     半填充读作「部分启用」，会让人以为点点就能生效。 */
   const noneDistributable = distributableCount === 0;
   return (
-    <div className="flex items-baseline justify-between gap-2 px-2.5 pb-1 pt-3">
-      <div className="flex items-baseline gap-1.5">
-        <span className="text-caption font-semibold" style={{ color: 'var(--td-text-color-secondary)' }}>
-          {label}
-        </span>
-        <span className="text-caption tabular-nums" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          {count}
-        </span>
-        {someDisabled && (
-          <span
-            className="text-caption tabular-nums"
-            style={{ color: 'var(--td-text-color-secondary)' }}
-            title={`${disabledCount} 条已关闭，不参与分发或注入`}
-            data-ext-group-disabled
-          >
-            关 {disabledCount}
-          </span>
-        )}
-      </div>
-      {/* 部分启用 = mixed：绿色描边 + 图标半填充，不新增第三种颜色。
-          整组无可分发目标 ⇒ 关闭态 + disabled（灰描边），不给 mixed。 */}
+    <div className="ext-bulk">
+      <span>{noneDistributable ? '无分发目标' : allEnabled ? '全部启用' : allDisabled ? '全部关闭' : '部分启用'}</span>
       <ExtensionSwitch
         checked={noneDistributable ? false : allEnabled ? true : allDisabled ? false : 'mixed'}
         onClick={() => onToggleKindEnabled(kind, !allEnabled)}

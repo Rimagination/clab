@@ -1,3 +1,4 @@
+import { measuredTps } from '../shared/output-speed.js';
 import db from './db.js';
 import { localHistory } from './library/history-metrics.js';
 import { parseProviderReceipt } from './turn-records.js';
@@ -149,8 +150,7 @@ export function readUsageDashboard(days: UsageWindow, model: string | undefined,
     const failure = receipt?.failure?.kind ?? null;
     if (failure === 'rate-limit') group.route.rateLimited++;
     const firstTextMs = usageValue(row.first_text_ms);
-    const tokensPerSecond = row.status === 'ok' && row.output_tokens != null && row.output_tokens > 0
-      && row.text_span_ms != null && row.text_span_ms >= 1 ? row.output_tokens / (row.text_span_ms / 1000) : null;
+    const tokensPerSecond = measuredTps(row.status, row.output_tokens, row.text_span_ms) ?? null;
     if (row.status === 'ok' && firstTextMs !== null) group.first.push(firstTextMs);
     if (tokensPerSecond !== null) group.speed.push(tokensPerSecond);
 

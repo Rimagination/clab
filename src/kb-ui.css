@@ -387,6 +387,9 @@
   container-name: chat-row;
 }
 
+/* 让详情弹层始终从标题行底部展开。 */
+.chat-row [data-panel-header-actions] { align-self: stretch; }
+
 /* 名字的地板：约 6 个汉字。再窄就只剩「Qo…」这种没有信息量的前缀，
    与其挤名字，不如让右边的按钮先降级。h1 自带 truncate，悬停可看全名。 */
 .chat-row h1 {
@@ -397,75 +400,51 @@
   min-width: 0;
 }
 
-.group-chat-status {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: 7px;
-  max-width: 100%;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--tc-fill-hover);
-  color: var(--td-text-color-secondary);
-  font-size: var(--text-caption);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.4;
-  white-space: nowrap;
+@container chat-row (max-width: 440px) {
+  .assistant-chat-row h1 { min-width: 0; }
+  .assistant-chat-row [data-workspace-badge] summary > span { display: none; }
+  .assistant-toggle > span, .assistant-toggle .lucide-chevron-down { display: none; }
 }
 
-.group-chat-online {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+@container chat-row (max-width: 340px) {
+  .assistant-chat-row > [data-avatar-frame] { display: none; }
+  .assistant-chat-row [data-panel-header-actions] { gap: 0; }
+  .assistant-chat-row [data-workspace-badge] summary { padding-inline: 5px; }
+}
+
+.group-chat-row [data-group-settings-entry][aria-expanded='true'] {
+  background: var(--tc-fill-selected);
   color: var(--td-text-color-primary);
 }
 
-.group-chat-online::before {
-  content: '';
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--td-success-color);
-}
-
-.group-chat-status[data-online='false'] .group-chat-online::before {
-  background: var(--td-text-color-placeholder);
-}
-
 @container chat-row (max-width: 520px) {
-  .group-chat-row [data-group-collaboration-label] {
-    display: none;
-  }
-
-  .group-chat-name {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0;
-  }
-
   .group-chat-name > svg {
     display: none;
   }
+}
 
-  .group-chat-status {
-    gap: 5px;
-    padding: 1px 6px;
+@container chat-row (max-width: 420px) {
+  .chat-row [data-panel-header-actions] {
+    gap: 2px;
+  }
+  .chat-row h1 { min-width: 0; }
+  .chat-row [data-workspace-badge] summary > span { display: none; }
+}
+
+@container chat-row (max-width: 340px) {
+  .group-chat-row .group-chat-header-avatar {
+    display: none;
+  }
+  .chat-row:not(.group-chat-row) [data-chat-status] {
+    font-size: 0;
+    gap: 0;
   }
 }
 
 @media (max-width: 360px) {
-  .chat-row.group-chat-row {
+  .chat-row {
     gap: 6px;
     padding-inline: 10px;
-  }
-
-  .group-chat-row .group-chat-header-avatar {
-    display: none;
-  }
-
-  .group-chat-row [data-panel-header-actions] {
-    gap: 2px;
   }
 }
 

@@ -12,6 +12,7 @@ export function TeamLimits({ sessionId }: { sessionId: string }) {
   const en = locale === 'en';
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [hasUsd, setHasUsd] = useState<boolean>();
   const [view, setView] = useState<TeamLimitView>();
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -59,49 +60,66 @@ export function TeamLimits({ sessionId }: { sessionId: string }) {
   }
 
   const { scheduler: s, forecast, latest } = view ?? {};
-  const unknown = en ? 'unknown' : '未知';
+  const showReserve = hasUsd ?? (view?.limits.usd != null);
+  function usage(usd: number | null, tokens: number | null, estimate = false) {
+    if (usd == null && tokens == null) return estimate ? (en ? 'No estimate yet' : '暂无估算') : (en ? 'Usage not reported' : '用量未上报');
+    const parts = [];
+    if (usd != null) parts.push(money(usd));
+    else if (!estimate) parts.push(en ? 'Cost not reported' : '费用未上报');
+    if (tokens != null) parts.push(tokens.toLocaleString() + ' Token');
+    else if (!estimate) parts.push(en ? 'Tokens not reported' : 'Token 未上报');
+    return parts.join(en ? ', ' : '，');
+  }
   function field(name: 'concurrency' | 'calls' | 'tokens' | 'usd' | 'reserveUsd', label: string, max: number, currency = false) {
-    return <label className="block min-w-0 space-y-1">
+    return <label className="group-form-field">
       <span>{label}</span>
       <input type="number" name={name} defaultValue={view?.limits[name] ?? ''} min={currency ? 0.000001 : 1}
         max={max} step={currency ? 'any' : 1} required={name === 'concurrency'}
-        placeholder={name === 'calls' ? String(view?.maxCalls) : undefined}
-        className="tc-input h-8 w-full min-w-0 px-2 text-body" />
+        disabled={name === 'reserveUsd' && !showReserve}
+        onChange={name === 'usd' ? e => setHasUsd(e.target.valueAsNumber > 0) : undefined}
+        placeholder={name === 'calls' ? String(view?.maxCalls) : name === 'reserveUsd' ? (en ? 'Optional' : '选填') : (en ? 'Host default' : '沿用主机设置')}
+        className="tc-input w-full min-w-0" />
     </label>;
   }
   return <SettingDisclosure icon={Gauge} className="clab-setting-surface" label={en ? 'Run budget and scheduling' : '运行预算与调度'}
+    hint={en ? 'Limit concurrency, calls and spending' : '限制并发、调用次数和费用'}
     onToggle={e => setOpen(e.currentTarget.open)}>
     {error && <p role="alert" className="text-secondary text-[var(--td-error-color)]">{error}</p>}
-    {view && s && forecast && <form className="space-y-3 text-secondary" onChange={() => setMessage('')}
+    {!view && !error && <p className="group-form-hint">{en ? 'Loading…' : '正在读取预算…'}</p>}
+    {view && s && forecast && <form className="group-tool-form" onChange={() => setMessage('')}
       onSubmit={event => { event.preventDefault(); void save(event.currentTarget); }}>
-      <div className="space-y-1 text-[var(--td-text-color-secondary)]" aria-live="off">
-        <p>{en ? 'This group' : '本群'} {s.sessionActive} {en ? 'running,' : '运行，'}{s.sessionWaiting} {en ? 'waiting' : '排队'}</p>
-        <p>{en ? 'Host' : '主机'} {s.active}/{s.effective} {en ? 'running,' : '运行，'}{s.waiting} {en ? 'waiting' : '排队'}
-          {en ? ' (per agent ' : '（单成员上限 '}{s.perAgent}{en ? ')' : '）'}</p>
-        {latest && <p>{en ? 'Latest round' : '最近一轮'} {latest.calls} {en ? 'calls, ' : '次，'}
-          {latest.missingUSD ? unknown : money(latest.usd)} / {latest.missingTokens ? unknown : latest.tokens} Token</p>}
-        <p>{en ? 'Estimated per round' : '预计每轮'} {forecast.usd === null ? unknown : money(forecast.usd)} / {forecast.tokens ?? unknown} Token</p>
-        <p>{en ? 'Median of reported usage in the last 10 rounds. Blank limits use host defaults.' :
-          '按最近 10 轮中有完整回执的用量取中位数。限额留空沿用主机默认值。'}</p>
-      </div>
-      <fieldset disabled={saving} className="grid min-w-0 grid-cols-2 gap-2">
+      <dl className="group-budget-usage">
+        <div><dt>{en ? 'This group' : '本群'}</dt>
+          <dd>{s.sessionActive || s.sessionWaiting
+            ? (en ? `${s.sessionActive} running, ${s.sessionWaiting} waiting` : `${s.sessionActive} 运行，${s.sessionWaiting} 排队`)
+            : (en ? 'Idle' : '空闲')}</dd></div>
+        <div><dt>{en ? 'Host' : '主机'}</dt>
+          <dd>{s.active}/{s.effective} {en ? 'running, ' : '运行，'}{s.waiting} {en ? 'waiting, per agent' : '排队，单成员上限'} {s.perAgent}</dd></div>
+        {latest && <div><dt>{en ? 'Last round' : '最近一轮'}</dt>
+          <dd>{latest.calls} {en ? 'calls, ' : '次调用，'}{usage(latest.missingUSD ? null : latest.usd, latest.missingTokens ? null : latest.tokens)}</dd></div>}
+        <div><dt>{en ? 'Estimate per round' : '预计每轮'}</dt><dd>{usage(forecast.usd, forecast.tokens, true)}</dd></div>
+      </dl>
+      <fieldset disabled={saving} className="group-form-grid group-form-section">
         {field('concurrency', en ? 'Group concurrency' : '本群并发数', 16)}
-        {field('calls', en ? 'Calls per round' : '每轮调用次数', view.maxCalls)}
-        {field('tokens', en ? 'Tokens per round' : '每轮 Token', 100000000)}
-        {field('usd', en ? 'USD per round' : '每轮美元额度', 100000, true)}
-        {field('reserveUsd', en ? 'USD per call if unknown' : '无历史时每次预估美元', 100000, true)}
+        {field('calls', en ? 'Calls per round' : '每轮调用上限', view.maxCalls)}
+        {field('tokens', en ? 'Tokens per round' : '每轮 Token 上限', 100000000)}
+        {field('usd', en ? 'USD per round' : '每轮费用上限（美元）', 100000, true)}
+        <div hidden={!showReserve} className="col-span-full">
+          {field('reserveUsd', en ? 'USD per call without history' : '缺少历史费用时，单次调用预估（美元）', 100000, true)}
+        </div>
       </fieldset>
-      <p className="text-[var(--td-text-color-secondary)]">{en ?
-        'Calls are admitted by estimated usage. Actual charges may exceed the estimate. Missing receipts pause further calls for capped units.' :
-        '调用前按预估用量检查，实际费用可能超出预估。受限项目缺少回执时，暂停本轮后续调用。'}</p>
-      <label className="flex items-start gap-2">
+      <label className="group-form-check">
         <input type="checkbox" name="economy" defaultChecked={view.limits.economy} disabled={saving}
-          className="mt-0.5 shrink-0 accent-[var(--td-brand-color)]" />
-        <span>{en ? 'At 75% usage, reduce concurrency and prefer less costly eligible agents.' :
-          '达到 75% 用量时减少并发，自动分工优先选择符合要求且用量较低的成员。'}</span>
+          className="accent-[var(--td-brand-color)]" />
+        <span>{en ? 'Reduce concurrency at 75% usage' : '用量达到 75% 时减少并发'}
+          <span className="clab-setting-row__hint block">{en ? 'Prefer less costly eligible agents for automatic assignment.' :
+            '自动分工时，优先选择符合要求且用量较低的成员。'}</span></span>
       </label>
-      <div className="flex items-center justify-end gap-2">
-        <span role="status">{message}</span>
+      <p className="group-form-hint">{en ?
+        'Estimates use the median of complete reports in the last 10 rounds. Actual charges may be higher. Missing reports for capped usage pause further calls this round.' :
+        '按最近 10 轮完整用量的中位数预估，实际费用可能更高。若设限项缺少回执，本轮会暂停后续调用。'}</p>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <span className="group-form-hint" role="status">{message}</span>
         <button type="submit" disabled={saving} className="tc-btn-brand">{en ? 'Save limits' : '保存预算'}</button>
       </div>
     </form>}

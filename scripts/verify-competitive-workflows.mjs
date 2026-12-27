@@ -702,6 +702,7 @@ try {
     await multiRun.locator('[data-schedule-step="2"][data-status="error"]').waitFor();
     await multiRun.locator('[data-schedule-step="3"][data-status="pending"]').waitFor();
     const recoveryRow = dialog.locator('[data-schedule-row="' + failing.id + '"]');
+    await recoveryRow.locator('[data-assistant-handoff="schedule"]').first().waitFor();
     const [resumeResponse] = await Promise.all([
       page.waitForResponse(response => response.url().endsWith('/' + interruptionId + '/resume')),
       recoveryRow.getByRole('button', { name: '从这次续跑', exact: true }).click(),
@@ -791,7 +792,7 @@ try {
     await assistantBinding.click();
     await page.getByRole('button', { name: '智能体协作', exact: true }).click();
     const collaboration = page.getByRole('dialog', { name: '智能体协作', exact: true });
-    await collaboration.getByText('高级编排', { exact: true }).click();
+    await collaboration.getByRole('button', { name: '高级设置', exact: true }).click();
     await collaboration.getByRole('button', { name: '用脚本编排 Agent' }).click();
     const editor = page.getByRole('dialog', { name: '用脚本编排 Agent' });
     assert.match(await editor.getByRole('textbox', { name: 'TypeScript 脚本' }).inputValue(), /ctx\.members\(\)/);

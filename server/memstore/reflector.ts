@@ -11,6 +11,7 @@
  * 但"候选 + 证据 + 人工/策略审批"这条治理链不变。
  */
 
+import { skipLearningText } from '../assistant/observations.js';
 import { listConversations, getConversation } from '../library/store.js';
 import { ASSISTANT_MEMORY_SOURCE } from '../../shared/assistant-session.js';
 import { redactForStorage } from '../kb/redact.js';
@@ -55,7 +56,7 @@ const RULES: Array<{
 }> = [
   // 显式要求记住
   {
-    re: /(记住|记一下|牢记|别忘了|请记得|以后要记住)/,
+    re: /^(?:(?:请你?|帮我|务必|以后要)\s*)*(?:记住|记一下|牢记|别忘了|记得|remember that )/i,
     type: 'preference',
     scope: 'project-or-user',
     confidence: 0.75,
@@ -63,7 +64,7 @@ const RULES: Array<{
   },
   // 今后一律
   {
-    re: /(以后都|以后一律|今后都|从现在起|后续都|一律用|统一用)/,
+    re: /^(?:(?:以后|今后|后续|每次).{0,35}(?:都|时|一律|统一|始终|优先)|从现在起|一律用|统一用|我更?偏好|我习惯|i prefer |from now on )/i,
     type: 'preference',
     scope: 'project-or-user',
     confidence: 0.7,
@@ -85,9 +86,9 @@ const RULES: Array<{
     confidence: 0.6,
     volatility: 'slow',
   },
-  // 配置类事实（必须带具体名词+赋值结构，过滤聊天语气）
+  // Explicit assignments can describe any project's conventions.
   {
-    re: /(端口|路径|地址|目录|配置|命令|账号|api.?key|token|模型)(是|在|为|走|用)\s*[:：]?\s*[\w一-龥./\:-]{2,}/i,
+    re: /^[\p{L}][\p{L}\p{N} _-]{1,24}(?:设为|设置为|定义为|采用|指定为|固定为|以.+为准| is set to )[^。！？?!]{2,80}/iu,
     type: 'fact',
     scope: 'project',
     confidence: 0.55,
@@ -102,10 +103,6 @@ const RULES: Array<{
     volatility: 'slow',
   },
 ];
-
-/// 规则型断言必须提到的「对象」词表：没有对象的祈使句不提炼
-const RULE_OBJECT_RE =
-  /(文件|目录|路径|命令|token|key|账号|密码|报告|附件|搜索|登录|权限|内容|数据|结果|格式|语言|中文|英文|模型|配置|端口|版本|提交|推送|安装|下载|请求|接口|API|MCP|工具|脚本|示例|插件|视频|图片|帧|超分|日志|凭据|证书|数据库|仓库|分支|测试|浏览器|代理|网络|缓存|依赖|环境变量|编码|字体|主题|窗口|面板)/i;
 
 const NOISE_RE =
   /system-reminder|pending\]|Called the |Tool result|Tool output|^#{1,3} |```|\|\s*---/;
@@ -140,7 +137,7 @@ function extractFromText(
   const drafts: CandidateDraft[] = [];
   const sentences = text.split(SENTENCE_SPLIT).map(s => s.trim()).filter(Boolean);
   for (const raw of sentences) {
-    if (isNoisySentence(raw)) continue;
+    if (isNoisySentence(raw) || skipLearningText(raw)) continue;
     const claim = cleanClaim(raw);
     if (claim.length < 8) continue;
     if (Array.from(claim).length > 120) continue;
@@ -151,22 +148,17 @@ function extractFromText(
     for (const rule of RULES) {
       if (!rule.re.test(raw)) continue;
       if (rule.confidence < 0.55) continue;
-      // 规则型记忆必须指向具体对象（文件/命令/报告/权限…），
-      // 否则「不要拍一张，继续」这类对话语气也会被当成 gotcha。
-      if ((rule.type === 'gotcha' || rule.type === 'preference') && !RULE_OBJECT_RE.test(raw)) continue;
+      // Require a substantive instruction, independent of the field it concerns.
+      if (rule.type === 'preference' || rule.type === 'gotcha') {
+        const body = claim.replace(rule.re, '').replace(/^[，,：:\s]+/, '').split(/[，,。；;]/, 1)[0].trim();
+        if (body.replace(/[^\p{L}]/gu, '').length < 4) continue;
+      }
       const hasProject = !!conv.project_dir;
       let scope: MemoryScope;
       let scopeKey: string | null;
       if (rule.scope === 'user' || (rule.scope === 'project-or-user' && !hasProject)) {
-        // 显式要求且与仓库无关 → 用户级
-        const looksUserLevel = /中文|回复|回答|语气|风格|格式|简洁|详细/.test(raw) || !hasProject;
-        if (looksUserLevel && rule.type === 'preference') {
-          scope = 'user';
-          scopeKey = 'default';
-        } else {
-          scope = 'workspace';
-          scopeKey = conv.project_dir || '';
-        }
+        scope = 'user';
+        scopeKey = 'default';
       } else {
         scope = 'project';
         scopeKey = conv.project_dir || '';
@@ -208,7 +200,7 @@ function persist(draft: CandidateDraft): { created: boolean; conflicted: boolean
   return { created: true, conflicted };
 }
 
-function reflectOne(convKey: string): { scanned: number; candidates: number; conflicts: number; skipped: number } {
+export function reflectOne(convKey: string, include?: (at: number | null, content: string) => boolean): { scanned: number; candidates: number; conflicts: number; skipped: number } {
   if (convKey === ASSISTANT_MEMORY_SOURCE) return { scanned: 0, candidates: 0, conflicts: 0, skipped: 0 };
   const { conv, messages } = getConversation(convKey);
   if (!conv || !messages.length) return { scanned: 0, candidates: 0, conflicts: 0, skipped: 0 };
@@ -217,7 +209,7 @@ function reflectOne(convKey: string): { scanned: number; candidates: number; con
   let skipped = 0;
   let scanned = 0;
   for (const m of messages) {
-    if (m.role !== 'user') continue;
+    if (m.role !== 'user' || (include && !include(m.ts ?? null, m.content))) continue;
     scanned += 1;
     const drafts = extractFromText(redactForStorage(m.content).text, conv, m.seq);
     for (const d of drafts) {

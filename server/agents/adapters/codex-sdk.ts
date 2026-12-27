@@ -1,7 +1,8 @@
 /**
  * Codex SDK 适配器（`@openai/codex-sdk`）。
  *
- * ## 换 SDK 换来什么
+ * 普通会话优先使用同一二进制的 app-server。预热只做进程握手；
+ * 无法建立线程时才回退 SDK，发出 turn/start 后不重投。
  *
  * 原来走 `codex exec --json` 子进程：argv 自己拼、stdin/stdout 自己解析、
  * 续接靠 `exec resume` 子命令。官方 SDK 把这些包成 `Codex.startThread()` /
@@ -38,6 +39,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import type { ThreadEvent, ThreadOptions } from '@openai/codex-sdk';
 
 /**
@@ -74,6 +78,8 @@ import { withAnswerLanguagePrefix } from '../../answer-language.js';
 import { boundProvider, providerForTurn } from '../../shared-providers.js';
 import { readCodexTurnMetadata } from '../codexTurnReceipt.js';
 import { sampleCodex } from '../codex-prompt-sample.js';
+import { predictionPrompt } from '../prompt-sample.js';
+import { CodexWorkerPool } from './codex-worker.js';
 import type {
   AgentDescriptor,
   AgentEvent,
@@ -156,6 +162,12 @@ export function createCodexBinaryResolver({
     if (bundled) return bundled;
     if (process.env.CLAB_CODEX_SDK_BIN) throw new CodexRuntimeLookupError('无法读取指定的 Codex 运行组件');
     const dirs = userAgentBinDirs();
+    if (platform === 'darwin') {
+      for (const root of ['/Applications', path.join(os.homedir(), 'Applications')]) {
+        dirs.push(path.join(root, 'ChatGPT.app/Contents/Resources/codex-cli/bin'),
+          path.join(root, 'ChatGPT.app/Contents/Resources'), path.join(root, 'Codex.app/Contents/Resources'));
+      }
+    }
     if (platform !== 'win32') return find('codex', dirs);
     const native = find('codex.exe', dirs);
     if (native) return native;
@@ -165,6 +177,13 @@ export function createCodexBinaryResolver({
     const entry = shim && resolveAnyLaunchTarget(shim).prefixArgs[0];
     const npmBinary = entry && path.isAbsolute(entry) ? npmCodexBinary(createRequire(entry)) : null;
     if (npmBinary) return npmBinary;
+
+    const resourcesBinary = (root: string) => find(path.join(root, 'codex-cli/bin/codex.exe')) ?? find(path.join(root, 'codex.exe'));
+    for (const root of [process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs'), process.env.ProgramFiles]) {
+      if (!root || !path.isAbsolute(root)) continue;
+      const desktop = resourcesBinary(path.join(root, 'Codex/resources'));
+      if (desktop) return desktop;
+    }
 
     // The Microsoft Store executable may be absent from Clab's PATH.
     if (desktopBinary && find(desktopBinary)) return desktopBinary;
@@ -179,7 +198,7 @@ export function createCodexBinaryResolver({
       const root = result.stdout.trim();
       if (!root) return null;
 
-      const binary = find(path.join(root, 'app', 'resources', 'codex.exe'));
+      const binary = resourcesBinary(path.join(root, 'app', 'resources'));
       if (!binary) throw new CodexRuntimeLookupError('已检测到 Microsoft Store 版 Codex，但无法定位运行组件');
       desktopBinary = binary;
       return binary;
@@ -214,6 +233,43 @@ function codexChildEnv(provider: SharedCodexProvider | undefined, extra?: Record
   if (provider) env[providerKeyEnv] = provider.key;
   if (extra) Object.assign(env, extra);
   return env;
+}
+
+// The SDK has no ephemeral ThreadOption. Use the same JSON event protocol
+// for isolated steps on providers that cannot use the regular worker.
+async function* temporaryGroupEvents(binary: string | null, prompt: string, options: ThreadOptions,
+  signal: AbortSignal, shared?: SharedCodexProvider, mcp?: ReturnType<typeof clabMcpServerSpec>): AsyncGenerator<ThreadEvent> {
+  if (!binary) throw new Error('未找到支持临时会话的 Codex 组件。');
+  const { command, prefixArgs } = resolveAnyLaunchTarget(binary);
+  const config = ['approval_policy="never"', ...(shared ? sharedConfigOverrides(shared) : [])];
+  if (options.modelReasoningEffort) config.push('model_reasoning_effort=' + JSON.stringify(options.modelReasoningEffort));
+  if (options.webSearchMode) config.push('web_search=' + JSON.stringify(options.webSearchMode));
+  if (options.networkAccessEnabled === false) config.push('sandbox_workspace_write.network_access=false');
+  if (mcp) {
+    config.push('mcp_servers.clab.command=' + JSON.stringify(mcp.command),
+      'mcp_servers.clab.args=' + JSON.stringify(mcp.args),
+      'mcp_servers.clab.env_vars=' + JSON.stringify(Object.keys(mcp.secretEnv)));
+    for (const [key, value] of Object.entries(mcp.env)) config.push('mcp_servers.clab.env.' + key + '=' + JSON.stringify(value));
+  }
+  const child = spawn(command, [...prefixArgs, 'exec', '--ephemeral', '--json', '--skip-git-repo-check',
+    ...(options.sandboxMode ? ['--sandbox', options.sandboxMode] : []),
+    ...(options.model ? ['--model', options.model] : []),
+    ...config.flatMap(value => ['-c', value]), '-'], {
+    cwd: options.workingDirectory, env: codexChildEnv(shared, mcp?.secretEnv), windowsHide: true, signal,
+  });
+  let failure: Error | undefined;
+  child.on('error', err => { failure = err; });
+  child.stdin.on('error', err => { failure = err; });
+  child.stderr.resume();
+  const lines = createInterface({ input: child.stdout });
+  try {
+    child.stdin.end(prompt);
+    for await (const line of lines) if (line.trim()) yield JSON.parse(line) as ThreadEvent;
+    if (!signal.aborted) throw failure ?? new Error('Codex 临时会话在回复完成前退出。');
+  } finally {
+    lines.close();
+    if (child.exitCode === null && !child.killed) child.kill();
+  }
 }
 
 function currentCredential(): Pick<AgentStatus, 'availability' | 'message' | 'probeState' | 'statusSummary' | 'statusDetail'> {
@@ -286,12 +342,20 @@ export function resolveCodexCredential(
 }
 
 export class CodexSdkAdapter implements AgentProvider {
+  private readonly workers = new CodexWorkerPool();
   readonly descriptor: AgentDescriptor;
   private status: AgentStatus | null = null;
   private active = new Map<string, { abort: () => void }>();
 
   constructor(def: AgentDefinition, private readonly locateBinary = resolveCodexBinary) {
     this.descriptor = def.descriptor;
+  }
+
+  prewarm(ctx: SendContext): void {
+    if (!ctx.chatKind || process.env.CLAB_CODEX_WORKERS === '0' || boundProvider('codex')) return;
+    void this.locateBinary().then(binary => {
+      if (binary) this.workers.prewarm(binary, ctx);
+    }).catch(() => { /* Optional warmup must not block opening the session. */ });
   }
 
   async probe(): Promise<AgentStatus> {
@@ -358,8 +422,9 @@ export class CodexSdkAdapter implements AgentProvider {
     return next;
   }
 
-  private async *sendIsolatedReview(ctx: SendContext, shared?: SharedCodexProvider): AsyncIterable<AgentEvent> {
-    const binary = findExecutable(process.platform === 'win32' ? 'codex.exe' : 'codex') ?? await this.locateBinary();
+  // Personal reviews pin the native Codex account and do not use service fallback.
+  async *sendIsolatedReview(ctx: SendContext, shared?: SharedCodexProvider): AsyncIterable<AgentEvent> {
+    const binary = await this.locateBinary();
     if (!binary || !ctx.model || (!shared && !/^(?:gpt-|o[134](?:-|$))/.test(ctx.model))) {
       yield { type: 'error', message: '独立审阅需要支持临时会话的 Codex，以及已绑定的 Responses 模型或可识别的 OpenAI 模型。' };
       return;
@@ -410,7 +475,12 @@ export class CodexSdkAdapter implements AgentProvider {
       }
       yield { type: 'init', sessionId: ctx.sessionId, model: ctx.model, source: 'native' };
       yield { type: 'text', content: reply };
-      yield { type: 'done', durationMs: Date.now() - started };
+      const completed = events.find(event => event.type === 'turn.completed');
+      const u = completed?.type === 'turn.completed' ? completed.usage : undefined;
+      yield { type: 'done', durationMs: Date.now() - started, ...(u && {
+        tokens: u.input_tokens + u.output_tokens, outputTokens: u.output_tokens,
+        tokenBreakdown: { input: u.input_tokens, generated: u.output_tokens, cachedInput: u.cached_input_tokens },
+      }) };
     } finally {
       unlink();
       this.active.delete(ctx.sessionId);
@@ -419,12 +489,31 @@ export class CodexSdkAdapter implements AgentProvider {
   }
 
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
-    const shared = providerForTurn('codex', ctx.sharedProviderFallbackId);
+    const shared = providerForTurn('codex', ctx.sharedProviderFallbackId, ctx.model);
     if (shared) ctx = { ...ctx, model: shared.model };
     yield { type: 'init', sessionId: ctx.sessionId, source: 'native', receipt: shared
       ? { source: 'shared', providerName: shared.name, providerHost: new URL(shared.baseUrl).host, requestedModel: shared.model }
       : { source: 'agent', requestedModel: ctx.model } };
+    if (shared && ctx.promptSuggestion) ctx.promptSuggestion.shared = shared;
+    // Never resume a failed thread for prediction. The isolated command uses
+    // OpenAI, so only use it when this same route has been verified.
+    const attachRecovery = () => {
+      const source = ctx.promptSuggestion;
+      if (shared || !source) return;
+      const model = ctx.model;
+      source.recoverySample = async (signal, user, answer, discussion) => {
+        const prompt = predictionPrompt(user, answer, discussion);
+        let text = '';
+        for await (const event of this.sendIsolatedReview({ sessionId: randomUUID(), model, prompt, signal, isolatedReview: true })) {
+          if (event.type === 'text') text += event.content;
+          if (event.type === 'done') return { text, usage: event };
+        }
+        throw new Error('Codex prediction unavailable');
+      };
+      if (ctx.isolatedReview && source.summarizer) source.sample = source.recoverySample;
+    };
     if (ctx.isolatedReview) {
+      attachRecovery();
       yield* this.sendIsolatedReview(ctx, shared);
       return;
     }
@@ -456,15 +545,55 @@ export class CodexSdkAdapter implements AgentProvider {
       const metadata = readCodexTurnMetadata(threadId, started, !shared && !ctx.resumeToken);
       if (!metadata) return;
       const { providerName, ...receipt } = metadata.receipt;
+      if (providerName === 'OpenAI') attachRecovery();
       queue.push({ type: 'init', sessionId, receipt: shared ? receipt : { ...receipt, providerName } });
       return metadata;
     };
 
     void (async () => {
       try {
-        const { Codex } = await loadSdk();
         const binary = await this.locateBinary();
         const clabSpec = ctx.clabTools && !ctx.conversationOnly ? clabMcpServerSpec(ctx.sessionId) : undefined;
+        const prompt = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
+        const complete = (total: number, turnId?: string, breakdown?: { input: number; generated: number; cachedInput?: number }) => {
+          doneSent = true;
+          const native = emitNativeReceipt();
+          if (ctx.promptSuggestion) {
+            const thread = threadId;
+            const turn = native?.turnId ?? turnId;
+            if (shared) ctx.promptSuggestion.shared = shared;
+            else if (!turnId && binary && thread && turn && (ctx.chatKind !== 'group' || ctx.groupMember || ctx.resumeToken)) {
+              const cwd = ctx.cwd || process.cwd();
+              ctx.promptSuggestion.sample = (...args) => sampleCodex(binary, cwd, thread, turn, ...args);
+            }
+          }
+          const tokens = native?.tokens ?? total;
+          queue.push({ type: 'done', durationMs: Date.now() - started,
+            ...(tokens > 0 ? { tokens } : {}),
+            outputTokens: native?.text?.tokens, textSpanMs: native?.text?.durationMs,
+            tokenBreakdown: native?.tokenBreakdown ?? breakdown });
+        };
+        // Keep provider overrides, scoped tool credentials and special-purpose runs on their original SDK path.
+        if (ctx.chatKind && binary && !shared && !clabSpec && !ctx.pureMode && !ctx.conversationOnly &&
+            !ctx.liveWebSearch && !ctx.requireNativeResume && process.env.CLAB_CODEX_WORKERS !== '0') {
+          const completed = await this.workers.run(binary, ctx, prompt, controller.signal, event => {
+            if (event.type === 'init') threadId = event.resumeToken ?? undefined;
+            queue.push(event);
+          });
+          if (completed) {
+            const u = completed.usage;
+            complete(u ? u.inputTokens + u.outputTokens : 0, completed.turnId,
+              u && { input: u.inputTokens, generated: u.outputTokens, cachedInput: u.cachedInputTokens });
+            return;
+          }
+        }
+        // Falling back to exec must never turn a transport failure into another
+        // persistent conversation. Resume the same ID or report the failure.
+        if (ctx.groupMember?.restoreDefault && ctx.resumeToken) {
+          throw new Error('无法确认 Codex 默认模型，已保留原会话。请指定模型后再试。');
+        }
+        controller.signal.throwIfAborted();
+        const { Codex } = await loadSdk();
         const codexEnv = shared || clabSpec ? codexChildEnv(shared, clabSpec?.secretEnv) : undefined;
         const codex = new Codex({
           ...(binary ? { codexPathOverride: binary } : {}),
@@ -488,7 +617,9 @@ export class CodexSdkAdapter implements AgentProvider {
         });
         // The SDK places --sandbox on exec before the resume subcommand.
         // Omitting it on resume may restore a more permissive machine default.
-        const sandboxMode = codexSandboxFor(ctx.permissionMode);
+        // The unattended runtime cannot ask before writes. Never inherit a
+        // machine-wide full-access setting for a managed default-mode turn.
+        const sandboxMode = codexSandboxFor(ctx.permissionMode) ?? (ctx.noProviderFallback ? 'read-only' : null);
         const threadOptions: ThreadOptions = {
           workingDirectory: ctx.cwd || process.cwd(),
           // headless 没人能应答审批；沙箱才是真正的约束
@@ -504,16 +635,15 @@ export class CodexSdkAdapter implements AgentProvider {
           ...(sandboxMode ? { sandboxMode } : {}),
         };
 
-        const thread = ctx.resumeToken
-          ? codex.resumeThread(ctx.resumeToken, threadOptions)
-          : codex.startThread(threadOptions);
-
-        // A209：Codex SDK 的 ThreadOptions 没有系统提示面，只能像 CLI 一样
-        // 把回答语言并入本轮 prompt（自动档原样返回，不加字节）。
-        const { events } = await thread.runStreamed(
-          withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage),
-          { signal: controller.signal }
-        );
+        let events: AsyncIterable<ThreadEvent>;
+        if (ctx.chatKind === 'group' && !ctx.groupMember && !ctx.resumeToken) {
+          events = temporaryGroupEvents(binary, prompt, threadOptions, controller.signal, shared, clabSpec);
+        } else {
+          const thread = ctx.resumeToken
+            ? codex.resumeThread(ctx.resumeToken, threadOptions)
+            : codex.startThread(threadOptions);
+          events = (await thread.runStreamed(prompt, { signal: controller.signal })).events;
+        }
 
         for await (const event of events) {
           if (aborted) break;
@@ -544,27 +674,7 @@ export class CodexSdkAdapter implements AgentProvider {
             // P5 修1：turn.completed = 语义整轮结束（usage 已在手）——done
             // **在这里推**，不等事件流排干。实测网关拖着不关流时，正文已
             // 显示、计时还在虚跑 10 秒+。turn 之后的事件（如果有）丢弃。
-            doneSent = true;
-            const native = emitNativeReceipt();
-            if (ctx.promptSuggestion) {
-              const thread = threadId;
-              const turn = native?.turnId;
-              if (shared) ctx.promptSuggestion.shared = shared;
-              else if (binary && thread && turn) {
-                const cwd = ctx.cwd || process.cwd();
-                ctx.promptSuggestion.sample = signal => sampleCodex(binary, cwd, thread, turn, signal);
-              }
-            }
-            const tokens = native?.tokens ?? (Number(u.input_tokens ?? 0) + Number(u.output_tokens ?? 0));
-            queue.push({
-              type: 'done',
-              durationMs: Date.now() - started,
-              ...(tokens > 0 ? { tokens } : {}),
-              // Use the token count and duration of the same completed text items for throughput.
-              outputTokens: native?.text?.tokens,
-              textSpanMs: native?.text?.durationMs,
-              tokenBreakdown: native?.tokenBreakdown,
-            });
+            complete(Number(u.input_tokens ?? 0) + Number(u.output_tokens ?? 0));
             break;
           }
           // 未知事件走原生旁路，保证「不折损」
@@ -639,6 +749,7 @@ export class CodexSdkAdapter implements AgentProvider {
   }
 
   dispose(): void {
+    this.workers.dispose();
     for (const entry of this.active.values()) entry.abort();
     this.active.clear();
   }

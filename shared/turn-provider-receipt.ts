@@ -1,5 +1,6 @@
 /** Per-invocation evidence. A provider configuration name identifies the local route, not a verified billing plan. */
 export interface TurnProviderReceipt {
+  groupContext?: 'new' | 'resumed' | 'recovered' | 'transcript';
   /** The host rejected this turn before invoking the adapter. */
   notCalled?: true;
   source?: 'shared' | 'profile' | 'agent';

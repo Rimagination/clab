@@ -204,7 +204,7 @@ export type AgentEvent =
  * `http` 是「只有 HTTP API、没有 CLI」的模型走的路（豆包 / Kimi 等）。
  * 它**没有工具调用循环**，所以只能承载 chat / write 能力，不能标 code / tools。
  */
-export type AgentKind = 'sdk' | 'cli' | 'acp' | 'http' | 'mock';
+export type AgentKind = 'sdk' | 'cli' | 'acp' | 'mcp' | 'http' | 'mock';
 
 /** Agent 能力标签，用于场景包与任务分派时筛选。 */
 export type AgentCapability =
@@ -414,9 +414,9 @@ export interface AgentDescriptor {
    * 解决的问题：同一个厂商可能有 agent / CLI / IDE，有国际版 / 国内版，
    * 光看 `name` 分不清「两个 Kimi 为什么是两个条目」「这个 Qoder 是哪个区的」。
    *
-   * ⚠️ 与 `kind` 的区别：`kind` 是**我们怎么接**（sdk/cli/acp/http），
+   * ⚠️ 与 `kind` 的区别：`kind` 是**我们怎么接**（sdk/cli/acp/mcp/http），
    * `surface` 是**产品本身是什么形态**。同一个产品可以既有 IDE 又有 CLI
-   * （qoder / cursor / antigravity / kimi 都是），我们只接 CLI/ACP/HTTP 那一面，
+   * （qoder / cursor / antigravity / kimi 都是），可通过运行组件或桌面端公开网关接入，
    * 所以 `surface` 永远不该出现 `ide`（见 verify:family 的断言）。
    *
    * 为什么把「机器键」和「官方显示名」分成两个字段：`authScope` 要参与唯一性断言
@@ -432,7 +432,7 @@ export interface AgentDescriptor {
   /** 产品族的**官方显示名**。例：`WorkBuddy`、`Kimi`、`火山方舟`。 */
   familyName?: string;
   /** 产品形态（≠ 接入方式 `kind`）。`ide` 是保留值，本项目不接。 */
-  surface?: 'cli' | 'acp' | 'sdk' | 'http' | 'ide';
+  surface?: 'cli' | 'acp' | 'sdk' | 'http' | 'desktop' | 'ide';
   /** 凭据属于哪个市场。`any` = 不分区 / 跟随模型 provider / 本地运行。 */
   region?: 'cn' | 'intl' | 'any';
   /** 区域在**该厂商官方口径里**叫什么（腾讯「国内版」、Kimi「中国站」…）。 */
@@ -510,6 +510,10 @@ export interface AgentDescriptor {
 
 /** Agent 的动态状态（每次探测更新）。 */
 export interface AgentStatus {
+  /** The resolved CLI advertised a per-invocation auto-approval flag. */
+  nativeAutoApproval?: boolean;
+  /** 本地配置变化时刷新模型清单，不把凭据文件信息传入前端。 */
+  catalogRevision?: number;
   availability: AgentAvailability;
   /** 是否在本机找到可执行文件 */
   installed: boolean;
@@ -517,6 +521,8 @@ export interface AgentStatus {
   binaryPath?: string;
   /** 独立 CLI 可以存在，但 Clab 尚未找到接入要求的 SDK。 */
   sdkMissing?: true;
+  /** SDK 入口已找到，当前平台的可执行文件缺失或损坏。 */
+  sdkBinaryMissing?: true;
   transport?: 'cli';
   /** 找到的厂商桌面程序。可调用的运行时仍由 installed 表示。 */
   desktopInstallations?: { name: string; path: string }[];
@@ -691,7 +697,15 @@ export interface AgentInfo extends AgentDescriptor {
 
 // ============= 调用上下文 =============
 
+/** Present only on user-controlled turns. Adapters expose a receiver while the
+ * same invocation can still absorb input, and remove it before releasing it. */
+export interface ActiveSteering {
+  /** 'unavailable' guarantees no delivery. A thrown error means delivery is uncertain. */
+  submit?: (message: string) => Promise<void | 'unavailable'>;
+}
+
 export interface SendContext {
+  steering?: ActiveSteering;
   /** Local only. Predictions never enter the agent message stream or transcript. */
   promptSuggestion?: import('../prompt-suggestions.js').SuggestionSource;
   /** Host-selected fallback. Browser requests cannot set this field. */
@@ -737,8 +751,16 @@ export interface SendContext {
   piProviderRuntime?: { providerId: string; extensionPath: string };
   /** Interpret a conversation against the supplied application state, without network tools. */
   conversationOnly?: boolean;
+  /** Only interactive chat opts into reusable runtimes. */
+  chatKind?: 'group' | 'direct';
+  /** Private checkpoint for a regular group reply. Fall back only before submission. */
+  groupMember?: { fullPrompt: string; fallbackId?: string; restoreDefault?: boolean };
+  /** Current user message explicitly requests a text answer without tools. Not an authorization decision. */
+  textOnlyRequest?: boolean;
   /** A one-shot model request for material-only review, with no tools or context injection. */
   isolatedReview?: boolean;
+  /** Do not substitute a configured service for the selected native account. */
+  noProviderFallback?: boolean;
   /**
    * 推理/思考强度（档位值，如 `low` / `xhigh`）。
    *
@@ -770,7 +792,7 @@ export interface SendContext {
    * 与 `--allowedTools`（variadic，必须收尾）存在位置冲突，只有 buildArgs
    * 知道该把哪个 flag 放在哪。适配器只负责「要不要双向」这个决定。
    */
-  inputFormat?: 'text' | 'stream-json';
+  inputFormat?: 'text' | 'stream-json' | 'pi-rpc';
   /** 权限模式，映射到各 CLI 的审批参数 */
   permissionMode?: PermissionMode;
   /** Enable the provider's web search for the research retrieval phase. */
@@ -857,7 +879,7 @@ export function toAgentInfo(
       }));
   const candidates: Diagnostic[] = [];
   const canary = status.lastCanary;
-  if (canary?.diagnostic && canary.diagnostic.class !== 'unknown' && canary.diagnostic.class !== 'degraded') {
+  if (canary?.diagnostic) {
     candidates.push(canary.diagnostic);
   }
   if (canary && canary.state === 'ok') candidates.push({ class: 'ok', at: canary.at, source: 'canary' });
@@ -880,7 +902,9 @@ export function toAgentInfo(
     skills,
     status: diagnostic.source === 'probe' ? status : {
       ...status,
-      availability: CALL_AVAILABILITY[diagnostic.class],
+      // Inconclusive pings are visible but must not block a locally ready CLI.
+      availability: diagnostic.source === 'canary' && (diagnostic.class === 'unknown' || diagnostic.class === 'degraded')
+        ? status.availability : CALL_AVAILABILITY[diagnostic.class],
       probeState: undefined,
       lastError: diagnostic.detail,
     },

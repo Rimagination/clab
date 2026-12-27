@@ -1,3 +1,4 @@
+import { modelName } from '../modelPresentation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Input, MessagePlugin, Tag } from 'tdesign-react';
 import { Check, CircleAlert, CircleCheck, Download, Eraser, LoaderCircle, Network, Pencil, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
@@ -887,8 +888,8 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
                 {models.list.slice(0, 30).map(m => (
                   <Tag key={m.modelId} size="small" variant="light">
                     <span className="inline-flex items-center gap-1">
-                      <ModelAvatar id={m.modelId} name={m.name || m.modelId} provider={m.providerName} size={14} />
-                      {m.name || m.modelId}
+                      <ModelAvatar agentId={agentId} id={m.modelId} name={m.name || m.modelId} provider={m.providerName} size={14} />
+                      {modelName(m.modelId, m.name)}
                     </span>
                   </Tag>
                 ))}

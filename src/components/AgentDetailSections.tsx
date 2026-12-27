@@ -4,6 +4,7 @@ import { ChevronDown } from 'lucide-react';
 import { InstallCard } from './InstallCard';
 import { AgentRuntimeSetup } from './AgentRuntimeSetup';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
+import { CompactButton } from './CompactButton';
 import { GroupAgentCheck } from './GroupAgentCheck';
 import { AntigravityProxySettings } from './AntigravityProxySettings';
 import { InfoHint } from './InfoHint';
@@ -26,6 +27,7 @@ import {
   type RegisteredAgent,
 } from '../types';
 import { api } from '../api';
+import { testAgentConnection } from '../agentProbe';
 
 /**
  * Agent 资料的信息区块 —— 资料页（AgentDetailPanel）与详情弹窗
@@ -61,7 +63,6 @@ export function AgentDetailSections({
   onSelectAgent,
   onReprobe,
   onOpenCredential,
-  onPersonalAccountLogin,
   onStartChat,
   grouped = false,
   hideDescription = false,
@@ -84,7 +85,6 @@ export function AgentDetailSections({
   onReprobe?: (agentId: string) => unknown | Promise<unknown>;
   /** 跳设置页对应凭据行（`method:'key'` 的条目用） */
   onOpenCredential?: (agentId: string) => void;
-  onPersonalAccountLogin?: () => void;
   onStartChat?: (agent: RegisteredAgent) => void;
   /**
    * 点同族条目跳过去。**可选** —— 通讯录资料页能跳（`App` 直接换 `detailAgentId`），
@@ -107,7 +107,7 @@ export function AgentDetailSections({
   const environmentStatus = agent.id === 'antigravity' && agent.status.installed
     ? view.key === 'diag-network' || view.key === 'unreachable' ? 'agentDetail.environmentNetwork'
       : entry === 'login' ? 'agentDetail.environmentLogin'
-      : view.key === 'ready' ? 'agentDetail.environmentReady'
+      : view.labelKey === 'status.verified' ? 'agentDetail.environmentReady'
       : entry === 'chat' ? 'agentDetail.environmentUnconfirmed' : undefined
     : undefined;
 
@@ -259,6 +259,9 @@ export function AgentDetailSections({
         sectionProps={{ 'data-agent-connection': true, tabIndex: -1 }}
       >
         <div className={ROWS_BOX} style={ROWS_STYLE}>
+          {agent.status.installed && !['not-installed', 'unsupported'].includes(agent.status.availability) && (
+            <ConnectionTest key={agent.id} agent={agent} />
+          )}
           {environmentStatus && (
             <DetailRow label={t('agentDetail.environment')} value={<span data-agent-environment>{t(environmentStatus)}</span>} />
           )}
@@ -361,13 +364,6 @@ export function AgentDetailSections({
                   onStartChat={onStartChat}
                 />
               </div>
-            </div>
-          )}
-          {onPersonalAccountLogin && (
-            <div className={`${ROW_X} ${ROW_Y} border-t`} style={{ borderColor: 'var(--tc-edge)' }}>
-              <button type="button" className="tc-btn-secondary" onClick={onPersonalAccountLogin}>
-                {t('agentDetail.googlePersonalLogin')}
-              </button>
             </div>
           )}
         </div>
@@ -989,6 +985,35 @@ function DetailGroup({
   );
 }
 
+function ConnectionTest({ agent }: { agent: RegisteredAgent }) {
+  const { t } = useTranslation();
+  const [checking, setChecking] = useState(false);
+  const [notice, setNotice] = useState('');
+  const busy = checking || agent.status.lastCanary?.state === 'checking';
+  const last = agent.diagnostic?.source !== 'probe' ? agent.diagnostic : undefined;
+  useEffect(() => setNotice(''), [agent.id, last?.at]);
+  async function test() {
+    if (busy) return;
+    setChecking(true);
+    setNotice('');
+    const result = await testAgentConnection(agent.id);
+    setChecking(false);
+    if (result !== 'ok') setNotice(t(result === 'busy' ? 'connection.busy' : 'connection.failed'));
+  }
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3" data-agent-connection-test>
+      <div className="min-w-0 flex-1">
+        <div className="text-body" role="status">{notice || (last
+          ? t(last.class === 'ok' ? 'connection.success' : 'connection.last', { time: new Date(last.at).toLocaleString() })
+          : t(agent.status.availability === 'ready' ? 'connection.auto' : 'connection.noReply'))}</div>
+        <div className="text-secondary text-[var(--td-text-color-secondary)]">{t(agent.id === 'mimo-desktop' ? 'mimo.test' : 'connection.cost')}</div>
+      </div>
+      <CompactButton theme="default" variant="outline" loading={busy} disabled={busy}
+        onClick={() => void test()}>{t(busy ? 'sharedProvider.testing' : 'sharedProvider.test')}</CompactButton>
+    </div>
+  );
+}
+
 /** 「标签 + 值」一行。资料页与弹窗共用，宽度与内边距只在这里定义一次。 */
 export function DetailRow({
   label,
@@ -1035,6 +1060,8 @@ export function kindLabel(kind: string, apiLabel = 'API 接入'): string {
       return 'CLI 子进程';
     case 'acp':
       return 'ACP 协议';
+    case 'mcp':
+      return 'MiMo Desktop (MCP)';
     case 'http':
       return apiLabel;
     default:

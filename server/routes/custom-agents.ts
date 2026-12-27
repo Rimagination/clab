@@ -7,6 +7,7 @@
  * 依赖 import 自各自模块；index.ts 独有的可变引用走 deps 注入（如有）。
  */
 
+import { httpReasoning } from '../../shared/model-effort.js';
 import type { Express } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import * as db from '../db.js';
@@ -49,6 +50,7 @@ import {
 import { AcpRegistryError, getAcpRegistry, type AcpRegistryErrorReason } from '../agents/acpRegistry.js';
 import { isValidAgentId, registry } from '../agents/registry.js';
 import { getCatalogSummary, getDefaultModelForAgent } from '../agents/modelCatalog.js';
+import { loadPrefs } from '../preferences.js';
 import {
   getPinnedProfile,
   invalidateWorkbuddyProfile,
@@ -66,7 +68,7 @@ import { latestAgentCall } from '../turn-records.js';
 import { getVerdicts, mergeOfficialExtras, probeModels, readOfficialModels } from '../agents/modelAvailability.js';
 import { qoderModelSettings } from '../agents/qoder-models.js';
 import { readAgentConfigModels } from '../agents/agentConfigModels.js';
-import { boundProvider, sharedModelValue } from '../shared-providers.js';
+import { boundProvider, sharedModelOptions, sharedModelValue } from '../shared-providers.js';
 import { changeBindings, providerSettings } from '../shared-providers.js';
 import { contactAgentId } from '../../shared/shared-providers.js';
 import { reconcileWorkbuddyResumeTokens } from '../agents/wbRootEpoch.js';
@@ -683,11 +685,16 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
     const agentId = req.params.agentId;
     const shared = boundProvider(agentId);
     if (shared) {
-      const modelId = sharedModelValue(agentId, shared);
-      const available = agentId !== 'deepseek-harness' || (await registry.modelsFor(agentId, req.query.refresh === '1'))
-        .some(model => model.modelId === modelId);
-      return res.json({ models: available ? [{ modelId, name: shared.model, providerName: shared.name }] : [],
-        configured: [], defaultModel: available ? modelId : '', selectable: false, source: 'agent-config',
+      let models = sharedModelOptions(agentId, shared);
+      if (agentId === 'deepseek-harness' && models.length) {
+        const reported = await registry.modelsFor(agentId, req.query.refresh === '1');
+        models = models.filter(m => reported.some(r => r.modelId === m.modelId));
+      }
+      const available = models.length > 0;
+      const preferred = loadPrefs().agentDefaultModels?.[agentId];
+      const modelId = models.find(m => m.modelId === preferred)?.modelId || sharedModelValue(agentId, shared);
+      return res.json({ models, configured: [], defaultModel: models.some(m => m.modelId === modelId) ? modelId : '',
+        selectable: available, source: 'agent-config',
         sharedProvider: { name: shared.name, model: shared.model, automatic: false, available } });
     }
     const definition = findDef(agentId);
@@ -766,6 +773,37 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
           configured, defaultModel: fallback.model, selectable: false, source: 'agent-config',
           sharedProvider: { name: fallback.name, model: fallback.model, automatic: true, available: true },
         });
+
+        // 只访问这两个内置服务的官方地址。沿用 HTTP 适配器的凭据优先级，
+        // 不用静态旧型号代替账号目录，也不把上游的原始报错回传给界面。
+        if ((agentId === 'doubao' || agentId === 'kimicode') && definition?.http) {
+          const apiKey = definition.authEnvs?.map(name => process.env[name]?.trim()).find(Boolean);
+          const service = agentId === 'doubao' ? '火山方舟' : 'Kimi 开放平台';
+          const result = apiKey && await listProviderModels({
+            baseUrl: definition.http.url, dialect: 'openai', apiKey, chatOnly: true, timeoutMs: 8000,
+          });
+          const ids = result && result.ok ? [...result.models] : [];
+          const preferred = loadPrefs().agentDefaultModels?.[agentId]?.trim();
+          // 自建接入点（ep-…）不一定列在基础模型清单里。
+          if (preferred && !ids.includes(preferred)) ids.unshift(preferred);
+          const note = !apiKey ? `请先配置 ${service} 的 API Key，再刷新模型。`
+            : !result || !result.ok ? '读取模型失败，请检查 API Key 和网络后重试。'
+            : !result.models.length ? '服务方未返回对话模型。'
+            : '仅列出服务方返回的对话模型和已配置的默认模型，实际权限以调用结果为准。';
+          return res.json({
+            models: ids.map(modelId => ({ modelId, name: modelId, ...httpReasoning('openai', modelId) })), configured, defaultModel: preferred ?? '',
+            source: ids.length ? 'catalog' : 'unknown', selectable: ids.length > 0, note,
+            provenance: agentModelsProvenance(service, note),
+          });
+        }
+        const reported = await registry.readonlyAcpModels(agentId, req.query.refresh === '1');
+        if (reported) {
+          const note = '模型由助手通过 ACP 上报。请在助手中切换模型。';
+          return res.json({
+            ...reported, configured, source: 'agent-config', selectable: false, note,
+            provenance: agentModelsProvenance('ACP 会话', note),
+          });
+        }
       }
 
       /* P3：没有清单、也没有配置文件，但它**真的接受** `--model`。
@@ -780,7 +818,9 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
        不再叠加官方文案表里的历史模型（否则已下线/当前账号没有的条目会带着
        「未验证」混进菜单）。只有 CLI 枚举为空时，才退回官方文案表兜底，并按
        实测标定结果过滤：invalid 丢掉，没标过的标 `verified: false`。 */
-    let list = models;
+    const dialect = definition?.http?.dialect;
+    let list = dialect ? models.map(model => model.reasoning || model.supportsReasoning === false
+      ? model : { ...model, ...httpReasoning(dialect, model.modelId) }) : models;
     let unverified: string[] = [];
     if ((agentId === "qoder" || agentId === "qoder-cn") && models.length === 0) {
       const official = readOfficialModels(agentId);
@@ -797,6 +837,12 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
       list = list.map(model => ({ ...qoderModelSettings(model.modelId), ...model }));
     }
 
+    const availability = !list.length && !configured.length ? registry.get(agentId)?.status.availability : undefined;
+    const emptyNote = agentId === 'mimo-desktop' ? '在 MiMo Desktop 的对应会话中切换模型。'
+      : availability === 'not-installed' ? '未检测到可运行的命令行工具。请在通讯录中检查安装状态。'
+      : availability === 'needs-auth' ? '请在通讯录中完成授权，再刷新模型。'
+      : availability === 'ready' && agentId.startsWith('customcli-') ? '当前自定义命令没有提供模型清单。'
+      : undefined;
     /* P3：合并完仍然没有清单，但它真的接受 `--model` → 退回手动输入。
        判据仍来自 buildArgs 自己（agentAcceptsModel），不是一张手写表。 */
     if (list.length === 0 && agentAcceptsModel(agentId)) {
@@ -807,7 +853,7 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
         source: "manual",
         selectable: true,
         manual: true,
-        note: "这个 Agent 没有列出模型的命令，但它接受 --model：手动填一个模型名即可，填完会先跑一次确认。",
+        note: emptyNote ?? "暂未读到模型清单。可以手动填写模型名，提交后会先验证一次。",
         provenance: agentModelsProvenance(
           "本机没有可枚举的模型清单（手动指定）",
           "名字原样传给 CLI，能否路由取决于当前账号的权益；未向服务方校验"
@@ -818,9 +864,11 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
     res.json({
       models: list,
       configured,
-      defaultModel,
+      defaultModel: list.length || configured.length ? defaultModel : undefined,
       source: list.length > 0 ? "catalog" : "unknown",
       selectable: list.length > 0 || configured.length > 0,
+      ...(emptyNote && { note: emptyNote }),
+      ...(agentId === 'gemini' && list.length && { note: '由 Gemini CLI 列出，调用时仍需有效授权。' }),
       unverified,
       provenance:
         list.length > 0

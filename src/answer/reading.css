@@ -4,8 +4,9 @@
   --answer-block-gap: 1.12em;
   --tc-markdown-align: start;
   max-inline-size: min(100%, 46rem);
-  font-family: var(--font-ui);
+  font-family: var(--tc-type-reading-font);
   font-size: var(--tc-type-reading-size);
+  line-height: var(--tc-type-reading-line);
 }
 
 .chat-markdown[data-answer-markdown] t-chat-md-content::part(md_p),
@@ -18,11 +19,14 @@
   margin-block-end: var(--answer-paragraph-gap);
 }
 
+.tc-answer .chat-markdown[data-answer-markdown] t-chat-md-content::part(md_ul) { padding-inline-start: 2em; }
+.tc-answer .chat-markdown[data-answer-markdown] t-chat-md-content::part(md_li) { margin-block: 0; }
+
 .chat-markdown[data-answer-markdown] t-chat-md-content::part(md_span) { font: inherit; }
-.chat-markdown[data-answer-markdown] t-chat-md-content::part(md_h1) { font-size: var(--text-display); font-weight: 700; }
-.chat-markdown[data-answer-markdown] t-chat-md-content::part(md_h2) { font-size: var(--text-page); }
-.chat-markdown[data-answer-markdown] t-chat-md-content::part(md_h3) { font-size: var(--text-title-lg); }
-.chat-markdown[data-answer-markdown] t-chat-md-content::part(md_h4) { font-size: var(--text-title); }
+.chat-markdown[data-answer-markdown] t-chat-md-content::part(md_h1) { font-size: calc(var(--tc-type-reading-size) + 8px); font-weight: 700; }
+.chat-markdown[data-answer-markdown] t-chat-md-content::part(md_h2) { font-size: calc(var(--tc-type-reading-size) + 3px); }
+.chat-markdown[data-answer-markdown] t-chat-md-content::part(md_h3) { font-size: calc(var(--tc-type-reading-size) + 2px); }
+.chat-markdown[data-answer-markdown] t-chat-md-content::part(md_h4) { font-size: calc(var(--tc-type-reading-size) + 1px); }
 
 .chat-markdown[data-answer-markdown] t-chat-md-content::part(md_blockquote) {
   margin-block: var(--answer-block-gap);
@@ -38,10 +42,6 @@
   border: 0;
   border-radius: 0;
   background: transparent;
-}
-
-.chat-markdown[data-answer-markdown] t-chat-md-content::part(md_code) {
-  font-size: 0.87em;
 }
 
 .chat-markdown[data-answer-markdown] .tc-answer-figure figcaption t-chat-md-content::part(md_p) {
@@ -320,8 +320,8 @@
 }
 
 [data-answer-markdown] .tc-answer-table table {
-  font-size: 0.875rem;
-  line-height: 1.58;
+  font-size: var(--tc-type-reading-size);
+  line-height: var(--tc-type-reading-line);
 }
 
 [data-answer-markdown] .tc-answer-table :is(th, td) { padding: 0.58rem 0.8rem; }
@@ -491,6 +491,24 @@
 }
 
 .tc-chat-image-tile { min-width: 0; }
+
+/* A screenshot belongs to the reading column. Keep the thumbnail grid for sets
+   and user attachments, and give an individual figure its own aspect ratio. */
+:is([data-answer-markdown], [data-answer-image]) .tc-answer-figure,
+[data-answer-markdown] .tc-chat-image-gallery:has(.tc-chat-image-tile:only-child) {
+  width: 100%;
+  max-width: 46rem;
+  margin-block: var(--space-3) var(--space-6);
+}
+:is([data-answer-markdown], [data-answer-image]) .tc-answer-figure:first-child { margin-block-start: 0; }
+:is([data-answer-markdown], [data-answer-image]) .tc-answer-figure:last-child { margin-block-end: 0; }
+[data-answer-markdown] .tc-chat-image-tile:only-child .tc-answer-figure-open { aspect-ratio: auto; }
+:is([data-answer-markdown], [data-answer-image]) .tc-chat-image-tile:only-child .tc-answer-figure-open img {
+  width: 100%;
+  height: auto;
+  max-height: min(70vh, 46rem);
+  object-fit: contain;
+}
 
 .tc-chat-image-grid :is(.tc-answer-figure-open, .tc-answer-figure-state) { aspect-ratio: 16 / 9; }
 

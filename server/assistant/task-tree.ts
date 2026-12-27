@@ -14,13 +14,18 @@ import { isProjectTaskSessionReserved } from '../project-task-runs.js';
 import { isSessionWorkActive, runHub } from '../run-hub.js';
 import { mayEnterScheduleSession } from '../schedule-receipts.js';
 import { sessionMoving } from '../workspace-activity.js';
-import { hasPendingQuestionsFrom, stopTaskMessages } from './messaging.js';
+import { assistantCommunications, pendingQuestionsFrom, stopTaskMessages } from './messaging.js';
 import { assistantTaskIds, childTasksOfRun, parentOf } from './session-links.js';
+import { delegationMode, permitMember, refreshAllowance } from './routing.js';
+import { changePersonal, personalSnapshot } from './personal.js';
+import { changeLearning, learningSnapshot } from './learning.js';
+import { localManagement } from '../local-access.js';
+import { registerAssistantRouting } from './routing.js';
 
 const starting = new Set<string>();
 const base = '/api/assistant/tasks';
 const actions: AssistantTaskAction[] = ['pause', 'resume', 'stop', 'retry', 'reassign', 'supplement'];
-const lastReply = db.prepare(`SELECT role,trim(content) <> '' AS hasText FROM messages
+const lastReply = db.prepare(`SELECT id, created_at, tokens, role,trim(content) <> '' AS hasText FROM messages
   WHERE session_id=? AND id NOT LIKE 'child-note-%' ORDER BY created_at DESC, rowid DESC LIMIT 1`);
 const instructions = db.prepare(`SELECT id, substr(content, 1, 180) AS brief FROM messages
   WHERE session_id=? AND role='user' ORDER BY created_at DESC, rowid DESC`);
@@ -59,7 +64,7 @@ function options() {
 function tasks() {
   const visible = new Set<string>([ASSISTANT_SESSION_ID]);
   const running = new Map(runHub.activeRuns().map(run => [run.sessionId, run]));
-  const approvals = new Set(listPendingPermissionMeta().map(item => item.sessionId));
+  const approvals = new Map(listPendingPermissionMeta().map(item => [item.sessionId, item.requestId]));
   const out = new Map<string, Entry>();
   for (const id of assistantTaskIds()) {
     const parentId = parentOf(id);
@@ -87,13 +92,21 @@ function tasks() {
     const ended = live ? Date.now() : Date.parse(last?.finished_at ?? '');
     const messageId = session.paused_message_id || input?.id;
     const prompt = session.paused_message_id ? getMessage(session.paused_message_id)?.content.slice(0, 180) : input?.brief;
+    const approvalId = live && approvals.get(id);
+    const questionId = !approvalId && pendingQuestionsFrom(id)[0]?.questionId;
     const task: AssistantTask = {
       id, parentId, title: session.title, agentId: session.agent_id,
       agentName: registry.get(session.agent_id)?.name ?? session.agent_id,
       status, activity: live && runHub.activity(live.runId),
-      waiting: live && approvals.has(id) ? 'approval' : hasPendingQuestionsFrom(id) ? 'question' : undefined,
+      waiting: approvalId ? 'approval' : questionId ? 'question' : undefined,
+      waitingId: approvalId || questionId || undefined,
       elapsedMs: input && Number.isFinite(ended - started) ? Math.max(0, ended - started) : undefined,
       prompt,
+      requestedAt: messageId ? getMessage(messageId)?.created_at : undefined,
+      requestId: messageId,
+      resultId: answered && !live ? String(tail.id) : undefined,
+      resultAt: answered && !live ? String(tail.created_at) : undefined,
+      tokens: answered && !live && typeof tail.tokens === 'number' ? tail.tokens : undefined,
       version: JSON.stringify([parentId, session.agent_id, live?.runId ?? last?.id, status, messageId, session.updated_at]),
     };
     out.set(id, { task, runId: live?.runId, messageId });
@@ -131,6 +144,12 @@ async function apply(entry: Entry, action: AssistantTaskAction, message: string,
   const text = action === 'supplement' ? message : paused ? '继续' : input && input.session_id === id && input.role === 'user' ? input.content : '';
   if (!text) throw new Error('原任务消息已删除');
   if (action === 'reassign') {
+    await refreshAllowance(agentId);
+    const mode=delegationMode(id);
+    if (mode) {
+      const reason=permitMember(agentId,mode,true);
+      if (reason) throw new Error(reason);
+    }
     await post('/handoff', { expectedAgentId: session.agent_id, targetAgentId: agentId });
     session = getSession(id)!;
     if (session.agent_id !== agentId) throw new Error('会话绑定已变更，请刷新后重试');
@@ -159,8 +178,36 @@ export function assistantTaskSnapshot(includeOptions = true) {
 }
 
 export function registerAssistantTaskRoutes(app: Express) {
+  registerAssistantRouting(app);
+  const personal = '/api/assistant/personal';
+  const learning = personal + '/learning';
+  app.get(learning, localManagement, (req, res) => {
+    const view = learningSnapshot();
+    res.set('Cache-Control', 'no-store').json(req.query.badge === '1'
+      ? { available: !!view.offer, offerId: view.offer?.id } : view);
+  });
+  app.post(learning, localManagement, (req, res) => {
+    try { res.json(changeLearning(req.body?.action, req.body?.id, req.body?.preference)); }
+    catch (error) { res.status(400).json({ error: (error as Error).message }); }
+  });
+  app.get(personal, localManagement, (req, res) => {
+    const choices = req.query.choices === '1'
+      ? db.prepare(`SELECT id AS value, title AS label, substr(updated_at,1,10) AS hint FROM sessions
+          WHERE id<>? AND kind='direct' AND archived_at IS NULL ORDER BY updated_at DESC`).all(ASSISTANT_SESSION_ID)
+      : undefined;
+    res.json({ ...personalSnapshot(), choices });
+  });
+  app.post(personal, localManagement, (req, res) => {
+    if (!req.body || typeof req.body.action !== 'string') return res.status(400).json({ error: '缺少跟进操作。' });
+    try { res.json({ message: changePersonal(req.body) }); }
+    catch (error) { res.status(400).json({ error: (error as Error).message }); }
+  });
   app.get(base, (_req, res) => {
-    res.set('Cache-Control', 'no-store').json(assistantTaskSnapshot());
+    const count = db.prepare('SELECT COUNT(*) AS n FROM assistant_followups WHERE finished IS NULL').get();
+    const snapshot = assistantTaskSnapshot();
+    const members = new Map(snapshot.tasks.map(task => [task.id, task.agentId]));
+    members.set(ASSISTANT_SESSION_ID, 'clab-assistant');
+    res.set('Cache-Control', 'no-store').json({ ...snapshot, communications: assistantCommunications(members), personalCount: count?.n });
   });
   app.post(base, async (req, res) => {
     const { action, targets, agentId, message } = req.body ?? {};

@@ -1,3 +1,4 @@
+import { formatTps } from '../../shared/output-speed';
 import type { Message } from '../types';
 import { formatHandledDurationText } from '../../shared/trace';
 
@@ -26,7 +27,7 @@ import { formatHandledDurationText } from '../../shared/trace';
  * locale 缺省 'zh'（界面主语言），旧断言脚本不传参也拿得到稳定输出。
  */
 export function formatUsage(
-  message: Pick<Message, 'durationMs' | 'cost' | 'tokens'>,
+  message: Pick<Message, 'durationMs' | 'cost' | 'tokens' | 'tokensPerSecond'>,
   locale: 'zh' | 'en' = 'zh'
 ): string | null {
   const parts: string[] = [];
@@ -53,5 +54,6 @@ export function formatUsage(
     );
   }
 
+  if (message.tokensPerSecond) parts.push(formatTps(message.tokensPerSecond));
   return parts.length > 0 ? parts.join(' ') : null;
 }

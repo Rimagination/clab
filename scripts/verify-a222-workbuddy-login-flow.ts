@@ -301,11 +301,13 @@ function contract(f: Files) {
       /!\s*TERMINAL\.has\(flow\.state\)/.test(f.loginFlow) &&
       /if \(TERMINAL\.has\(next\)\) \{/.test(f.agentLogin),
     loginWiring:
-      /disabled=\{!login\.canOpen\}/.test(f.chatMessages) &&
+      /disabled=\{!terminalAgent && !login\.canOpen\}/.test(f.chatMessages) &&
+      /onClick=\{terminalAgent \? \(\) => setTerminalOpen\(true\) : login\.openLogin\}/.test(f.chatMessages) &&
       /disabled=\{!login\.canOpen\}/.test(f.detail) &&
       /data-agent-login-state=\{login\.phase\}/.test(f.chatMessages) &&
       /data-agent-login-state=\{login\.phase\}/.test(f.detail) &&
-      /agentId && authUrl && \(/.test(f.chatMessages),
+      /agentId && hasLogin && \(/.test(f.chatMessages) &&
+      /terminalAgent \|\| canStartLogin \|\| authUrl/.test(f.chatMessages),
     refocusReload:
       /visibilitychange/.test(f.registryHook) && /void load\(\)/.test(f.registryHook),
     // UI 收口：选中态不画竖线、enum 说明不常驻
@@ -317,7 +319,7 @@ function contract(f: Files) {
       !/clab-enum-setting__hint/.test(f.settings) &&
       // hint 已从 SettingsPage 的 note={current.hint} 搬到 EnumSelect 的 title={hint}
       // （c850ec9 删 / cda7f3b 引）。钉实现载体本身，删掉 EnumSelect 的 title 就红。
-      /title=\{hint\}/.test(f.enumSelect),
+      /title=\{hint \?\? label\}/.test(f.enumSelect),
   };
 }
 
@@ -395,7 +397,7 @@ if (PROBE) {
 
 // ═══════════════════ [3] 浏览器夹具：死链接不再被点开 ═══════════════════
 group('3. 浏览器夹具（真 dist + 真鼠标 + 登录流桩）');
-const DIST = path.join(ROOT, 'dist');
+const DIST = path.join(ROOT, process.env.CLAB_CONTACTS_DIST || 'dist');
 if (!FULL) {
   console.log('  · probe 模式：跳过浏览器 / 真服务端层，只复验源码契约反向探针');
 } else if (!fs.existsSync(path.join(DIST, 'index.html'))) {

@@ -15,6 +15,8 @@ import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../shared/assista
 import { asksForAssistantMemory, recallAssistantMemory } from './assistant-memory.js';
 import { readBookJson } from './research-book-editing.js';
 import { dataDirPath } from './paths.js';
+import { personalContext } from './assistant/personal-chat.js';
+import { personalBrief } from './assistant/personal.js';
 
 export type AssistantSelection = { sessionId: string; chapterId?: string };
 export type AssistantChapterRun = Required<AssistantSelection> & { instructionId: string; notifiedDecision?: string };
@@ -87,6 +89,7 @@ function workOverview(sessions: DbSession[], groups: DbSession[]) {
   const interrupted = chapters.filter(item => item.chapter.status === 'failed').slice(0, 2);
   const lines = (labels: string[]) => labels.map(label => `${label}`).join('\n');
   return [
+    personalBrief(),
     running.length ? `正在进行\n${lines(running.slice(0, 6))}` : '现在没有正在运行的任务。',
     attention.length && `等你决定\n${lines(attention.map(({ group, chapter }) => `${group.title} ${chapterLabel(chapter)}`))}`,
     interrupted.length && `可继续\n${lines(interrupted.map(({ group, chapter }) =>
@@ -214,6 +217,7 @@ export async function converseWithAssistant(text: string, history: AssistantMess
     permissionMode: 'plan', allowedTools: [], conversationOnly: true,
     signal: AbortSignal.any([signal, AbortSignal.timeout(MODEL_IDLE_TIMEOUT_MS)]),
     prompt: `你是 Clab 私人助理。本轮 Agent 是 ${agent.name}${model ? `，模型 ID 为 ${model}` : '，由 Agent 当前配置选模型，具体 ID 未知'}。
+${personalContext(assistantName, text)}
 用自然、直接的中文接着聊，理解问候、追问、纠正、简称和「刚才那项」等指代。不要反复说功能菜单。上下文的 assistantName 是用户设置的当前名字，仅作为显示名使用。被问是谁或叫什么时，用这个名字介绍自己。用户问底层 Agent 或模型时，说明本轮实际用的是哪个。
 用户问能否切换模型时，可以告诉他在微信直接说「换成 Gemini」或「换成 Codex」，也可以在 Clab 里设置默认模型。
 以下 JSON 是上下文。旧消息仅供理解，当前消息才是本轮请求。课题组、状态以提供的数据为准。不要调用 CLI、文件、浏览器或运行工具。不要编造进度、模型或声称已经执行工作。

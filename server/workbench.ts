@@ -7,7 +7,9 @@ import { resolveInside } from './fs.js';
 import { historySummary, visibleText, type HistorySourceRow } from './history.js';
 import { listPendingPermissionMeta } from './agents/permissionMeta.js';
 import { MessagingError, pendingQuestionSenders, pendingQuestionsFrom, sendSessionMessage } from './assistant/messaging.js';
+import { nativeActivity } from './library/native-activity.js';
 import { runHub } from './run-hub.js';
+import { personalNotices } from './assistant/personal.js';
 
 const skip = new Set(['.git', '.svn', 'node_modules', '.venv', '__pycache__', '.next', 'dist', 'target']);
 
@@ -126,7 +128,11 @@ export function registerWorkbenchRoutes(app: Express) {
     res.json({ text: historySummary(getMessagesBySession(session.id), { tokenBudget: 1400 }) });
   });
   app.get(base + '/inbox', (_req, res) => {
-    res.json({ items: notices(), approvals: outstandingApprovals(), history: history() });
+    const external = nativeActivity().filter(item => item.state === 'waiting').map(item => ({
+      kind: 'external', id: String(item.since), sessionId: 'native-monitor:' + item.id,
+      title: (item.agent === 'codex' ? 'Codex' : 'Claude Code') + ' ' + item.id.slice(-6), at: new Date(item.since).toISOString(),
+    }));
+    res.json({ items: [...notices(), ...personalNotices(), ...external], approvals: outstandingApprovals(), history: history() });
   });
   // Never acknowledge a tool request or mutate the originating session from here.
   app.post(base + '/inbox/history', (req, res) => {

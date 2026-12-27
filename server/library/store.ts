@@ -17,9 +17,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { dataDirPath } from '../paths.js';
 import { CONVERSATION_AGENT_ALIASES, conversationAgent, conversationProjectKey, UNASSIGNED_CONVERSATION_PROJECT } from '../../shared/conversation-agent.js';
+import { conversationExcerpt, isContextTitle } from '../../shared/conversation-preview.js';
+import { CHAT_ATTACHMENT_ONLY_PROMPT } from '../../shared/pasted-image.js';
 
 export interface LibraryConversation {
   conv_key: string;
+  preview?: string | null;
   source: string;
   source_id: string;
   title: string | null;
@@ -274,6 +277,9 @@ function open(): DatabaseSync {
   migratePaperVecComposite(db);
   ensureColumn(db, 'msg', 'segments', 'segments TEXT');
   ensureColumn(db, 'conv', 'archived', 'archived INTEGER NOT NULL DEFAULT 1');
+  // Older imports and manual archives both used archived=1. NULL preserves both
+  // entry points for those rows until the user explicitly changes their status.
+  ensureColumn(db, 'conv', 'local_only', 'local_only INTEGER');
   ensureColumn(db, 'conv', 'pinned', 'pinned INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'conv', 'user_title', 'user_title TEXT');
   // 2026-11-27：引文/参考文献与版本元数据（老库原地升级，不重建论文）。
@@ -333,11 +339,18 @@ export function getConversationMeta(key: string): LibraryConversation | undefine
   return open().prepare(`SELECT ${CONVERSATION_COLUMNS} FROM conv WHERE conv_key = ?`).get(key) as unknown as LibraryConversation | undefined;
 }
 
+export function getConversationPreview(key: string) {
+  return open().prepare(`SELECT substr(content, 1, 1024) AS text, ts AS at FROM msg
+    WHERE conv_key = ? AND role IN ('user','assistant') AND content <> '' ORDER BY seq DESC LIMIT 1`).get(key);
+}
+
 export function updateLibraryConversation(key: string, patch: { title?: string; archived?: boolean; pinned?: boolean }): LibraryConversation | undefined {
   const d = open();
+  const archived = patch.archived === undefined ? null : Number(patch.archived);
   d.prepare(`UPDATE conv SET user_title = COALESCE(?, user_title), archived = COALESCE(?, archived),
+    local_only = COALESCE(local_only, CASE ? WHEN 1 THEN archived WHEN 0 THEN 0 END),
     pinned = COALESCE(?, pinned) WHERE conv_key = ?`).run(
-    patch.title ?? null, patch.archived === undefined ? null : Number(patch.archived),
+    patch.title ?? null, archived, archived,
     patch.pinned === undefined ? null : Number(patch.pinned), key,
   );
   return getConversationMeta(key);
@@ -390,8 +403,8 @@ export function upsertConversation(conv: LibraryConversation, messages: LibraryM
       return;
     }
     d.prepare(
-      `INSERT INTO conv(conv_key, source, source_id, title, project_dir, agent, message_count, created_at, updated_at)
-       VALUES(?,?,?,?,?,?,?,?,?)
+      `INSERT INTO conv(conv_key, source, source_id, title, project_dir, agent, message_count, created_at, updated_at, archived, local_only)
+       VALUES(?,?,?,?,?,?,?,?,?,0,1)
        ON CONFLICT(conv_key) DO UPDATE SET
          source=excluded.source, source_id=excluded.source_id, title=excluded.title,
          project_dir=excluded.project_dir, agent=excluded.agent, message_count=excluded.message_count,
@@ -497,6 +510,7 @@ interface ConversationFilters {
   liveSessionIds?: readonly string[];
   linkedKeys?: readonly string[];
   archived?: boolean;
+  localHistory?: boolean;
 }
 
 function conversationFilters(opts: ConversationFilters) {
@@ -505,12 +519,16 @@ function conversationFilters(opts: ConversationFilters) {
   if (opts.source) { where.push('source = ?'); args.push(opts.source); }
   if (opts.agent) { where.push(`${agentGroupKey} = ?`); args.push(conversationAgent(opts.agent)); }
   if (opts.external) where.push("source <> 'own'");
-  if (opts.archived !== undefined) {
+  if (opts.localHistory) {
+    where.push('(archived = 0 OR local_only IS NULL)');
+  } else if (opts.archived !== undefined) {
     where.push('archived = ?');
     args.push(Number(opts.archived));
+    if (!opts.archived) where.push('COALESCE(local_only, 0) = 0');
   }
   if (opts.linkedKeys?.length) {
-    where.push("conv_key NOT IN (SELECT value FROM json_each(?))");
+    const unlinked = 'conv_key NOT IN (SELECT value FROM json_each(?))';
+    where.push(opts.archived ? `(local_only IS NOT NULL OR ${unlinked})` : unlinked);
     args.push(JSON.stringify(opts.linkedKeys));
   }
   if (opts.liveSessionIds?.length) {
@@ -525,10 +543,10 @@ function conversationFilters(opts: ConversationFilters) {
   return { where, args };
 }
 
-export function listConversationProjects(liveSessionIds?: readonly string[], archived?: boolean): Array<{
+export function listConversationProjects(liveSessionIds?: readonly string[], archived?: boolean, localHistory = false): Array<{
   project_dir: string; count: number; last_active_at: number | null; agents: string[];
 }> {
-  const { where, args } = conversationFilters({ liveSessionIds, archived });
+  const { where, args } = conversationFilters({ liveSessionIds, archived, localHistory });
   where.push("coalesce(trim(project_dir), '') <> ''");
   const rows = open().prepare(
     `SELECT min(trim(project_dir)) AS project_dir, COUNT(*) AS count, MAX(updated_at) AS last_active_at,
@@ -543,6 +561,7 @@ export function listConversationProjects(liveSessionIds?: readonly string[], arc
 
 export function listConversations(opts: ConversationFilters & {
   q?: string;
+  includePreview?: boolean;
   searchMessages?: boolean;
   limit?: number;
   offset?: number;
@@ -561,12 +580,34 @@ export function listConversations(opts: ConversationFilters & {
     args.push(like, like);
     if (opts.searchMessages) args.push(query);
   }
-  const pinOrder = opts.archived === false ? 'pinned DESC, ' : '';
-  const sql = `SELECT ${CONVERSATION_COLUMNS}
+  const priority = opts.archived === true ? 'local_only IS NOT NULL DESC, ' : opts.archived === false ? 'pinned DESC, ' : '';
+  const preview = opts.includePreview ? `, (SELECT substr(content, 1, 4096) FROM msg
+    WHERE msg.conv_key = conv.conv_key AND role IN ('user','assistant') AND content <> ''
+    ORDER BY seq DESC LIMIT 1) AS preview` : '';
+  const sql = `SELECT ${CONVERSATION_COLUMNS}${preview}
                FROM conv ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-               ORDER BY ${pinOrder}COALESCE(updated_at, 0) DESC, conv_key LIMIT ? OFFSET ?`;
+               ORDER BY ${priority}COALESCE(updated_at, 0) DESC, conv_key LIMIT ? OFFSET ?`;
   args.push(limit, offset);
-  return d.prepare(sql).all(...args) as unknown as LibraryConversation[];
+  const rows = d.prepare(sql).all(...args) as unknown as LibraryConversation[];
+  // In the local list a legacy import can be archived explicitly, just like a new import.
+  if (opts.localHistory) for (const row of rows) row.archived = 0;
+  if (opts.includePreview) {
+    for (const row of rows) {
+      row.preview = conversationExcerpt(row.preview);
+      recoverPromptTitle(row);
+    }
+  }
+  return rows;
+}
+
+// Recover truncated import headers only. Keep renamed conversations and the source record intact.
+function recoverPromptTitle(row: LibraryConversation) {
+  if (row.title && !isContextTitle(row.title)) return;
+  const first = open().prepare(`SELECT substr(content, 1, 4096) AS question FROM msg
+    JOIN conv USING (conv_key) WHERE conv_key = ? AND user_title IS NULL AND role = 'user'
+    ORDER BY seq LIMIT 1`).get(row.conv_key) as { question: string } | undefined;
+  const question = conversationExcerpt(first?.question);
+  if (question && question !== CHAT_ATTACHMENT_ONLY_PROMPT && !isContextTitle(question)) row.title = question.slice(0, 150);
 }
 
 type ConversationPageRequest = { limit: number; before?: number; from?: number; includeTurns?: boolean };
@@ -580,6 +621,7 @@ export function getConversation(convKey: string, request?: ConversationPageReque
   const d = open();
   const conv = getConversationMeta(convKey) ?? null;
   if (!conv) return { conv: null, messages: [] };
+  recoverPromptTitle(conv);
   const selection = 'SELECT seq, role, author, content, ts, segments FROM msg WHERE conv_key = ?';
   let sql = selection + ' ORDER BY seq ASC';
   const args: Array<string | number> = [convKey];
@@ -752,7 +794,7 @@ export function searchLibrary(q: string, limit = 30, filters: ConversationFilter
   return [];
 }
 
-export function libraryStats(archived?: boolean): {
+export function libraryStats(archived?: boolean, localHistory = false): {
   total: number;
   bySource: Array<{ source: string; count: number }>;
   byAgent: Array<{ agent: string; count: number }>;
@@ -763,7 +805,7 @@ export function libraryStats(archived?: boolean): {
   citations: number;
 } {
   const d = open();
-  const { where, args } = conversationFilters({ archived });
+  const { where, args } = conversationFilters({ archived, localHistory });
   const scope = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const total = (d.prepare(`SELECT COUNT(*) AS n FROM conv ${scope}`).get(...args) as { n: number }).n;
   const bySource = d
@@ -771,7 +813,7 @@ export function libraryStats(archived?: boolean): {
     .all(...args) as unknown as Array<{ source: string; count: number }>;
   const byAgent = d.prepare(`SELECT ${agentGroupKey} AS agent, COUNT(*) AS count FROM conv ${scope} GROUP BY 1 ORDER BY count DESC`)
     .all(...args) as unknown as Array<{ agent: string; count: number }>;
-  const projects = listConversationProjects(undefined, archived).map(({ project_dir, count }) => ({ project_dir, count }));
+  const projects = listConversationProjects(undefined, archived, localHistory).map(({ project_dir, count }) => ({ project_dir, count }));
   let papers = 0;
   let spans = 0;
   let references = 0;

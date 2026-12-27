@@ -1,8 +1,7 @@
 // 每组首项是默认方式。保存时仍使用具体方式，旧群与定时任务不需要重写。
 export const GROUP_MODE_CHOICES = [
-  ['dispatch'],
-  ['discussion', 'debate'],
-  ['leader', 'supervisor', 'relay', 'broadcast', 'ai-cross'],
+  ['dispatch', 'discussion', 'debate', 'leader', 'supervisor', 'relay', 'ai-cross'],
+  ['broadcast'],
   ['review', 'blind-review'],
   ['research'],
 ] as const;
@@ -17,6 +16,10 @@ export function groupModeChoices(mode: OrchestrationMode) {
 
 export function isGroupReviewMode(mode: OrchestrationMode): mode is 'blind-review' | 'review' {
   return mode === 'blind-review' || mode === 'review';
+}
+
+export function usesGroupModelDefaults(mode: OrchestrationMode) {
+  return mode !== 'research' && mode !== 'ai-cross' && !isGroupReviewMode(mode);
 }
 
 export const GROUP_REVIEW_DIMENSIONS = ['review-facts', 'review-structure', 'review-language'] as const;

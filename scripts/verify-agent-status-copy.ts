@@ -71,7 +71,7 @@ section('[1] 结论与说明必须分层');
     statusSummary: '检测到本地登录态：catex',
     statusDetail: '未校验；keyblob 文件时间 2026-11-09 10:38（仅供参考）',
   });
-  ok(c.primary === '在线，检测到本地登录态：catex', '主行 = 状态词 + 结论', c.primary);
+  ok(c.primary === '可用，检测到本地登录态：catex', '可直接聊天，不要求用户先测试', c.primary);
   ok(!/keyblob/.test(c.primary), '主行不许出现 keyblob 这类文件时间');
   ok(!!c.detail && /未校验/.test(c.detail), '文件时间/未校验降级到次级提示', c.detail ?? '(无)');
   ok(!!c.detail && /keyblob 文件时间/.test(c.detail), '文件时间只出现在次级提示里');
@@ -83,7 +83,7 @@ section('[1] 结论与说明必须分层');
     message: '已通过环境变量配置凭据（未校验）',
   });
   ok(
-    legacy.primary === '在线，已通过环境变量配置凭据',
+    legacy.primary === '已验证，已通过环境变量配置凭据',
     '没有新字段时按旧 message 拆句，结论仍干净',
     legacy.primary
   );
@@ -101,7 +101,7 @@ section('[2] 真实检测通过后不显示陈旧提示');
     statusSummary: 'ACP 握手成功：DeepSeek Harness v1.2.3',
     statusDetail: '凭据未校验；会话创建未验证',
   });
-  ok(c.primary === '在线，ACP 握手成功：DeepSeek Harness v1.2.3', '主行只留结论', c.primary);
+  ok(c.primary === '已验证，ACP 握手成功：DeepSeek Harness v1.2.3', '主行只留结论', c.primary);
   ok(c.detail === undefined, '检测通过后「凭据未校验」不再冒充事实', c.detail ?? '(已收起)');
 
   // 失败态不能被实时状态掩盖：超时/未装这类结论必须原样出现。
@@ -126,7 +126,7 @@ section('[3] 本机已连接可以直接发消息');
     statusSummary: '检测到本地登录态',
     statusDetail: '未校验',
   });
-  ok(/^在线/.test(c.primary), '本机就绪无需测试消息', c.primary);
+  ok(/^可用/.test(c.primary), '本机就绪与真实回复分开显示', c.primary);
   ok(!/真实检测/.test(c.detail ?? ''), '无须用户另外完成测试');
 
   const descriptor = { id: 'antigravity', name: 'Antigravity CLI', kind: 'acp', capabilities: ['chat'] } as const;

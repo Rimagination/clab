@@ -5,6 +5,7 @@ export interface MemberHistory {
   successes: number;
   failures: number;
   medianUSD?: number;
+  medianFirstTextMs?: number;
   quality?: number;
 }
 
@@ -106,19 +107,24 @@ export function readTeamPlan(plan: Record<string, unknown> | null, members: stri
 
 /** A prior with two successes and two failures keeps a single call from dominating.
  * Compare only reported USD prices. Missing data gets no discount or penalty. */
-export function rankMembers(ids: string[], task: TeamTask, deps: OrchestratorDeps, busy: Set<string>) {
+export function rankMembers(ids: string[], task: TeamTask, deps: Pick<OrchestratorDeps,
+  'isUsable'|'canWork'|'capabilities'|'history'|'skillScore'|'economyCost'>, busy: Set<string>) {
   const candidates = ids.filter(id => (!task.assigned || task.assigned === id) && deps.isUsable(id) && (deps.canWork?.(id) ?? true) &&
     task.requires.every(c => deps.capabilities?.(id).includes(c)));
   const costs = candidates.map(id => deps.history?.(id)?.medianUSD).filter((v): v is number => v != null);
   const high = Math.max(...costs), low = Math.min(...costs);
+  const timings = candidates.map(id => deps.history?.(id)?.medianFirstTextMs).filter((v): v is number => v != null);
+  const slow = Math.max(...timings), fast = Math.min(...timings);
   return candidates.map(id => {
     const history = deps.history?.(id);
     const skill = Math.min(12, Math.max(0, deps.skillScore?.(id, task.subtask) ?? 0));
     const reliability = history ? (history.successes + 2) / (history.successes + history.failures + 4) : 0.5;
     const price = history?.medianUSD;
     const economy = price != null && high > low ? 1 - 2 * (price - low) / (high - low) : 0;
+    const latency = history?.medianFirstTextMs;
+    const speed = latency != null && slow - fast >= 500 ? 0.4 - 0.8 * (latency - fast) / (slow - fast) : 0;
     const score = skill + 8 * (reliability - 0.5) + ((history?.quality ?? 75) - 75) / 20 +
-      economy + (id === task.preferred ? 1 : 0) - (busy.has(id) ? 2 : 0);
+      speed + economy + (id === task.preferred ? 1 : 0) - (busy.has(id) ? 2 : 0);
     const priceRatio = deps.economyCost?.(id);
     const reasons = [
       priceRatio === -1 ? '预估超预算或缺少报价' : priceRatio ? '预算优先' : '',
@@ -127,6 +133,7 @@ export function rankMembers(ids: string[], task: TeamTask, deps: OrchestratorDep
       history ? '近期成功 ' + history.successes + '/' + (history.successes + history.failures) : '',
       history?.quality != null ? '验收均分 ' + Math.round(history.quality) : '',
       price != null ? '每次费用中位数 $' + Number(price.toPrecision(4)) : '',
+      latency != null ? '首字中位耗时 ' + (latency/1000).toFixed(1) + ' 秒' : '',
     ].filter(Boolean);
     const expense = priceRatio === -1 ? Infinity : priceRatio ?? 0;
     return { id, score, expense, reason: reasons.join('，') || (id === task.preferred ? '按主控建议' : '按可用成员顺序') };

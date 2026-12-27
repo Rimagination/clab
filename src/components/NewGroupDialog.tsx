@@ -10,11 +10,14 @@ import { useSessionFlags } from '../sessionFlags';
 import { groupReplyOwnerOf, usesGroupReplyOwner } from '../../shared/group-reply-owner';
 import { GroupReplyOwnerSelect, type GroupAssistantBinding } from './GroupReplyOwnerSelect';
 import { agentStatusViewOf, availabilityLabelOf, groupModeLabel, type OrchestrationMode, type RegisteredAgent, type Session } from '../types';
-import { GroupModePicker } from './GroupModePicker';
+import { GroupModePicker, GroupVerification } from './GroupModePicker';
+import { MemberModel } from './GroupDefaultModels';
+import { usesGroupModelDefaults } from '../../shared/orchestration';
 
+type GroupModelSelections = Record<string, { model: string; reasoningEffort: string }>;
 export type CreateGroup = (
   agentIds: string[],
-  options: { title: string; mode: OrchestrationMode; groupReplyOwner?: string },
+  options: { title: string; mode: OrchestrationMode; groupReplyOwner?: string; groupAutoReview?: boolean; groupModels?: GroupModelSelections },
 ) => Promise<boolean>;
 
 /**
@@ -62,7 +65,10 @@ export function NewGroupDialog({
   const [keyword, setKeyword] = useState('');
   /** 勾选顺序无关，但已选名单按勾选先后排 —— 用户刚点的人在最后，能立刻看到 */
   const [selected, setSelected] = useState<string[]>([]);
+  const [models, setModels] = useState<GroupModelSelections>({});
   const [mode, setMode] = useState<OrchestrationMode>('dispatch');
+  const showModels = usesGroupModelDefaults(mode);
+  const [autoReview, setAutoReview] = useState(false);
   const [replyOwner, setReplyOwner] = useState<string>();
   const [groupName, setGroupName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -83,7 +89,9 @@ export function NewGroupDialog({
     if (!open) return;
     setKeyword('');
     setSelected([]);
+    setModels({});
     setMode('dispatch');
+    setAutoReview(false);
     setReplyOwner(undefined);
     setGroupName('');
     setGroupsOpen(false);
@@ -95,7 +103,7 @@ export function NewGroupDialog({
     inputRef.current?.focus();
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
         e.stopPropagation();
         onClose();
       }
@@ -157,8 +165,21 @@ export function NewGroupDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filteredAgents, remarks]);
 
+  const setMemberModel = (id: string, model: string, reasoningEffort = '') => {
+    setModels(prev => {
+      const next = { ...prev };
+      if (model || reasoningEffort) next[id] = { model, reasoningEffort };
+      else delete next[id];
+      return next;
+    });
+  };
+
   const toggle = (id: string) => {
-    if (replyOwner === id && selected.includes(id)) setReplyOwner(undefined);
+    if (creating) return;
+    if (selected.includes(id)) {
+      if (replyOwner === id) setReplyOwner(undefined);
+      if (models[id]) setMemberModel(id, '');
+    }
     setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
   };
 
@@ -167,13 +188,42 @@ export function NewGroupDialog({
     setCreating(true);
     try {
       const groupReplyOwner = usesGroupReplyOwner(mode) ? groupReplyOwnerOf(replyOwner, selected) : undefined;
-      if (await onCreate(selected, { title: groupName.trim(), mode, groupReplyOwner })) onClose();
+      if (await onCreate(selected, { title: groupName.trim(), mode, groupReplyOwner,
+        groupModels: showModels && Object.keys(models).length ? models : undefined,
+        groupAutoReview: mode === 'dispatch' && autoReview })) onClose();
     } finally {
       setCreating(false);
     }
   };
 
+  function changeMode(next: OrchestrationMode) {
+    if (!groupName || groupName === groupModeLabel(mode, locale === 'en')) {
+      setGroupName(next === 'dispatch' ? '' : groupModeLabel(next, locale === 'en'));
+    }
+    setMode(next);
+  }
+
   if (!open) return null;
+
+  const selectedMember = (id: string) => {
+    const member = getAgent(id);
+    const name = member ? nameOf(member) : id;
+    const remove = t('newGroup.remove', { name });
+    return <div key={id} data-new-group-selected={id} className="flex min-w-0 items-start gap-1 px-1 py-1">
+      {showModels && member ? <MemberModel compact onOpenSettings={onClose} member={member.name === name ? member : { ...member, name }}
+        model={models[id]?.model || ''} effort={models[id]?.reasoningEffort} disabled={creating}
+        onChange={(value, effort) => setMemberModel(id, value, effort)} /> :
+        <div className="flex min-h-8 min-w-0 flex-1 items-center gap-2 text-body">
+          <AgentAvatar id={id} name={name} icon={member?.icon} src={member?.logoUrl} color={member?.color}
+            tileSize={22} availability={member?.status.availability} showStatus={false} />
+          <span className="truncate" title={name}>{name}</span>
+        </div>}
+      <button type="button" disabled={creating} onClick={() => toggle(id)} title={remove} aria-label={remove}
+        className="tc-icon-btn h-8 w-8 shrink-0 text-[var(--td-text-color-secondary)]">
+        <X size={14} />
+      </button>
+    </div>;
+  };
 
   /** 一行可勾选的 Agent（左栏与字母分组共用同一行结构） */
   const agentRow = (a: RegisteredAgent) => {
@@ -242,15 +292,10 @@ export function NewGroupDialog({
            `--tc-mask-soft`（与另外四个弹窗同一套语言）。
            C-1：720 上限 + 视口四周 24px（高度同规则），小窗口不再近全屏；
            固定外框（A138：尺寸不许跟内容走），内容多了自己滚。 */
-        className="tc-dialog flex h-[min(600px,calc(100vh-48px))] w-[min(720px,calc(100vw-48px))] flex-col overflow-hidden rounded-2xl"
+        className="tc-dialog flex h-[min(600px,calc(100vh-48px))] w-[min(720px,calc(100vw-48px))] flex-col overflow-x-hidden overflow-y-auto rounded-2xl"
       >
-        <div className="shrink-0 space-y-2 border-b border-[var(--tc-divider)] px-5 py-3">
-          <GroupModePicker creating mode={mode} onChange={next => {
-            if (!groupName || groupName === groupModeLabel(mode, locale === 'en')) {
-              setGroupName(next === 'dispatch' ? '' : groupModeLabel(next, locale === 'en'));
-            }
-            setMode(next);
-          }} />
+        <div className="shrink-0 space-y-2 border-b border-[var(--tc-divider)] px-5 py-3 max-sm:space-y-1.5 max-sm:px-3 max-sm:py-2">
+          <GroupModePicker creating mode={mode} autoReview={autoReview} onChange={changeMode} />
           <input
             value={groupName}
             maxLength={100}
@@ -259,21 +304,29 @@ export function NewGroupDialog({
             placeholder={t('newGroup.name')}
             className="w-full rounded-md bg-[var(--tc-fill-hover)] px-2.5 py-1.5 text-body"
           />
-          {selected.length > 0 && usesGroupReplyOwner(mode) && (
-            <div className="flex items-center justify-between gap-2 text-body">
-              <span>{t('chat.groupReply.default')}</span>
-              <GroupReplyOwnerSelect
-                members={selected.map(id => ({ id, name: getAgent(id)?.name ?? id }))}
-                assistant={groupAssistant}
-                owner={replyOwner}
-                onChange={setReplyOwner}
-                disabled={creating}
-              />
+          {usesGroupReplyOwner(mode) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-body">
+              {selected.length > 0 && <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="shrink-0">{t('chat.groupReply.default')}</span>
+                <GroupReplyOwnerSelect
+                  members={selected.map(id => ({ id, name: getAgent(id)?.name ?? id }))}
+                  assistant={groupAssistant}
+                  owner={replyOwner}
+                  onChange={setReplyOwner}
+                  disabled={creating}
+                />
+              </div>}
+              {['dispatch','leader','supervisor'].includes(mode) && <GroupVerification compact disabled={creating}
+                checked={autoReview}
+                onChange={next => {
+                  setAutoReview(next);
+                  if (mode !== 'dispatch') changeMode(next ? 'supervisor' : 'leader');
+                }} />}
             </div>
           )}
         </div>
         {/* ── 中段：左栏（挑人）+ 宽屏右栏（已选）── */}
-        <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-[178px] flex-1">
           <div
             className="flex min-w-0 flex-1 flex-col"
             style={{ backgroundColor: 'var(--tc-surface-chrome)' }}
@@ -284,7 +337,7 @@ export function NewGroupDialog({
               宽屏右栏头部用同一个值：不写死的话两条底部分隔线差 16px 对不上。
             */}
             <div
-              className="flex h-[72px] shrink-0 items-center px-5"
+              className="flex h-[72px] shrink-0 items-center px-5 max-lg:h-12 max-sm:px-2"
               style={{ borderBottom: '1px solid var(--tc-divider)' }}
             >
               <div
@@ -319,7 +372,7 @@ export function NewGroupDialog({
             </div>
 
             {/* C-2：列表底部 16px 留白（pb-4），末行不再被裁一半 */}
-            <div ref={leftScrollRef} className="min-h-0 flex-1 overflow-y-auto pb-4 pt-1.5">
+            <div ref={leftScrollRef} data-new-group-candidates className="min-h-0 flex-1 overflow-y-auto pb-4 pt-1.5">
               {/* 已有群名单（C-4）：入口挪到底部文字链，展开后渲染在左栏顶部。
                   它的用途是「接着上次那个群聊」，不是建群的主路径。 */}
               {groupsOpen && (
@@ -463,71 +516,14 @@ export function NewGroupDialog({
                 </span>
               </div>
 
-              <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 py-3">
+              <div data-new-group-selected-list className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 py-2">
                 {selected.length === 0 ? (
-                  /* C-2：右栏空态 = 操作指令 + 建群规则，不再是约 320×400 的空白 */
-                  <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-                    {/* A139：把「为什么完成是灰的」写在用户正在看的地方。
-                        原来只有「从左侧勾选 AGENT」—— 那是操作指令，
-                        没说明「不选会怎样」，于是灰按钮看起来像坏了。 */}
-                    <p className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                      {t('newGroup.pickFromLeft')}
-                    </p>
-                    <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                      {t('newGroup.needOne')}
-                    </p>
-                    <ul className="mt-5 flex flex-col gap-1.5 text-left">
-                      <li className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                                                <span>{t('newGroup.ruleEditable')}</span>
-                      </li>
-                      <li className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                                                <span>{t('newGroup.ruleMention')}</span>
-                      </li>
-                      <li className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                                                <span>{t('newGroup.ruleVisible')}</span>
-                      </li>
-                    </ul>
+                  <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 text-center">
+                    <p className="text-body">{t('newGroup.pickFromLeft')}</p>
+                    <p className="text-secondary text-[var(--td-text-color-secondary)]">{t('newGroup.ruleEditable')}</p>
                   </div>
                 ) : (
-                  <div className="flex flex-col gap-0.5">
-                    {selected.map(id => {
-                      const a = getAgent(id);
-                      const name = a ? nameOf(a) : id;
-                      return (
-                        <div
-                          key={id}
-                          className="flex items-center gap-2.5 rounded-lg px-2.5 py-2"
-                          data-new-group-selected={id}
-                        >
-                          <AgentAvatar
-                            id={id}
-                            name={name}
-                            icon={a?.icon}
-                            src={a?.logoUrl}
-                            color={a?.color}
-                            availability={a?.status.availability}
-                            showStatus={false}
-                          />
-                          <span
-                            className="min-w-0 flex-1 truncate text-body"
-                            style={{ color: 'var(--td-text-color-primary)' }}
-                          >
-                            {name}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => toggle(id)}
-                            title={t('newGroup.remove', { name })}
-                            aria-label={t('newGroup.remove', { name })}
-                            className="tc-icon-btn h-8 w-8 shrink-0"
-                            style={{ color: 'var(--td-text-color-placeholder)' }}
-                          >
-                            <X size={14} />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <div className="min-w-0">{selected.map(selectedMember)}</div>
                 )}
               </div>
             </div>
@@ -536,64 +532,21 @@ export function NewGroupDialog({
 
         {/* ── 窄屏已选条（C-1）：右栏收起后，已选名单从这里看、从这里删 ── */}
         {narrow && (
-          <div
-            className="flex shrink-0 items-center gap-2.5 px-5 py-2.5"
-            style={{ borderTop: '1px solid var(--tc-divider)' }}
-            data-new-group-selected-bar
-          >
-            <span
-              className="shrink-0 text-body font-medium"
-              style={{ color: 'var(--td-text-color-primary)' }}
-            >
-              {t('newGroup.selectedCount', { n: selected.length })}
-            </span>
-            {selected.length === 0 ? (
-              // A139：窄屏没有右栏空态可写，原因句落在已选条上
-              <span className="ml-auto text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
-                {t('newGroup.needOne')}
-              </span>
-            ) : (
-              <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
-                {selected.map(id => {
-                  const a = getAgent(id);
-                  const name = a ? nameOf(a) : id;
-                  return (
-                    <span
-                      key={id}
-                      className="flex shrink-0 items-center gap-0.5 rounded-full py-0.5 pl-1 pr-1"
-                      style={{ backgroundColor: 'var(--tc-fill-hover)' }}
-                      data-new-group-selected={id}
-                    >
-                      <AgentAvatar
-                        id={id}
-                        name={name}
-                        icon={a?.icon}
-                        src={a?.logoUrl}
-                        color={a?.color}
-                        availability={a?.status.availability}
-                        showStatus={false}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => toggle(id)}
-                        title={t('newGroup.remove', { name })}
-                        aria-label={t('newGroup.remove', { name })}
-                        className="tc-icon-btn h-8 w-8 shrink-0"
-                        style={{ color: 'var(--td-text-color-placeholder)' }}
-                      >
-                        <X size={14} />
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-            )}
+          <div className="shrink-0 border-t border-[var(--tc-divider)] px-4 py-2" data-new-group-selected-bar>
+            <div className="flex flex-wrap items-center justify-between gap-x-2 text-secondary">
+              <span className="font-medium">{t('newGroup.selectedCount', { n: selected.length })}</span>
+              {!selected.length && <span className="text-[var(--td-text-color-secondary)]">{t('newGroup.needOne')}</span>}
+            </div>
+            {!!selected.length && <div data-new-group-selected-list
+              className="mt-1 max-h-[min(22vh,144px)] overflow-y-auto overscroll-contain">
+              {selected.map(selectedMember)}
+            </div>}
           </div>
         )}
 
         {/* ── 底部操作条：文字链在左，按钮在右（C-4 / C-5）── */}
         <div
-          className="flex shrink-0 items-center gap-2.5 px-5 py-4"
+          className="flex shrink-0 items-center gap-2.5 px-5 py-4 max-sm:gap-1 max-sm:px-3 max-sm:py-2"
           style={{ borderTop: '1px solid var(--tc-divider)' }}
         >
           <button
@@ -601,7 +554,7 @@ export function NewGroupDialog({
             onClick={() => setGroupsOpen(v => !v)}
             aria-expanded={groupsOpen}
             data-existing-groups-toggle
-            className="inline-flex items-center gap-1 rounded text-body transition-colors hover:underline"
+            className="inline-flex min-w-0 items-center gap-1 rounded text-body transition-colors hover:underline max-sm:text-secondary"
             style={{ color: 'var(--td-text-color-secondary)' }}
           >
             {t('newGroup.openExisting')}

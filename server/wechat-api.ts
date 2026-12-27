@@ -54,9 +54,9 @@ export function createWechatApi(request: typeof fetch = fetch) {
     updates: (account: WechatAccount, cursor: string, signal: AbortSignal) =>
       call<{ ret?: number; errcode?: number; msgs?: WechatMessage[]; get_updates_buf?: string }>(
         account.origin, 'getupdates', signal, 39_000, { get_updates_buf: cursor }, account.token),
-    send: async (account: WechatAccount, context: string, text: string, signal: AbortSignal) => {
+    send: async (account: WechatAccount, context: string, text: string, signal: AbortSignal, messageId: string = randomUUID()) => {
       const payload = { msg: {
-        from_user_id: '', to_user_id: account.userId, client_id: `clab-${randomUUID()}`, message_type: 2, message_state: 2,
+        from_user_id: '', to_user_id: account.userId, client_id: `clab-${messageId}`, message_type: 2, message_state: 2,
         context_token: context, item_list: [{ type: 1, text_item: { text } }],
       } };
       const send = () => call<{ ret?: number; errcode?: number }>(account.origin, 'sendmessage', signal, 12_000, payload, account.token);

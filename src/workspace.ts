@@ -1,3 +1,5 @@
+import type { FeishuAuthIssue, FeishuCredentials, FeishuDocumentPage, FeishuDocumentQuery, FeishuListIssue, FeishuSetupIssue } from '../shared/knowledge-notes';
+
 /**
  * A63：工作区（Workspace）的前端共享件。
  *
@@ -26,7 +28,20 @@
  */
 
 /** preload 暴露的桥（A63 起多了两颗）。浏览器开发态整个是 undefined */
+export type EasyRagResult =
+  | { state: 'ready'; sources: number; documents: number; evidence: number;
+      breakdown: { kind: string; documents: number; evidence: number }[] }
+  | { state: 'missing' | 'unavailable' | 'opened' };
+
 interface ClabBridge {
+  knowledgeNotes?: {
+    (action: 'page', id: string): Promise<boolean>;
+    (action: 'authorize' | 'authorizeSearch'): Promise<boolean | { error: FeishuAuthIssue }>;
+    (action: 'documents', query: FeishuDocumentQuery): Promise<false | FeishuDocumentPage | { error: FeishuListIssue }>;
+    (action: 'profile'): Promise<false | { appId: string } | { error: FeishuSetupIssue }>;
+    (action: 'configure', credentials: FeishuCredentials): Promise<boolean | { error: FeishuSetupIssue }>;
+  };
+  easyRag?(action: 'status' | 'open'): Promise<EasyRagResult>;
   setTheme?(mode: 'system' | 'light' | 'dark'): void;
   getFilePath?(file: File): string;
   pickDirectory?(): Promise<string | null>;
@@ -41,6 +56,14 @@ function bridge(): ClabBridge | undefined {
 
 export function localFilePath(file: File): string {
   return bridge()?.getFilePath?.(file) || '';
+}
+
+export function easyRagBridge() {
+  return bridge()?.easyRag;
+}
+
+export function notesBridge() {
+  return bridge()?.knowledgeNotes;
 }
 
 /**

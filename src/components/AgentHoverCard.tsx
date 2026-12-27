@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { hoverCardPosition } from './hoverCardPosition';
 import { IdCard, Info, KeyRound } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
 import { StatusDot } from './StatusDot';
@@ -46,6 +47,7 @@ const KIND_LABEL: Record<RegisteredAgent['kind'], string> = {
   sdk: 'CodeBuddy SDK',
   cli: 'CLI 子进程',
   acp: 'ACP 协议',
+  mcp: 'MiMo Desktop (MCP)',
   // http 一直是漏的（AgentKind 联合里没它，所以类型检查从不报）。
   // 后果是豆包 / Kimi 开放平台的名片上「接入方式」那一行是空的 ——
   // 而它们恰好是最需要说清「没有本地进程、只是一次 HTTP 调用」的两条。
@@ -114,17 +116,9 @@ export function AgentHoverCard({ agent, onViewDetail, loginAction, children }: A
     const card = cardRef.current;
     if (!anchor || !card) return;
 
-    const a = anchor.getBoundingClientRect();
-    const c = card.getBoundingClientRect();
-
-    let left = a.right + 12;
-    if (left + c.width > window.innerWidth - EDGE) left = a.left - c.width - 12;
-    left = Math.max(EDGE, Math.min(left, window.innerWidth - c.width - EDGE));
-
-    let top = a.top - EDGE;
-    top = Math.max(EDGE, Math.min(top, window.innerHeight - c.height - EDGE));
-
-    setPos({ left, top });
+    // A profile beside the avatar would cover the conversation title and row actions.
+    const row = anchor.closest('[data-conversation-item]');
+    setPos(hoverCardPosition((row ?? anchor).getBoundingClientRect(), card.getBoundingClientRect(), row ? 8 : 12));
   }, [open]);
 
   // 滚动 / 改窗口尺寸 / Esc：收起
@@ -152,6 +146,7 @@ export function AgentHoverCard({ agent, onViewDetail, loginAction, children }: A
   return (
     <span
       ref={anchorRef}
+      data-agent-hover-anchor=""
       className="inline-flex shrink-0"
       onMouseEnter={scheduleShow}
       onMouseLeave={scheduleHide}

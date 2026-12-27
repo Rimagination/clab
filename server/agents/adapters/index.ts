@@ -12,6 +12,7 @@ import { CodexSdkAdapter } from './codex-sdk.js';
 import { AcpAdapter } from './acp.js';
 import { HttpAdapter } from './http.js';
 import { MockAdapter } from './mock.js';
+import { MiMoDesktopAdapter } from './mimo-desktop.js';
 import type { AgentDefinition } from '../definitions.js';
 import type { AgentProvider } from '../types.js';
 
@@ -50,6 +51,8 @@ export function createProvider(def: AgentDefinition): AgentProvider {
       return def.cli ? new CliAdapter(def) : new MockAdapter(def);
     case 'acp':
       return new AcpAdapter(def);
+    case 'mcp':
+      return new MiMoDesktopAdapter(def);
     case 'http':
       // 同理：没给 http 规格就不能真的去发请求
       return def.http ? new HttpAdapter(def) : new MockAdapter(def);

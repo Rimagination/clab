@@ -88,26 +88,38 @@ export function hasInAppBrowser(): boolean {
   return hasBrowserView();
 }
 
-let pendingUrl: string | null = null;
+// Local files go through authenticated IPC, never browserLoad(file:…).
+type WorkspaceRequest = { url: string } | { openFile: () => void };
+let pending: WorkspaceRequest | null = null;
+
+export function requestOpenFileInWorkspace(openFile: () => void): boolean {
+  const request = { openFile };
+  pending = request;
+  const event = new CustomEvent(WORKSPACE_OPEN_URL_EVENT, { detail: { file: true }, cancelable: true });
+  window.dispatchEvent(event);
+  if (event.defaultPrevented) return true;
+  if (pending === request) pending = null;
+  return false;
+}
 
 /** 请求在应用内打开。返回 false 表示这条链路压根不可用（URL 非法） */
 export function requestOpenInWorkspace(url: string): boolean {
   const safe = sanitizeHttpUrl(url);
   if (!safe) return false;
-  pendingUrl = safe;
+  pending = { url: safe };
   window.dispatchEvent(new CustomEvent(WORKSPACE_OPEN_URL_EVENT, { detail: { url: safe } }));
   return true;
 }
 
-/** 面板取走待打开的地址（取走即清空，避免重复加载） */
-export function takePendingWorkspaceUrl(): string | null {
-  const url = pendingUrl;
-  pendingUrl = null;
-  return url;
+/** 挂载或切换到浏览器时只消费一次，防止重开标签。 */
+export function takePendingWorkspaceRequest(): WorkspaceRequest | null {
+  const request = pending;
+  pending = null;
+  return request;
 }
 
-export function clearPendingWorkspaceUrl(): void {
-  pendingUrl = null;
+export function clearPendingWorkspaceRequest(): void {
+  pending = null;
 }
 
 /* ── dev-server 自动预览（2026-11-21 用户拍板「回环 URL 首现即开」）──────

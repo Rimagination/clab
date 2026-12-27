@@ -6,9 +6,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { conversationAgent } from '../../shared/conversation-agent.js';
 import { usesOriginalThread, type LocalContinuation } from '../../shared/local-continuation.js';
 import sql, * as db from '../db.js';
+import { isPermissionMode } from '../../shared/scenarios.js';
+import { modeUnavailable } from '../agents/permissions.js';
 import { registry } from '../agents/registry.js';
 import { acpHistoryAvailable, antigravityStore } from './acp-history.js';
-import { opencodeSessionDirectory, sameDirectory } from '../dangling.js';
+import { hasPiSession, opencodeSessionDirectory, sameDirectory } from '../dangling.js';
 import { historySummary, HISTORY_TOKEN_BUDGET } from '../history.js';
 import { resolveModelForAgent } from '../model-routing.js';
 import { libraryNativeIdentity } from '../native-conversation-delete.js';
@@ -53,17 +55,6 @@ function codexPermission(id: string): string | undefined {
     }
   } catch { /* Unknown sandbox or no local thread. Offer summary instead. */ }
   finally { state?.close(); }
-}
-
-// Pi's --session-id creates an empty session if the file is missing in this cwd.
-function hasPiSession(id: string, cwd: string) {
-  if (!cwd || !path.isAbsolute(cwd)) return false;
-  const base = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
-  const folder = '--' + path.resolve(cwd).replace(/^[/\\]/, '').replace(/[/\\:]/g, '-') + '--';
-  try {
-    return fs.readdirSync(path.join(base, 'sessions', folder), { withFileTypes: true })
-      .some(entry => entry.isFile() && entry.name.endsWith('_' + id + '.jsonl'));
-  } catch { return false; }
 }
 
 const nativeAgents = new Set(['antigravity', 'deepseek-harness', 'codex', 'claude', 'pi', 'qoder', 'qoder-cn', 'workbuddy', 'zcode', 'opencode']);
@@ -148,7 +139,7 @@ export function prepareContinuation(key: string, input: Record<string, unknown>)
     if (input.revision !== plan.revision) throw new ContinuationError('本机历史或运行环境已变化，请刷新后重试。');
     const { agentId, cwd, permissionMode, model, reasoningEffort } = input;
     if (typeof agentId !== 'string' || typeof cwd !== 'string' || typeof model !== 'string' ||
-        typeof permissionMode !== 'string' || !['default', 'plan', 'acceptEdits', 'bypassPermissions'].includes(permissionMode) ||
+        !isPermissionMode(permissionMode) ||
         (reasoningEffort != null && typeof reasoningEffort !== 'string')) {
       throw new ContinuationError('请检查续聊设置。', 400);
     }
@@ -159,6 +150,9 @@ export function prepareContinuation(key: string, input: Record<string, unknown>)
     if (!target || !target.status.installed || !registry.getProvider(agentId)) {
       throw new ContinuationError('请先连接这个助手，或选择其他助手。');
     }
+    const reason = modeUnavailable(target, { permissionMode },
+      target.status.version, target.status.nativeAutoApproval);
+    if (reason) throw new ContinuationError(reason, 400);
     const useNative = usesOriginalThread(plan, agentId, cwd, permissionMode);
     const { messages } = getConversation(key);
     const sessionId = randomUUID();

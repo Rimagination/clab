@@ -8,10 +8,18 @@ import { AGENT_DEFS, RETIRED_AGENT_IDS } from '../server/agents/definitions.ts';
 import { registry } from '../server/agents/registry.ts';
 import * as db from '../server/db.ts';
 import { registerChatRoutes } from '../server/routes/chat.ts';
-import { createTurnRunner } from '../server/turn-runner.ts';
+import { createTurnRunner, explicitlyTextOnly } from '../server/turn-runner.ts';
+import { canSetGroupModel } from '../server/team-blueprints.ts';
+import { describeMemberContext } from '../server/group-member-sessions.ts';
+import { SUMMARY_TOKEN_BUDGET } from '../server/history.ts';
+import { estimateTokens } from '../server/kb/chunk.ts';
 import { saveSessionPermission, waitForSessionPermission } from '../src/lib/session-permissions.ts';
 
 const full = 'bypassPermissions';
+assert.equal(explicitlyTextOnly('@Codex 简单回答，不调用任何工具。'), true);
+assert.equal(explicitlyTextOnly('Translate this, no tools.'), true);
+assert.equal(explicitlyTextOnly('请解释“不调用任何工具”是什么意思。'), false);
+assert.equal(explicitlyTextOnly('上次说不要调用工具。\n这次请查一下本地文件。'), false);
 const first = Promise.withResolvers();
 const writes = [];
 const save = (mode, action) => saveSessionPermission('first', 'default', mode, async () => {
@@ -42,14 +50,18 @@ const app = express();
 app.use(express.json());
 registerChatRoutes(app, { serverPort: null, port: 0 });
 const original = registry.get.bind(registry);
+let piVersion;
 registry.get = id => {
   const agent = original(id);
-  return agent && { ...agent, status: { ...agent.status, availability: 'ready' } };
+  return agent && { ...agent, status: { ...agent.status, availability: 'ready', nativeAutoApproval: id === 'deveco',
+    ...(id === 'pi' ? {version: piVersion} : {}) } };
 };
 registry.needsProbe = () => false;
 registry.ensureProbed = async () => {};
 const calls = [];
+const efforts = new Map();
 registry.stream = async function* (id, ctx) {
+  efforts.set(id, ctx.reasoningEffort);
   calls.push([id, ctx.permissionMode]);
   yield { type: 'text', content: 'fixture result' };
   yield { type: 'done' };
@@ -78,12 +90,13 @@ try {
   for (const agentId of agents) {
     const sessionId = randomUUID();
     const req = { sessionId, agentIds: [agentId, agentId === 'codex' ? 'pi' : 'codex'], replyTarget: { agentId } };
-    assert.deepEqual(await run({ ...req, permissionMode: full }), [[agentId, full]], agentId);
+    const fullCalls = agentId === 'mimo-desktop' ? [] : [[agentId, full]];
+    assert.deepEqual(await run({ ...req, permissionMode: full }), fullCalls, agentId);
     assert.equal(db.getSession(sessionId).permission_mode, full);
-    assert.deepEqual(await run({ ...req, requireExistingSession: true }), [[agentId, full]], agentId);
+    assert.deepEqual(await run({ ...req, requireExistingSession: true }), fullCalls, agentId);
     db.updateSession(sessionId, { permission_mode: 'default' });
     assert.deepEqual(await run({ ...req, requireExistingSession: true, permissionMode: 'default' }),
-      [[agentId, 'default']], agentId);
+      agentId === 'kimicli' ? [] : [[agentId, 'default']], agentId);
   }
   console.log('PASS all ' + agents.length + ' active Agent definitions, creation, saved permissions and switch back');
   const sessionId = randomUUID();
@@ -91,16 +104,25 @@ try {
   const pair = [['codex', full], ['pi', full]];
   assert.deepEqual(await run({ ...req, message: '@Codex @Pi fixture' }), pair);
   req.requireExistingSession = true;
+  assert.deepEqual(await run({ ...req, message: '@Codex @Pi fixture', replyEfforts: { codex: 'xhigh', pi: 'low' } }), pair);
+  assert.deepEqual([efforts.get('codex'), efforts.get('pi')], ['xhigh', 'low']);
+  await run({ ...req, message: '@Codex fixture', replyEfforts: { pi: 'high' } }, 400);
+  assert.deepEqual(await run({ ...req, message: '@Codex @Pi fixture' }), pair);
+  assert.deepEqual([efforts.get('codex'), efforts.get('pi')], [undefined, undefined]);
+  console.log('PASS per-recipient effort, rejection of unaddressed overrides and next-turn reset');
   assert.deepEqual(await run({ ...req, orchestration: 'broadcast', message: '请每人独立给出一份发布检查清单' }), pair);
   const script = { ...req, source: 'export default async ctx => ctx.assign("pi","fixture")' };
   assert.deepEqual(await run(script, 200, workflow), [['pi', full]]);
+  const reviewEvents = [];
   const runner = createTurnRunner({ session: db.getSession(sessionId), permissionMode: full,
-    signal: new AbortController().signal, emitBlocks() {}, teamRound: true });
+    signal: new AbortController().signal, emitBlocks() {}, teamRound: true,
+    emitFrame(frame) { if (frame.type === 'group_review') reviewEvents.push(frame); } });
   calls.length = 0;
   for (const phase of ['cross-plan', 'work', 'team-review', 'cross-review']) {
     await runner.runAgent('codex', 'fixture', phase);
   }
   assert.deepEqual(calls.map(([,mode]) => mode), ['plan', full, 'plan', 'plan']);
+  assert.deepEqual(reviewEvents, [{ type: 'group_review', agentId: 'codex' }]);
   db.updateSession(sessionId, { permission_mode: 'plan' });
   for (const path of [group, workflow]) {
     const body = path === group ? req : script;
@@ -112,6 +134,245 @@ try {
   assert.deepEqual(await run({ ...req, permissionMode: 'plan', replyTarget: { agentId: 'codex' } }), [['codex', 'plan']]);
   assert.deepEqual(await run({ ...script, permissionMode: 'plan' }, 200, workflow), [['pi', 'plan']]);
   console.log('PASS multi-mention, broadcast, workflow, read-only phases and stale or invalid settings');
+
+  const contexts = new Map();
+  let tick = 0;
+  let fail = '';
+  registry.stream = async function* (id, ctx) {
+    calls.push([id, ctx.permissionMode]);
+    contexts.set(id, ctx);
+    yield { type: 'init', sessionId: ctx.sessionId, resumeToken: ctx.resumeToken || id + '-' + (++tick) };
+    if (fail === id) yield { type: 'error', message: 'fixture failure' };
+    else yield { type: 'text', content: id + '-answer-' + tick };
+    yield { type: 'done' };
+  };
+  const team = { sessionId: randomUUID(), agentIds: ['codex', 'pi'], permissionMode: full };
+  const ask = (message, agentId = 'codex') => run({ ...team, message, replyTarget: { agentId } });
+  await ask('opening');
+  team.requireExistingSession = true;
+  assert.ok(contexts.get('codex').groupMember);
+  await ask('next');
+  assert.equal(contexts.get('codex').resumeToken, 'codex-1');
+  assert.doesNotMatch(contexts.get('codex').prompt, /recent-group-history|opening/);
+  await ask('question-for-pi', 'pi');
+  assert.match(contexts.get('pi').prompt, /opening/);
+  await ask('back-again');
+  assert.match(contexts.get('codex').prompt, /question-for-pi[\s\S]*pi-answer-2/);
+  assert.doesNotMatch(contexts.get('codex').prompt, /opening|codex-answer/);
+  await run({ ...team, message: '@Codex @Pi shared-request' });
+  assert.equal(contexts.get('pi').resumeToken, 'pi-2');
+  assert.match(contexts.get('pi').prompt, /back-again/);
+  assert.doesNotMatch(contexts.get('codex').prompt, /pi-answer/);
+  await ask('after-parallel', 'pi');
+  assert.match(contexts.get('pi').prompt, /codex-answer-2/);
+  assert.doesNotMatch(contexts.get('pi').prompt, /shared-request|pi-answer/);
+  fail = 'codex';
+  await ask('failed');
+  fail = '';
+  await ask('retry');
+  assert.equal(contexts.get('codex').resumeToken, 'codex-1');
+  assert.match(contexts.get('codex').prompt, /after-parallel/);
+  assert.match(contexts.get('codex').prompt, /不.*重放/);
+  await ask('other-member', 'pi');
+  assert.equal(contexts.get('pi').resumeToken, 'pi-2');
+  db.updateSession(team.sessionId, { permission_mode: 'plan' });
+  team.permissionMode = 'plan';
+  await ask('read-only');
+  assert.equal(contexts.get('codex').resumeToken, null);
+  await ask('read-only-again');
+  assert.ok(contexts.get('codex').resumeToken);
+  db.default.prepare("DELETE FROM messages WHERE session_id=? AND content='opening'").run(team.sessionId);
+  await ask('after-removal');
+  assert.equal(contexts.get('codex').resumeToken, null);
+  assert.doesNotMatch(contexts.get('codex').prompt, /opening/);
+  db.updateSession(team.sessionId, { group_reply_owner: 'codex' });
+  assert.deepEqual(await run({ ...team, message: '你好' }), [['codex', 'plan']]);
+  assert.ok(contexts.get('codex').resumeToken);
+  assert.doesNotMatch(contexts.get('codex').prompt, /recent-group-history/);
+  db.default.prepare("UPDATE messages SET content='edited' WHERE session_id=? AND content='after-removal'").run(team.sessionId);
+  await ask('after-edit');
+  assert.equal(contexts.get('codex').resumeToken, null);
+  assert.match(contexts.get('codex').prompt, /edited/);
+  const checkpoint = () => db.default.prepare('SELECT token FROM group_member_sessions WHERE session_id=? AND agent_id=?')
+    .get(team.sessionId, 'codex')?.token;
+  const bound = checkpoint();
+  assert.ok(bound);
+  db.updateSession(team.sessionId, { agent_ids: JSON.stringify(['pi', 'codex', 'claude']) });
+  assert.equal(checkpoint(), bound);
+  db.updateSession(team.sessionId, { agent_ids: JSON.stringify(team.agentIds) });
+  assert.equal(checkpoint(), bound);
+  await run({ ...team, sessionId: randomUUID(), requireExistingSession: false, message: '@Codex another group' });
+  assert.equal(contexts.get('codex').resumeToken, null);
+  assert.doesNotMatch(contexts.get('codex').prompt, /edited/);
+  await run({ ...team, orchestration: 'broadcast', message: '请每人独立给出一份发布检查清单' });
+  assert.equal(contexts.get('codex').resumeToken, bound);
+  assert.ok(contexts.get('pi').groupMember);
+  await ask('back-from-broadcast');
+  assert.equal(contexts.get('codex').resumeToken, bound);
+  assert.match(contexts.get('codex').prompt, /pi-answer/);
+  assert.doesNotMatch(contexts.get('codex').prompt, /codex-answer/);
+  db.updateSession(team.sessionId, { agent_ids: JSON.stringify(['pi', 'claude']) });
+  assert.equal(checkpoint(), undefined);
+  db.deleteSession(team.sessionId);
+  assert.equal(db.default.prepare('SELECT count(*) AS n FROM group_member_sessions WHERE session_id=?').get(team.sessionId).n, 0);
+  console.log('PASS member checkpoints, parallel deltas, failure isolation, permission changes and deleted history');
+
+  const discussionCalls = [];
+  const originalStream = registry.stream;
+  registry.stream = async function* (id, ctx) {
+    discussionCalls.push({id,ctx});
+    yield* originalStream(id,ctx);
+  };
+  for (const mode of ['discussion','dispatch']) {
+    const room = {sessionId:randomUUID(), agentIds:['codex','claude','pi'], permissionMode:full, orchestration:mode};
+    const askRoom = async message => {
+      discussionCalls.length = 0;
+      await run({...room,message});
+      room.requireExistingSession = true;
+      return discussionCalls.map(c=>c.ctx);
+    };
+    const voices = await askRoom('大家怎么看这个方案？请相互质询');
+    assert.equal(voices.length,6);
+    assert.ok(voices.every(c=>c.groupMember && !c.isolatedReview && c.permissionMode===full));
+    assert.ok(voices.every(c=>!c.prompt.includes('不要执行命令') && c.prompt.includes('使用检索工具')));
+    const lead = discussionCalls.find(c=>c.id==='codex' && c.ctx.resumeToken);
+    assert.ok(lead);
+    const capability = await askRoom('你们可以去调查吗');
+    assert.equal(capability.length,1);
+    assert.match(capability[0].prompt,/不要开始执行/);
+    assert.equal(capability[0].resumeToken,lead.ctx.resumeToken);
+    assert.doesNotMatch(capability[0].prompt,/大家怎么看这个方案/);
+    const check = await askRoom('那就去调查吧');
+    assert.equal(check.length,1);
+    assert.match(check[0].prompt,/实际查证/);
+    assert.equal(check[0].liveWebSearch,false);
+    assert.equal(check[0].permissionMode,full);
+    assert.equal(db.getSession(room.sessionId).orchestration,mode);
+    db.updateSession(room.sessionId,{permission_mode:'plan'});
+    room.permissionMode = 'plan';
+    const limited = await askRoom('请联网核实上面的出处');
+    assert.equal(limited.length,1);
+    assert.equal(limited[0].permissionMode,'plan');
+    assert.equal(limited[0].liveWebSearch,true);
+    const more = await askRoom('大家怎么看？请相互质询');
+    assert.equal(more.length,5);
+    assert.ok(discussionCalls.every(c=>c.id!=='pi'),'Pi cannot guarantee read-only operation');
+    assert.ok(more.every(c=>c.permissionMode==='plan' && !c.isolatedReview));
+    assert.ok(more.slice(2).every(c=>!c.prompt.includes('recent-group-history')));
+    await askRoom('@Codex @Pi 你们可以去调查吗');
+    assert.deepEqual(discussionCalls.map(c=>c.id), ['codex'], '点名也不能越过只读要求');
+    piVersion = '1.11.0';
+    assert.equal((await askRoom('@Codex @Pi 你们可以去调查吗')).length,2);
+    assert.ok(discussionCalls.every(c=>c.ctx.permissionMode==='plan'), '支持只读的 Pi 和 Codex 按同一档位执行');
+    piVersion = undefined;
+  }
+  registry.stream = originalStream;
+  console.log('PASS discussion and dispatch: 6 full / 5 plan calls, single capability/lookup, native resume and mentions');
+
+  // Feed actual SQLite history through /api/group-chat; replace only the provider transport.
+  const long = { sessionId: randomUUID(), agentIds: ['pi', 'codex'], permissionMode: full };
+  const insert = (role, content, blocks = null) => db.createMessage({
+    id: randomUUID(), session_id: long.sessionId, role, content, blocks,
+    author_agent_id: role === 'assistant' ? 'codex' : null, created_at: new Date().toISOString(),
+  });
+  const follow = async (agentId, message) => {
+    await run({ ...long, message, replyTarget: { agentId } });
+    long.requireExistingSession = true;
+    return contexts.get(agentId);
+  };
+  const firstTurn = await follow('pi', '原始目标 LAUNCH_GOAL。');
+  assert.equal(describeMemberContext(firstTurn), undefined);
+  assert.equal(describeMemberContext(firstTurn, 'new-id'), 'new');
+  for (let i = 0; i < 14; i++) insert(i % 2 ? 'assistant' : 'user', 'MISSED_' + i + '_END');
+  const small = await follow('pi', '检查新增信息');
+  assert.equal(describeMemberContext(small, small.resumeToken), 'resumed');
+  assert.equal(describeMemberContext(small, 'replacement'), 'recovered');
+  assert.equal(small.prompt.match(/MISSED_\d+_END/g)?.length, 14);
+  assert.doesNotMatch(small.prompt, /LAUNCH_GOAL|pi-answer/);
+  insert('user', '一段资料。' + '中间内容。'.repeat(900) + '禁止改动 API_IDS。' + '其他资料。'.repeat(750));
+  insert('assistant', '推荐方案 SHIP_BLUE。');
+  insert('user', '确认采用上面的方案。');
+  insert('assistant', '仅供检索的“白鹭”记录编号 REPORT_731。');
+  for (let i = 0; i < 80; i++) insert(i % 2 ? 'assistant' : 'user', '一般讨论。'.repeat(40));
+  insert('assistant', 'FAILED_HIDDEN', JSON.stringify([{ type: 'error', text: 'failure' }]));
+  insert('assistant', '不会显示 TOOL_INPUT', JSON.stringify([{ type: 'tool', input: 'TOOL_INPUT' }]));
+  insert('user', '保留账号名，API_KEY=FAKE_PRIVATE_VALUE');
+  insert('assistant', '进度 LATEST_PROGRESS' + '长回复。'.repeat(2500) + ' END_PROGRESS');
+  const compact = await follow('pi', '整理进度');
+  assert.equal(compact.resumeToken, small.resumeToken);
+  assert.match(compact.prompt, /API_IDS[\s\S]*SHIP_BLUE[\s\S]*确认采用[\s\S]*LATEST_PROGRESS[\s\S]*END_PROGRESS/);
+  assert.doesNotMatch(compact.prompt, /MISSED_|pi-answer|REPORT_731|TOOL_INPUT|FAILED_HIDDEN|FAKE_PRIVATE_VALUE/);
+  const packed = compact.prompt.match(/【群聊背景】[\s\S]*?<\/recent-group-history>/)?.[0];
+  assert.ok(packed && estimateTokens(packed) <= SUMMARY_TOKEN_BUDGET);
+  const recall = await follow('pi', '之前提到的“白鹭”编号是什么？');
+  assert.match(recall.prompt, /REPORT_731/);
+  assert.doesNotMatch(recall.prompt, /pi-answer|FAKE_PRIVATE_VALUE/);
+  const cold = await follow('codex', '汇总全部已确认的要求');
+  assert.match(cold.prompt, /LAUNCH_GOAL[\s\S]*API_IDS[\s\S]*SHIP_BLUE[\s\S]*确认采用/);
+  assert.doesNotMatch(cold.prompt, /TOOL_INPUT|FAILED_HIDDEN|FAKE_PRIVATE_VALUE/);
+  db.deleteSession(long.sessionId);
+  console.log('PASS long group: 14/14 missed messages, bounded goals/decisions, in-group recall, redaction');
+
+  let invalidate = false;
+  registry.stream = async function* (id, ctx) {
+    calls.push([id, ctx.permissionMode]);
+    contexts.set(id, ctx);
+    yield { type: 'init', sessionId: ctx.sessionId, resumeToken: ctx.resumeToken || randomUUID() };
+    if (invalidate) yield { type: 'init', sessionId: ctx.sessionId, invalidateResumeToken: true };
+    if (fail === id || invalidate) yield { type: 'error', message: 'fixture failure' };
+    else yield { type: 'text', content: 'fixture-answer' };
+    yield { type: 'done' };
+  };
+  let native = 0;
+  for (const agentId of agents) {
+    const def = AGENT_DEFS.find(item => item.descriptor.id === agentId);
+    const sessionId = randomUUID();
+    const member = { sessionId, agentIds: [agentId, agentId === 'codex' ? 'pi' : 'codex'],
+      replyTarget: { agentId }, permissionMode: full };
+    const checkpoint = () => db.default.prepare('SELECT token, reply_id FROM group_member_sessions WHERE session_id=? AND agent_id=?')
+      .get(sessionId, agentId);
+    const [first, second] = def.models?.length >= 2 ? def.models :
+      def.descriptor.kind !== 'http' && canSetGroupModel(agentId, 'fixture-a') ? ['fixture-a', 'fixture-b'] : [];
+    await run({ ...member, message: 'first-unique-prompt', reasoningEffort: 'low', replyTarget: { agentId, modelId: first } });
+    const token = checkpoint()?.token;
+    if (def.descriptor.kind === 'http' || def.descriptor.kind === 'mcp') {
+      assert.equal(token, undefined, agentId);
+      continue;
+    }
+    native++;
+    assert.ok(token && checkpoint().reply_id, agentId);
+    const next = { ...member, requireExistingSession: true, reasoningEffort: 'high', replyTarget: { agentId, modelId: second } };
+    fail = agentId;
+    await run({ ...next, message: 'interrupted-prompt' });
+    const ctx = contexts.get(agentId);
+    if (second) assert.equal(ctx.model, second, agentId);
+    assert.equal(ctx.resumeToken, token, agentId);
+    assert.doesNotMatch(ctx.prompt, /first-unique-prompt/, agentId);
+    assert.equal(checkpoint().token, token, agentId);
+    assert.equal(checkpoint().reply_id, null, agentId);
+    if (def.descriptor.kind === 'cli') {
+      const args = def.cli.buildArgs('fixture', ctx);
+      assert.ok(args.includes(token), agentId + ' passes the original native ID to its CLI');
+      if (agentId === 'qoder' || agentId === 'pi') {
+        const flag = agentId === 'qoder' ? '--no-session-persistence' : '--no-session';
+        assert.ok(!args.includes(flag));
+        assert.ok(def.cli.buildArgs('fixture', { ...ctx, groupMember: undefined, resumeToken: null }).includes(flag));
+      }
+      if (agentId === 'gemini') assert.throws(() => def.cli.buildArgs('fixture', { ...ctx, resumeToken: 'latest' }));
+    }
+    fail = '';
+    await run({ ...member, requireExistingSession: true, message: 'next-new-request' });
+    assert.equal(contexts.get(agentId).resumeToken, token, agentId);
+    assert.match(contexts.get(agentId).prompt, /不.*重放/, agentId);
+    assert.ok(checkpoint().reply_id, agentId);
+    if (agentId === 'workbuddy') {
+      invalidate = true;
+      await run({ ...next, message: 'invalidated' });
+      assert.equal(checkpoint().token, null);
+      invalidate = false;
+    }
+  }
+  console.log('PASS group native session matrix: ' + native + ' stateful, ' + (agents.length - native) + ' stateless');
 } finally {
   server.close();
 }

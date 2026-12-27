@@ -21,6 +21,7 @@ import { ContinuationError, linkedConversationKeys, localDraftId, prepareContinu
 import {
   getConversation,
   getConversationMeta,
+  getConversationPreview,
   deleteLibraryConversation,
   getMeta,
   libraryStats,
@@ -48,7 +49,7 @@ export function registerLibraryRoutes(app: Express): void {
 
   app.get('/api/library/stats', (req, res) => {
     try {
-      const stats = libraryStats(archivedOf(req.query.archived));
+      const stats = libraryStats(archivedOf(req.query.archived), req.query.localHistory === '1');
       let lastImport: unknown = null;
       try {
         const raw = getMeta('lastImport');
@@ -83,9 +84,13 @@ export function registerLibraryRoutes(app: Express): void {
       const sessions = req.query.archive === '1' ? getAllSessions() : undefined;
       const liveSessionIds = sessions?.map(session => session.id);
       const archived = archivedOf(req.query.archived);
+      const localHistory = req.query.localHistory === '1';
+      const includePreview = req.query.includePreview === '1';
+      if (includePreview) res.set('Cache-Control', 'no-store');
       res.json({ conversations: listConversations({
-        source, agent, external: req.query.external === '1', liveSessionIds, archived, project, q, limit, offset,
-        linkedKeys: sessions && archived !== undefined ? linkedConversationKeys(sessions) : undefined,
+        source, agent, external: req.query.external === '1', liveSessionIds, archived, project, q, limit, offset, includePreview,
+        localHistory,
+        linkedKeys: sessions && archived !== undefined && !localHistory ? linkedConversationKeys(sessions) : undefined,
         searchMessages: req.query.searchMessages === '1',
       }) });
     } catch (err) {
@@ -108,6 +113,10 @@ export function registerLibraryRoutes(app: Express): void {
       'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
     });
     res.type(figure.mime!).sendFile(figure.abs);
+  });
+
+  app.get('/api/library/conversations/:key/preview', (req, res) => {
+    res.set('Cache-Control', 'no-store').json(getConversationPreview(req.params.key) ?? { text: '' });
   });
 
   app.get('/api/library/conversations/:key', (req, res) => {

@@ -89,8 +89,9 @@ export function setCatalogModelLookup(fn: CatalogModelLookup | null): void {
 export type ConfiguredModelLookup = (agentId: string, modelId: string) => boolean;
 
 let configuredLookup: ConfiguredModelLookup | null = null;
-let boundModel: ((agentId: string) => string | undefined) | undefined;
+let boundModel: ((agentId: string, requested?: string) => string | undefined) | undefined;
 export function setBoundModelLookup(fn: typeof boundModel) { boundModel = fn; }
+export function boundModelForAgent(agentId: string, requested?: string) { return boundModel?.(agentId, requested); }
 
 /**
  * 「会话里存的模型已不在该 Agent 当前目录里」的查表函数（Pi 等动态目录 Agent）。
@@ -120,8 +121,14 @@ export function resolveModelForAgent(
   agentId: string,
   requested?: string | null
 ): string | undefined {
-  const pinned = boundModel?.(agentId);
-  if (pinned) return pinned;
+  const bound = boundModelForAgent(agentId);
+  // Keep explicit IDs intact for validation at send time, even if removed.
+  // Never substitute a native model or silently reroute a stale selection.
+  if (bound !== undefined) {
+    if (requested) return requested;
+    const preference = loadPrefs().agentDefaultModels?.[agentId];
+    return (preference && boundModelForAgent(agentId, preference)) || bound || undefined;
+  }
   if (!requested) requested = loadPrefs().agentDefaultModels?.[agentId] || undefined;
   const def = findDef(agentId);
   if (!def) return requested || undefined;
@@ -142,6 +149,7 @@ export function resolveModelForAgent(
 
   const allowed = def.models;
   if (allowed && allowed.length > 0) {
+    if (def.http?.sharedProviderId) return requested || def.defaultModel;
     if (requested && allowed.includes(requested)) return requested;
     // 动态目录里的模型同样是真的能跑的（清单由 CLI 自己枚举出来）。
     // 不认这一条，用户在模型菜单里选了 `opencode/glm-5.3-flash-free`
@@ -198,6 +206,7 @@ export function resolveStoredModelForAgent(
   stored?: string | null
 ): string | undefined {
   if (isStaleSdkModel(agentId, stored)) return undefined;
-  if (stored && staleCatalogLookup?.(agentId, stored)) return undefined;
+  // A shared model belongs to the bound provider, not the agent's native catalog.
+  if (stored && staleCatalogLookup?.(agentId, stored) && boundModelForAgent(agentId) === undefined) return undefined;
   return resolveModelForAgent(agentId, stored);
 }

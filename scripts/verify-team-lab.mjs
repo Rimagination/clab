@@ -33,6 +33,20 @@ try {
     await test(path.replace('science','isolated'),undefined,404);
   }
   const initial = await test(kit);
+  const alternate = kit.replace('science','other');
+  const selection = {action:'apply',version:'question',coordinator:'codex',expectedCoordinator:'claude',
+    expectedAgent:'codex',picks:['claude','gemini']};
+  await test(alternate,{...selection,coordinator:'outsider'},400);
+  await test(alternate,{...selection,expectedCoordinator:'gemini'},409);
+  await test(alternate,{...selection,expectedAgent:'gemini'},409);
+  await test(alternate,{...selection,picks:['outsider']},400);
+  db.default.exec("CREATE TEMP TRIGGER fail_binding BEFORE INSERT ON team_binding WHEN NEW.session = 'other' BEGIN SELECT RAISE(ABORT, 'write failed'); END;");
+  try { await test(alternate,selection,400); }
+  finally { db.default.exec('DROP TRIGGER fail_binding'); }
+  assert.equal((await test(alternate)).coordinator,'claude');
+  assert.ok(!(await test(alternate)).active);
+  assert.equal(db.default.prepare("SELECT COUNT(*) AS n FROM team_role_choices WHERE session = 'other'").get().n,0);
+  console.log('PASS stale coordinator, changed binding, non-member and failed writes leave no partial save');
   const presets = initial.versions.slice(0,4).map(v => v.spec);
   assert.deepEqual(presets.map(p => p.name),tasks.slice(0,4).map(t => t.title));
   assert.equal(new Set(presets.map(p => p.acceptance)).size,4);
@@ -47,7 +61,7 @@ try {
   assert.equal(first.spec.roles[0].capability,'chat');
   assert.deepEqual(first.spec.steps,['整理理由','寻找反例']);
   const picks = ['gemini','codex'];
-  for (const p of ['claude','invalid']) await test(kit,{action:'apply',version:first.id,picks:[p]},400);
+  await test(kit,{action:'apply',version:first.id,picks:['invalid']},400);
   assert.deepEqual((await test(kit,{action:'apply',version:first.id,picks})).picks,picks);
   const publish = {action:'publish',version:first.id,spec:{...first.spec,notes:'new'}};
   const second = (await test(kit,publish)).versions[0];
@@ -58,6 +72,9 @@ try {
   await test(kit,{action:'apply',version:second.id,expected:second.id});
   assert.deepEqual((await test(kit,{action:'rollback',expected:second.id})).picks,picks);
   assert.deepEqual((await test(kit.replace('science','other'))).picks,[]);
+  const dual = await test(alternate,{...selection,picks:['codex','gemini']});
+  assert.equal(dual.coordinator,'codex');
+  assert.deepEqual((await test(alternate)).picks,['codex','gemini']);
   assert.equal(calls.length,0);
   console.log('PASS presets, minimal template, preview, invalid import, member scope, immutable versions, stale writes and rollback');
   const send = message => test('/api/group-chat',{sessionId:'science',agentIds:members,orchestration:'leader',message});

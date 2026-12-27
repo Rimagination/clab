@@ -1,3 +1,80 @@
+/* 回到最新。让正文从按钮下面滚过，毛玻璃不接管滚轮或框选。 */
+.tc-chat-jump {
+  position: absolute;
+  inset: auto 6px 0;
+  z-index: 9;
+  height: min(100%, 56px);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.tc-chat-jump::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(transparent 10%, var(--tc-surface-content) 98%);
+  backdrop-filter: blur(5px);
+  mask-image: linear-gradient(transparent, #000 68%);
+}
+
+.tc-chat-jump > button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  pointer-events: auto;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--tc-hairline);
+  background: var(--td-bg-color-page);
+  background: rgb(from var(--tc-surface-raised) r g b / 1);
+  color: var(--td-text-color-primary);
+  box-shadow: var(--td-shadow-1);
+}
+
+.tc-chat-jump > button[data-running] { width: 40px; }
+.tc-chat-jump > button:is(:hover, :focus-visible) { box-shadow: var(--td-shadow-2); }
+.tc-chat-jump :is(svg, span) { grid-area: 1 / 1; }
+
+.tc-chat-jump span {
+  display: flex;
+  gap: 4px;
+  color: color-mix(in srgb, var(--td-text-color-secondary) 75%, var(--td-text-color-primary));
+}
+
+.tc-chat-jump i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.tc-chat-jump [data-running]:not(:hover, :focus-visible, :active) svg,
+.tc-chat-jump button:is(:hover, :focus-visible, :active) span {
+  opacity: 0;
+  transform: translateY(-3px) scale(.85);
+}
+
+@keyframes tc-jump-dot {
+  0%, 40%, 100% { transform: translateY(0); }
+  20% { transform: translateY(-2.5px); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .tc-chat-jump button { transition: width 160ms ease, box-shadow 160ms ease, scale 100ms ease; }
+  .tc-chat-jump button:active { scale: .94; }
+  .tc-chat-jump :is(svg, span) { transition: opacity 130ms ease, transform 160ms ease; }
+  .tc-chat-jump i { animation: tc-jump-dot 1.05s ease-in-out infinite; }
+  .tc-chat-jump i:nth-child(2) { animation-delay: 120ms; }
+  .tc-chat-jump i:nth-child(3) { animation-delay: 240ms; }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .tc-chat-jump::before { backdrop-filter: none; }
+}
+
 .tc-turn-rail {
   /* 线段是实心块，直接用文字色会显得比旁边细字更重；沿用「深度思考」的次级色并按比例降低浓度 */
   --tc-turn-marker: color-mix(in srgb, var(--td-text-color-secondary) 58%, transparent);

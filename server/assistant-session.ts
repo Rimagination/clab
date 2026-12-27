@@ -4,6 +4,7 @@ import path from 'node:path';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../shared/assistant-session.js';
 import type { AssistantModel } from '../shared/wechat.js';
 import { loadAssistantDefault } from './assistant-model.js';
+import { registry } from './agents/registry.js';
 import { getCachedDefaultModelForAgent } from './agents/modelCatalog.js';
 import { findDef } from './agents/definitions.js';
 import { createMessage, createMessages, createSession, getMessage, getMessagesBySession, getSession, updateSession, type DbSession, type DbMessageInput } from './db.js';
@@ -28,7 +29,8 @@ export function ensureAssistantSession(): DbSession {
   const now = new Date().toISOString();
   return createSession({
     id: ASSISTANT_SESSION_ID, title: ASSISTANT_SESSION_TITLE, kind: 'direct', pinned: 1,
-    agent_id: choice.agentId, model: model ?? '', cwd: assistantWorkspace(), permission_mode: 'plan',
+    agent_id: choice.agentId, model: model ?? '', cwd: assistantWorkspace(),
+    permission_mode: registry.canEnforce(choice.agentId,'plan') || !registry.canEnforce(choice.agentId,'default') ? 'plan' : 'default',
     sdk_session_id: null, agent_ids: null, orchestration: null, reasoning_effort: null, scenario_id: null,
     system_prompt: null, created_at: now, updated_at: now,
   });

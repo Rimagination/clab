@@ -5,9 +5,39 @@ type CodeLine = { number: number; text: string };
 export type ReviewRow = Partial<Record<ReviewSide, CodeLine>> & { changed: boolean };
 export type ReviewHunk = { key: string; start: number; end: number };
 
+export interface TurnEditSummary {
+  partial: boolean;
+  files: Array<{
+    id: string;
+    path: string;
+    added: number | null;
+    removed: number | null;
+    reverted: boolean;
+    partiallyReverted: boolean;
+  }>;
+}
+
 function lines(text: string | null) {
   if (!text) return [];
   return text.replace(/\r\n|\r/g, '\n').replace(/\n$/, '').split('\n');
+}
+
+// Count the same lines as the review pane. Large replacements outside the diff
+// budget have no reliable counts, so never report the entire file as rewritten.
+export function turnLineCounts(before: string | null, after: string | null) {
+  if (!before || !after) return { added: lines(after).length, removed: lines(before).length };
+  const oldLines = lines(before);
+  const newLines = lines(after);
+  const changes = Math.max(oldLines.length, newLines.length) <= 20_000
+    ? diffArrays(oldLines, newLines, { maxEditLength: 1_600, timeout: 40 }) : undefined;
+  if (!changes) return { added: null, removed: null };
+  let added = 0;
+  let removed = 0;
+  for (const change of changes) {
+    if (change.added) added += change.value.length;
+    if (change.removed) removed += change.value.length;
+  }
+  return { added, removed };
 }
 
 export function compareTurnFiles(before: string | null, after: string | null) {

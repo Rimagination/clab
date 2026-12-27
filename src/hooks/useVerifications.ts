@@ -30,9 +30,11 @@ export interface VerificationRow {
 
 const emptyRows: VerificationRow[] = [];
 const emptyIds = new Set<string>();
+const emptyRounds = new Map<string, string>();
 
 export function useVerifications(sessionId: string | null | undefined, pending?: boolean) {
-  const [data, setData] = useState<{ sessionId: string; rows: VerificationRow[]; reviewIds: ReadonlySet<string> }>();
+  const [data, setData] = useState<{ sessionId: string; rows: VerificationRow[]; reviewIds: ReadonlySet<string>;
+    reviewRounds: ReadonlyMap<string, string> }>();
   const request = useRef<AbortController | undefined>(undefined);
   const requestedSession = useRef<string | null | undefined>(undefined);
 
@@ -45,9 +47,11 @@ export function useVerifications(sessionId: string | null | undefined, pending?:
     try {
       const res = await api.get(`/api/verify/results?sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal });
       if (!res.ok) return;
-      const result = (await res.json()) as { verifications?: VerificationRow[]; reviewableMessageIds?: string[] };
+      const result = (await res.json()) as { verifications?: VerificationRow[]; reviewableMessageIds?: string[];
+        reviewRounds?: { id: string; roundId: string }[] };
       if (!controller.signal.aborted) setData({ sessionId, rows: result.verifications ?? emptyRows,
-        reviewIds: new Set(result.reviewableMessageIds) });
+        reviewIds: new Set(result.reviewableMessageIds),
+        reviewRounds: new Map(result.reviewRounds?.map(({ id, roundId }) => [id, roundId])) });
     } catch {
       // 拿不到就保持现状：验证结果不是主链路，不该因为它让聊天页报错
     }
@@ -62,5 +66,6 @@ export function useVerifications(sessionId: string | null | undefined, pending?:
   }, [sessionId]);
 
   return { rows: data?.sessionId === sessionId ? data?.rows ?? emptyRows : emptyRows,
+    reviewRounds: data?.sessionId === sessionId ? data?.reviewRounds ?? emptyRounds : emptyRounds,
     reviewIds: data?.sessionId === sessionId ? data?.reviewIds ?? emptyIds : emptyIds, refresh };
 }

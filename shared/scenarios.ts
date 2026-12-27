@@ -186,7 +186,7 @@ export const PERMISSION_MODE_LABEL: Record<PermissionMode, string> = {
   default: '默认模式',
   acceptEdits: '自动编辑',
   plan: '只读',
-  bypassPermissions: '全放行',
+  bypassPermissions: '完全访问',
 };
 
 /** 把类别列表拼成给用户看的文字，如「文件 / 命令」 */
@@ -202,20 +202,25 @@ export function describeTools(tools: readonly ScenarioTool[]): string {
  * 权限模式**时也能用（enforcementGap 的入参是整个场景，会话里没有场景
  * 可选，只有当前模式 + 会话绑定的 Agent）。
  *
- * 什么时候算缺口：
- *   - `plan`（只读）落不了地 → **安全性缺口**，必须提示；
- *   - `deviates` 里登记的模式（声称支持但实际换了行为）→ **功能性偏差**，必须提示；
- *   - 其他模式落不了地 → 只是「没有对应开关」，而那些模式的默认行为本就放行，
- *     提示它属于噪音（开发场景配 opencode 就是这种情况）。
+ * 纯文本通道没有本机工具需要审批。其余通道包含任何无法兑现的显式模式时都提示。
  */
 export function isModeGap(
   mode: PermissionMode,
   support: PermissionSupport | undefined
 ): boolean {
-  const modeEnforced = support?.enforced?.includes(mode) === true;
-  const deviates = support?.deviates?.includes(mode) === true;
-  if (modeEnforced && !deviates) return false;
-  return mode === 'plan' || deviates;
+  if (support?.textOnly) return false;
+  if (!support) return mode === 'plan';
+  if (support.deviates?.includes(mode)) return true;
+  return !support.enforced.includes(mode);
+}
+
+export function isPermissionMode(mode: unknown): mode is PermissionMode {
+  return typeof mode === 'string' && Object.hasOwn(PERMISSION_MODE_LABEL, mode);
+}
+
+export function blocksPermissionMode(mode: PermissionMode, support?: PermissionSupport): boolean {
+  if (!support || (mode === 'default' && support.externallyManaged)) return false;
+  return isModeGap(mode, support);
 }
 
 /** 能力矩阵的限制说明（没有就给人话兜底） */
@@ -258,7 +263,7 @@ export function enforcementGap(
   // ② 无限制 / 不限制危险能力：只关心权限模式
   if (!restrictsDangerousTools(scenario.tools)) {
     if (!modeGap) return null;
-    return `该 Agent 无法强制「${mode}」权限：${modeReason}。`;
+    return `该 Agent 无法强制「${PERMISSION_MODE_LABEL[mode]}」权限：${modeReason}。`;
   }
 
   // ③ 部分白名单（且确实在限制危险能力）：权限模式与工具白名单任一落不了地都要说
@@ -269,7 +274,7 @@ export function enforcementGap(
     parts.push(`该场景只允许「${describeTools(scenario.tools)}」类工具，但 ${reason}`);
   }
   if (modeGap) {
-    parts.push(`无法强制「${mode}」权限：${modeReason}`);
+    parts.push(`无法强制「${PERMISSION_MODE_LABEL[mode]}」权限：${modeReason}`);
   }
   return `${parts.join('；')}。`;
 }

@@ -80,18 +80,21 @@ export async function verifyOrganizer(page, base, alpha, beta, call) {
   await save();
   await row('collection').waitFor({ state: 'hidden' });
   await row('member').waitFor({ state: 'hidden' });
-  await button(panel, '已归档').click();
-  await row('member').waitFor();
-  await row('collection').waitFor();
-  await open();
+  await page.locator('[data-nav-rail] button[aria-label="设置"]').click();
+  await page.locator('[data-settings-section="archived"]').click();
+  const archive = page.locator('[data-archived-chats]');
+  const archivedRow = id => archive.locator('[data-conversation-item="' + id + '"]');
+  await archivedRow('member').waitFor();
+  await archivedRow('collection').waitFor();
+  await archive.locator('[data-organize-chats]').click();
   for (const id of ['member', 'collection']) await localItem(id).click();
   await save();
-  await row('collection').waitFor({ state: 'hidden' });
-  await button(panel, '会话').click();
+  await archivedRow('collection').waitFor({ state: 'hidden' });
+  await page.locator('[data-settings-close]').click();
   await row('member').waitFor();
   await row('collection').waitFor();
   assert.equal(new URL(page.url()).pathname, '/chat/same');
-  console.log('PASS batch archive and restore from sidebar with the active chat retained');
+  console.log('PASS batch archive from sidebar and restore from settings with the active chat retained');
 
   await page.goto(base + '/settings?section=workspace');
   const settings = page.locator('[data-auto-organize]');

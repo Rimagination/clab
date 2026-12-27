@@ -2,6 +2,7 @@ export type RuntimePhase = 'detecting' | 'idle' | 'checking' | 'installing' | 'v
 export interface AgentRuntime {
   id: string;
   source: string;
+  dependency?: 'node' | 'uv';
   phase: RuntimePhase;
   managed?: string;
   bundled?: boolean;
@@ -21,6 +22,14 @@ type ProbeEvidence = {
   version?: string;
   probeState?: string;
 };
+
+// A previous network or quota failure can recover. Retry installed agents in that
+// state, but do not send prompts to an unconfigured or signed-out integration.
+export function canBatchTest(agent: { kind: string; status: ProbeEvidence & { lastCanary?: { state: string } } }) {
+  const { status } = agent;
+  return agent.kind !== 'http' && status.lastCanary?.state !== 'checking' &&
+    (status.availability === 'ready' || (status.installed && ['unknown', 'unreachable'].includes(status.availability)));
+}
 
 // A desktop shortcut alone is not evidence of a usable runtime. Conversely,
 // a failed handshake must not lead to installing the same executable twice.

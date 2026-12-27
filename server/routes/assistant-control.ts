@@ -27,6 +27,7 @@ import { resolveModelForAgent } from '../model-routing.js';
 import { projectIdForCwd } from '../project-ownership.js';
 import { isSessionWorkActive, runHub } from '../run-hub.js';
 import { registerAssistantTaskRoutes } from '../assistant/task-tree.js';
+import { collectedDelegation, trackDelegation } from '../assistant/personal.js';
 import { deliverConversationTurn } from '../conversation-turn.js';
 import { AUTO_SESSION_TITLE } from '../../shared/session-title.js';
 import { errorTextOfBlocks, textOfBlocks, type Block } from '../../shared/blocks.js';
@@ -42,6 +43,8 @@ import {
   verifyCallerToken,
 } from '../assistant-control.js';
 import { relatedSessionIds, setDelegationLink } from '../assistant/session-links.js';
+import { assistantScope, delegationMode, permitMember, refreshAllowance, routeAssistant } from '../assistant/routing.js';
+import { currentPolicy } from '../assistant/policy.js';
 import {
   askCaller,
   canPeerAccessSession,
@@ -143,6 +146,14 @@ function parseDriftEntries(raw: unknown): {
 export function registerAssistantControlRoutes(app: Express): void {
   registerAssistantTaskRoutes(app);
   app.use(CLAB_CONTROL_BASE_PATH, requireAssistantControl);
+  app.use(CLAB_CONTROL_BASE_PATH, (req,res,next)=>{
+    const p=currentPolicy();
+    if (p && assistantScope(callerOf(res).sessionId)) {
+      if (!p.delegate) return res.status(403).json({error:'已关闭助理委派。'});
+      if (req.path==='/extensions/apply' && p.auto) return res.status(403).json({error:'自动选择模式下，请在 Clab 内手动确认扩展变更。'});
+    }
+    next();
+  });
 
   app.get(`${CLAB_CONTROL_BASE_PATH}/extensions/drift`, (_req, res) => {
     if (!callerOf(res).isAdmin) return res.status(403).json({ error: '扩展变化管理只对主控助理开放' });
@@ -194,8 +205,11 @@ export function registerAssistantControlRoutes(app: Express): void {
     try {
       registry.ensureProbedInBackground();
       const hidden = new Set(loadHiddenAgentIds());
+      const caller=callerOf(res).sessionId;
+      const level=delegationMode(caller);
       const agents = registry.list()
         .filter(agent => agent.capabilities.includes('chat') && !hidden.has(agent.id))
+        .filter(agent => !level || !permitMember(agent.id,level,true))
         .map(agent => ({
           id: agent.id,
           name: agent.name,
@@ -323,7 +337,12 @@ export function registerAssistantControlRoutes(app: Express): void {
         }
       }
 
-      res.json(snapshot());
+      const result = snapshot();
+      if (caller.isAdmin && !result.running && result.lastRunStatus === 'finished' &&
+          result.reply?.afterLastUser && typeof result.reply.id === 'string' && !result.pendingQuestions.length) {
+        collectedDelegation(sessionId, result.reply.id);
+      }
+      res.json(result);
     } catch (error) {
       console.error('[AssistantControl] 读取会话结果失败:', error);
       res.status(500).json({ error: '读取会话结果失败' });
@@ -332,7 +351,7 @@ export function registerAssistantControlRoutes(app: Express): void {
 
   app.post(`${CLAB_CONTROL_BASE_PATH}/sessions`, async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+    let agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
     if (!agentId || agentId.length > 100) {
       return res.status(400).json({ error: 'agentId 不能为空' });
     }
@@ -344,6 +363,19 @@ export function registerAssistantControlRoutes(app: Express): void {
     }
     if (body.cwd !== undefined && typeof body.cwd !== 'string') {
       return res.status(400).json({ error: 'cwd 必须是字符串' });
+    }
+    const callerId=callerOf(res).sessionId;
+    const policy=assistantScope(callerId) ? currentPolicy() : undefined;
+    const level=delegationMode(callerId);
+    if (level) {
+      if (agentId==='auto' && policy?.auto) {
+        const route=await routeAssistant(String(body.message ?? body.title ?? ''),level,undefined,getSession(callerId)?.agent_id ?? undefined);
+        if (!route?.choice) return res.status(409).json({error:'当前没有符合任务和预算的已授权成员。'});
+        agentId=route.choice.agent;
+      }
+      await refreshAllowance(agentId);
+      const denied=permitMember(agentId,level,true);
+      if (denied) return res.status(403).json({error:denied});
     }
     const agent = registry.hasAgent(agentId) ? registry.get(agentId) : undefined;
     if (!agent) return res.status(400).json({ error: `未知的 Agent：${agentId}` });
@@ -378,7 +410,7 @@ export function registerAssistantControlRoutes(app: Express): void {
         reasoning_effort: null,
         scenario_id: null,
         system_prompt: null,
-        permission_mode: null,
+        permission_mode: level ?? null,
         project_id: projectIdForCwd(cwd),
         created_at: now,
         updated_at: now,
@@ -406,6 +438,7 @@ export function registerAssistantControlRoutes(app: Express): void {
         onAccepted: () => {
           accepted = true;
           settle(true);
+          if (owner === ASSISTANT_SESSION_ID && ownerRun) trackDelegation(session.id);
         },
       }).then(outcome => {
         if (outcome.error) {

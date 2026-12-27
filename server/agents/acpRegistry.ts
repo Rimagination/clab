@@ -191,6 +191,8 @@ export interface AcpRegistryOptions {
   onDownload?: (bytes: number) => void;
   /** Built-in npm packages declare the exact CLI they expose, even when a package ships several. */
   builtinNpmCommand?: string;
+  /** Only the built-in Hermes adapter needs the optional ACP dependencies. */
+  builtinHermes?: boolean;
   dataDir?: string;
   registryUrl?: string;
   fetchImpl?: AcpRegistryFetch;
@@ -1681,7 +1683,8 @@ export function createAcpRegistry(options: AcpRegistryOptions = {}): AcpRegistry
       );
     }
     let executablePath: string | undefined;
-    for (const candidate of packageCommandCandidates(agent.id, identity.name)) {
+    const commands = options.builtinHermes ? ['hermes-acp'] : packageCommandCandidates(agent.id, identity.name);
+    for (const candidate of commands) {
       const found = resolveExecutable(path.join(binDirectory, candidate));
       if (found) {
         executablePath = found;
@@ -1741,9 +1744,16 @@ export function createAcpRegistry(options: AcpRegistryOptions = {}): AcpRegistry
     });
 
     const baseEnv: NodeJS.ProcessEnv = { ...process.env };
+    if (options.builtinNpmCommand || options.builtinHermes) {
+      for (const key of Object.keys(baseEnv)) {
+        if (/token|secret|password|api_?key|auth|^npm_|^node_options$|^node_path$|^electron_run_as_node$|^uv_|^pip_|^pythonpath$/i.test(key)) delete baseEnv[key];
+      }
+      baseEnv.npm_config_userconfig = path.join(packageRoot, '.clab-npmrc');
+      baseEnv.npm_config_cache = path.join(dataDir, 'npm-cache');
+    }
     let packageEnv: NodeJS.ProcessEnv;
     if (distribution === 'npx') {
-      const stripped = stripEnvKeyCaseInsensitive(baseEnv, 'npm_config_prefix', platform);
+      const stripped = stripEnvKeyCaseInsensitive(prependPath(baseEnv, managerBinDirectory(managerPath), platform), 'npm_config_prefix', platform);
       const normalized: NodeJS.ProcessEnv = {};
       for (const [key, value] of Object.entries(stripped)) {
         if (platform === 'win32' && key.toLowerCase() === 'path') {
@@ -1758,6 +1768,12 @@ export function createAcpRegistry(options: AcpRegistryOptions = {}): AcpRegistry
       packageEnv = baseEnv;
       setEnvValue(packageEnv, 'UV_TOOL_DIR', packageRoot, platform);
       setEnvValue(packageEnv, 'UV_TOOL_BIN_DIR', packageBinDirectory(agent, distribution), platform);
+      if (options.builtinHermes) {
+        packageEnv.UV_NO_CONFIG = '1';
+        packageEnv.UV_CACHE_DIR = path.join(dataDir, 'uv-cache');
+        packageEnv.UV_PYTHON_INSTALL_DIR = path.join(dataDir, 'uv-python');
+        packageEnv.UV_PYTHON_BIN_DIR = path.join(dataDir, 'uv-bin');
+      }
     }
 
     const discover = () =>
@@ -1785,7 +1801,10 @@ export function createAcpRegistry(options: AcpRegistryOptions = {}): AcpRegistry
         }
       );
     } else {
-      await runCommand(managerPath, ['tool', 'install', '--force', packageSpec], {
+      const installArgs = options.builtinHermes
+        ? ['--python', '3.11', '--default-index', 'https://pypi.org/simple', packageSpec.replace('hermes-agent==', 'hermes-agent[acp]==')]
+        : [packageSpec];
+      await runCommand(managerPath, ['tool', 'install', '--force', ...installArgs], {
         env: installEnv,
         timeoutMs: PACKAGE_INSTALL_TIMEOUT_MS,
         truncatedReason: 'install_failed',

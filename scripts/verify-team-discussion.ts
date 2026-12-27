@@ -50,6 +50,19 @@ async function simulate(request: Partial<OrchestrationInput> = {},
 }
 
 {
+  const members = [...roster,'searcher'];
+  const gap = (c:Call) => c.id==='searcher' ? '核对记录。'+'材料'.repeat(2500)+' https://example.org/source' : '缺少证据，待核实。';
+  const result = await simulate({members},gap,{canSearch:id=>id==='searcher'});
+  assert.deepEqual(result.calls.map(c=>c.id),[...members,'qoder']);
+  assert.match(result.calls[3].prompt,/补查证据/);
+  assert.match(result.calls.at(-1)!.prompt,/https:\/\/example.org\/source/);
+  const aligned = await simulate({members},()=> '支持实施。');
+  assert.deepEqual(aligned.calls.map(c=>c.id),[...roster,'qoder']);
+  const all = await simulate({members,prompt:'请每位成员各自评价'},()=> '支持实施。');
+  assert.deepEqual(all.calls.map(c=>c.id),[...members,'qoder']);
+  console.log('PASS evidence gap recruits a searcher, late citations, convergence and explicit full participation');
+}
+{
   let opened = 0, concurrent = false;
   const r = await simulate({}, async call => {
     if (call.round === 1) {
@@ -110,7 +123,13 @@ async function simulate(request: Partial<OrchestrationInput> = {},
   assert.match(r.calls.at(-1)!.prompt, /证据不足时保留分歧/);
   assert.match(r.calls.at(-1)!.prompt, /不得声称所有成员已经达成一致/);
   const repeated = await simulate({ maxTurns: 30 }, () => '证据不足。');
-  assert.equal(repeated.calls.length, 6);
+  assert.equal(repeated.calls.length, 4);
+  assert.equal(repeated.events.length, 0);
+  assert.match(repeated.calls.at(-1)!.prompt, /没有进行交叉质询/);
+  const aligned = await simulate({}, c => '支持上线，证据来自' + c.id);
+  assert.equal(aligned.calls.length, 4);
+  const requested = await simulate({prompt:'请互相质询'}, () => '支持上线。');
+  assert.equal(requested.calls.length, 6);
   const disputed = await simulate({ maxTurns: 6 }, c => c.phase === 'converge' ? '所有成员都同意。'
     : c.round === 2 && c.id === 'qoder' ? '证据不足，尚需反例。' : defaults(c));
   assert.match(disputed.notes.join(), /保留这一分歧/);

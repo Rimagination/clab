@@ -22,9 +22,10 @@
 import './lib/temp-data-dir.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { findDef } from '../server/agents/definitions.js';
+import { findDef, createCodexLineageMapper } from '../server/agents/definitions.js';
 import { createProvider } from '../server/agents/adapters/index.js';
 import { CodexSdkAdapter, bundledBinary, createCodexBinaryResolver } from '../server/agents/adapters/codex-sdk.js';
+import { CodexWorkerPool } from '../server/agents/adapters/codex-worker.js';
 import { SdkAdapter } from '../server/agents/adapters/sdk.js';
 import { codexSandboxFor } from '../server/agents/permissions.js';
 import { resolveModelForAgent, PLATFORM_DEFAULT_MODEL } from '../server/model-routing.js';
@@ -75,6 +76,13 @@ function read(rel: string): string {
 // ───────────────────── [1] 定义 / 工厂 / 沙箱映射 ─────────────────────
 console.log('\n[1] 定义表与工厂：codex 真的走 CodexSdkAdapter');
 {
+  const map = createCodexLineageMapper('Codex');
+  const item = { type: 'image_generation', id: 'illustration-1', result: 'private-binary-data' };
+  const started = map({ type: 'item.started', item });
+  const completed = map({ type: 'item.completed', item });
+  ok(!Array.isArray(started) && started?.type === 'tool' && started.name === 'ImageGeneration' &&
+    !Array.isArray(completed) && completed?.type === 'tool_result' && started.id === completed.toolId &&
+    !JSON.stringify([started,completed]).includes(item.result), '生图步骤正确配对，不把图像写入进度');
   const def = findDef('codex');
   ok(def?.descriptor.kind === 'sdk', 'codex → kind=sdk', String(def?.descriptor.kind));
   ok(def?.sdk?.provider === 'codex', 'codex → sdk.provider=codex', String(def?.sdk?.provider));
@@ -188,6 +196,13 @@ console.log('\n[3] Windows 运行组件发现与状态标签');
       run: async () => packageFound,
     });
     ok(await locateStore() === storeBinary, '无内置组件且 PATH 未收录时，仍能找到 Microsoft Store 版');
+    for (const layout of ['ChatGPT.app/Contents/Resources/codex-cli/bin', 'ChatGPT.app/Contents/Resources', 'Codex.app/Contents/Resources']) {
+      const locateMac = createCodexBinaryResolver({
+        ...fixtures, platform: 'darwin',
+        find: (command, dirs = []) => command === 'codex' && dirs.some(dir => dir.endsWith(path.normalize(layout))) ? layout : null,
+      });
+      ok(await locateMac() === layout, 'macOS 桌面程序路径 ' + layout);
+    }
 
     const scenarios: Array<[ExecResult, string, string]> = [
       [noPackage, 'not-installed', '未安装'],
@@ -206,6 +221,44 @@ console.log('\n[3] Windows 运行组件发现与状态标签');
   } finally {
     if (overrides !== undefined) process.env.CLAB_CODEX_SDK_BIN = overrides;
   }
+}
+
+// Exercise the real worker and stdio transport against an offline app-server.
+// The fixture only completes the original turn after receiving a matching steer.
+{
+  const cwd = process.env.CLAB_DATA_DIR!;
+  fs.writeFileSync(path.join(cwd, 'app-server'), `
+    const lines = require('node:readline').createInterface({input:process.stdin});
+    const send = frame => console.log(JSON.stringify({jsonrpc:'2.0', ...frame}));
+    let started = false;
+    lines.on('line', line => {
+      const {id,method,params} = JSON.parse(line);
+      if (method === 'initialize') send({id,result:{}});
+      else if (method === 'initialized') return;
+      else if (method === 'thread/start') send({id,result:{thread:{id:'test-thread'},approvalPolicy:'never',sandbox:{type:'readOnly'}}});
+      else if (method === 'turn/start' && !started) {
+        started = true;
+        send({id,result:{turn:{id:'test-turn'}}});
+        send({method:'item/agentMessage/delta',params:{threadId:'test-thread',turnId:'test-turn',itemId:'one',delta:'working'}});
+      } else if (method === 'turn/steer' && started && params.threadId === 'test-thread' &&
+                 params.expectedTurnId === 'test-turn' && params.input[0].text === '包括其他错误') {
+        send({id,result:{turnId:'test-turn'}});
+        send({method:'turn/completed',params:{threadId:'test-thread',turn:{id:'test-turn',status:'completed'}}});
+      } else process.exit(2);
+    });
+  `);
+  const workers = new CodexWorkerPool();
+  const steering: import('../server/agents/types.js').ActiveSteering = {};
+  let sent: Promise<void> | undefined;
+  try {
+    const result = await workers.run(process.execPath, {
+      cwd, sessionId: 'steer', chatKind: 'direct', permissionMode: 'plan', prompt: '继续找', steering,
+    }, '继续找', AbortSignal.timeout(8000), event => {
+      if (event.type === 'text') sent = steering.submit?.('包括其他错误');
+    });
+    await sent;
+    ok(!!sent && result?.turnId === 'test-turn' && !steering.submit, '运行中向原线程和原轮次引导，完成后移除接收器');
+  } finally { workers.dispose(); }
 }
 
 // ───────────────────── [4] 实跑（可选） ─────────────────────

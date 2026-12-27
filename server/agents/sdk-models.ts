@@ -25,6 +25,7 @@
  *
  * ⚠️ `credits` 不是美元，别换算成价格；它是平台自己的计费倍率，原样展示。
  */
+import { effortLabel, nativeEffort } from '../../shared/model-effort.js';
 import type { ModelOption } from './modelCatalog.js';
 import type { DeclaredModels } from './wbProductConfig.js';
 
@@ -42,6 +43,7 @@ export interface SdkRawModel {
   maxOutputTokens?: number;
   supportsImages?: boolean;
   supportsReasoning?: boolean;
+  reasoning?: { effort?: string; supportedEfforts?: readonly string[] };
   supportsToolCall?: boolean;
   onlyReasoning?: boolean;
   isDefault?: boolean;
@@ -165,10 +167,16 @@ export function mapSdkModels(raw: unknown[], declared?: DeclaredModels | null): 
     const credits = parseCredits(m.credits) ??
       (fallback && !fallback.disabled ? parseCredits(fallback.credits) : null);
     const suffix = suffixById.get(id);
+    const efforts = m.reasoning?.supportedEfforts;
+    const levels = Array.isArray(efforts)
+      ? [...new Set(efforts)].filter(value => nativeEffort('workbuddy', value)).map(value => ({ value, label: effortLabel(value, value) }))
+      : undefined;
     models.push({
       modelId: id,
       name: `${m.name || id}${suffix ? ` (${suffix})` : ''}`,
       description: describeSdkModel(m),
+      ...(m.supportsReasoning === false || levels?.length === 0 ? { supportsReasoning: false }
+        : levels ? { reasoning: { levels, defaultLevel: m.reasoning?.effort } } : {}),
       tag: credits === null ? undefined : credits === 0 ? '限时免费' : '付费',
       multiplier: credits === null ? undefined : fmtMultiplier(credits),
     });

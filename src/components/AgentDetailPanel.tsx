@@ -1,3 +1,5 @@
+import { AssistantHandoffButton } from './AssistantHandoff';
+import { findListedModel, modelName, uniqueCatalogModels } from '../modelPresentation';
 import {
   ChevronDown,
   ChevronLeft,
@@ -14,6 +16,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import { useNavigate } from 'react-router-dom';
 import { MessagePlugin } from 'tdesign-react';
 import { AgentRuntimeSetup } from './AgentRuntimeSetup';
+import { useRuntime } from '../agentRuntimes';
+import { agentCatalogKey } from '../agentModels';
 import { RemarkDialog } from './RemarkDialog';
 import { setAgentRemark, useAgentRemarks } from '../agentRemarks';
 import { AgentAvatar } from './AgentAvatar';
@@ -37,6 +41,7 @@ import {
   type RegisteredAgent,
 } from '../types';
 import { useTranslation } from '../i18n';
+import { MiMoDesktopSessions } from './MiMoDesktopSessions';
 
 interface AgentDetailPanelProps {
   agent: RegisteredAgent;
@@ -127,6 +132,7 @@ export function AgentDetailPanel({
   const [editingName, setEditingName] = useState(false);
   const remark = useAgentRemarks()[agent.id];
   const canChat = entry === 'chat';
+  const personalEntry = personalAccountAgent && agentEntryAction(personalAccountAgent);
   const statusLabel = t(contactStatusKey(agent) as never);
 
   const detailColRef = useRef<HTMLDivElement>(null);
@@ -141,6 +147,8 @@ export function AgentDetailPanel({
   const [uploadingLogo, setUploadingLogo] = useState(false);
   const logoInputRef = useRef<HTMLInputElement>(null);
   const [loginAgent, setLoginAgent] = useState<RegisteredAgent | null>(null);
+  const runtime = useRuntime(agent.id);
+  const [setupId, setSetupId] = useState<string>();
 
   const [stats, setStats] = useState<CardStats | null>(null);
   const [probing, setProbing] = useState(false);
@@ -148,6 +156,7 @@ export function AgentDetailPanel({
   const [modelInfo, setModelInfo] = useState<CardModels | null>(null);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelEpoch, setModelEpoch] = useState(0);
+  const catalogKey = agentCatalogKey(agent);
   const [modelAnchor, setModelAnchor] = useState<DOMRect | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
   const [savedDefault, setSavedDefault] = useState<string>(() => getAgentDefaultModels()[agent.id] ?? '');
@@ -179,7 +188,7 @@ export function AgentDetailPanel({
           ? data.source
           : 'unknown';
         setModelInfo({
-          models: Array.isArray(data.models) ? (data.models as Model[]) : [],
+          models: Array.isArray(data.models) ? uniqueCatalogModels(data.models) : [],
           configured: Array.isArray(data.configured) ? (data.configured as CliConfiguredModel[]) : [],
           defaultModel: typeof data.defaultModel === 'string' ? data.defaultModel : '',
           selectable: data.selectable !== false,
@@ -193,7 +202,7 @@ export function AgentDetailPanel({
         if (alive) setModelsLoading(false);
       });
     return () => { alive = false; };
-  }, [agent.id, modelEpoch]);
+  }, [agent.id, catalogKey, modelEpoch]);
 
   useEffect(() => {
     setOpenFolds(defaultOpenFolds(agent, setupFocus));
@@ -217,7 +226,10 @@ export function AgentDetailPanel({
         : section === 'key'
           ? '[data-agent-credential-inline] input:not([type="hidden"]), [data-agent-credential-inline] button, [data-agent-credential-inline]'
           : '[data-agent-login-btn], [data-agent-login-guide], [data-agent-credential-inline] input, [data-agent-credential-inline], [data-agent-install] button, [data-agent-connection]';
-      const target = scope.querySelector<HTMLElement>(selector) ??
+      const keyInput = section === 'key' ? scope.querySelector<HTMLInputElement>(
+        '[data-agent-credential-inline] input[type="password"]:not(:disabled)'
+      ) : null;
+      const target = keyInput ?? scope.querySelector<HTMLElement>(selector) ??
         column.querySelector<HTMLElement>('[data-agent-connection]');
       const details = target?.closest('details');
       if (details && !details.open) details.open = true;
@@ -225,6 +237,33 @@ export function AgentDetailPanel({
       target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     });
   }, []);
+
+  // Only continue an explicit install in this card. Background checks, old receipts,
+  // cancelled installs and switching contacts must never open a browser.
+  useLayoutEffect(() => {
+    setSetupId(undefined);
+    const start = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === agent.id) setSetupId(agent.id);
+    };
+    window.addEventListener('clab:agent-install-started', start);
+    return () => window.removeEventListener('clab:agent-install-started', start);
+  }, [agent.id]);
+
+  useEffect(() => {
+    if (setupId !== agent.id) return;
+    if (!runtime || runtime.phase === 'failed' || runtime.phase === 'cancelled') {
+      setSetupId(undefined);
+      return;
+    }
+    if (runtime.phase !== 'idle') return;
+    if (!agent.status.installed || entry === 'install') {
+      const timeout = window.setTimeout(() => setSetupId(undefined), 10000);
+      return () => window.clearTimeout(timeout);
+    }
+    setSetupId(undefined);
+    if (entry === 'login' && agent.login) setLoginAgent(agent);
+    else if (entry === 'key' || entry === 'login') focusConnection(entry);
+  }, [agent, entry, focusConnection, runtime, setupId]);
 
   useLayoutEffect(() => {
     if (!setupFocus) return;
@@ -262,10 +301,10 @@ export function AgentDetailPanel({
   const effectiveModelId = savedDefault || modelInfo?.defaultModel || '';
   const manualModel = modelInfo?.manual ?? false;
   const readonlyModel = modelInfo ? !manualModel && !(modelInfo.selectable && (modelInfo.models.length > 0 || modelInfo.configured.length > 0)) : false;
-  const matchedModel = modelInfo?.models.find(m => m.modelId === effectiveModelId);
+  const matchedModel = findListedModel(modelInfo?.models, effectiveModelId);
   const matchedConfigured = modelInfo?.configured.find(m => m.id === effectiveModelId);
   const modelDisplayName = effectiveModelId
-    ? (manualModel && effectiveModelId === savedDefault ? effectiveModelId : matchedModel?.name || matchedConfigured?.label || effectiveModelId)
+    ? modelName(effectiveModelId, matchedModel?.name || matchedConfigured?.label)
     : t(modelInfo && (modelInfo.selectable || modelInfo.configured.length > 0 || manualModel) ? 'chat.input.chooseModel' : 'chat.input.configureModels');
 
   const formatDuration = (ms: number | null | undefined): string => {
@@ -337,13 +376,6 @@ export function AgentDetailPanel({
         onReprobe={key === 'conn' ? onReprobe : undefined}
         onOpenCredential={key === 'conn' ? onOpenCredential : undefined}
         onStartChat={key === 'conn' ? onStartConnectedAgent : undefined}
-        onPersonalAccountLogin={key === 'conn' && personalAccountAgent && onSelectAgent ? () => {
-          if (personalAccountAgent.login && personalAccountAgent.status.installed) {
-            setLoginAgent(personalAccountAgent);
-          } else {
-            onSelectAgent(personalAccountAgent.id, 'install');
-          }
-        } : undefined}
       />
 
       {key === 'tech' && (
@@ -585,9 +617,11 @@ export function AgentDetailPanel({
                     </span>
                   )}
                 </div>
-                <div className="mt-1.5 flex items-center gap-1.5 text-body" style={{ color: meta.color }}>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-body" style={{ color: meta.color }}>
                   <StatusDot color={meta.dot} shape={meta.dotShape} size={8} statusLabel={meta.label} />
                   {statusLabel}
+                  {meta.key !== 'ready' && <AssistantHandoffButton kind="agent"
+                    items={[agent.name + ' (' + agent.id + ')  ' + statusLabel + '  ' + (agent.diagnostic?.class ?? avail)]} />}
                 </div>
                 {agent.description && (agent.custom || !/\b(?:CLI|SDK|ACP)\b/i.test(agent.description)) && (
                   <p
@@ -595,12 +629,41 @@ export function AgentDetailPanel({
                     style={{ color: 'var(--td-text-color-secondary)' }}
                     data-profile-description
                   >
-                    {agent.description}
+                    {agent.id === 'mimo-desktop' ? t('mimo.description') : agent.description}
                   </p>
                 )}
               </div>
             </div>
 
+            {agent.id === 'gemini' && !agent.custom && (
+              <section className="min-w-0 space-y-2 px-4 pb-4" data-gemini-access>
+                <p className="text-secondary leading-5 text-[var(--td-text-color-secondary)]">
+                  {t('agentDetail.geminiAccess')}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {personalAccountAgent && onSelectAgent && (
+                    personalEntry === 'chat' && personalAccountAgent.status.availability === 'ready'
+                      ? <button type="button" className="tc-btn-secondary" onClick={() => onStartChat(personalAccountAgent.id)}>
+                          {t('agentDetail.antigravityChat')}
+                        </button>
+                      : personalEntry === 'login' && personalAccountAgent.login && personalAccountAgent.status.installed
+                        ? <button type="button" className="tc-btn-secondary" onClick={() => setLoginAgent(personalAccountAgent)}>
+                            {t('agentDetail.googlePersonalLogin')}
+                          </button>
+                        : <button type="button" className="tc-btn-secondary" onClick={() => onSelectAgent(personalAccountAgent.id)}>
+                            {t('agentDetail.openAntigravity')}
+                          </button>
+                  )}
+                  <button type="button" className="tc-btn-secondary"
+                    onClick={() => window.open('https://gemini.google.com/app', '_blank', 'noopener,noreferrer')}>
+                    {t('agentDetail.openGeminiWeb')}
+                  </button>
+                  {entry === 'key' && <button type="button" className="tc-btn-secondary" onClick={() => focusConnection('key')}>
+                    {t('contacts.fillKey')}
+                  </button>}
+                </div>
+              </section>
+            )}
             <AgentRuntimeSetup agent={agent} />
             {entry !== 'install' && <>
             <div className="grid grid-cols-3 gap-2 px-4 pb-4 sm:gap-2.5" data-profile-stats>
@@ -626,6 +689,7 @@ export function AgentDetailPanel({
 
             {/* 平铺信息行：左标签右值 */}
             <div className="tc-profile-flat-rows" style={{ borderTop: '1px solid var(--tc-edge)' }}>
+              {agent.id === 'mimo-desktop' ? <MiMoDesktopSessions revision={modelEpoch} /> : (
               <div
                 className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3"
                 data-profile-default-model
@@ -648,6 +712,7 @@ export function AgentDetailPanel({
                 >
                   {effectiveModelId && (
                     <ModelAvatar
+                      agentId={agent.id}
                       id={effectiveModelId}
                       name={modelDisplayName}
                       provider={matchedModel?.providerName}
@@ -658,14 +723,14 @@ export function AgentDetailPanel({
                   {modelsLoading && <LoaderCircle size={13} className="shrink-0 motion-safe:animate-spin" aria-hidden="true" />}
                   <ChevronDown size={14} className="shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} aria-hidden="true" />
                 </button>
-              </div>
+              </div>)}
 
               <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3" data-profile-transport>
                 <span className="shrink-0 text-body" style={{ color: 'var(--td-text-color-secondary)' }}>
                   {t('contacts.accessMethod')}
                 </span>
                 <span className="min-w-0 break-words text-right text-body" style={{ color: 'var(--td-text-color-primary)' }}>
-                  {agent.kind === 'http' || agent.custom ? kindLabel(agent.status.transport ?? agent.kind, t('agentDetail.apiConnection')) : t('contacts.runtimeLocal')}
+                  {agent.kind === 'http' || agent.kind === 'mcp' || agent.custom ? kindLabel(agent.status.transport ?? agent.kind, t('agentDetail.apiConnection')) : t('contacts.runtimeLocal')}
                 </span>
               </div>
 
@@ -766,17 +831,17 @@ export function AgentDetailPanel({
                   {t('contacts.newChatFull')}
                 </button>
               )}
-              {entry === 'login' && agent.login && (
+              {entry !== 'install' && agent.login && (
                 <button
                   type="button"
-                  className="tc-btn-brand"
+                  className={entry === 'login' ? 'tc-btn-brand' : 'tc-btn-secondary'}
                   data-agent-open-login
                   onClick={() => setLoginAgent(agent)}
                 >
                   {t(agent.id === 'qoder' ? qoderLoginLabel : 'contacts.login')}
                 </button>
               )}
-              {entry !== 'install' && !canChat && !(entry === 'login' && agent.login) && (
+              {agent.id !== 'mimo-desktop' && entry !== 'install' && !canChat && !(entry === 'login' && agent.login) && !(agent.id === 'gemini' && !agent.custom && entry === 'key') && (
                 <button
                   type="button"
                   className="tc-btn-brand"
@@ -822,6 +887,7 @@ export function AgentDetailPanel({
 
       {modelAnchor && modelInfo && (
         <ModelSelectPopup
+          agentId={agent.id}
           models={modelInfo.models}
           configuredModels={modelInfo.configured}
           value={effectiveModelId}

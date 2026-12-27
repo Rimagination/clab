@@ -1,11 +1,11 @@
+import type { PermissionMode } from './agents/types.js';
 import { registry } from './agents/registry.js';
-import { canEnforce } from './agents/permissions.js';
 import type { AgentTurnResult } from './orchestrator.js';
 import type { GroupDecision } from '../shared/smart-group.js';
 
 export function availableForPlanning(id: string) {
   return registry.get(id)?.status.availability === 'ready' &&
-    (registry.supportsIsolatedReview(id) || canEnforce(id,'plan'));
+    (registry.supportsIsolatedReview(id) || registry.canEnforce(id,'plan'));
 }
 
 // Only the current group can supply the planner and executor. No free-form
@@ -32,11 +32,12 @@ export async function inferGroupDecision(text:string, members:string[], lead:str
   } catch { return; }
 }
 
-export function matchSingle(decision:GroupDecision, members:string[], lead:string, planOnly:boolean) {
+export function matchSingle(decision:GroupDecision, members:string[], lead:string, mode:PermissionMode) {
   const skill=decision.skill;
-  if (!skill) return lead;
-  return [lead,...members].find(id=>{
+  if (!skill && !decision.followUp && !registry.modeError(lead, mode)) return lead;
+  const ready = [lead,...members].filter(id=>{
     const a=registry.get(id);
-    return a?.status.availability==='ready' && a.capabilities.includes(skill) && (!planOnly || canEnforce(id,'plan'));
-  }) ?? lead;
+    return a?.status.availability==='ready' && !registry.modeError(id, mode);
+  });
+  return (skill && ready.find(id=>registry.get(id)?.capabilities.includes(skill))) ?? (decision.followUp || !ready.includes(lead) ? ready[0] ?? lead : lead);
 }

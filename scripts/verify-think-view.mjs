@@ -24,7 +24,7 @@ import { extname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_UI_CHECK_DIST || join(ROOT, 'dist');
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -122,6 +122,7 @@ const LIVE_EVENTS = [
   { seq: 21, type: 'run_end', runId: 'r-live', status: 'ok', durationMs: 2400 },
 ];
 
+let resumeTool;
 const failures = [];
 let total = 0;
 function ok(cond, label, detail) {
@@ -142,8 +143,11 @@ const server = createServer(async (req, res) => {
         let i = 0;
         const tick = () => {
           if (i >= LIVE_EVENTS.length) return res.end();
-          res.write(sse([LIVE_EVENTS[i++]]));
-          setTimeout(tick, 120);
+          const event = LIVE_EVENTS[i++];
+          res.write(sse([event]));
+          // 浏览器已看到运行中的命令后再发结束帧，避免繁忙时两帧合并、漏测折叠状态。
+          if (event.type === 'block_open' && event.block.id === 'lv-tool') resumeTool = tick;
+          else setTimeout(tick, 120);
         };
         tick();
       });
@@ -216,7 +220,7 @@ const preFoldState = await page.evaluate(() => {
   });
   return out;
 });
-const summaryAll = page.locator('[data-flow-summary]');
+const summaryAll = page.locator('button[data-flow-summary]');
 const sumAllCount = await summaryAll.count();
 for (let i = 0; i < sumAllCount; i++) {
   if ((await summaryAll.nth(i).getAttribute('aria-expanded')) !== 'true') await summaryAll.nth(i).click();
@@ -241,14 +245,16 @@ ok(states.redacted.filter(Boolean).length === 1, 'redacted 思考显示「已隐
 console.log('\n[2] 展开策略：正文出现就折叠上面的');
 const foldVals = preFoldState;
 ok(foldVals.length >= 5, '有 5 条以上流程', String(foldVals.length));
-ok(foldVals.filter(v => v.hasAnswer).every(v => v.aria === 'false'), '有正文的流程全部折叠');
-ok(foldVals.some(v => !v.hasAnswer && v.aria === 'true'), '无正文的流程（m6）展开');
+ok(foldVals.filter(v => v.hasAnswer).every(v => v.aria === 'false' || v.aria === null), '有正文的流程默认不展开');
+ok(await page.locator('[data-flow-row="b7-think"] button, [data-flow-row="b7-think"] .pf-chev').count() === 0, '已隐去的思考无虚假展开入口');
+ok(foldVals.some(v => !v.hasAnswer && v.aria === 'false'), '无正文的流程（m6）同样默认收起');
 
 // ── [3] 思考行视觉契约：左竖线正文 + 13px secondary ───────────────────
 console.log('\n[3] 思考行与正文视觉契约');
-// 流程已在 [1] 全部展开，直接点开 b1-think 看正文
+// 单条思考在 [1] 已点击一次，不应再需要第二次展开。
 const noteRow = page.locator('[data-flow-row="b1-think"]');
-await noteRow.locator('.pf-step-head').click();
+ok(await noteRow.locator('button[aria-expanded]').count() === 1 && await noteRow.locator('[data-flow-think-note]').isVisible(), '单条思考一次展开，只有一个开关');
+ok(await noteRow.locator('.pf-step-head, .lucide-brain').count() === 0, '无第二层标题和大脑图标');
 await page.waitForTimeout(250);
 
 const note = await page.evaluate(() => {
@@ -280,8 +286,10 @@ if (note) {
   ok(note.fontSize === '13px', '正文 13px', note.fontSize);
   ok(note.fontStyle === 'normal', '正体', note.fontStyle);
   ok(note.color === note.secondary, '正文 = secondary（读令牌）', note.color);
-  ok(note.borderLeftWidth === '2px' && note.borderLeftStyle === 'solid', '左竖线 2px（参考页形态）', note.borderLeftWidth + ' ' + note.borderLeftStyle);
-  ok(Math.abs(note.lineHeight - 1.7) < 0.02, '行高 1.7', note.lineHeight.toFixed(2));
+  ok(note.borderLeftWidth === '1px' && note.borderLeftStyle === 'solid', '只保留 1px 左细线', note.borderLeftWidth + ' ' + note.borderLeftStyle);
+  ok(Math.abs(note.lineHeight - 1.6) < 0.02, '行高 1.6', note.lineHeight.toFixed(2));
+  const innerSize = await noteRow.locator('t-chat-md-content [part~="md_p"]').first().evaluate(el => getComputedStyle(el).fontSize);
+  ok(innerSize === '13px', '实际 Markdown 段落是 13px', innerSize);
 }
 
 // ── [4] 思考行头部：动词 + 耗时 ─────────────────────────────────────
@@ -295,7 +303,7 @@ const thinkHead = await page.evaluate(() => {
   }));
 });
 const b1 = thinkHead.find(x => x.id === 'b1-think');
-ok(b1 != null && b1.verb.includes('深度思考'), '思考行动词是「深度思考」', b1?.verb);
+ok(b1 != null && b1.verb === '思考', '单条思考只有一个短标题', b1?.verb);
 ok(b1 != null && b1.meta === '4.8s', '完成思考挂真实耗时', b1?.meta);
 
 // ── [5] 深色主题：思考正文跟随主题 ──────────────────────────────────
@@ -336,6 +344,10 @@ for (let i = 0; i < 46; i++) {
       pill: lastFlow?.getAttribute('data-flow-pill') ?? null,
     };
   }));
+  if (live.at(-1).pill === 'tool' && resumeTool) {
+    resumeTool();
+    resumeTool = undefined;
+  }
   await page.waitForTimeout(80);
 }
 
@@ -347,16 +359,16 @@ ok(
   live.find(s => s.pill === 'thinking')?.pill ?? '（没抓到）'
 );
 ok(
-  live.some(s => s.flowAria === 'true'),
-  '工具跑起来时摘要线展开',
-  String(live.some(s => s.flowAria === 'true'))
+  live.some(s => s.pill === 'tool' && s.flowAria === 'false') && !live.some(s => s.flowAria === 'true'),
+  '工具运行时摘要保持收起',
+  live.filter(s => s.pill === 'tool').map(s => s.flowAria).join(',')
 );
 const idx = live.findIndex(s => s.streaming === '1' && s.revealed > 0);
 ok(idx > 0, '取到「正文已有字」的采样点', String(idx));
 const afterText = idx > 0 ? live.slice(idx) : [];
 ok(
   afterText.length > 0 && afterText.every(s => s.flowAria === null || s.flowAria === 'false'),
-  '正文一出字，上方摘要线立即折叠',
+  '正文出现时，上方摘要保持折叠',
   afterText.map(s => s.flowAria).join(',')
 );
 

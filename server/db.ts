@@ -19,6 +19,7 @@ import type {
 } from '../shared/capabilities.js';
 import { capabilityKeyString } from '../shared/capabilities.js';
 import { SCENARIOS } from '../shared/scenarios.js';
+import { conversationExcerpt } from '../shared/conversation-preview.js';
 
 // 路径推导已拆到 `paths.ts`（无副作用），这里只做 re-export：
 // 既有 `import { dataDirPath } from './db.js'` 的调用点无需改动，
@@ -104,6 +105,28 @@ db.exec(`
 
   -- 为会话 ID 创建索引
   CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
+  CREATE INDEX IF NOT EXISTS idx_messages_session_time ON messages(session_id, created_at);
+
+  -- 只记录新交付的回复。清空记录或撤回消息时随原消息删除。
+  CREATE TABLE IF NOT EXISTS unread_replies (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE
+  );
+
+  -- Private native session checkpoints. Never include these in a chat export or fork.
+  CREATE TABLE IF NOT EXISTS group_member_sessions (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    prompt_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    reply_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+    history_hash TEXT NOT NULL,
+    token TEXT,
+    fallback_id TEXT,
+    PRIMARY KEY(session_id, agent_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_member_prompt ON group_member_sessions(prompt_id);
+  CREATE INDEX IF NOT EXISTS idx_member_reply ON group_member_sessions(reply_id);
 
   -- 一次成功的用户切换（模型或 Agent）。单独成表，不混进 messages：
   -- 切换是会话时间线上的只读状态，不是可导出、可计数的聊天消息。
@@ -462,6 +485,7 @@ function ensureColumn(table: string, column: string, ddl: string): void {
 
 // 历史库迁移：以下列在老库里都不存在，逐个补齐（可安全重复执行）
 ensureColumn('sessions', 'sdk_session_id', 'sdk_session_id TEXT');
+ensureColumn('chat_followups', 'group_options', 'group_options TEXT');
 ensureColumn('group_state', 'resolved_at', 'resolved_at TEXT');
 ensureColumn('sessions', 'agent_id', 'agent_id TEXT');
 // 群聊三列。kind 用 NOT NULL DEFAULT，老会话自动落成 'direct'，语义正确。
@@ -469,6 +493,7 @@ ensureColumn('sessions', 'kind', "kind TEXT NOT NULL DEFAULT 'direct'");
 ensureColumn('sessions', 'agent_ids', 'agent_ids TEXT');
 ensureColumn('sessions', 'orchestration', 'orchestration TEXT');
 ensureColumn('sessions', 'group_reply_owner', 'group_reply_owner TEXT');
+ensureColumn('sessions', 'group_auto_review', 'group_auto_review INTEGER NOT NULL DEFAULT 0');
 // 只迁移群默认模式，保留协调人、分工和历史消息中的点名记录。
 db.exec("UPDATE sessions SET orchestration = 'dispatch' WHERE kind = 'group' AND orchestration = 'mention'");
 // P4：工作目录 + 场景绑定。老会话这三列不存在，补齐后为 NULL（= 未指定），语义正确。
@@ -497,6 +522,26 @@ ensureColumn('verifications', 'workspace_version', 'workspace_version TEXT');
  * NULL 才有地方放。`pinned` 那种布尔位才需要 NOT NULL。
  */
 ensureColumn('sessions', 'permission_mode', 'permission_mode TEXT');
+ensureColumn('messages', 'author_agent_id', 'author_agent_id TEXT');
+ensureColumn('messages', 'assistant_name', 'assistant_name TEXT');
+db.exec(`
+  DROP TRIGGER IF EXISTS reset_member_sessions;
+  CREATE TRIGGER IF NOT EXISTS reset_member_scope AFTER UPDATE OF cwd, permission_mode, group_memory, scenario_id ON sessions
+  WHEN OLD.cwd IS NOT NEW.cwd OR OLD.permission_mode IS NOT NEW.permission_mode
+    OR OLD.group_memory IS NOT NEW.group_memory OR OLD.scenario_id IS NOT NEW.scenario_id
+  BEGIN DELETE FROM group_member_sessions WHERE session_id = OLD.id; END;
+  CREATE TRIGGER IF NOT EXISTS remove_departed_members AFTER UPDATE OF agent_ids ON sessions
+  WHEN OLD.agent_ids IS NOT NEW.agent_ids
+  BEGIN
+    DELETE FROM group_member_sessions WHERE session_id = OLD.id AND NOT EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(NEW.agent_ids) THEN NEW.agent_ids ELSE '[]' END)
+      WHERE value = group_member_sessions.agent_id
+    );
+  END;
+  CREATE TRIGGER IF NOT EXISTS reset_edited_member_history AFTER UPDATE OF content, author_agent_id, assistant_name ON messages
+  WHEN OLD.content IS NOT NEW.content OR OLD.author_agent_id IS NOT NEW.author_agent_id OR OLD.assistant_name IS NOT NEW.assistant_name
+  BEGIN DELETE FROM group_member_sessions WHERE session_id = OLD.session_id; END;
+`);
 /**
  * Codex 线程创建时的权限档。
  *
@@ -576,9 +621,6 @@ ensureColumn('sessions', 'paused_guidance', 'paused_guidance TEXT');
 // A229：项目任务的指派人（Agent id）。NULL = 未指派。
 // 刻意**不校验**名册：指给一个还没装的 Agent 是合法的排班，装好即生效。
 ensureColumn('project_tasks', 'assignee_agent_id', 'assignee_agent_id TEXT');
-// 群聊消息来源。老消息为 NULL，前端按「无作者」渲染成单气泡，行为不变。
-ensureColumn('messages', 'author_agent_id', 'author_agent_id TEXT');
-ensureColumn('messages', 'assistant_name', 'assistant_name TEXT');
 // P4-4：生图消息的图片块。老消息为 NULL（纯文本），语义正确。
 ensureColumn('messages', 'images', 'images TEXT');
 // P6：成本统计三列。老消息为 NULL —— 前端按「无数据」不渲染，不会显示 0 秒/$0 冒充有数据。
@@ -646,6 +688,7 @@ export interface DbSession {
   /** 群聊编排模式 */
   orchestration: string | null;
   group_reply_owner?: string | null;
+  group_auto_review?: number;
   /** 工作目录。NULL = 用后端进程 cwd */
   cwd: string | null;
   /**
@@ -1054,10 +1097,15 @@ export function getAllSessions(): DbSession[] {
   return stmt.all() as unknown as DbSession[];
 }
 
-export function getSessionsWithMessageCounts(includeArchived = false): Array<DbSession & { messageCount: number }> {
-  return db.prepare(
-    'SELECT sessions.*, (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) AS messageCount FROM sessions WHERE ? OR archived_at IS NULL ORDER BY updated_at DESC'
-  ).all(Number(includeArchived)) as unknown as Array<DbSession & { messageCount: number }>;
+export function getSessionsWithMessageCounts(includeArchived = false, includePreview = false) {
+  const preview = includePreview ? `, (SELECT substr(content, 1, 4096) FROM messages
+    WHERE session_id = sessions.id AND content <> '' ORDER BY created_at DESC, rowid DESC LIMIT 1) AS preview` : '';
+  const rows = db.prepare(`SELECT sessions.*,
+    (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) AS messageCount${preview}
+    FROM sessions WHERE ? OR archived_at IS NULL ORDER BY updated_at DESC`
+  ).all(Number(includeArchived)) as unknown as Array<DbSession & { messageCount: number; preview?: string | null }>;
+  if (includePreview) for (const row of rows) row.preview = conversationExcerpt(row.preview);
+  return rows;
 }
 
 export function setSessionArchived(id: string, archived: boolean): DbSession | undefined {
@@ -1122,11 +1170,11 @@ export function createSession(session: DbSession): DbSession {
   const stmt = db.prepare(`
     INSERT INTO sessions (
       id, title, model, agent_id, sdk_session_id,
-      kind, agent_ids, orchestration, group_reply_owner,
+      kind, agent_ids, orchestration, group_reply_owner, group_auto_review,
       cwd, reasoning_effort, scenario_id, system_prompt, permission_mode, pinned, project_id,
       created_at, updated_at, archived_at, sidebar_section
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     bind(session.id),
@@ -1138,6 +1186,7 @@ export function createSession(session: DbSession): DbSession {
     bind(session.agent_ids),
     bind(session.orchestration),
     bind(session.group_reply_owner),
+    session.group_auto_review ?? 0,
     bind(session.cwd),
     bind(session.reasoning_effort),
     bind(session.scenario_id),
@@ -1167,6 +1216,7 @@ export function updateSession(
       | 'agent_ids'
       | 'orchestration'
       | 'group_reply_owner'
+      | 'group_auto_review'
       | 'cwd'
       | 'reasoning_effort'
       | 'scenario_id'
@@ -1219,6 +1269,10 @@ export function updateSession(
   if (updates.group_reply_owner !== undefined) {
     fields.push('group_reply_owner = ?');
     values.push(updates.group_reply_owner);
+  }
+  if (updates.group_auto_review !== undefined) {
+    fields.push('group_auto_review = ?');
+    values.push(updates.group_auto_review);
   }
   if (updates.cwd !== undefined) {
     fields.push('cwd = ?');
@@ -1306,10 +1360,10 @@ export function updateSession(
  * 里读不到转录、后端也没登记，续接只会得到 `No conversation found`。这里
  * 一次性作废整批，代价是这些会话下轮起从全新 CLI 会话开始（聊天记录不动）。
  *
- * 只按 `agent_id` 精确匹配：群聊成员的令牌不落在 sessions 行上，workbuddy
- * 当前也没有群聊编排场景，故意不引入 `agent_ids LIKE` 模糊匹配去扩大打击面。
+ * 单聊、群聊均按 agent_id 精确匹配。
  */
 export function invalidateAgentResumeTokens(agentId: string): number {
+  db.prepare('DELETE FROM group_member_sessions WHERE agent_id = ?').run(agentId);
   const stmt = db.prepare(
     'UPDATE sessions SET sdk_session_id = NULL WHERE agent_id = ? AND sdk_session_id IS NOT NULL'
   );
@@ -1377,6 +1431,12 @@ export function withTransaction<T>(fn: () => T): T {
 }
 
 // ============= 消息操作 =============
+
+// A sidebar hover must not load the transcript, tool payloads or attachments.
+export function getSessionPreview(sessionId: string) {
+  return db.prepare(`SELECT substr(content, 1, 1024) AS text, created_at AS at FROM messages
+    WHERE session_id = ? AND content <> '' ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(sessionId);
+}
 
 // 获取会话的所有消息
 export function getMessagesBySession(sessionId: string): DbMessage[] {
@@ -1541,6 +1601,16 @@ export function listAgentMessages(sessionId: string, limit = 500): AgentMessage[
   return (stmt.all(sessionId, limit) as unknown as DbAgentMessageRow[]).map(rowToAgentMessage);
 }
 
+/** 回放从最早的记录开始，侧栏则只取尚有聊天记录的最近一段。 */
+export function recentAgentMessages(sessionId: string, limit: number): AgentMessage[] {
+  const rows = db.prepare(`
+    SELECT * FROM agent_messages WHERE session_id = ? AND created_at >= (
+      SELECT min(created_at) FROM messages WHERE session_id = ? AND role = 'user'
+    ) ORDER BY created_at DESC, rowid DESC LIMIT ?
+  `).all(sessionId, sessionId, limit);
+  return (rows as unknown as DbAgentMessageRow[]).reverse().map(rowToAgentMessage);
+}
+
 /**
  * 会话里最近一条用户消息的 id。
  *
@@ -1573,7 +1643,7 @@ export function getMessage(id: string): DbMessage | undefined {
 }
 
 // 创建消息
-export function createMessage(message: DbMessageInput): DbMessage {
+export function createMessage(message: DbMessageInput, options?: { unread: boolean }): DbMessage {
   const stmt = db.prepare(`
     INSERT INTO messages (id, session_id, role, content, model, author_agent_id, assistant_name, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1596,6 +1666,10 @@ export function createMessage(message: DbMessageInput): DbMessage {
     bind(message.kb_refs)
   );
 
+  if (options?.unread && message.role === 'assistant' && (message.content.trim() || message.images)) {
+    db.prepare('INSERT INTO unread_replies (message_id) VALUES (?)').run(message.id);
+  }
+
   // 更新会话的 updated_at
   const updateStmt = db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?');
   updateStmt.run(bind(new Date().toISOString()), bind(message.session_id));
@@ -1610,6 +1684,26 @@ export function createMessage(message: DbMessageInput): DbMessage {
     blocks: message.blocks ?? null,
     kb_refs: message.kb_refs ?? null,
   };
+}
+
+// Resolve only the latest preview per unread session. Never scan the transcript
+// or count imported history, user prompts, tool events and orchestration notes.
+export function unreadReplies() {
+  return db.prepare(`WITH counts AS (
+    SELECT m.session_id, count(*) AS total, max(u.seq) AS last
+    FROM unread_replies u CROSS JOIN messages m ON m.id = u.message_id GROUP BY m.session_id
+  )
+  SELECT c.session_id AS sessionId, c.total AS count, c.last AS through, m.id AS messageId,
+    m.author_agent_id AS author, m.created_at AS at, substr(m.content, 1, 160) AS preview
+  FROM counts c JOIN unread_replies u ON u.seq = c.last JOIN messages m ON m.id = u.message_id`).all();
+}
+
+export function markRepliesRead(sessionId: string, through: number) {
+  // A reply arriving between the displayed snapshot and this click stays unread.
+  db.prepare(`DELETE FROM unread_replies WHERE seq IN (
+    SELECT u.seq FROM unread_replies u CROSS JOIN messages m ON m.id = u.message_id
+    WHERE u.seq <= ? AND m.session_id = ?
+  )`).run(through, sessionId);
 }
 
 // 更新消息内容

@@ -28,10 +28,13 @@ const STARTER = `export default async function run(ctx) {
 export function GroupWorkflowSetting(props: Omit<WorkflowDialogProps, 'open' | 'onClose'>) {
   const [open, setOpen] = useState(false);
   const en = useTranslation().locale === 'en';
+  const label = en ? 'Agent workflows' : '用脚本编排 Agent';
   return <>
-    <button type="button" className="group-setting-row" aria-haspopup="dialog" data-chat-workflow
+    <button type="button" className="group-setting-row" aria-label={label} aria-haspopup="dialog" data-chat-workflow
       onClick={() => setOpen(true)}>
-      <Workflow size={16} aria-hidden="true" /><span>{en ? 'Agent workflows' : '用脚本编排 Agent'}</span><ChevronRight size={14} aria-hidden="true" />
+      <Workflow size={15} aria-hidden="true" />
+      <span><span>{label}</span><span className="clab-setting-row__hint block">{en ? 'Run a script or resume from a checkpoint' : '自定义执行步骤，或从上次中断处继续'}</span></span>
+      <ChevronRight size={14} aria-hidden="true" />
     </button>
     <WorkflowDialog key={props.sessionId} {...props} open={open} onClose={() => setOpen(false)} onRun={(source, recovery) => {
       setOpen(false);

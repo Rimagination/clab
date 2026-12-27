@@ -1,15 +1,12 @@
 .work-activity {
-  --activity-purple: #743bb7;
+  --activity-base: var(--td-bg-color-component);
+  --activity-peak: var(--tc-accent-nav, color-mix(in oklab, var(--tc-ink) 84%, var(--activity-base)));
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   gap: var(--space-4);
   color: var(--td-text-color-primary);
   font-size: var(--text-body);
-}
-
-:root.dark .work-activity {
-  --activity-purple: #c598f2;
 }
 
 .work-activity-header,
@@ -75,14 +72,15 @@
 }
 
 .work-activity-legend {
-  gap: 3px;
+  gap: var(--space-2);
   font-size: var(--text-caption);
 }
 
 .work-activity-legend i {
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
+  width: clamp(64px, 12cqi, 112px);
+  height: 8px;
+  border-radius: 4px;
+  background: linear-gradient(to right in oklab, var(--activity-base), var(--activity-peak));
 }
 
 .work-activity-grid {
@@ -114,21 +112,12 @@
   aspect-ratio: 1;
   max-height: clamp(24px, 10vh - 40px, 40px);
   border-radius: var(--td-radius-small);
+  background-color: color-mix(in oklab, var(--activity-peak) var(--activity-intensity), var(--activity-base));
 }
-
-.work-activity [data-activity-level] {
-  --activity-intensity: 0%;
-  background-color: color-mix(in srgb, var(--activity-purple) var(--activity-intensity), var(--td-bg-color-component));
-}
-
-.work-activity [data-activity-level="1"] { --activity-intensity: 24%; }
-.work-activity [data-activity-level="2"] { --activity-intensity: 44%; }
-.work-activity [data-activity-level="3"] { --activity-intensity: 65%; }
-.work-activity [data-activity-level="4"] { --activity-intensity: 88%; }
 
 .work-activity-grid button:hover,
 .work-activity-grid button[aria-pressed="true"] {
-  box-shadow: inset 0 0 0 1px var(--td-text-color-primary);
+  box-shadow: inset 0 0 0 1px var(--td-text-color-primary), inset 0 0 0 2px var(--td-bg-color-container);
 }
 
 .work-activity-grid button:focus-visible {

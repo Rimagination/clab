@@ -1,4 +1,6 @@
 import type { DbSession } from './db.js';
+import { groupReplyOptions } from '../shared/group-addressing.js';
+import type { QueuedGroupOptions } from '../shared/chat-followups.js';
 import { CLAB_LOCAL_TOKEN_ENV, CLAB_TOKEN_HEADER } from '../shared/harness-protocol.js';
 import { readSseStream } from '../shared/sse-parse.js';
 
@@ -67,6 +69,7 @@ export async function deliverConversationTurn(
     resume?: boolean;
     resumePausedMessageId?: string;
     queued?: boolean;
+    groupOptions?: QueuedGroupOptions;
     clientMessageId?: string;
     scheduleWorkspaceRun?: string;
     onMessage?: (id: string) => void;
@@ -82,6 +85,12 @@ export async function deliverConversationTurn(
         agentIds: options.agentIds ?? JSON.parse(session.agent_ids ?? '[]'),
         orchestration: options.orchestration ?? session.orchestration ?? 'dispatch',
         scheduleWorkspaceRun: options.scheduleWorkspaceRun,
+        ...(options.queued && {
+          controlId: options.clientMessageId,
+          ...groupReplyOptions(options.groupOptions?.targets),
+          worktree: options.groupOptions?.worktree,
+          reviewWorktrees: true,
+        }),
       } : { agentId: options.agentId ?? session.agent_id ?? undefined, model: options.model,
         ...(options.resume ? { resumeChoice: 'fresh' } : {}) }),
   });

@@ -9,7 +9,7 @@ export function chatVideoMime(path: string): string | undefined {
 }
 
 export function chatVideoFile(source: string): string | undefined {
-  const file = source.length <= 2048 ? chatLocalFile(source) : undefined;
+  const file = chatLocalFile(source);
   if (file && chatVideoMime(file)) return file;
 }
 

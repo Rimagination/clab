@@ -37,18 +37,15 @@ export interface ToolWhitelistSupport {
  * 具体数值由 `server/agents/permissions.ts` 维护，且每条都要有实测依据。
  */
 export interface PermissionSupport {
-  /** 真正能强制生效的权限模式；未列出的模式会被适配器忽略 */
+  /** 具备实际执行路径的模式，其他显式模式在调用前拦截。 */
   enforced: PermissionMode[];
+  /** 纯文本提供方没有本机工具或审批通道。 */
+  textOnly?: boolean;
+  /** 默认模式沿用外部会话，Clab 不能为它覆盖审批策略。 */
+  externallyManaged?: boolean;
   /** 无法完整强制时给用户看的一句话 */
   limitation?: string;
-  /**
-   * 会**偏离**请求语义的模式（不是「做不到」，而是「做成了别的」）。
-   *
-   * 典型例子：gemini 在非交互模式下把 `default` 退化成只读 `plan`。
-   * 这和「没实现」不同 —— 需求能改文件，实际改不了，属于功能性偏差，
-   * 必须提示；而 `acceptEdits` 落不了地只是「没有沙箱参数」，
-   * 默认行为本来就是放行，提示它反而是噪音。
-   */
+  /** 原生名称相似但做不到所选模式的约束。 */
   deviates?: PermissionMode[];
   /** 工具白名单的强制能力；缺省视为「不能强制」 */
   toolWhitelist?: ToolWhitelistSupport;

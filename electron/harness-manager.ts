@@ -7,7 +7,7 @@
  *
  * 进程树（目标形状）：
  *   electron(main) ──spawn(ELECTRON_RUN_AS_NODE=1)──▶ harness.cjs
- *        └─ IPC 通道（stdio[3]）── 父死亡 / 主动断开 → harness 收口退出
+ *        └─ IPC 通道（stdio[3]）── 桌面离开后服务完成在手工作，允许新窗口接管
  *   harness ──HTTP 127.0.0.1:<port> + x-clab-token──▶ 渲染端
  *
  * 看门狗口径（S3 实测结论）：非主动停止的 exit → 退避重启
@@ -17,17 +17,20 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { setTimeout as wait } from 'node:timers/promises';
 import path from 'node:path';
 import {
   HANDSHAKE_PREFIX,
   HANDSHAKE_TIMEOUT_MS,
   CLAB_HARNESS_ENV,
+  CLAB_BACKGROUND_ENV,
   CLAB_LOCAL_TOKEN_ENV,
   CLAB_STDIN_PIPE_ENV,
   type HarnessHandshake,
   type HarnessUiEvent,
 } from '../shared/harness-protocol.js';
-import { generateToken, removeTokenFile, writeTokenFile } from '../harness/token.js';
+import { generateToken, readTokenFile, removeTokenFile, writeTokenFile } from '../harness/token.js';
+import { reconnect } from '../harness/background.js';
 import { dataDirPath } from '../server/paths.js';
 import { recordStartup, startupErrorFields, type StartupLogFields } from './startup-log.js';
 
@@ -76,6 +79,7 @@ function resolveHarnessEntry(): { command: string; args: string[]; env: Record<s
 
 export class HarnessManager {
   private child: ChildProcess | null = null;
+  private connection: Awaited<ReturnType<typeof reconnect>> | null = null;
   private state: HarnessState = 'stopped';
   private port: number | null = null;
   /** 上一代就绪端口：重启优先复用（origin 不变则窗口免 reload） */
@@ -96,6 +100,7 @@ export class HarnessManager {
   constructor(
     private readonly resolveEntry = resolveHarnessEntry,
     private readonly handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
+    private readonly background = false,
   ) {}
 
   onUiEvent(sink: ((ev: HarnessUiEvent) => void) | null): void {
@@ -132,8 +137,46 @@ export class HarnessManager {
       rejectReady = reject;
     });
     this.startup = { promise, resolve: resolveReady, reject: rejectReady };
-    if (this.state === 'stopped') this.spawnChild(opts);
+    if (this.state === 'stopped') void this.startOrAttach(opts);
     return promise;
+  }
+
+  private async startOrAttach(opts: StartOpts) {
+    // Never start a second scheduler or sweep live runs if an existing service
+    // is temporarily unavailable. A stale PID is not authority to kill it.
+    const saved = this.background ? readTokenFile(dataDirPath) : null;
+    if (saved && Number.isInteger(saved.pid) && saved.pid > 0 && saved.controlPort && saved.port) {
+      const host = { ...saved, port: saved.port, controlPort: saved.controlPort };
+      for (const delay of [0, 120, 400, 1000, 1500]) {
+        if (delay) await wait(delay);
+        if (this.quitRequested) return;
+        if (readTokenFile(dataDirPath)?.token !== host.token) break;
+        try { process.kill(host.pid, 0); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') break; }
+        try {
+          const connection = await reconnect(host);
+          if (this.quitRequested) { connection.socket.destroy(); return; }
+          this.connection = connection;
+          this.token = host.token;
+          connection.socket.once('close', () => {
+            this.connection = null;
+            this.onChildExit('后台服务连接断开', opts, { childPid: host.pid, reason: 'link_closed' });
+          });
+          recordStartup('harness_attached', { childPid: host.pid, port: host.port });
+          this.onChildLine(HANDSHAKE_PREFIX + JSON.stringify({ type: 'ready', pid: host.pid, port: host.port }));
+          return;
+        } catch {
+          if (delay < 1500) continue;
+          this.state = 'gave-up';
+          this.startupError = new Error('已有后台服务未能核验，为保护正在运行的任务，请稍后重新打开 Clab。');
+          this.startup?.reject(this.startupError);
+          this.startup = null;
+          this.uiSink?.({ type: 'gave-up' });
+          return;
+        }
+      }
+    }
+    if (!this.quitRequested) this.spawnChild(opts);
   }
 
   private spawnChild(opts: StartOpts): void {
@@ -150,20 +193,21 @@ export class HarnessManager {
     try {
       const launch = this.resolveEntry();
       child = spawn(launch.command, launch.args, {
-        // POSIX 上 detached：子进程成为独立进程组组长，收口时可以对整组
-        // 发信号（-pid），连 agent 孙进程一起结束。Windows 保持默认（走 taskkill /T）。
-        detached: process.platform !== 'win32',
+        detached: this.background || process.platform !== 'win32',
+        windowsHide: true,
         env: {
           ...process.env,
           ELECTRON_RUN_AS_NODE: '1',
           [CLAB_LOCAL_TOKEN_ENV]: this.token,
           // stdin 和 IPC 都能通知子进程在父进程退出时清理资源。
-          [CLAB_STDIN_PIPE_ENV]: '1',
+          [CLAB_STDIN_PIPE_ENV]: this.background ? '0' : '1',
+          [CLAB_BACKGROUND_ENV]: this.background ? '1' : '0',
           PORT: String(opts.port),
           ...launch.env,
           ...opts.extraEnv,
         },
-        stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+        // An orphaned stdout pipe can block a long run or throw EPIPE.
+        stdio: this.background ? ['ignore', 'ignore', 'ignore', 'ipc'] : ['pipe', 'pipe', 'pipe', 'ipc'],
       });
     } catch (err) {
       this.onChildExit(`无法启动后台服务：${(err as Error).message}`, opts, {
@@ -211,6 +255,12 @@ export class HarnessManager {
       }
     });
 
+    if (this.background) child.once('message', (message: HarnessHandshake) => {
+      if (this.child !== child || timedOut || message?.type !== 'ready' || message.pid !== child.pid ||
+          !message.controlPort || !message.port || this.quitRequested) return;
+      clearTimeout(timeout);
+      this.onChildLine(HANDSHAKE_PREFIX + JSON.stringify(message));
+    });
     let stdoutBuf = '';
     child.stdout?.on('data', (chunk: Buffer) => {
       if (this.child !== child || timedOut) return;
@@ -292,7 +342,7 @@ export class HarnessManager {
     setTimeout(() => {
       if (this.quitRequested || this.stopping) return;
       // 重启优先复用上一代端口：origin 不变，窗口不用 reload
-      this.spawnChild({ ...opts, port: opts.port || this.lastPort || 0 });
+      void this.startOrAttach({ ...opts, port: opts.port || this.lastPort || 0 });
     }, delay).unref?.();
   }
 
@@ -344,6 +394,15 @@ export class HarnessManager {
    * Windows 专线）。只承诺尽力而为 —— main 退出不等它，进程生命周期
    * 由 harness 自己收口。
    */
+  detach(): void {
+    if (!this.background || !this.wasReady) return this.stop();
+    this.quitRequested = true;
+    this.connection?.socket.end();
+    this.connection?.socket.unref();
+    if (this.child?.connected) this.child.disconnect();
+    this.child?.unref();
+  }
+
   stop(): void {
     if (this.quitRequested) return;
     this.quitRequested = true;
@@ -351,11 +410,15 @@ export class HarnessManager {
     this.startup?.reject(new Error('Clab 正在退出'));
     this.startup = null;
     const child = this.child;
-    removeTokenFile(dataDirPath);
+    this.connection?.stop();
+    if (!this.background && this.token) removeTokenFile(dataDirPath, this.token);
     if (!child) return;
 
     try {
-      if (child.connected) child.disconnect();
+      if (child.connected) {
+        if (this.background) child.send('stop');
+        child.disconnect();
+      }
     } catch {
       // 通道可能已经断了
     }
@@ -375,4 +438,4 @@ export class HarnessManager {
   }
 }
 
-export const harnessManager = new HarnessManager();
+export const harnessManager = new HarnessManager(undefined, undefined, true);

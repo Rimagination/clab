@@ -1,8 +1,9 @@
 import { getRawCredential, listProfiles } from '../agent-credentials.js';
-import { providerForTurn } from '../shared-providers.js';
+import { boundProvider } from '../shared-providers.js';
 
-export function effectiveClaudeCredential(fallbackId?: string) {
-  const shared = providerForTurn('claude', fallbackId);
+// Probes need the connection even before a model has been chosen in chat.
+// Send and prewarm pass the provider already validated for that turn.
+export function effectiveClaudeCredential(shared: ReturnType<typeof boundProvider>) {
   if (!shared) {
     const p = getRawCredential('claude');
     return { ...p, shared: false, profileName: (p.key || p.baseUrl) ? listProfiles('claude').active : undefined };
@@ -12,7 +13,7 @@ export function effectiveClaudeCredential(fallbackId?: string) {
 }
 
 export function claudeProfileEnv(env: NodeJS.ProcessEnv, model?: string,
-  credential: ReturnType<typeof getRawCredential> = effectiveClaudeCredential()): NodeJS.ProcessEnv {
+  credential: ReturnType<typeof getRawCredential> = effectiveClaudeCredential(boundProvider('claude'))): NodeJS.ProcessEnv {
   const { key, baseUrl, model: profileModel, authType } = credential;
   if (!key && !baseUrl) return env;
   const next = { ...env };

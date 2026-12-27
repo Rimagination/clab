@@ -71,7 +71,7 @@ export function buildAgentCard(): AgentCard {
         description:
           '只读检索本机的论文证据、会话知识库和已激活记忆；论文命中会带正文引文与文末条目，不提供导入/审批/删除。',
         tags: ['knowledge', 'rag', 'read-only'],
-        examples: ['shrub invasion 对多样性的影响', '本地法规库检索'],
+        examples: ['这些研究的结论有哪些分歧？', '查找上次讨论的项目计划'],
         inputModes: ['text/plain'],
         outputModes: ['text/plain'],
         securityRequirements: [{ schemes: { 'pair-token': { list: [] } } }],

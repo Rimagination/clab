@@ -1,17 +1,98 @@
-.group-composer-target {
+.group-composer-controls {
+  display: flex;
+  flex: 1 1 275px;
+  align-items: center;
+  height: 32px;
+  gap: 8px;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+/* Match the permission selector's 22px text line inside the 32px footer row. */
+.group-composer-controls :is(button, .group-composer-scope > span, [data-group-this-turn], .group-coordinator-label) {
+  font-family: var(--font-ui);
+  font-size: var(--text-body);
+  line-height: 22px;
+}
+
+/* When the footer wraps, the send action belongs on the last row. */
+t-chat-sender:has([data-group-controls])::part(t-chat__input__footer__right) {
+  align-self: flex-end;
+  min-height: 32px;
+}
+
+.group-composer-scope {
   display: flex;
   align-items: center;
-  gap: 6px;
-  max-width: min(300px, 100%);
   min-width: 0;
+}
+
+.group-composer-scope::before {
+  content: '';
+  flex: none;
+  width: 1px;
+  height: 20px;
+  margin-inline-end: 7px;
+  background: var(--td-component-stroke);
+}
+
+.group-coordinator-label {
+  flex: none;
+  color: var(--td-text-color-secondary);
+  font-size: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.group-composer-settings {
+  display: flex;
+  flex: none;
+  align-items: center;
+  margin-inline-start: auto;
+  gap: 5px;
   height: 32px;
   padding-inline: 8px;
   border-radius: 8px;
-  font-size: var(--text-body);
   color: var(--td-text-color-secondary);
+  white-space: nowrap;
 }
 
-.group-composer-target > span:not([data-avatar-frame]),
+/* Without a coordinator the mode is the only control and can share the permission row. */
+.group-composer-controls:has(> .group-composer-settings:only-child) {
+  flex-basis: auto;
+  container-type: normal;
+  min-width: max-content;
+}
+
+@container (max-width: 390px) {
+  .group-composer-settings { gap: 2px; padding-inline: 4px; }
+  .group-composer-settings svg:first-child { display: none; }
+}
+
+@container (max-width: 425px) {
+  .group-composer-scope button { padding-inline: 4px; gap: 4px; }
+}
+
+@container (max-width: 335px) {
+  .group-composer-scope::before { display: none; }
+  .group-composer-scope [data-coordinator-model]:has([data-avatar-frame]) .truncate { display: none; }
+  .group-composer-scope [data-composer-model]:has([data-avatar-frame]) { flex: none; }
+  .group-composer-scope [data-composer-model] [data-model-effort] { padding-inline: 3px 4px; }
+}
+
+@container (max-width: 262px) {
+  .group-composer-scope [data-coordinator-picker] .truncate { display: none; }
+  .group-composer-settings svg:last-child { display: none; }
+}
+
+@container (max-width: 212px) {
+  .group-composer-scope:has([data-model-effort]) { gap: 6px; }
+  .group-composer-scope:has([data-model-effort]) .group-coordinator-label { display: none; }
+  .group-composer-scope button { padding-inline: 2px; }
+  .group-composer-scope button > svg { display: none; }
+  .group-composer-settings { max-width: 46%; }
+  .group-composer-settings span { overflow: hidden; text-overflow: ellipsis; }
+}
+
 .group-composer-option > span:not([data-avatar-frame]),
 .group-composer-option > small {
   min-width: 0;
@@ -20,7 +101,6 @@
   white-space: nowrap;
 }
 
-.group-composer-target > svg,
 .group-composer-option > svg { flex: none; }
 
 .group-composer-menu {
@@ -35,7 +115,7 @@
   padding: 5px;
   border: 1px solid var(--tc-edge-strong);
   border-radius: 12px;
-  background: var(--tc-surface-content);
+  background: var(--tc-choice-surface);
   color: var(--td-text-color-primary);
   box-shadow: var(--tc-shadow-popup, 0 8px 26px #0002);
 }
@@ -84,14 +164,16 @@
   container-type: inline-size;
 }
 
+.group-composer-models:has([data-model-popup]) { max-height: min(55vh, 440px); }
+
 .group-composer-models .group-composer-model-choice {
-  width: 54%;
+  max-width: 54%;
   justify-content: flex-end;
 }
 
 @container (max-width: 270px) {
   .group-composer-models .group-composer-model-choice {
-    width: 49%;
+    max-width: 49%;
     padding-inline: 4px;
   }
 

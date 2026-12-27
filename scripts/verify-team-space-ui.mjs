@@ -53,7 +53,7 @@ try {
   await owner.goto(local + '/chat/' + id);
   await button(owner, '智能体协作').click();
   const panel = owner.getByRole('dialog', { name: '智能体协作' });
-  await panel.getByText('团队空间', { exact: true }).click();
+  await button(panel, '高级设置').click();
   await panel.locator('[data-team-space-open]').click();
   const board = owner.locator('[data-team-space]');
   await action(board, 'create').click();

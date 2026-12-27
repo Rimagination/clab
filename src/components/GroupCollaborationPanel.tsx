@@ -1,5 +1,5 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronRight, Split, X } from 'lucide-react';
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from 'react';
+import { ChevronLeft, ChevronRight, Split, X } from 'lucide-react';
 import { useLocation } from 'react-router-dom';
 import {
   RESEARCH_MODELS, RESEARCH_ROLES, RESEARCH_TASK_LIMIT, TRIAL_VARIANTS,
@@ -14,6 +14,7 @@ import { ResearchProject } from './ResearchProject';
 import { ResearchBookComparison } from './ResearchBookComparison';
 import { EnumSelect } from './EnumSelect';
 import { SettingDisclosure } from './SettingDisclosure';
+import './group-work-settings.css';
 
 const INITIAL_DRAFT: ResearchTeamDraft = {
   models: { codex: '', gemini: '' },
@@ -44,7 +45,8 @@ function duration(ms: number | undefined) {
   return seconds < 60 ? `${seconds.toFixed(1)} 秒` : `${Math.floor(seconds / 60)} 分 ${Math.floor(seconds % 60)} 秒`;
 }
 
-export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange, research, showBook = true, settings, assignments, advanced }: {
+export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange, research, showBook = true, settings, assignments, tools, openFromComposer }: {
+  openFromComposer?: Ref<() => void>;
   sessionId: string;
   groupTitle?: string;
   onMemoryChange: (memory: string) => void;
@@ -52,15 +54,15 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
   showBook?: boolean;
   settings?: ReactNode;
   assignments?: ReactNode;
-  advanced?: ReactNode;
+  tools?: ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const { ref: contentRef, el: content, overflowing } = useOverflowY<HTMLDivElement>();
   const title = useId();
   const path = `/api/research/${encodeURIComponent(sessionId)}/team`;
   const [open, setLocalOpen] = useState(false);
-  const [selectedView, setView] = useState<'collaboration' | 'setup' | 'results' | 'book' | 'project'>(settings ? 'collaboration' : 'setup');
-  const view = research ? selectedView : 'collaboration';
+  const [selectedView, setView] = useState<'collaboration' | 'tools' | 'setup' | 'results' | 'book' | 'project'>(settings ? 'collaboration' : 'setup');
+  const view = research || (tools && selectedView === 'tools') ? selectedView : 'collaboration';
   const experiment = view === 'setup' || view === 'results';
   const location = useLocation();
   const focusChapter = research && showBook ? /^#book-decision-(ch\d{2})$/.exec(location.hash)?.[1] : undefined;
@@ -105,6 +107,11 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
     if (!open && node.open) node.close();
   }, [open]);
 
+  function showSettings() {
+    setView(settings ? 'collaboration' : 'setup');
+    setLocalOpen(true);
+  }
+  useImperativeHandle(openFromComposer, () => showSettings);
   useLayoutEffect(() => {
     if (content) content.scrollTop = 0;
   }, [view, content]);
@@ -233,26 +240,32 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
   const sectionButton = 'inline-flex min-h-8 items-center rounded-md px-2.5 py-1 text-secondary hover:bg-[var(--tc-hover-chrome)] aria-pressed:bg-[var(--tc-fill-selected)] aria-pressed:font-semibold';
 
   return <>
-    <button type="button" aria-haspopup="dialog" aria-label="智能体协作" title="智能体协作"
+    {!openFromComposer && <button type="button" aria-haspopup="dialog" aria-label="智能体协作" title="智能体协作"
       className={`flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-secondary ${muted} hover:bg-[var(--tc-hover-chrome)]`}
-      onClick={() => {
-        setView(settings ? 'collaboration' : 'setup');
-        setLocalOpen(true);
-      }}><Split size={16} aria-hidden="true" /><span data-group-collaboration-label>智能体协作</span></button>
+      onClick={showSettings}><Split size={16} aria-hidden="true" /><span>智能体协作</span></button>}
     <dialog ref={dialog} onClose={() => setLocalOpen(false)} aria-labelledby={title}
       className="clab-settings-dialog m-auto max-h-[calc(100dvh-24px)] max-w-none overflow-hidden"
       style={{ width: `min(${research ? 720 : 640}px, calc(100% - 24px))` }}>
-      {open && <div className="flex h-[min(680px,calc(100dvh-26px))] min-h-0 flex-col" data-group-collaboration>
+      {open && <div className="flex min-h-0 flex-col" data-group-collaboration
+        style={{ height: `min(${research ? 680 : 520}px, calc(100dvh - 26px))` }}>
         <header className="clab-settings-dialog__header">
           <div className="clab-settings-dialog__icon"><Split size={16} aria-hidden="true" /></div>
           <div className="min-w-0 flex-1">
             <h2 id={title} className="text-title font-semibold">智能体协作</h2>
             {groupTitle && <p className={`truncate text-caption ${muted}`} title={groupTitle}>{groupTitle}</p>}
           </div>
+          {tools && (view === 'collaboration' || view === 'tools') && <button type="button"
+            className="group-advanced-link"
+            aria-label={view === 'tools' ? '返回协作设置' : '高级设置'}
+            onClick={() => setView(view === 'tools' ? 'collaboration' : 'tools')}>
+            {view === 'tools'
+              ? <><ChevronLeft size={14} aria-hidden="true" />返回</>
+              : <>高级设置<ChevronRight size={14} aria-hidden="true" /></>}
+          </button>}
           <button type="button" aria-label="关闭智能体协作" title="关闭智能体协作" onClick={() => dialog.current?.close()}
             className="tc-icon-btn size-8 shrink-0"><X size={16} aria-hidden="true" /></button>
         </header>
-        {research && (settings || showBook) && <nav aria-label="智能体协作" className="flex shrink-0 flex-wrap gap-1 border-b border-[var(--tc-edge)] px-4 py-2 sm:px-5">
+        {research && view !== 'tools' && (settings || showBook) && <nav aria-label="智能体协作" className="flex shrink-0 flex-wrap gap-1 border-b border-[var(--tc-edge)] px-3 py-2 sm:px-4">
           {settings && <button type="button" aria-pressed={view === 'collaboration'} className={sectionButton} onClick={() => setView('collaboration')}>协作设置</button>}
           {settings && <button type="button" aria-pressed={view === 'project'} className={sectionButton} onClick={() => setView('project')}>研究项目</button>}
           <button type="button" aria-pressed={experiment} className={sectionButton}
@@ -269,8 +282,8 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
               {assignments}
               {researchDefaults}
             </div>}
-            {advanced}
           </div>}
+          {tools && <div hidden={view !== 'tools'} className="space-y-4">{tools}</div>}
           {experiment && <div role="group" aria-label="对照实验" className="mb-4 flex flex-wrap gap-2">
             <button type="button" aria-pressed={view === 'setup'} className={sectionButton} onClick={() => setView('setup')}>新建实验</button>
             <button type="button" aria-pressed={view === 'results'} className={sectionButton} onClick={() => setView('results')}>对照结果</button>

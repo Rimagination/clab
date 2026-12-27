@@ -4,10 +4,11 @@ import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { type AgentRuntime, type runtimeEvidence, runtimeBusy } from '../../shared/agent-runtime.js';
 import { AcpRegistryError, createAcpRegistry, resolveRegistryDistribution, resolveRegistryPlatformTarget, type AcpRegistryAgent } from './acpRegistry.js';
-import { activeRuntime, activateRuntime, runtimeRoot, runtimeSources, stableVersion } from './runtimeFiles.js';
+import { activeRuntime, activateRuntime, runtimeRoot, runtimeSources, stableVersion, validRuntimeVersion } from './runtimeFiles.js';
 import { withSystemHttpsProxy } from './antigravityNetwork.js';
+import { privateRelease } from './privateReleases.js';
 import type { AcpRegistryFetch } from './acpRegistry.js';
-import { findExecutable, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
+import { findExecutable, isUnresolvedShim, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
 import {
   cancelVendorComponentDownload, listVendorComponentStatuses, startVendorComponentDownload, vendorComponentStatus,
 } from './vendorComponents.js';
@@ -21,8 +22,12 @@ type Dependencies = {
 };
 
 const platform = resolveRegistryPlatformTarget(process.platform, process.arch, undefined);
-const newer = (candidate: string, version: string) =>
-  candidate.localeCompare(version, 'en', { numeric: true }) > 0;
+function newer(candidate: string, version: string) {
+  const [a, rcA] = candidate.split('-rc.');
+  const [b, rcB] = version.split('-rc.');
+  if (a !== b) return a.localeCompare(b, 'en', { numeric: true }) > 0;
+  return rcB !== undefined && (rcA === undefined || Number(rcA) > Number(rcB));
+}
 
 // Node fetch in the desktop harness ignores the user's proxy by default.
 // Scope proxy handling to public registry/download requests, never the whole process.
@@ -59,6 +64,15 @@ const fetchRuntime: AcpRegistryFetch = async (url, init) => {
 
 async function release(id: string, client: Pick<Client, 'resolveBuiltin'>, signal: AbortSignal): Promise<AcpRegistryAgent> {
   const source = runtimeSources.get(id)!;
+  if (source.pinned) {
+    const agent = privateRelease(id, platform);
+    if (!agent) throw new Error('当前系统没有可校验的官方安装包。');
+    return agent;
+  }
+  if (source.uv) {
+    return { id, name: id, version: '0.19.0', description: '',
+      distribution: { uvx: { package: 'hermes-agent==0.19.0' } } };
+  }
   if (source.binary) {
     const agent = await client.resolveBuiltin(id);
     const target = resolveRegistryDistribution({ agent, platformTarget: platform, preference: 'binary' })?.binaryTarget;
@@ -78,11 +92,39 @@ async function release(id: string, client: Pick<Client, 'resolveBuiltin'>, signa
   });
   if (!response.ok) throw new Error('无法查询 npm 版本（HTTP ' + response.status + '）。');
   const meta = await response.json() as { name: string; version: string; bin?: Record<string, string> };
-  if (meta.name !== pkg || !stableVersion.test(meta.version) || !meta.bin?.[source.bin]) {
+  if (meta.name !== pkg || !validRuntimeVersion(id, meta.version) || !meta.bin?.[source.bin]) {
     throw new Error('npm 安装包名称、版本或程序入口与预期不符。');
   }
   return { id, name: id, description: '', version: meta.version,
     distribution: { npx: { package: pkg + '@' + meta.version } } };
+}
+
+function localManager(name: 'npm' | 'uv') {
+  const file = findExecutable(name, userAgentBinDirs());
+  if (!file || (name === 'npm' && !findExecutable('node', userAgentBinDirs()))) return;
+  const target = resolveAnyLaunchTarget(file);
+  return target.problem || isUnresolvedShim(target, file) ? undefined : file;
+}
+
+async function stageRuntime(next: AcpRegistryAgent, signal: AbortSignal, progress: (bytes: number) => void) {
+  const spec = runtimeSources.get(next.id)!;
+  const options = { dataDir: runtimeRoot, signal, onDownload: progress, fetchImpl: fetchRuntime };
+  const manager = spec.npm ? 'npm' : spec.uv ? 'uv' : undefined;
+  let executable = manager && localManager(manager);
+  if (manager && !executable) {
+    const bootstrap = privateRelease(manager === 'npm' ? 'clab-node' : 'clab-uv', platform);
+    if (!bootstrap) throw new Error('缺少适合当前平台的安装工具。');
+    const { executablePath } = await createAcpRegistry(options).stageBuiltin(bootstrap);
+    signal.throwIfAborted();
+    executable = manager === 'uv' ? executablePath :
+      path.join(path.dirname(executablePath), process.platform === 'win32' ? 'npm.cmd' : 'npm');
+    progress(0);
+  }
+  return createAcpRegistry({
+    ...options, builtinHermes: !!spec.uv, builtinNpmCommand: spec.npm ? spec.bin : undefined,
+    resolveExecutable: command => command === manager ? executable :
+      findExecutable(command, userAgentBinDirs()) ?? undefined,
+  }).stageBuiltin(next);
 }
 
 export function createRuntimeManager(deps: Dependencies) {
@@ -90,17 +132,17 @@ export function createRuntimeManager(deps: Dependencies) {
   const controllers = new Map<string, AbortController>();
   const vendors = listVendorComponentStatuses().filter(item => !runtimeSources.has(item.id));
 
-  const npmMissing = () => !findExecutable('npm', userAgentBinDirs());
-  function status(id: string, missingNpm = npmMissing()): AgentRuntime | undefined {
+  function status(id: string): AgentRuntime | undefined {
     const spec = runtimeSources.get(id);
     const vendor = vendors.find(item => item.id === id);
     if (!spec && !vendor) return;
     const managed = activeRuntime(id)?.receipt.version;
     const component = vendor && vendorComponentStatus(vendor.id);
-    const source = spec?.npm || (spec?.binary ? new URL(spec.binary).hostname : id === 'codex' ? '@openai/codex' : 'Google');
+    const source = spec?.npm || spec?.uv || spec?.pinned || (spec?.binary ? new URL(spec.binary).hostname : id === 'codex' ? '@openai/codex' : 'Google');
     const state = states.get(id) ?? { id, source, phase: 'idle' };
-    const blocked = spec?.npm && missingNpm ? '未检测到 npm，请先安装 Node.js。' : undefined;
-    return { ...state, blocked, managed, bundled: !!component?.installed, total: component?.approxBytes,
+    const dependency = spec?.npm ? 'node' : spec?.uv ? 'uv' : undefined;
+    const blocked = spec?.pinned && !privateRelease(id, platform) ? '当前系统暂无已校验的安装包。' : undefined;
+    return { ...state, dependency, blocked, managed, bundled: !!component?.installed, total: component?.approxBytes,
       ...(component?.state === 'downloading' && {
         phase: 'installing', bytes: component.receivedBytes, total: component.totalBytes,
       }) };
@@ -136,8 +178,7 @@ export function createRuntimeManager(deps: Dependencies) {
       } else {
         const progress = (bytes: number) => { task.bytes = bytes; };
         const client = deps.client?.(signal, progress) ??
-          createAcpRegistry({ dataDir: runtimeRoot, signal, onDownload: progress, fetchImpl: fetchRuntime,
-            builtinNpmCommand: runtimeSources.get(id)?.npm ? runtimeSources.get(id)!.bin : undefined });
+          createAcpRegistry({ dataDir: runtimeRoot, signal, onDownload: progress, fetchImpl: fetchRuntime });
         const next = await release(id, client, signal);
         signal.throwIfAborted();
         if (check) {
@@ -149,11 +190,11 @@ export function createRuntimeManager(deps: Dependencies) {
         if (prior && (!newer(next.version, prior.receipt.version) || next.version !== task.update)) {
           throw new Error('可用版本已变化，请重新检查更新。');
         }
-        const result = await client.stageBuiltin(next);
+        const result = deps.client ? await client.stageBuiltin(next) : await stageRuntime(next, signal, progress);
         signal.throwIfAborted();
         const target = resolveAnyLaunchTarget(result.executablePath);
-        if (target.problem) throw new Error('无法启动安装的程序，请检查运行环境。');
-        const version = await runCapture(target, ['--version'], { signal, timeoutMs: 15000, cwd: runtimeRoot });
+        if (target.problem || isUnresolvedShim(target, result.executablePath)) throw new Error('无法启动安装的程序，请检查运行环境。');
+        const version = await runCapture(target, ['--version'], { signal, timeoutMs: 30000, cwd: runtimeRoot });
         signal.throwIfAborted();
         if (version.code !== 0) throw new Error('程序未通过启动检查，请核对系统和 Node.js 版本。');
         if (prior && deps.busy()) throw new Error('有任务正在运行，请在任务结束后更新。');
@@ -188,8 +229,7 @@ export function createRuntimeManager(deps: Dependencies) {
 
   return {
     list() {
-      const missingNpm = npmMissing();
-      return [...runtimeSources.keys(), ...vendors.map(v => v.id)].map(id => status(id, missingNpm)!);
+      return [...runtimeSources.keys(), ...vendors.map(v => v.id)].map(id => status(id)!);
     },
     start(id: string, action: 'install' | 'update' | 'check' | 'cancel') {
       const current = status(id);

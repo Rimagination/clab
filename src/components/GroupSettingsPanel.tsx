@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { MessagePlugin } from 'tdesign-react';
-import { ChevronRight, Eraser, X, UserPlus, UserRound, Pencil } from 'lucide-react';
-import { EnumSelect } from './EnumSelect';
+import { ChevronRight, Eraser, X, UserPlus, UserRound, Pencil, LayoutGrid } from 'lucide-react';
 import { CompactButton } from './CompactButton';
 import { bootPref, pushPrefs } from '../prefs';
 import { paneWidthFromKey } from '../uiPrefs';
+import { ActivityAvatar } from './ActivityAvatar';
 import { AgentAvatar } from './AgentAvatar';
+import { CommunicationTimeline } from './CommunicationTimeline';
 import { AgentHoverCard } from './AgentHoverCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import { AvatarCropDialog } from './AvatarCropDialog';
@@ -14,14 +15,11 @@ import { useAgentRemarks } from '../agentRemarks';
 import { useOverflowY } from '../hooks/useOverflowY';
 import {
   groupNickname,
-  notifyModeOf,
   setGroupAvatar,
   setGroupAvatarImage,
   setGroupNickname,
-  setNotifyMode,
   useGroupAvatar,
   useGroupAvatarImage,
-  type NotifyMode,
 } from '../sessionFlags';
 import { GroupAvatar, AvatarPickerGrid } from './UserAvatar';
 import { useTranslation, type MessageKey } from '../i18n';
@@ -33,28 +31,15 @@ const PANEL_WIDTH = 320;
 const PANEL_MIN = 264;
 const PANEL_MAX = 680;
 let savedPanelWidth: number | undefined;
-/**
- * 群消息设置的四档。**四档必须齐全**：
- *
- * `notifyMode` 是四种状态（normal / muted / assistant / blocked），而下拉是它
- * 唯一完整的展示面。漏掉 'normal' 那一档的后果不是「少一项」，而是
- * `find(o => o.mode === notify)` 返回 undefined、掉到兜底文案 ——
- * 用户其实在正常收消息，界面却写着「不提醒」。
- *
- * G-2（ui-review）：「消息免打扰」开关已删 —— 它与这个下拉共用
- * `notifyMode`，是同一状态的两个控件；四档齐的下拉是唯一入口。
- */
-const NOTIFY_OPTIONS: Array<{ mode: NotifyMode; labelKey: MessageKey }> = [
-  { mode: 'normal', labelKey: 'groupSettings.notifyNormal' },
-  { mode: 'muted', labelKey: 'groupSettings.notifyMuted' },
-  { mode: 'assistant', labelKey: 'groupSettings.notifyAssistant' },
-  { mode: 'blocked', labelKey: 'groupSettings.notifyBlocked' },
-];
+export type GroupSettingsTarget = 'settings' | 'timeline';
 
 interface GroupSettingsPanelProps {
-  open: boolean;
+  request?: { view: GroupSettingsTarget };
+  onHome?: () => void;
+  activeRuns?: import('../hooks/useBackgroundTasks').BackgroundTask[];
+  running: boolean;
+  latestMessageId?: string;
   tools?: ReactNode;
-  replyOwnerSetting?: ReactNode;
   onClose: () => void;
   title: string;
   members: RegisteredAgent[];
@@ -71,9 +56,12 @@ interface GroupSettingsPanelProps {
 }
 
 export function GroupSettingsPanel({
-  open,
+  request,
+  onHome,
+  activeRuns,
+  running,
+  latestMessageId,
   tools,
-  replyOwnerSetting,
   onClose,
   title,
   members,
@@ -82,6 +70,10 @@ export function GroupSettingsPanel({
   sessionId,
   onClearMessages,
 }: GroupSettingsPanelProps) {
+  const open = !!request;
+  const [timelineRequest, setTimelineRequest] = useState<typeof request>();
+  const timeline = !!sessionId && open && request === timelineRequest;
+  const triggerRef = useRef<HTMLElement | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(() => savedPanelWidth ?? bootPref('groupSettingsWidth') ?? PANEL_WIDTH);
@@ -162,9 +154,6 @@ export function GroupSettingsPanel({
   const groupAvatarImage = useGroupAvatarImage(sessionId);
   const portraits = members.map(({ id, name, icon, logoUrl, color }) => ({ id, name, icon, src: logoUrl, color }));
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
-  const [notify, setNotifyState] = useState<NotifyMode>(() =>
-    sessionId ? notifyModeOf(sessionId) : 'normal'
-  );
   const { t } = useTranslation();
   // 上传走 A160 同款「选文件 → 裁剪 → dataUrl」流程
   const [cropFile, setCropFile] = useState<File | null>(null);
@@ -181,9 +170,17 @@ export function GroupSettingsPanel({
     setGroupAvatarImage(sid, '');
   };
 
-  useEffect(() => {
-    if (open) closeRef.current?.focus({ preventScroll: true });
-  }, [open]);
+  useLayoutEffect(() => {
+    if (!request) return;
+    triggerRef.current = document.activeElement?.closest<HTMLElement>('[data-group-settings-entry], [data-right-panel-toggle]') ?? null;
+    setTimelineRequest(request.view === 'timeline' ? request : undefined);
+    closeRef.current?.focus({ preventScroll: true });
+  }, [request]);
+
+  const dismiss = useCallback(() => {
+    onClose();
+    triggerRef.current?.focus({ preventScroll: true });
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -192,19 +189,18 @@ export function GroupSettingsPanel({
       if (document.querySelector('dialog[open], [data-confirm-dialog], [data-avatar-crop], .clab-feature-modal')) return;
       if ((e.target as Element | null)?.closest?.('.workflow-dialog')) return;
       e.stopPropagation();
-      onClose();
-      document.querySelector<HTMLElement>('[data-right-panel-toggle]')?.focus();
+      dismiss();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open, dismiss]);
 
   /**
    * 点面板以外的地方收起。
    *
    * 必须放过的：
    *   1. 面板自己（含它内部的确认框）—— 那是正常操作；
-   *   2. 头部的「⋯」—— 它是**开关**，由它自己 toggle；这里若不放过，
+   *   2. 标题栏开关和群聊设置由各自的 click 处理；这里若不放过，
    *      mousedown 先关、click 再开，用户会觉得「点了没反应」；
    *   3. 从本面板打开、**portal 到 body 的弹层**（确认框 / 头像裁切 /
    *      定时任务）—— 它们的点击在 DOM 树上不在面板里，但语义上是
@@ -219,7 +215,7 @@ export function GroupSettingsPanel({
       const t = e.target as Element | null;
       if (!t) return;
       if (wrapRef.current?.contains(t)) return;
-      if (t.closest?.('[data-chat-more]')) return;
+      if (t.closest?.('[data-chat-more], [data-group-settings-entry]')) return;
       if (t.closest?.('[data-confirm-dialog]')) return;
       if (t.closest?.('[data-avatar-crop]')) return;
       if (t.closest?.('.clab-feature-modal')) return;
@@ -250,12 +246,6 @@ export function GroupSettingsPanel({
     setEditingNickname(true);
   };
 
-  const switchNotify = (mode: NotifyMode) => {
-    if (!sessionId) return;
-    setNotifyMode(sessionId, mode);
-    setNotifyState(mode);
-  };
-
   return (
     <div
       ref={wrapRef}
@@ -269,20 +259,22 @@ export function GroupSettingsPanel({
         // 没有蒙层、也不拦背景点击 —— 所以不是 aria-modal（那会让读屏
         // 把面板以外的一切都当成不可用，与实际的交互模型不符）
         aria-label={t('groupSettings.panelAria')}
-        className="absolute inset-0 flex flex-col overflow-hidden border-l border-[var(--tc-split)] bg-[var(--tc-surface-content)] shadow-popup lg:shadow-none"
+        className="absolute inset-0 flex flex-col overflow-hidden border-l border-[var(--tc-split)] bg-[var(--tc-overlay-surface)] shadow-popup lg:bg-[var(--tc-surface-content)] lg:shadow-none"
       >
         <div
-          className="flex shrink-0 items-center gap-2.5 border-b border-[var(--tc-edge)] px-4 py-3"
+          className="flex shrink-0 items-center gap-2 px-3 py-2"
         >
           <GroupAvatar avatar={groupAvatar} image={groupAvatarImage} members={portraits} />
-          <div className="min-w-0 flex-1">
-            <h2 className="truncate text-body font-semibold">{t('groupSettings.panelAria')}</h2>
-            <p title={title} className="truncate text-caption text-[var(--td-text-color-secondary)]">{title}</p>
-          </div>
+          <h2 className="min-w-0 flex-1 truncate text-body font-semibold" title={title}>{title}</h2>
+          {onHome && (
+            <button type="button" className="tc-pane-button" aria-label={t('groupSidebar.home')} title={t('groupSidebar.home')} onClick={onHome}>
+              <LayoutGrid size={16} aria-hidden="true" />
+            </button>
+          )}
           <button
             ref={closeRef}
             type="button"
-            onClick={onClose}
+            onClick={dismiss}
             title={t('groupSettings.close')}
             aria-label={t('groupSettings.closeAria')}
             className="tc-icon-btn h-8 w-8 shrink-0"
@@ -291,21 +283,39 @@ export function GroupSettingsPanel({
             <X size={16} />
           </button>
         </div>
+        <div role="tablist" aria-label={title} className="flex shrink-0 gap-1 px-2 pb-2">
+          {([false, true] as const).map(showTimeline => {
+            const active = timeline === showTimeline;
+            return <button key={String(showTimeline)} type="button" role="tab" aria-selected={active}
+              tabIndex={active ? 0 : -1} aria-controls={showTimeline ? 'group-timeline' : 'group-settings'}
+              className={'tc-list-item min-h-8 flex-1 px-1 text-secondary font-medium ' +
+                (active ? 'is-active' : 'text-[var(--td-text-color-secondary)]')}
+              onClick={() => setTimelineRequest(showTimeline ? request : undefined)}
+              onKeyDown={e => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+                e.preventDefault();
+                const next = e.key === 'Home' ? false : e.key === 'End' ? true : !timeline;
+                const tab = e.currentTarget.parentElement?.querySelectorAll('button')[Number(next)];
+                tab?.focus();
+                tab?.click();
+              }}>
+              {t(showTimeline ? 'groupSettings.timeline' : 'groupSettings.panelAria')}
+            </button>;
+          })}
+        </div>
+        {timeline && sessionId && <CommunicationTimeline key={sessionId} sessionId={sessionId}
+          agents={allAgents} running={running} latestMessageId={latestMessageId} />}
 
         {/* `[&>*]:shrink-0` 防止设置项被压缩到刚好塞进面板 ——
             flex 列默认会压缩子项来「塞进」容器，那样内容就永远不溢出、
             也就没有滚动条了。溢出时挂 `.tc-scroll-fade`（A134 硬规矩）。 */}
         <div
           ref={scrollRef}
+          id="group-settings" role="tabpanel" aria-label={t('groupSettings.panelAria')}
+          style={timeline ? { display: 'none' } : undefined}
           className="tc-scroll-fade flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain [&>*]:shrink-0"
           data-fade={contentOverflowing ? '1' : undefined}
         >
-          {replyOwnerSetting && (
-            <section className="border-b border-[var(--tc-divider)] pb-3" data-group-reply-setting>
-              <Section label={t('chat.groupReply.default')} />
-              <div className="px-4">{replyOwnerSetting}</div>
-            </section>
-          )}
           <section aria-label={t('groupSettings.members')} className="px-3 pb-3 pt-2">
             <div className="mb-1 flex items-center justify-between gap-2 pl-1">
               <h3 className="flex min-w-0 items-baseline gap-1.5 text-body font-medium">
@@ -384,6 +394,7 @@ export function GroupSettingsPanel({
             {members.map(m => {
               const lastOne = members.length <= 1;
               const mMeta = agentStatusViewOf(m);
+              const statusKey = mMeta.key === 'ready' ? 'status.ready' : mMeta.labelKey;
               return (
                 <div
                   key={m.id}
@@ -391,7 +402,8 @@ export function GroupSettingsPanel({
                   title={m.name}
                   data-settings-member={m.id}
                 >
-                  <div className="shrink-0">
+                  <div className="shrink-0" data-group-mention-avatar={m.id}>
+                    <ActivityAvatar phase={activeRuns?.find(run => run.sessionId === sessionId && run.agentId === m.id)?.activity}>
                     <AgentHoverCard agent={m}>
                       <AgentAvatar
                         id={m.id}
@@ -402,6 +414,7 @@ export function GroupSettingsPanel({
                         availability={m.status.availability}
                       />
                     </AgentHoverCard>
+                    </ActivityAvatar>
                   </div>
                   <div className="min-w-0 flex-1">
                     {/* 全名：竖排之后不再截断 */}
@@ -411,12 +424,11 @@ export function GroupSettingsPanel({
                     >
                       {remarks[m.id] || m.name}
                     </span>
-                    {/* 状态词与通讯录/资料页同一口径（labelKey 优先） */}
                     <span
                       className="block truncate text-caption"
                       style={{ color: mMeta.color }}
                     >
-                      {mMeta.labelKey ? t(mMeta.labelKey as never) : availabilityLabelOf(m)}
+                      {statusKey ? t(statusKey as MessageKey) : availabilityLabelOf(m)}
                     </span>
                   </div>
                   <CompactButton tag="button" variant="text" disabled={lastOne} onClick={() => removeMember(m.id)}
@@ -617,13 +629,6 @@ export function GroupSettingsPanel({
             <p className="tc-hint mt-1.5">{t('groupSettings.nicknameHint')}</p>
           </div>
           </details>
-
-          <section className="border-y border-[var(--tc-edge)] px-4 pb-4 pt-3">
-            <h3 className="mb-2 text-body font-medium">{t('groupSettings.notifyTitle')}</h3>
-            <EnumSelect<NotifyMode> label={t('groupSettings.notifyTitle')} size="field" align="start"
-              value={notify} onChange={switchNotify} triggerAttrs={{ 'data-notify-trigger': '' }}
-              options={NOTIFY_OPTIONS.map(({ mode, labelKey }) => ({ value: mode, label: t(labelKey) }))} />
-          </section>
 
           {/* 只清空记录，保留群聊。删除整个会话由会话列表统一处理。 */}
           <div className="px-4 py-4" data-settings-footer>

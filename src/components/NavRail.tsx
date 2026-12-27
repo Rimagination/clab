@@ -10,7 +10,7 @@ import {
   BarChart3,
   Inbox,
 } from 'lucide-react';
-import type { ReactElement } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactElement } from 'react';
 import { Tooltip } from 'tdesign-react';
 import { useTranslation } from '../i18n';
 import { ExtensionIcon } from './ExtensionIcon';
@@ -51,6 +51,40 @@ interface NavRailProps {
   knowledgeDisabled?: boolean;
   compact?: boolean;
   attentionCount?: number;
+  attentionReady?: boolean;
+  unreadCount?: number;
+}
+
+function RailCount({ count, ready, messages }: { count: number; ready: boolean; messages: boolean }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const previous = useRef<number>();
+  const [leaving, setLeaving] = useState(0);
+  useLayoutEffect(() => {
+    if (!ready) return;
+    const last = previous.current;
+    previous.current = count;
+    if (last == null || last === count || document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (!count) {
+      setLeaving(last);
+      const timer = setTimeout(() => setLeaving(0), 160);
+      return () => clearTimeout(timer);
+    }
+    setLeaving(0);
+    if (count < last || !ref.current) return;
+    ref.current.animate([{ transform: 'scale(.65)' }, { transform: 'scale(1.13)' }, { transform: 'scale(1)' }],
+      { duration: 300, easing: 'ease-out' });
+    if (!messages) ref.current.parentElement?.querySelector('svg')?.animate(
+      [{ transform: 'translateY(0)' }, { transform: 'translateY(-3px)' }, { transform: 'translateY(0)' }],
+      { duration: 380, easing: 'ease-in-out' });
+  }, [count, ready, messages]);
+  const n = count || leaving;
+  if (!n) return null;
+  return <span ref={ref} aria-hidden="true" data-rail-count={messages ? 'messages' : 'attention'}
+    data-leaving={!count || undefined}
+    className={messages ? 'tc-unread-count text-caption tabular-nums' :
+      'absolute right-0.5 top-0.5 min-w-4 rounded-full bg-[var(--tc-sidebar-accent)] px-0.5 text-caption font-semibold leading-4 text-[var(--td-text-color-anti)]'}>
+    {n > 99 ? '99+' : n}
+  </span>;
 }
 
 export function NavRail({
@@ -61,6 +95,8 @@ export function NavRail({
   knowledgeDisabled = false,
   compact = false,
   attentionCount = 0,
+  attentionReady = true,
+  unreadCount = 0,
 }: NavRailProps) {
   const { t } = useTranslation();
 
@@ -91,14 +127,13 @@ export function NavRail({
                 type="button"
                 onClick={() => onNavigate(key)}
                 aria-label={key === 'attention' && attentionCount ? `${label}（${attentionCount}）` : label}
+                aria-description={key === 'chats' && unreadCount ? t('chat.history.unreadCount', { count: unreadCount }) : undefined}
                 aria-current={active === key ? 'page' : undefined}
                 className={`${buttonClass} relative`}
               >
                 <Icon aria-hidden="true" />
-                {key === 'attention' && attentionCount > 0 && <span aria-hidden="true"
-                  className="absolute right-0.5 top-0.5 min-w-4 rounded-full bg-[var(--tc-sidebar-accent)] px-0.5 text-caption font-semibold leading-4 text-[var(--td-text-color-anti)]">
-                  {attentionCount > 99 ? '99+' : attentionCount}
-                </span>}
+                {key === 'attention' && <RailCount count={attentionCount} ready={attentionReady} messages={false} />}
+                {key === 'chats' && <RailCount count={unreadCount} ready messages />}
               </button>
             </NavHint>
           ))}

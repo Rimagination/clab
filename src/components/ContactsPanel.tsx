@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import {
-  RefreshCw,
+  PackageSearch,
   Search,
   Plus,
   PencilLine,
@@ -18,8 +18,10 @@ import {
 import { MessagePlugin } from 'tdesign-react';
 import { runtimeBusy, runtimeSetup } from '../../shared/agent-runtime';
 import { changeRuntime, useAgentRuntimes, useRuntime } from '../agentRuntimes';
+import { useAgentLogin } from '../agentLogin';
 import { AgentAvatar } from './AgentAvatar';
 import { CompactButton } from './CompactButton';
+import { BatchConnectionTest } from './BatchConnectionTest';
 import { AgentHoverCard } from './AgentHoverCard';
 import { GetAgentsDialog, isInstallable } from './GetAgentsDialog';
 import { ContextMenu } from './ContextMenu';
@@ -60,7 +62,7 @@ interface ContactsPanelProps {
   loading: boolean;
   probing: boolean;
   error: string | null;
-  onProbe: () => void;
+  onProbe: () => Promise<RegisteredAgent[] | undefined>;
   onProbeOne?: (id: string) => Promise<unknown>;
   /** 把内置 Agent 从列表移除（可恢复） */
   onHideAgent?: (agentId: string) => void;
@@ -129,6 +131,9 @@ export function ContactsPanel({
   const runtimes = useAgentRuntimes();
   const managed = runtimes.filter(r => r.managed && agents.some(a => a.id === r.id));
   const updates = managed.filter(r => r.update && !r.blocked);
+  const [checkedSince, setCheckedSince] = useState(0);
+  const componentsCurrent = checkedSince > 0 && managed.every(r => !r.error && !r.blocked &&
+    !r.update && r.checkedAt && r.checkedAt >= checkedSince);
   const [getAgentsOpen, setGetAgentsOpen] = useState(false);
   /**
    * A223：手动添加 CLI Agent 弹窗。editingId 非空 = 编辑模式
@@ -349,25 +354,26 @@ export function ContactsPanel({
         </div>
       )}
 
-      {probing && (
-        <div
-          className="mx-3 mt-2 rounded-lg px-2.5 py-1.5 text-secondary"
-          style={{ backgroundColor: 'var(--td-brand-color-light)', color: 'var(--td-brand-color)' }}
-        >
-          {t('contacts.probing')}
-        </div>
-      )}
-
-      {managed.length > 0 && <div className="mx-3 flex flex-wrap items-center justify-between gap-1 py-1 text-caption"
+      <div className="mx-3 flex flex-wrap items-center justify-between gap-1 py-1 text-secondary"
         style={{ color: 'var(--td-text-color-secondary)' }} data-runtime-updates>
-        <button type="button" className="flex items-center gap-1 rounded px-1 py-1" disabled={managed.some(runtimeBusy)}
-          onClick={() => managed.filter(r => !r.blocked).forEach(r => void changeRuntime(r.id, 'check'))}>
-          <RefreshCw size={13} />{managed.some(r => r.phase === 'checking') ? '正在检查' : '检查更新'}
-        </button>
-        {updates.length ? <button type="button" className="rounded px-1 py-1" disabled={managed.some(runtimeBusy)}
-          onClick={() => updates.forEach(r => void changeRuntime(r.id, 'update'))}>全部更新 ({updates.length})</button>
-          : <span>{managed.some(r => r.error || r.blocked) ? '请查看名片' : managed.every(r => r.checkedAt) ? '已检查' : managed.length + ' 个由 Clab 管理'}</span>}
-      </div>}
+        <BatchConnectionTest onProbe={onProbe} probing={probing} />
+        {managed.length > 0 && <>
+          <CompactButton type="button" variant="text" disabled={managed.some(runtimeBusy) || managed.every(r => r.blocked)}
+            title={t('contacts.checkComponentsHint', { count: managed.length })}
+            icon={<PackageSearch size={14} aria-hidden="true" />}
+            onClick={() => {
+              setCheckedSince(Date.now());
+              managed.filter(r => !r.blocked).forEach(r => void changeRuntime(r.id, 'check'));
+            }}>
+            {t(managed.some(r => r.phase === 'checking') ? 'contacts.checkingComponents' : 'contacts.checkComponents')}
+          </CompactButton>
+          {componentsCurrent && <span role="status" className="text-caption">{t('contacts.componentsCurrent')}</span>}
+          {updates.length > 0 ? <CompactButton type="button" variant="text" disabled={managed.some(runtimeBusy)}
+            onClick={() => updates.forEach(r => void changeRuntime(r.id, 'update'))}>
+            {t('contacts.updateComponents', { count: updates.length })}</CompactButton>
+            : managed.some(r => r.error || r.blocked) && <span>{t('contacts.checkComponentError')}</span>}
+        </>}
+      </div>
 
       {/* 列表区 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
@@ -619,6 +625,8 @@ function ContactRow({
   const { t } = useTranslation();
   const remarks = useAgentRemarks();
   const runtime = useRuntime(agent.id);
+  const sdkLogin = useAgentLogin(agent.id, agent.status.authUrl,
+    ok => { if (ok) void onProbeOne?.(agent.id); }, agent.id === 'workbuddy');
   const [checking, setChecking] = useState(false);
   const statusId = useId();
   const remark = remarks[agent.id] ?? '';
@@ -630,7 +638,7 @@ function ContactRow({
   const keyInvalid = view.key === 'credential-invalid' || view.key === 'diag-auth_expired';
   const profileLabel = t('contacts.viewProfile', { name: displayName });
   const newChatLabel = t('contacts.newChatWith', { name: displayName });
-  const statusLabel = t(contactStatusKey(agent) as MessageKey);
+  const statusLabel = t(view.key === 'ready' ? 'contacts.runtimeReady' : contactStatusKey(agent) as MessageKey);
   const openProfile = () => onViewDetail();
 
   let followUp: { label: string; run: () => void } | undefined;
@@ -638,12 +646,15 @@ function ContactRow({
     case 'install': {
       const setup = runtimeSetup(agent.status, runtime, !!agent.custom);
       const direct = setup === 'install';
+      const desktop = setup === 'manual' && agent.id === 'zcode' && !agent.custom && !!agent.install?.url;
       followUp = {
-        label: checking ? t('contacts.rechecking') : setup === 'busy' ? (runtime?.phase === 'detecting' ? '检测中' : '安装中') : direct ? '安装'
+        label: checking ? t('contacts.rechecking') : setup === 'busy' ? (runtime?.phase === 'detecting' ? '检测中' : '安装中')
+          : direct ? (agent.login ? '安装并登录' : '安装') : desktop ? '官网下载'
           : t(setup === 'review' ? 'contacts.runtimeCheck' : 'contacts.installGuide'),
         run: () => {
           onViewDetail('install');
           if (direct) void changeRuntime(agent.id, 'install');
+          else if (desktop) window.open(agent.install!.url!, '_blank', 'noopener');
           else if (setup === 'review' && onProbeOne) {
             setChecking(true);
             void onProbeOne(agent.id).catch(() => MessagePlugin.error('检测失败，请稍后重试。'))
@@ -654,11 +665,17 @@ function ContactRow({
       break;
     }
     case 'login':
-      followUp = agent.login && onOpenLogin
+      followUp = agent.id === 'workbuddy' && !agent.custom
+        ? { label: sdkLogin.label || t('contacts.login'), run: sdkLogin.openLogin }
+        : agent.login && onOpenLogin
         ? { label: t(agent.id === 'qoder' ? qoderLoginLabel : 'contacts.login'), run: onOpenLogin }
         : { label: t('contacts.loginGuide'), run: () => onViewDetail('login') };
       break;
     case 'key':
+      if (agent.id === 'gemini' && !agent.custom && !keyInvalid) {
+        followUp = { label: t('contacts.accessMethod'), run: openProfile };
+        break;
+      }
       followUp = {
         label: t(keyInvalid ? 'contacts.updateKey' : 'contacts.fillKey'),
         run: () => {
@@ -711,7 +728,7 @@ function ContactRow({
               icon={agent.icon}
               src={agent.logoUrl}
               color={agent.color}
-              availability={agent.status.availability}
+              statusView={agentStatusViewOf(agent)}
               showTooltip={false}
             />
           </AgentHoverCard>

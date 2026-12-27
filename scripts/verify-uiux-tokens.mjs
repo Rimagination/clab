@@ -36,7 +36,7 @@
  *   · WorkspaceTerminal —— xterm 的 `fontSize` 选项只接受 number，
  *     传 'var(--text-body)' 会被它当成 NaN 静默吞掉。
  *
- * 白名单是**文件级**的，不是行级 —— 行级白名单等于给自己留后门。
+ * 通用白名单按文件登记。ModelAvatar 只允许带 data-model-initial 的那一枚原生 SVG。
  *
  * 运行：node scripts/verify-uiux-tokens.mjs
  *      node scripts/verify-uiux-tokens.mjs --dump    # 列出全部命中（含白名单放行的）
@@ -133,34 +133,55 @@ const RULES = [
     id: 'H',
     re: /<svg\b/g,
     label: '业务组件手写裸 SVG',
-    hint: '改用 lucide-react 图标；窗口按钮/品牌/扩展图标块/回答内联/Shadow DOM 装饰见白名单',
+    hint: '通用图标使用 lucide-react。保留设计系统列明的 SVG 例外，包括模型首字母闪电。',
   },
 ];
 
 // ── 源码扫描 ───────────────────────────────────────────────────────
 const files = walk(SRC);
 const hits = [];
+const themeImporters = [];
+const modelAvatarFile = 'components/ModelAvatar.tsx';
 
 for (const file of files) {
   const rel = path.relative(SRC, file).split(path.sep).join('/');
   const base = path.basename(file);
   const allowed = WHITELIST.get(base) ?? new Set();
-  const lines = blankComments(fs.readFileSync(file, 'utf8')).split(/\r?\n/);
+  const source = blankComments(fs.readFileSync(file, 'utf8'));
+  // 多个 JS 入口引用同一份主题时，Vite 会把它提前到组件库之前。
+  for (const [, specifier] of source.matchAll(/\bimport\s*(?:\(\s*)?['"]([^'"]*\/index\.css)['"]/g)) {
+    if (path.resolve(path.dirname(file), specifier) === path.join(SRC, 'index.css')) themeImporters.push(rel);
+  }
+  // 只放行指定组件内第一个带此标记的 SVG。重复标记和同文件的其他图形仍走规则 H。
+  const initialOffset = rel === modelAvatarFile
+    ? source.search(/<svg\b[^<>]*\bdata-model-initial\s*=\s*\{\s*initial\s*\}/)
+    : -1;
+  const lines = source.split('\n');
+  let lineStart = 0;
 
   lines.forEach((line, i) => {
     for (const rule of RULES) {
       rule.re.lastIndex = 0;
       let m;
       while ((m = rule.re.exec(line)) !== null) {
-        const hit = { rule, rel, line: i + 1, text: m[0], snippet: line.trim().slice(0, 120) };
+        const passed = allowed.has(rule.id) || (rule.id === 'H' && lineStart + m.index === initialOffset);
+        const hit = { rule, rel, passed, line: i + 1, text: m[0], snippet: line.trim().slice(0, 120) };
         hits.push(hit);
-        if (!allowed.has(rule.id)) {
+        if (!passed) {
           failures.push(`${rel}:${i + 1}  ${rule.label}「${m[0]}」\n      ${rule.hint}`);
         }
       }
     }
+    lineStart += line.length + 1;
   });
 }
+
+ok(hits.some(h => h.rel === modelAvatarFile && h.rule.id === 'H' && h.passed),
+  'ModelAvatar 保留自绘开口闪电和内嵌首字母', '缺少 data-model-initial 原生 SVG，见设计系统的模型图形规范');
+
+ok(themeImporters.length === 1 && themeImporters[0] === 'main.tsx',
+  '仅主窗口入口直接导入 src/index.css，其他窗口在自己的 CSS 中使用 @import',
+  '当前导入位置：' + (themeImporters.join(', ') || '无'));
 
 // 规则本身的自证：每条规则都要能在夹具上命中，否则「0 处命中」可能只是正则写错了。
 const FIXTURES = [
@@ -187,7 +208,7 @@ for (const sample of CLEAN) {
   ok(bad.length === 0, `[自检] 合规写法「${sample}」不该被误伤`, `被规则 ${bad.map(b => b.id).join(',')} 命中`);
 }
 
-const violations = hits.filter(h => !(WHITELIST.get(path.basename(h.rel)) ?? new Set()).has(h.rule.id));
+const violations = hits.filter(h => !h.passed);
 ok(violations.length === 0, `源码里没有绕过令牌的写法（扫了 ${files.length} 个文件）`,
   violations.length ? `共 ${violations.length} 处` : undefined);
 
@@ -651,9 +672,7 @@ if (DUMP) {
   console.log(`\n命中明细（含白名单放行，共 ${hits.length} 处）：`);
   if (hits.length === 0) console.log('  （无）');
   for (const h of hits) {
-    const base = path.basename(h.rel);
-    const passed = (WHITELIST.get(base) ?? new Set()).has(h.rule.id);
-    console.log(`  ${passed ? '⊘ 白名单' : '✗ 违规'}  ${h.rel}:${h.line}  [${h.rule.id}] ${h.text}`);
+    console.log(`  ${h.passed ? '⊘ 白名单' : '✗ 违规'}  ${h.rel}:${h.line}  [${h.rule.id}] ${h.text}`);
     console.log(`           ${h.snippet}`);
   }
   console.log('');

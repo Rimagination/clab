@@ -1,4 +1,16 @@
 {
+  "volcengine": {
+    "file": "volcengine.png",
+    "source": "https://portal.volccdn.com/obj/volcfe/misc/favicon.png"
+  },
+  "paratera": {
+    "file": "paratera.ico",
+    "source": "https://www.paratera.com/favicon.ico"
+  },
+  "ollama": {
+    "file": "ollama.png",
+    "source": "https://ollama.com/public/icon-64x64.png"
+  },
   "aliyun": {
     "file": "aliyun.png",
     "source": "https://img.alicdn.com/imgextra/i1/O1CN01Es0c28049TL083Vo_!!6000000002263-2-tps-64-64.png"
@@ -23,6 +35,15 @@
     "file": "comate.ico",
     "source": "https://comate.baidu.com/favicon.ico"
   },
+  "cognition": {
+    "file": "cognition.svg",
+    "source": "https://cognition.com/icon.svg",
+    "mono": true
+  },
+  "cursor-composer": {
+    "file": "cursor-composer.svg",
+    "source": "https://cursor.com/marketing-static/favicon-light.svg"
+  },
   "deepinfra": {
     "file": "deepinfra.png",
     "source": "https://deepinfra.com/fav-192.png"
@@ -34,7 +55,8 @@
   },
   "devin": {
     "file": "devin.svg",
-    "source": "https://devin.ai/favicon.svg"
+    "source": "https://devin.ai/favicon.svg",
+    "mono": true
   },
   "fireworks": {
     "file": "fireworks.svg",
@@ -42,11 +64,17 @@
   },
   "github-copilot": {
     "file": "github-copilot.svg",
-    "source": "https://raw.githubusercontent.com/primer/octicons/main/icons/copilot-24.svg"
+    "source": "https://raw.githubusercontent.com/primer/octicons/main/icons/copilot-24.svg",
+    "mono": true
   },
   "grok": {
     "file": "grok.png",
     "source": "https://x.ai/icon.png?icon.2jebtfdg6783w.png?dpl=0c0ac50f3a8cd1b1c0fd97673f29885397d81b96"
+  },
+  "grok-model": {
+    "file": "grok-model.svg",
+    "source": "https://cdn.jsdelivr.net/npm/@lobehub/icons-static-svg@1.107.0/icons/grok.svg",
+    "mono": true
   },
   "groq": {
     "file": "groq.svg",
@@ -70,6 +98,7 @@
   },
   "muse": {
     "file": "muse.svg",
+    "mono": true,
     "source": "https://cdn.agentclientprotocol.com/registry/v1/latest/muse-code.svg"
   },
   "mimo": {
@@ -95,6 +124,15 @@
   "openai": {
     "file": "openai.svg",
     "source": "https://platform.openai.com/favicon-platform.svg"
+  },
+  "chatgpt": {
+    "file": "chatgpt.svg",
+    "source": "https://platform.openai.com/favicon-platform.svg",
+    "mono": true
+  },
+  "nous-research": {
+    "file": "nous-research.png",
+    "source": "https://nousresearch.com/assets/nous-web/favicon.png"
   },
   "openrouter": {
     "file": "openrouter.png",
@@ -154,6 +192,7 @@
   },
   "liquid": {
     "file": "liquid.png",
+    "mono": true,
     "source": "https://www.liquid.ai/icon.png?icon.2h77kbzw1i4d2.png"
   },
   "sensenova": {
@@ -199,6 +238,118 @@
   "qoder-model-ultimate": {
     "file": "qoder-model-ultimate.svg",
     "source": "Qoder 0.6.11 app.asar / out/renderer/assets/BUoMX-F1.js (QoderModelUltimateLine)",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "qoder-model-sonus": {
+    "file": "qoder-model-sonus.svg",
+    "source": "Clab adaptation of QoderModelAutoLine (qoder-model-auto.svg) with a custom S glyph",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "qoder-model-cantus": {
+    "file": "qoder-model-cantus.svg",
+    "source": "Clab adaptation of QoderModelAutoLine (qoder-model-auto.svg) with a custom C glyph",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "workbuddy-model-fast": {
+    "file": "workbuddy-model-fast.svg",
+    "source": "Clab adaptation of QoderModelAutoLine (qoder-model-auto.svg) with custom speed chevrons",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "workbuddy-model-balanced": {
+    "file": "workbuddy-model-balanced.svg",
+    "source": "Clab adaptation of QoderModelAutoLine (qoder-model-auto.svg) with custom equal bars",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "workbuddy-model-deep": {
+    "file": "workbuddy-model-deep.svg",
+    "source": "Clab adaptation of QoderModelAutoLine (qoder-model-auto.svg) with custom ascending chevrons",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "hunyuan": {
+    "file": "hunyuan.svg",
+    "source": "WorkBuddy 5.13.2 app.asar / resources/extensions/cloud-assistant/ui/assets/__federation_expose_Main-Dir7yFSB.js (HunyuanIcon)",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "recursive": {
+    "file": "recursive.png",
+    "source": "https://recursive.com/ (https://framerusercontent.com/images/bYF8NqVlBBdIoQc0PwLZFokYcmc.png)",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "opencode-model": {
+    "file": "opencode-model.svg",
+    "source": "https://models.opencode.ai/logos/opencode.svg",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "bailing": {
+    "file": "bailing.svg",
+    "source": "https://models.opencode.ai/logos/bailing.svg",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "arcee": {
+    "file": "arcee.svg",
+    "source": "https://models.opencode.ai/logos/arcee.svg",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "longcat": {
+    "file": "longcat.svg",
+    "source": "https://models.opencode.ai/logos/longcat.svg",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "subq": {
+    "file": "subq.svg",
+    "source": "https://models.opencode.ai/logos/subq.svg",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "poolside": {
+    "file": "poolside.svg",
+    "source": "https://models.opencode.ai/logos/poolside.svg",
+    "tile": "none",
+    "fit": "contain",
+    "inset": 0,
+    "mono": true
+  },
+  "workbuddy-model-bunny": {
+    "file": "workbuddy-model-bunny.svg",
+    "source": "Clab adaptation of QoderModelAutoLine (qoder-model-auto.svg) with custom rabbit ears",
     "tile": "none",
     "fit": "contain",
     "inset": 0,

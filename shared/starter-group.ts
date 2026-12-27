@@ -7,7 +7,7 @@ export const systemSessionIds: ReadonlySet<string> = new Set([
   ASSISTANT_SESSION_ID, AI_CROSS_SESSION_ID, DISCUSSION_SESSION_ID,
 ]);
 
-// Require the same read-only permission that discussion turns enforce.
+// The starter group defaults to read-only, so its initial members must support it.
 export function discussionCandidate(agent: {
   status: { availability: string };
   capabilities: readonly string[];

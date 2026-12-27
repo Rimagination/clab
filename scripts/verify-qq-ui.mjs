@@ -3,9 +3,9 @@
  *
  * 五条断言主线，对应这一轮的五项需求：
  *   [1] 头像悬停 → 弹出资料卡（延迟出现、移开消失）
- *   [2] 群聊 → 右侧成员栏 + 头部「群名（N）」
+ *   [2] 群聊 → 右侧成员栏 + 可编辑群名
  *   [3] 单聊 → 头部名字 + 在线状态
- *   [4] 会话右键 → 置顶 / 标记未读 / 免打扰 / 复制名称 / 删除
+ *   [4] 会话右键 → 置顶 / 标记未读 / 复制名称 / 删除
  *   [5] 通讯录 → Agent 搜索框和添加菜单
  *   [6] 视觉 → 侧栏宽度令牌、会话头部与消息区同色、标题 16px
  *
@@ -138,7 +138,7 @@ ok((await page.getByRole('tooltip').count()) === 1, '悬停约 240ms 后弹出�
   ok(text.includes('WorkBuddy'), '名片显示名字', text.replace(/\n/g, ' ').slice(0, 40));
   ok(text.includes('腾讯'), '名片显示厂商');
   ok(text.includes('擅长') && text.includes('代码'), '名片显示擅长领域');
-  ok(text.includes('在线'), '名片显示在线状态');
+  ok(text.includes('可用'), '名片显示可用状态');
   ok((await card.getByRole('button', { name: '查看资料' }).count()) === 1, '名片有「查看资料」按钮');
 }
 await shot('qq-hover-card');
@@ -146,21 +146,21 @@ await page.mouse.move(700, 500);
 await page.waitForTimeout(500);
 ok((await page.getByRole('tooltip').count()) === 0, '移开后名片消失');
 
-// ============= [2] 群聊：右栏 + 头部人数 =============
+// ============= [2] 群聊：右栏 + 群名 =============
 console.log('\n[2] 群聊成员栏');
 await go('/chat/g1');
 const memberPanel = page.locator('[data-group-settings] aside');
 ok(!(await memberPanel.count()), '默认收起群聊设置');
-await page.locator('[data-chat-more]').click();
+await page.locator('.group-chat-row [data-group-settings-entry="settings"]').click();
 const members = memberPanel.locator('[data-settings-member]');
 await members.first().waitFor();
 ok((await members.count()) === 3, '群设置列出 3 个成员');
 ok((await memberPanel.innerText()).includes('未登录'), '离线成员如实标状态');
 {
-  const gHeaderText = await page.locator('main header').first().innerText();
-  // S2-2（审查报告）：群名与成员信息合并为「群名（N 人 · M 在线）」一处说完。
-  ok(gHeaderText.includes('（3 人'), '群名后显示人数（群名（N 人 · M 在线））', gHeaderText.replace(/\n/g, ' ').slice(0, 40));
-  ok(gHeaderText.includes('2 在线'), '头部显示在线人数');
+  const header = page.locator('.group-chat-row');
+  ok(await header.locator('.group-chat-name').isVisible() && !await header.locator('[data-chat-status]').count(),
+    '群名旁不再显示人数按钮');
+  ok(await members.getByText('在线', { exact: true }).count() === 2, '群设置显示每位就绪成员的在线状态');
 }
 // 成员栏里悬停也能出名片
 await members.first().locator('[data-agent-avatar]').hover();
@@ -180,7 +180,7 @@ console.log('\n[3] 单聊头部：名字 + 在线状态');
   const header = page.locator('main header').first();
   const text = await header.innerText();
   ok(text.includes('WorkBuddy'), '头部显示联系人名', text.replace(/\n/g, ' ').slice(0, 30));
-  ok(text.includes('在线'), '头部显示在线状态');
+  ok(text.includes('可用'), '头部显示可用状态');
   const fs = await header.locator('h1, h2').first().evaluate(el => getComputedStyle(el).fontSize);
   ok(fs === '16px', '会话名 16px（IM 量级）', fs);
 }
@@ -201,29 +201,15 @@ await row.click({ button: 'right', position: { x: 200, y: 20 } });
 await page.waitForTimeout(300);
 const menu = page.getByRole('menu');
 ok((await menu.count()) === 1, '右键弹出菜单');
-for (const label of ['置顶', '标记未读', '消息免打扰', '复制名称', '删除会话']) {
+for (const label of ['置顶', '标记为未读', '复制', '永久删除']) {
   ok((await page.getByRole('menuitem', { name: label }).count()) === 1, `菜单项「${label}」在位`);
 }
 await shot('qq-context-menu');
 
-// 免打扰：点完菜单关闭、行尾出现静音图标
-await page.getByRole('menuitem', { name: '消息免打扰' }).click();
+ok(await page.getByRole('menuitem', { name: /免打扰/ }).count() === 0, '单聊不显示免打扰');
+await page.getByRole('menuitem', { name: '标记为未读' }).click();
 await page.waitForTimeout(300);
-ok((await page.getByRole('menu').count()) === 0, '点菜单项后菜单关闭');
-ok((await page.locator('[aria-label="消息免打扰"]').count()) === 1, '行尾出现免打扰图标');
-// 再右键：菜单项应变成「取消免打扰」
-await row.click({ button: 'right', position: { x: 200, y: 20 } });
-await page.waitForTimeout(300);
-ok((await page.getByRole('menuitem', { name: '取消免打扰' }).count()) === 1, '免打扰后菜单变成「取消免打扰」');
-await page.keyboard.press('Escape');
-await page.waitForTimeout(200);
-
-// 标记未读：红点出现
-await row.click({ button: 'right', position: { x: 200, y: 20 } });
-await page.waitForTimeout(250);
-await page.getByRole('menuitem', { name: '标记未读' }).click();
-await page.waitForTimeout(300);
-ok((await row.locator('[title="有新消息"]').count()) === 1, '标记未读后出现红点');
+ok((await row.locator('.activity-avatar [data-unread-count="1"]').count()) === 1, '手动未读在头像右上角显示 1');
 
 // ============= [4b] 右键头像 → 修改备注（A24 用户要求）=============
 console.log('\n[4b] 消息列表：右键改备注');
@@ -292,17 +278,18 @@ console.log('\n[5] 通讯录：Agent 搜索和添加');
 await page.locator('nav button[aria-label="通讯录"]').click();
 await page.waitForTimeout(700);
 ok((await page.getByPlaceholder('搜索 Agent', { exact: true }).count()) === 1, 'Agent 搜索框在位');
-// ⚠️ 必须 exact：`+` 菜单里有一项叫「添加模型厂商」，而 getByRole 的 name 是**子串匹配**，
-// 菜单一展开（下面第 311 行要再点一次关掉它）就会同时命中两个，抛 strict mode violation。
-// 这不是选择器写得松，是「添加」这个词被两处共用 —— 所以两处都必须精确。
-ok((await page.getByRole('button', { name: '添加', exact: true }).count()) === 1, '搜索框右侧是「+」');
-await page.getByRole('button', { name: '添加', exact: true }).click();
-await page.waitForTimeout(200);
-ok((await page.getByRole('button', { name: '发起群聊', exact: true }).count()) === 0, '通讯录添加菜单不含发起群聊');
-ok((await page.getByRole('button', { name: '重新探测' }).count()) === 1, '「+」菜单含重新探测');
+const addAgent = page.getByRole('button', { name: '添加 Agent', exact: true });
+ok(await addAgent.isVisible(), '搜索框右侧提供添加 Agent');
+ok(await page.locator('[data-batch-connection-test]').isVisible(), '批量测试可以直接访问');
+await addAgent.click();
+const directory = page.locator('[data-get-agents]');
+await directory.waitFor();
+ok(await directory.getByRole('button', { name: '发起群聊', exact: true }).count() === 0, '通讯录添加面板不含发起群聊');
+ok(await directory.locator('[data-get-agents-reprobe]').isVisible(), '添加面板可重新探测');
 await shot('qq-contacts-add');
-await page.getByRole('button', { name: '添加', exact: true }).click();
-ok((await page.getByRole('tab', { name: '群聊', exact: true }).count()) === 0, '通讯录没有群聊标签');
+await page.keyboard.press('Escape');
+await directory.waitFor({ state: 'hidden' });
+ok(await page.getByRole('tab', { name: '群聊', exact: true }).count() === 0, '通讯录没有群聊标签');
 
 // ============= [6] 视觉令牌 =============
 console.log('\n[6] 侧栏宽度 / 头部底色');
@@ -321,7 +308,7 @@ console.log('\n[6b] 拖拽调整左侧二栏宽度');
   ok((await handle.count()) === 1, '宽屏下列表栏右侧有拖拽手柄');
 
   const before = await page.evaluate(() => {
-    const col = document.querySelector('[data-sidebar-resizer]')?.previousElementSibling;
+    const col = document.querySelector('[data-conversation-panel]');
     return col ? col.getBoundingClientRect().width : 0;
   });
   const box = await handle.boundingBox();
@@ -372,7 +359,7 @@ console.log('\n[6b] 拖拽调整左侧二栏宽度');
   }
 
   const after = await page.evaluate(() => {
-    const col = document.querySelector('[data-sidebar-resizer]')?.previousElementSibling;
+    const col = document.querySelector('[data-conversation-panel]');
     return {
       width: col ? col.getBoundingClientRect().width : 0,
       saved: localStorage.getItem('clab.sidebar-width'),
@@ -390,7 +377,7 @@ console.log('\n[6b] 拖拽调整左侧二栏宽度');
   await page.mouse.up();
   await page.waitForTimeout(250);
   const clamped = await page.evaluate(() => {
-    const col = document.querySelector('[data-sidebar-resizer]')?.previousElementSibling;
+    const col = document.querySelector('[data-conversation-panel]');
     return col ? col.getBoundingClientRect().width : 0;
   });
   ok(clamped >= 218 && clamped <= 222, '拖到最窄时夹在下限 220px', `${Math.round(clamped)}px`);
@@ -405,13 +392,10 @@ console.log('\n[6b] 拖拽调整左侧二栏宽度');
 }
 await go('/chat/s1');
 {
-  // A103：会话头部从 content(白) 改回 chrome 灰 —— 与最左导航条同色系，
-  // 比消息区差一档。2026-11-06 按参考图把框架面收到 #f9fafb（导航/标题条/
-  // 列表栏同值），期望随之同步；仍然是「头部 == 框架面 != 消息区」。
   const header = await page.locator('main header').first().evaluate(el => getComputedStyle(el).backgroundColor);
   const column = await page.locator('main [data-tc-column="chat"]').first().evaluate(el => getComputedStyle(el).backgroundColor);
-  ok(header === 'rgb(249, 250, 251)', '会话头部用框架面灰（A103：与最左栏同色系）', header);
-  ok(column === 'rgb(255, 255, 255)', '消息区仍是内容面纯白（与头部差一档）', column);
+  ok(header === 'rgb(255, 255, 255)', '会话头部与消息区共用内容面（设计系统 §1.1）', header);
+  ok(column === 'rgb(255, 255, 255)', '消息区使用内容面纯白', column);
   const listHeaderBg = await page.locator('header').first().evaluate(el => getComputedStyle(el).backgroundColor);
   ok(listHeaderBg === 'rgb(249, 250, 251)', '左栏标题栏仍是框架面 #f9fafb', listHeaderBg);
 }

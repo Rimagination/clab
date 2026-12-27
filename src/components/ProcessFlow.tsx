@@ -1,7 +1,9 @@
 /** 会话内的过程摘要、可展开的实际步骤和答案正文。 */
 import { useEffect, useId, useMemo, useState } from 'react';
-import { ChevronRight } from 'lucide-react';
-import { mergeAdjacentDuplicateTextBlocks, type Block, type TextBlock } from '../../shared/blocks';
+import { Check, ChevronRight, Copy, SquareEqual } from 'lucide-react';
+import { MessagePlugin } from 'tdesign-react';
+import { copyText } from '../clipboard';
+import { mergeAdjacentDuplicateTextBlocks, type Block } from '../../shared/blocks';
 import {
   baseName,
   buildDiffHunks,
@@ -14,13 +16,13 @@ import {
   type TraceDiff,
   type TraceItem,
 } from '../../shared/trace';
-import { buildTraceRows, commandPreview, isNarration, stepRows, type TraceRow } from '../trace/rows';
+import { buildTraceRows, commandPreview, stepRows } from '../trace/rows';
 import type { StepCompletion } from '../trace/fold';
-import { describeToolStep } from '../trace/stepSummary';
+import { liveToolLabel } from '../trace/stepSummary';
 import { useTranslation, type MessageKey } from '../i18n';
 import { AnswerMarkdown, TraceMarkdown } from './AnswerMarkdown';
 import '../trace/processFlow.css';
-import { flowIcon, isWaitingTool } from '../trace/icons';
+import { flowIcon, isWaitingTool, SHELL_TOOL_NAMES } from '../trace/icons';
 
 /** 轨迹动词（shared/trace 的中文常量产出）→ i18n 键。 */
 const VERB_KEY: Record<string, MessageKey> = {
@@ -38,7 +40,10 @@ const VERB_KEY: Record<string, MessageKey> = {
   '调用': 'chat.trace.verb.call',
 };
 
-const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set(['bash', 'shell', 'execute']);
+function shellCommand(input?: Record<string, unknown>): string {
+  const command = input?.command ?? input?.cmd;
+  return typeof command === 'string' ? command : '';
+}
 
 /** 详情/思考正文的展示上限（真实输出远长于演示页，不设上限会把流撑爆） */
 const DETAIL_LINE_LIMIT = 160;
@@ -51,7 +56,8 @@ function targetOf(item: { path?: string; toolName: string; block?: { input?: Rec
   if (SHELL_TOOL_NAMES.has(item.toolName)) {
     const description = typeof input?.description === 'string' ? input.description.trim() : '';
     if (description) return description.split(/\r?\n/, 1)[0];
-    if (typeof input?.command === 'string' && input.command.trim()) return commandPreview(input.command);
+    const command = shellCommand(input);
+    if (command.trim()) return commandPreview(command);
   }
   if (input) {
     for (const k of ['query', 'url', 'pattern', 'skill']) {
@@ -102,7 +108,10 @@ export interface ProcessFlowProps {
   /** 一整轮的块（含思考 / 旁白 / 工具 / 答案文本）——参考页口径：一轮就是一条流 */
   blocks: readonly Block[];
   isStreaming?: boolean;
-  groupMode?: boolean;
+  memberName?: string;
+  renderSupplement: (block: Block, index: number) => React.ReactNode;
+  reconnecting?: boolean;
+  startedAt?: number;
   /**
    * 服务端 run_end 盖章的整轮时长（S1-2 单口径）。回合结束后时钟优先用它——
    * 块时间戳只覆盖过程块，答案段的时长不在里面；流式中没有它，用块起点现算。
@@ -117,33 +126,54 @@ export interface ProcessFlowProps {
 
 type RowState = 'running' | 'done' | 'error' | 'interrupted' | 'wait';
 
-type TimelineEntry = { kind: 'text'; id: string; text: string; answer?: boolean } | {
+type TimelineEntry = { kind: 'text'; id: string; text: string; answer: boolean } |
+  { kind: 'supplement'; id: string; block: Block; index: number } | {
   kind: 'activity'; id: string; items: (TraceItem & { completion?: StepCompletion })[];
   summary: ReturnType<typeof summarizeTrace>;
 };
 
-function timelineOf(rows: readonly TraceRow[]): TimelineEntry[] {
-  const timeline: TimelineEntry[] = [];
-  let items: TraceItem[] = [];
-  const flush = () => {
-    if (items.length) timeline.push({ kind: 'activity', id: items[0].id, items, summary: summarizeTrace(items) });
-    items = [];
+/** Split on visible content so images and files keep their place outside the disclosure. */
+function timelineOf(blocks: readonly Block[], streaming: boolean) {
+  const progress: TimelineEntry[] = [];
+  const answer: TimelineEntry[] = [];
+  const steps: ReturnType<typeof stepRows> = [];
+  const lastStep = blocks.reduce((last, block, index) =>
+    block.type === 'tool' || block.type === 'thinking' ? index : last, -1);
+  const hasAnswer = blocks.some((block, i) => i > lastStep && block.type === 'text' && block.text.trim());
+  let pending: Block[] = [];
+  const flush = (index: number) => {
+    if (!pending.length) return;
+    const group = stepRows(buildTraceRows(pending, { streaming, contentStarted: hasAnswer || index < lastStep }));
+    pending = [];
+    steps.push(...group);
+    const items = group.flatMap(item => [item, ...item.nested]);
+    if (items.length) progress.push({ kind: 'activity', id: items[0].id, items, summary: summarizeTrace(group) });
   };
-  for (const row of rows) {
-    if (!isNarration(row)) {
-      items.push(row, ...row.nested);
-      continue;
+  blocks.forEach((block, index) => {
+    if (block.type === 'raw' || block.type === 'error') return;
+    if (block.type === 'thinking' || block.type === 'tool') {
+      pending.push(block);
+      return;
     }
-    flush();
-    const previous = timeline[timeline.length - 1];
-    if (previous?.kind === 'text') previous.text += `\n\n${row.text}`;
-    else timeline.push({ ...row });
-  }
-  flush();
-  return timeline;
+    const isAnswer = index > lastStep;
+    const target = isAnswer ? answer : progress;
+    if (block.type === 'text' && !isAnswer && !block.text.trim()) return;
+    flush(index);
+    if (block.type !== 'text') {
+      target.push({ kind: 'supplement', id: block.id, block, index });
+      return;
+    }
+    const previous = target[target.length - 1];
+    const text = isAnswer ? block.text : block.text.trim();
+    if (previous?.kind === 'text') previous.text += isAnswer ? text : `\n\n${text}`;
+    else target.push({ kind: 'text', id: block.id, text, answer: isAnswer });
+  });
+  flush(blocks.length);
+  return { progress, steps, hasAnswer, answer };
 }
 
-export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, durationMs, cwd, at, sessionId, messageId }: ProcessFlowProps) {
+export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnecting, startedAt,
+  durationMs, cwd, at, sessionId, messageId, renderSupplement }: ProcessFlowProps) {
   const { t, locale } = useTranslation();
   const timelineId = useId();
 
@@ -151,26 +181,8 @@ export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, du
   // 渲染前合掉，界面只展示一份。落库数据不动，历史可追溯。
   const visibleBlocks = useMemo(() => mergeAdjacentDuplicateTextBlocks(blocks), [blocks]);
 
-  /** 答案 = 最后一个过程块（tool/thinking）之后的全部文本；其余文本是流内旁白 */
-  let lastProcIdx = -1;
-  visibleBlocks.forEach((b, i) => {
-    if (b.type === 'tool' || b.type === 'thinking') lastProcIdx = i;
-  });
-  const answerBlocks = visibleBlocks.slice(lastProcIdx + 1).filter((b): b is TextBlock => b.type === 'text');
-  const answerText = answerBlocks.map(b => b.text).join('');
-  const answerId = answerBlocks.find(b => b.text.trim())?.id;
-  const hasAnswer = answerId !== undefined;
-
-  const flowBlocks = useMemo(
-    () => visibleBlocks.slice(0, lastProcIdx + 1),
-    [visibleBlocks, lastProcIdx]
-  );
-  const rows = useMemo(
-    () => buildTraceRows(flowBlocks, { streaming: isStreaming, contentStarted: hasAnswer }),
-    [flowBlocks, isStreaming, hasAnswer]
-  );
-  const progress = useMemo(() => timelineOf(rows), [rows]);
-  const steps = useMemo(() => stepRows(rows), [rows]);
+  const { progress, steps, hasAnswer, answer } = useMemo(
+    () => timelineOf(visibleBlocks, isStreaming), [visibleBlocks, isStreaming]);
 
   /** 每秒刷新一次墙钟。 */
   const [, setTick] = useState(0);
@@ -193,6 +205,7 @@ export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, du
       if (s > 0) start = Math.min(start, s);
       if (e > 0) end = Math.max(end, e);
     }
+    if (isStreaming && startedAt && Number.isFinite(startedAt)) start = Math.min(start, startedAt);
     if (!Number.isFinite(start)) return durationMs ?? null;
     if (isStreaming) return Math.max(0, Date.now() - start);
     return end > start ? end - start : null;
@@ -203,8 +216,10 @@ export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, du
       })
     : null;
 
-  const runningTool = isStreaming ? [...steps].reverse().find(i => i.kind === 'tool' && i.status === 'running') : undefined;
-  const runningThink = steps.some(i => i.kind === 'thinking' && i.status === 'running');
+  const liveSteps = useMemo(() => isStreaming
+    ? progress.flatMap(entry => entry.kind === 'activity' ? entry.items : []) : [], [progress, isStreaming]);
+  const running = isStreaming ? [...liveSteps].reverse().find(item => item.status === 'running') : undefined;
+  const runningTool = running?.kind === 'tool' ? running : undefined;
   const summary = useMemo(() => summarizeTrace(steps), [steps]);
   const unreturned = steps.length > 0 && (() => {
     for (let i = steps.length - 1; i >= 0; i -= 1) {
@@ -216,17 +231,18 @@ export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, du
   })();
 
   const state = isStreaming
-    ? runningTool ? 'tool' : hasAnswer ? 'answering' : runningThink ? 'thinking' : 'waiting'
+    ? reconnecting ? 'reconnecting' : runningTool ? 'tool' : hasAnswer ? 'answering' : running ? 'thinking' : 'waiting'
     : unreturned ? 'unreturned' : summary.outcome === 'error' ? 'failed' : summary.retries ? 'retried' : 'done';
   const liveAction = (() => {
+    if (state === 'reconnecting') return t('chat.status.silentWait', {
+      n: formatHandledDurationText(clockMs ?? 0, locale) || t('chat.turnUsage.zeroTime'),
+    });
     if (runningTool?.block) {
       if (isWaitingTool('tool', runningTool.toolName)) return t('chat.trace.awaiting');
-      const command = runningTool.block.input?.command;
-      const step = describeToolStep(runningTool.block, typeof command === 'string' ? command : '', t);
-      return t('chat.flow.runningStep', { step });
+      return liveToolLabel(runningTool.block, t);
     }
-    if (state === 'answering') return t('chat.trace.pill.answering');
-    if (state === 'thinking') return t('chat.trace.thinkingLive');
+    if (state === 'answering') return memberName ? t('chat.status.groupReplying', { name: memberName }) : t('chat.trace.pill.answering');
+    if (state === 'thinking') return t('chat.status.thinking');
     return t('chat.flow.waitingNext');
   })();
 
@@ -234,8 +250,9 @@ export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, du
 
   /** 每一步的明细独立展开。 */
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(new Set());
-  const toggleRow = (activityId: string, id: string) => {
-    if (!openIds.has(id)) setManualFold(previous => ({ ...previous, [activityId]: false }));
+  const toggleRow = (activityId: string, id: string, standalone = false) => {
+    // 流式的单条思考可能变成多步活动。此时既保留组开关，也保留这条详情的开关。
+    if (standalone || !openIds.has(id)) setManualFold(previous => ({ ...previous, [activityId]: openIds.has(id) }));
     setOpenIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -246,10 +263,14 @@ export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, du
 
   if (steps.length === 0 && !hasAnswer) return null;
 
-  const lastActivity = progress.reduce<string | undefined>((last, item) => item.kind === 'activity' ? item.id : last, undefined);
-  const timeline: TimelineEntry[] = answerId !== undefined
-    ? [...progress, { kind: 'text', id: answerId, text: answerText, answer: true }]
-    : progress;
+  // One stable disclosure follows the current run. Keep prose outside the folded steps.
+  // Completed replies retain their original interleaving of prose and activity groups.
+  const visibleProgress: TimelineEntry[] = isStreaming && liveSteps.length ? [
+    ...progress.filter(entry => entry.kind !== 'activity'),
+    { kind: 'activity', id: liveSteps[0].id, items: liveSteps, summary },
+  ] : progress;
+  const lastActivity = visibleProgress.reduce<string | undefined>((last, item) => item.kind === 'activity' ? item.id : last, undefined);
+  const timeline = [...visibleProgress, ...answer];
 
   return (
     <div
@@ -259,60 +280,87 @@ export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, du
       data-flow-pill={state}
     >
       {timeline.map(entry => {
-        if (groupMode && isStreaming && (entry.kind !== 'text' || !entry.answer)) return null;
-        if (entry.kind === 'text') return (
-          <div className="pf-prose tc-answer min-w-0 max-w-full break-words" key={entry.id}
-            data-flow-answer={entry.answer || undefined} data-flow-narration={!entry.answer || undefined}>
-            <AnswerMarkdown text={entry.text} streaming={isStreaming && !!entry.answer} cwd={cwd} at={at} sessionId={sessionId}
-              messageId={isStreaming ? undefined : messageId} />
-            {isStreaming && entry.answer && <span className="pf-caret" aria-hidden="true" />}
-          </div>
-        );
+        if (entry.kind === 'supplement') return renderSupplement(entry.block, entry.index);
+        if (entry.kind === 'text') {
+          if (!entry.text.trim()) return null;
+          const writing = isStreaming && entry.answer && entry === answer[answer.length - 1];
+          return (
+            <div className="pf-prose tc-answer min-w-0 max-w-full break-words" key={entry.id}
+              data-flow-answer={entry.answer || undefined} data-flow-narration={!entry.answer || undefined}>
+              <AnswerMarkdown text={entry.text} streaming={writing} cwd={cwd} at={at} sessionId={sessionId}
+                messageId={isStreaming ? undefined : messageId} />
+              {writing && <span className="pf-caret" aria-hidden="true" />}
+            </div>
+          );
+        }
         const isLast = entry.id === lastActivity;
-        const active = isStreaming && isLast && !hasAnswer;
-        const folded = manualFold[entry.id] ?? !active;
-        const clockIsTitle = active && !folded && !!clockText;
+        const active = isStreaming && isLast;
+        const single = entry.items.length === 1 && entry.items[0].kind === 'thinking' ? entry.items[0] : undefined;
+        const hidden = !!single?.thinking?.redacted;
+        const thought = hidden ? '' : single?.thinking?.text ?? '';
+        const expandable = !single || !!thought.trim();
+        const folded = !expandable || (single ? !openIds.has(single.id) : manualFold[entry.id] ?? true);
+        const Header = expandable ? 'button' : 'div';
         const stepsId = `${timelineId}-${entry.id}`;
         const activity = entry.summary;
-        const count = entry.items.filter(item => item.kind === 'tool').length;
-        const commands = entry.items.filter(item => item.kind === 'tool' && SHELL_TOOL_NAMES.has(item.toolName)).length;
-        const stepCount = count + Number(entry.items.some(item => item.kind === 'thinking'));
+        const tools = entry.items.filter(item => item.kind === 'tool');
+        const count = tools.length;
+        const commands = tools.filter(item => SHELL_TOOL_NAMES.has(item.toolName)).length;
+        const reads = new Set(tools.filter(item => item.verb === '已读取' && item.path && item.status === 'done')
+          .map(item => item.path)).size;
+        const stepCount = entry.items.length;
         const title = [
           activity.editedFiles.length ? t('chat.trace.summary.edited', { n: activity.editedFiles.length }) : '',
+          !activity.editedFiles.length && reads ? t('chat.trace.summary.read', { n: reads }) : '',
           commands ? t('chat.flow.commandsRan', { n: commands }) : '',
-          !activity.editedFiles.length && !commands && activity.files.length
-            ? t('chat.trace.summary.read', { n: activity.files.length }) : '',
-        ].filter(Boolean).join('，') || (count ? t('chat.flow.activity') : t('chat.trace.thinking'));
+        ].filter(Boolean).join(locale === 'zh' ? '，' : ', ') ||
+          (count ? t('chat.flow.activity') : single ? t('chat.flow.thought') : t('chat.trace.stepsCount', { n: entry.items.length }));
+        const label = hidden ? t('chat.trace.redacted') : active ? liveAction : title;
+        const stepTime = single && !hidden && !active ? formatStepDuration(single.durationMs) : null;
+        const showClock = !active && isLast && clockText && (!stepTime || !!durationMs && durationMs !== single?.durationMs);
+        const ActivityIcon = active || !tools.length ? SquareEqual :
+          flowIcon('tool', activity.editedFiles.length ? 'edit' : reads ? 'read' : commands ? 'shell' : tools[0].toolName);
         const missing = activity.outcome === 'interrupted' || entry.items.some(item => item.completion === 'missing');
         const outcome = missing ? t('chat.trace.noResult') : activity.outcome === 'error'
           ? t('chat.trace.outcome.error') : activity.retries > 0 ? t('chat.trace.outcome.okRetried', { n: activity.retries }) : '';
         const diff = activity.diff;
 
         return (
-          <div className="pf-activity" key={entry.id}>
-            <button type="button" className="pf-steps-bar" data-flow-summary aria-expanded={!folded}
+          <div className="pf-activity" key={entry.id} data-stream-status={active || undefined}
+            data-flow-row={single?.id} data-flow-row-kind={single?.kind} data-flow-row-state={single?.status}
+            data-stream-phase={active ? state : undefined} data-reconnecting={active && reconnecting || undefined}>
+            <Header type={expandable ? 'button' : undefined} className="pf-steps-bar" data-flow-summary
+              aria-expanded={expandable ? !folded : undefined}
               aria-controls={folded ? undefined : stepsId}
-              onClick={() => setManualFold(previous => ({ ...previous, [entry.id]: !folded }))}>
-              <ChevronRight size={13} className={`pf-chev${!folded ? ' open' : ''}`} aria-hidden="true" />
-              <span className="pf-trace-summary" aria-live={active && folded ? 'polite' : undefined}
-                data-flow-clock={clockIsTitle ? clockMs ?? undefined : undefined}>
-                {active ? (folded ? liveAction : clockText ?? t('chat.trace.executing')) : title}
+              title={hidden ? t('chat.trace.redactedReason') : label}
+              onClick={!expandable ? undefined : single ? () => toggleRow(entry.id, single.id, true)
+                : () => setManualFold(previous => ({ ...previous, [entry.id]: !folded }))}>
+              <ActivityIcon size={16} strokeWidth={1.75} className="pf-activity-icon" aria-hidden="true" />
+              <span className="pf-trace-summary pf-verb" aria-live={active ? 'polite' : undefined} aria-atomic="true">
+                {label}
               </span>
-              {!active && outcome && <span className="pf-trace-summary">{outcome}</span>}
-              {!groupMode && isLast && clockText && !clockIsTitle && <span className="pf-time" data-flow-clock={clockMs ?? undefined}>{clockText}</span>}
-              {folded && stepCount > 0 && stepCount !== commands && <span className="pf-count">{t('chat.trace.stepsCount', { n: stepCount })}</span>}
-              {(diff.added > 0 || diff.removed > 0) && (
+              {!hidden && single?.thinking?.format === 'summary' && <SummaryBadge />}
+              {stepTime && <span className="pf-meta" data-flow-clock={isLast && !showClock ? single?.durationMs : undefined}>{stepTime}</span>}
+              {expandable && <ChevronRight size={14} strokeWidth={1.75} className="pf-chev" aria-hidden="true" />}
+              {!active && outcome && <span className="pf-outcome">{outcome}</span>}
+              {!active && folded && !single && count > 0 && stepCount !== commands && <span className="pf-count">{t('chat.trace.stepsCount', { n: stepCount })}</span>}
+              {!active && (diff.added > 0 || diff.removed > 0) && (
                 <span className="pf-diff" data-flow-diff-total={`+${diff.added} -${diff.removed}`}>
                   <span className="pf-diff-add">+{diff.added}</span>
                   <span className="pf-diff-del">-{diff.removed}</span>
                 </span>
               )}
-            </button>
-            {!folded && <div className="pf-steps" id={stepsId} data-flow-steps>
+            </Header>
+            {active && state !== 'reconnecting' && clockMs != null &&
+              <span className="pf-time tabular-nums" aria-live="off" data-flow-clock={clockMs}>{formatHandledDurationText(clockMs, locale) || t('chat.turnUsage.zeroTime')}</span>}
+            {showClock &&
+              <span className="pf-time" data-flow-clock={clockMs}>{clockText}</span>}
+            {!folded && (single ? <ThinkingNote id={stepsId} text={thought} /> : <div className="pf-steps" id={stepsId} data-flow-steps>
               {entry.items.map(item => (
-                <FlowRow key={item.id} item={item} open={openIds.has(item.id)} onToggle={() => toggleRow(entry.id, item.id)} />
+                <FlowRow key={item.id} item={item} cwd={cwd} open={openIds.has(item.id)} onToggle={() => toggleRow(
+                  progress.find(group => group.kind === 'activity' && group.items.includes(item))?.id ?? entry.id, item.id)} />
               ))}
-            </div>}
+            </div>)}
           </div>
         );
       })}
@@ -320,14 +368,77 @@ export function ProcessFlow({ blocks, isStreaming = false, groupMode = false, du
   );
 }
 
+function SummaryBadge() {
+  const { t } = useTranslation();
+  return <span className="pf-badge" data-flow-think-badge="summary">{t('chat.trace.summaryBadge')}</span>;
+}
+
+function ThinkingNote({ id, text }: { id: string; text: string }) {
+  const { t } = useTranslation();
+  const [full, setFull] = useState(false);
+  const clipped = !full && text.length > THINK_NOTE_LIMIT;
+  return <div id={id} className="pf-think-note" data-flow-think-note>
+    <TraceMarkdown text={clipped ? text.slice(0, THINK_NOTE_LIMIT) + '…' : text} />
+    {clipped && <button type="button" className="pf-show-more" onClick={() => setFull(true)}>{t('chat.flow.showMore')}</button>}
+  </div>;
+}
+
+function ToolCopy({ label, value }: { label: string; value: string }) {
+  const { t } = useTranslation();
+  return <button type="button" className="pf-copy" aria-label={label} title={label} onClick={async () => {
+    if (await copyText(value)) void MessagePlugin.success(t('chat.copy.done'));
+    else void MessagePlugin.error(t('chat.review.editor.copyFailed'));
+  }}>
+    <Copy size={14} strokeWidth={1.75} aria-hidden="true" />
+  </button>;
+}
+
+/** 只缩短显示值。按目录边界匹配，保留工作区外路径和原始复制值。 */
+function displayPath(path: string, cwd?: string) {
+  if (!cwd) return path;
+  const file = path.replace(/\\/g, '/');
+  const root = cwd.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+  const prefix = file.slice(0, root.length);
+  const inside = /^[a-z]:\/|^\/\//i.test(root)
+    ? prefix.toLowerCase() === root.toLowerCase() : prefix === root;
+  return inside && file.length > root.length ? file.slice(root.length) : path;
+}
+
+function ToolPath({ path, cwd }: { path: string; cwd?: string }) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
+  const short = displayPath(path, cwd);
+  const split = Math.max(short.lastIndexOf('/'), short.lastIndexOf('\\')) + 1;
+  if (path === short && path.length <= 24) {
+    return <div className="pf-tool-head">
+      <code data-flow-path>{path}</code>
+      <ToolCopy label={t('chat.answer.copyPath')} value={path} />
+    </div>;
+  }
+  return <div className="pf-tool-head">
+    <button type="button" className="pf-path" title={path} aria-expanded={expanded}
+      aria-label={t(expanded ? 'chat.trace.hidePath' : 'chat.trace.showPath') + ' ' + path}
+      onClick={() => setExpanded(!expanded)} data-flow-path>
+      <ChevronRight size={14} className="pf-chev" aria-hidden="true" />
+      {expanded ? <span>{path}</span> : <span className="pf-path-short">
+        {split > 0 && <span className="pf-path-dir">{short.slice(0, split)}</span>}
+        <span className="pf-path-name">{short.slice(split)}</span>
+      </span>}
+    </button>
+    <ToolCopy label={t('chat.answer.copyPath')} value={path} />
+  </div>;
+}
+
 // ── 单行步骤（思考 / 工具） ─────────────────────────────────────────
 
 function FlowRow({
   item,
+  cwd,
   open,
   onToggle,
 }: {
   item: TraceItem & { completion?: StepCompletion };
+  cwd?: string;
   open: boolean;
   onToggle: () => void;
 }) {
@@ -335,7 +446,7 @@ function FlowRow({
   const isThink = item.kind === 'thinking';
   const redacted = isThink && !!item.thinking?.redacted;
   /** 等待确认：权限类工具 → 盾牌图标 + 琥珀色（参考页 is-wait） */
-  const waiting = !isThink && isWaitingTool('tool', item.toolName);
+  const waiting = !isThink && item.status === 'running' && isWaitingTool('tool', item.toolName);
   const state: RowState = waiting
     ? 'wait'
     : item.status === 'running'
@@ -346,31 +457,27 @@ function FlowRow({
           ? 'interrupted'
           : 'done';
   const running = state === 'running';
-  const Icon = flowIcon(isThink ? 'thinking' : 'tool', item.toolName, typeof item.block?.input?.command === 'string' ? item.block.input.command : '');
+  const Icon = flowIcon(item.kind, item.toolName);
 
+  const verbKey = item.verb === '调用' && SHELL_TOOL_NAMES.has(item.toolName) ? 'chat.trace.verb.run' : VERB_KEY[item.verb];
   const verb = isThink
     ? running
-      ? t('chat.trace.thinkingLive')
-      : t('chat.trace.verb.thinking')
-    : VERB_KEY[item.verb]
-      ? t(VERB_KEY[item.verb])
+      ? t('chat.status.thinking')
+      : t('chat.flow.thought')
+    : verbKey
+      ? t(verbKey)
       : item.verb;
 
   const target = isThink ? '' : targetOf(item);
   const hunks =
-    !isThink && (EDIT_TOOL_NAMES.has(item.toolName) || WRITE_TOOL_NAMES.has(item.toolName))
+    open && !isThink && (EDIT_TOOL_NAMES.has(item.toolName) || WRITE_TOOL_NAMES.has(item.toolName))
       ? buildDiffHunks(item.toolName, item.block?.input)
       : null;
-  const cmd =
-    !isThink && SHELL_TOOL_NAMES.has(item.toolName)
-      ? typeof item.block?.input?.command === 'string'
-        ? item.block.input.command
-        : ''
-      : '';
+  const cmd = !isThink && SHELL_TOOL_NAMES.has(item.toolName) ? shellCommand(item.block?.input) : '';
   const output = !isThink ? item.block?.output ?? '' : '';
   const path = !isThink ? item.path : undefined;
 
-  const clickable = isThink ? !!(item.thinking?.text && !redacted) : !!item.block;
+  const clickable = isThink ? !!(item.thinking?.text.trim() && !redacted) : !!item.block;
   const detailVisible = clickable && open;
   const detailId = useId();
   const StepHead = clickable ? 'button' : 'div';
@@ -389,6 +496,8 @@ function FlowRow({
     } else {
       meta = formatStepDuration(item.durationMs) ?? '';
     }
+  } else if (item.block?.status === 'cancelled') {
+    meta = t('chat.flow.cancelled');
   } else if (waiting) {
     meta = t('chat.trace.awaiting');
   } else if (state === 'error') {
@@ -400,10 +509,7 @@ function FlowRow({
     meta = running ? t('chat.trace.running') : formatStepDuration(item.durationMs) ?? '';
   }
 
-  const thinkText = isThink ? item.thinking?.text ?? '' : '';
-  const thinkNoteVisible = isThink && open && !!thinkText && !redacted;
-  // A126：summary = 厂商只给了摘要，必须标注——否则用户以为看到了完整思维链
-  const isSummary = isThink && item.thinking?.format === 'summary';
+  const confirmed = state === 'done' && item.block?.status === 'completed';
 
   return (
     <div
@@ -413,7 +519,6 @@ function FlowRow({
       data-flow-row-kind={isThink ? 'thinking' : 'tool'}
       data-flow-verb={isThink ? undefined : item.verb}
     >
-      <Icon className="pf-ico" size={14} strokeWidth={1.75} aria-hidden="true" />
       <StepHead
         type={clickable ? 'button' : undefined}
         className="pf-step-head"
@@ -422,39 +527,42 @@ function FlowRow({
         aria-controls={detailVisible ? detailId : undefined}
         onClick={clickable ? onToggle : undefined}
       >
+        <Icon className="pf-ico" size={16} strokeWidth={1.75} aria-hidden="true" />
         <span className="pf-verb">{redacted ? t('chat.trace.redacted') : verb}</span>
-        {isSummary && (
-          <span className="pf-badge" data-flow-think-badge="summary" title={t('chat.trace.summaryBadge')}>
-            {t('chat.trace.summaryBadge')}
-          </span>
-        )}
+        {!redacted && item.thinking?.format === 'summary' && <SummaryBadge />}
         {target && <span className="pf-target" title={target}>{target}</span>}
-        {item.diff && <DiffTag diff={item.diff} />}
+        {clickable && <ChevronRight size={14} strokeWidth={1.75} className="pf-chev" aria-hidden="true" />}
+        {item.diff && item.verb !== '已读取' && <DiffTag diff={item.diff} />}
         {meta && <span className="pf-meta">{meta}</span>}
-        {clickable && <ChevronRight size={13} className="pf-disclosure" aria-hidden="true" />}
       </StepHead>
       {detailVisible && !isThink && (
         <div id={detailId} className="pf-detail" data-flow-detail>
-          {(cmd || path) && (
-            <section className="pf-tool-part">
-              <h4>{t('chat.trace.input')}</h4>
-              <pre data-flow-command={cmd ? '' : undefined} tabIndex={0}>{cmd || path}</pre>
+          {cmd ? <>
+            <div className="pf-tool-head">
+              <h4>Shell</h4>
+              <ToolCopy label={t('chat.trace.copyCommand')} value={cmd} />
+            </div>
+            <pre data-flow-command tabIndex={0}>{cmd}</pre>
+          </> : path ? <ToolPath path={path} cwd={cwd} /> : null}
+          <div className="pf-tool-body">
+            {hunks && <div className="pf-tool-part">{renderDetailLines(detailOfEdit(hunks))}</div>}
+            <section className="pf-tool-part" aria-label={t('chat.trace.output')}>
+              {output ? <pre data-flow-output tabIndex={0}>{output}</pre>
+                : <p>{t(running ? 'chat.trace.outputting' : 'chat.flow.step.noOutput')}</p>}
             </section>
-          )}
-          {hunks && <div className="pf-tool-part">{renderDetailLines(detailOfEdit(hunks))}</div>}
-          <section className="pf-tool-part">
-            <h4>{t('chat.trace.output')}</h4>
-            {output ? <pre data-flow-output tabIndex={0}>{output}</pre>
-              : <p>{t(running ? 'chat.trace.outputting' : 'chat.flow.step.noOutput')}</p>}
-            {item.block?.outputTruncated && <p>{t('chat.flow.outputTruncated')}</p>}
-          </section>
+          </div>
+          <div className="pf-tool-foot">
+            {output && <ToolCopy label={t('chat.trace.copyOutput')} value={output} />}
+            {item.block?.outputTruncated && <span>{t('chat.flow.outputTruncated')}</span>}
+            {(confirmed || state === 'error' || state === 'interrupted' || item.block?.status === 'cancelled') &&
+              <span className="pf-tool-result" data-flow-result>
+                {confirmed && <Check size={14} strokeWidth={1.75} aria-hidden="true" />}
+                {confirmed ? t('chat.trace.outcome.ok') : state === 'error' ? t('chat.trace.failed') : meta}
+              </span>}
+          </div>
         </div>
       )}
-      {thinkNoteVisible && (
-        <div id={detailId} className="pf-think-note" data-flow-think-note>
-          <TraceMarkdown text={thinkText.length > THINK_NOTE_LIMIT ? `${thinkText.slice(0, THINK_NOTE_LIMIT)}…` : thinkText} />
-        </div>
-      )}
+      {detailVisible && item.thinking && <ThinkingNote id={detailId} text={item.thinking.text} />}
     </div>
   );
 }

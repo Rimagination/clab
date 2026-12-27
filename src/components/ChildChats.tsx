@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpLeft, ChevronRight, GitBranch, LockKeyhole, Pin, PinOff, RotateCw } from 'lucide-react';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
+import { AnswerMarkdown } from './AnswerMarkdown';
 import { CompactButton } from './CompactButton';
+import { ConversationHoverRow } from './ConversationHoverRow';
 import { EnumSelect } from './EnumSelect';
 import { FeatureDialog } from './FeatureDialog';
 import { childAttention, type ChildNode, type ChildDetail } from '../../shared/child-chats';
@@ -18,7 +20,7 @@ async function result(response: Response) {
   if (!response.ok || !body) throw new Error(body?.error || '子对话已变更，请刷新');
   return body;
 }
-const status = (n:ChildNode,en:boolean) => {
+export const childStatusLabel = (n:ChildNode,en:boolean) => {
   if (n.changed) return en?'New delivery':'新交付待同步';
   const key = n.waiting || n.status;
   return (en ? {
@@ -92,27 +94,35 @@ export function useChildChats(sessions:Session[], current:string|null, running:s
     setExpanded(next);
     try {localStorage.setItem(expandedChatsPreference,JSON.stringify([...next].slice(-500)));} catch { /* session only */ }
   };
-  return {...graph,nodes,selected,open,expanded,toggle,refresh,offline};
+  const sessionMap = useMemo(() => new Map(sessions.map(session => [session.id, session])), [sessions]);
+  return {...graph,nodes,selected,open,expanded,toggle,refresh,offline,sessionMap};
 }
 export type ChildHub = ReturnType<typeof useChildChats>;
 
 function ChildRow({node,hub,depth,flat}:{node:ChildNode;hub:ChildHub;depth:number;flat?:boolean}) {
   const en=useTranslation().locale==='en';
   const label = node.title || node.memberName || node.agentId;
-  return <div className="min-w-0" data-child-row={node.id}>
+  const session = hub.sessionMap.get(node.sessionId);
+  return <>
+    <ConversationHoverRow className="min-w-0" data-child-row={node.id} preview={{
+      title: label, updated: node.updated, cwd: session?.cwd ?? hub.sessionMap.get(node.parentId)?.cwd,
+      url: node.kind === 'delegated' ? `/api/sessions/${encodeURIComponent(node.sessionId)}/preview` : undefined,
+      fallback: [node.memberName || node.agentId, childStatusLabel(node, en)].filter(Boolean).join('  '),
+    }}>
     <button type="button" className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-left hover:bg-[var(--tc-fill-hover)]"
-      aria-pressed={hub.selected===node.id} title={label} onClick={()=>hub.open(node.id)}>
+      aria-pressed={hub.selected===node.id} onClick={()=>hub.open(node.id)}>
       {node.readonly ? <LockKeyhole className="shrink-0" size={14}/> : <GitBranch className="shrink-0" size={14}/>}
       <span className="min-w-0 flex-1">
         <span className="block truncate text-body">{label}</span>
         <span className="flex min-w-0 gap-2 text-secondary text-[var(--td-text-color-secondary)]">
           <span className="truncate">{node.memberName || node.agentId || (en?'Unassigned':'待分配')}</span>
-          <span className={childAttention(node)?'shrink-0 text-[var(--td-warning-color)]':'shrink-0'}>{status(node,en)}</span>
+          <span className={childAttention(node)?'shrink-0 text-[var(--td-warning-color)]':'shrink-0'}>{childStatusLabel(node,en)}</span>
         </span>
       </span>
     </button>
+    </ConversationHoverRow>
     {!flat && depth<40 && <ChildBranches parent={node.id} hub={hub} depth={depth+1}/>}
-  </div>;
+  </>;
 }
 export function ChildBranches({parent,hub,depth=0}:{parent:string;hub:ChildHub;depth?:number}) {
   const en=useTranslation().locale==='en';
@@ -167,7 +177,7 @@ export function ParentLink({hub,id,go}:{hub:ChildHub;id:string;go:(id:string)=>v
       <CompactButton variant="outline" onClick={()=>hub.open(id)}>{en?'Task and revisions':'任务与修订'}</CompactButton>
     </>}
     {pending && <button type="button" className="min-h-8 min-w-0 flex-1 truncate text-left text-secondary" onClick={()=>hub.open(pending.id)}>
-      {status(pending,en)}　{pending.title}
+      {childStatusLabel(pending,en)}　{pending.title}
     </button>}
   </div>;
 }
@@ -269,7 +279,7 @@ export function ChildDialog({hub,go,pin,sessions,update,draft}:DialogProps) {
   const refreshText=en?'Refresh':'刷新';
   const sending=task?.status==='starting' || busy;
   return <FeatureDialog title={title} width={820} height={680} anchor="data-child-dialog" onClose={close}
-    subtitle={node && [member,status(node,en),node.readonly?(en?'Read only':'只读'):undefined].filter(Boolean).join('  ')}
+    subtitle={node && [member,childStatusLabel(node,en),node.readonly?(en?'Read only':'只读'):undefined].filter(Boolean).join('  ')}
     actions={<>
       {node && <button type="button" className="tc-icon-btn size-8" data-child-pin="" aria-label={pinText} title={pinText}
         disabled={!canWrite} onClick={()=>void run('pin')}>{node.pinned?<PinOff size={16}/>:<Pin size={16}/>}</button>}
@@ -297,7 +307,7 @@ export function ChildDialog({hub,go,pin,sessions,update,draft}:DialogProps) {
           {detail[key].map(dep=>{
             const related=hub.byId.get(dep.id);
             return <button type="button" key={dep.id} className="block min-h-8 text-left text-secondary" onClick={()=>hub.open(dep.id)}>
-              {dep.title}　{related && status(related,en)} ↗
+              {dep.title}　{related && childStatusLabel(related,en)} ↗
             </button>;
           })}</details>)}
       {detail?.notice && <p className="text-secondary">{detail.notice}</p>}
@@ -310,7 +320,11 @@ export function ChildDialog({hub,go,pin,sessions,update,draft}:DialogProps) {
           <time>{new Date(row.time).toLocaleString(en?'en':'zh-CN')}</time>
           {!node?.readonly && <button type="button" className="ml-auto min-h-7" onClick={()=>{close();go(node!.sessionId,row.id);}}>{en?'Source':'定位原文'}</button>}
         </div>
-        <p className="whitespace-pre-wrap text-body">{row.text}</p>
+        {row.text && <div className="min-w-0 max-w-full break-words text-body">
+          <AnswerMarkdown text={row.text} userText={row.role==='user'} streaming={false}
+            cwd={parent?.cwd} at={row.time} sessionId={node?.sessionId}
+            messageId={node?.kind==='native' ? undefined : row.id} />
+        </div>}
         {!!row.files?.length && <details><summary className="cursor-pointer text-secondary">{en?'Files changed in this round':'本轮改动文件'} {row.files.length}</summary>
           {row.files.map(path=><p className="text-secondary" key={path}>{path}</p>)}</details>}
         {row.steps?.map((step,i)=><details key={i} className="my-1 rounded-md bg-[var(--tc-fill-hover)] p-2">

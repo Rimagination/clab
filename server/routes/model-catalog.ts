@@ -7,7 +7,7 @@
  */
 
 import type { Express } from 'express';
-import { getCatalogSummary, loadCatalog } from '../agents/modelCatalog.js';
+import { getCatalogSummary, loadCatalog, waitForInstalledModels } from '../agents/modelCatalog.js';
 import { invalidateAllModelCaches } from '../model-cache.js';
 
 export interface ModelCatalogRoutesDeps {
@@ -28,6 +28,7 @@ export function registerModelCatalogRoutes(app: Express, deps: ModelCatalogRoute
     try {
       // 首次访问时把目录带起来（启动预热通常已经完成，这里几乎瞬时返回）
       await loadCatalog();
+      await waitForInstalledModels();
       res.json({
         ...getCatalogSummary(),
         // WorkBuddy 走 SDK，不在 catalog 里。0 表示「还没取过」，不是「没有模型」

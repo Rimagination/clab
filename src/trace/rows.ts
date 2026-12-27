@@ -12,7 +12,7 @@
  * 状态，也不参与完成判定。
  */
 
-import type { Block } from '../../shared/blocks';
+import type { Block, ToolBlock } from '../../shared/blocks';
 import { baseName, buildTrace, type TraceItem } from '../../shared/trace';
 import { resolveTraceItems, type ResolveTraceOptions, type ResolvedTraceItem } from './fold';
 
@@ -84,6 +84,15 @@ export function stepRows(rows: readonly TraceRow[]): ResolvedTraceItem[] {
   return rows.filter((row): row is ResolvedTraceItem => row.kind !== 'text');
 }
 
+/** Antigravity CLI 的读取事件用「File 路径」作标题，Windows 入参保留反斜杠。仅转换展示副本。 */
+function displayTool(block: ToolBlock): ToolBlock {
+  const { input } = block;
+  if (!input || typeof input.Path !== 'string' || !input.Path.trim() || Object.keys(input).length !== 1) return block;
+  const path = input.Path;
+  if (block.name?.replace(/\\/g, '/') !== 'File ' + path.replace(/\\/g, '/')) return block;
+  return { ...block, name: 'Read', input: { file_path: path } };
+}
+
 /**
  * 块序列 → 轨迹行（含旁白）。
  *
@@ -108,7 +117,8 @@ export function buildTraceRows(blocks: readonly Block[], opts: ResolveTraceOptio
       if (text) rows.push({ kind: 'text', id: block.id, text });
       continue;
     }
-    if (block.type === 'tool' || block.type === 'thinking') chunk.push(block);
+    if (block.type === 'tool') chunk.push(displayTool(block));
+    else if (block.type === 'thinking') chunk.push(block);
   }
 
   flush();

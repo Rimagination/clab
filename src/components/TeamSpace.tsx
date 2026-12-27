@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { UsersRound, X } from 'lucide-react';
+import { ChevronRight, UsersRound, X } from 'lucide-react';
 import {
   managesProject, managesRole, managesSpace, mayLead, mayWork, SPACE_ROLES,
   type SpaceAction, type TeamSpaceResponse, type TeamSpaceView,
@@ -9,7 +9,6 @@ import { api } from '../api';
 import { useTranslation } from '../i18n';
 import { CompactButton } from './CompactButton';
 import { EnumSelect } from './EnumSelect';
-import { SettingDisclosure } from './SettingDisclosure';
 
 const muted = 'text-secondary text-[var(--td-text-color-secondary)]';
 const row = 'flex flex-wrap items-center gap-2';
@@ -35,12 +34,12 @@ export function TeamSpace({ sessionId }: { sessionId: string }) {
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
     };
   }, [open]);
-  return <SettingDisclosure className="clab-setting-surface" icon={UsersRound} label={title}>
-    <p className={muted}>{locale === 'en' ? 'Share projects, tasks and submissions. Chat and computer access remain private.'
-      : '多人共享项目、任务与交付物。群聊内容和主机权限不会共享。'}</p>
-    <CompactButton className="mt-2" variant="outline" data-team-space-open onClick={() => setOpen(true)}>
-      {locale === 'en' ? 'Open space' : '打开团队空间'}
-    </CompactButton>
+  return <>
+    <button type="button" className="group-setting-row" aria-label={title} aria-haspopup="dialog" data-team-space-open onClick={() => setOpen(true)}>
+      <UsersRound size={15} aria-hidden="true" />
+      <span><span>{title}</span><span className="clab-setting-row__hint block">{locale === 'en' ? 'Share projects and review submissions' : '邀请他人一起管理项目、分配任务和验收成果'}</span></span>
+      <ChevronRight size={14} aria-hidden="true" />
+    </button>
     {open && createPortal(<dialog ref={dialog} data-team-space aria-labelledby={titleId}
       className="clab-settings-dialog m-auto max-h-[calc(100dvh-24px)] max-w-none overflow-hidden"
       style={{ width: 'min(740px, calc(100% - 24px))' }}
@@ -49,14 +48,18 @@ export function TeamSpace({ sessionId }: { sessionId: string }) {
       <div className="flex h-[min(620px,calc(100dvh-26px))] min-h-0 flex-col">
         <header className="clab-settings-dialog__header">
           <div className="clab-settings-dialog__icon"><UsersRound size={16} /></div>
-          <h2 id={titleId} className="min-w-0 flex-1 text-title font-semibold">{title}</h2>
+          <div className="min-w-0 flex-1">
+            <h2 id={titleId} className="text-title font-semibold">{title}</h2>
+            <p className="clab-setting-row__hint">{locale === 'en' ? 'Share projects, tasks and submissions. Chat and computer access remain private.'
+              : '共享项目、任务与交付物。群聊内容和主机权限不会共享。'}</p>
+          </div>
           <button type="button" className="tc-icon-btn size-8" aria-label={locale === 'en' ? 'Close team space' : '关闭团队空间'}
             onClick={() => setOpen(false)}><X size={16} /></button>
         </header>
         <SpaceBoard key={sessionId} endpoint={'/api/team-spaces/' + encodeURIComponent(sessionId)} />
       </div>
     </dialog>, document.body)}
-  </SettingDisclosure>;
+  </>;
 }
 
 export function SpaceBoard({ endpoint, member, invite, forget }: Props) {

@@ -118,17 +118,47 @@ const MODEL_SOURCES = {
 };
 
 const sharedModel = 'DeepSeek-V4.1-Flash-1017';
+const otherSharedModel = 'DeepSeek-V4.1-Flash-1214';
 const sharedService = '并行智算云';
 for (const [id, name] of [['pi', 'Pi'], ['zcode', 'ZCode']]) {
   AGENTS.push({ ...AGENTS[0], id, name });
   SESSIONS.push({ ...SESSIONS[0], id: 's-' + id, title: name, agent_id: id, model: '' });
   MODEL_SOURCES[id] = {
-    models: [{ modelId: sharedModel, name: sharedModel, providerName: sharedService }],
-    defaultModel: sharedModel, source: 'agent-config', selectable: false, configured: [],
+    models: (id === 'pi' ? [sharedModel, otherSharedModel, 'Hy4-Flash'] : [sharedModel])
+      .map(modelId => ({ modelId, name: modelId, providerName: sharedService })),
+    defaultModel: sharedModel, source: 'agent-config', selectable: id === 'pi', configured: [],
     sharedProvider: { name: sharedService, model: sharedModel, automatic: id === 'zcode', available: true },
   };
 }
 
+const codexId = 'gpt-6.3-astra';
+AGENTS.push({ ...AGENTS[0], id: 'codex', name: 'Codex', kind: 'sdk', sdkProvider: 'codex' });
+SESSIONS.push({ ...SESSIONS[0], id: 's-codex', title: 'Codex', agent_id: 'codex', model: codexId });
+MODEL_SOURCES.codex = {
+  models: ['GPT-6.3-Astra', 'GPT-6.2-Astra', 'GPT-6.2-Sol', 'GPT-6.1 Terra', 'GPT-6.1-Sol',
+    'GPT-6-Astra', 'GPT-6-Sol', 'GPT-6-Luna', 'GPT-5.6-Luna'].map(name => ({
+      modelId: name.toLowerCase().replace(' ', '-'), name,
+    })),
+  configured: [{ id: codexId, label: codexId, source: '~/.codex/config.toml', agentIds: ['codex'] }],
+  defaultModel: codexId, selectable: true, source: 'catalog',
+};
+const gatewayId = 'gateway/deepseek-v4-flash';
+const otherId = JSON.stringify(['another', 'deepseek-v4-flash']);
+AGENTS.push({ ...AGENTS[0], id: 'opencode', name: 'OpenCode' });
+SESSIONS.push({ ...SESSIONS[0], id: 's-gateways', title: '多服务商', agent_id: 'opencode', model: gatewayId });
+MODEL_SOURCES.opencode = {
+  models: [
+    { modelId: gatewayId, name: 'deepseek-v4-flash', verified: false },
+    { modelId: gatewayId, name: 'DeepSeek-V4-Flash', providerName: 'Gateway', multiplier: '0.5x' },
+    { modelId: otherId, name: 'another/deepseek-v4-flash', providerName: 'Another' },
+    { modelId: 'openrouter/auto', name: 'auto' },
+    { modelId: 'openai/gpt-6.2-astra-fast', name: 'gpt-6.2-astra-fast' },
+    { modelId: 'hidden', name: 'Hidden', enabled: false },
+  ],
+  configured: [JSON.stringify(['gateway', 'deepseek-v4-flash']), 'hidden', 'new-model', 'new-model'].map(id =>
+    ({ id, label: id, agentIds: ['opencode'], source: 'CLI' })),
+  defaultModel: gatewayId, selectable: true, source: 'catalog',
+};
 const sessionsState = new Map(SESSIONS.map(s => [s.id, { ...s }]));
 
 const server = createServer(async (req, res) => {
@@ -141,14 +171,15 @@ const server = createServer(async (req, res) => {
     };
     if (p.startsWith('/api/')) {
       if (p === '/api/sessions' && req.method === 'GET') return json({ sessions: [...sessionsState.values()] });
-      if (p.startsWith('/api/sessions/') && req.method === 'PATCH') {
-        const id = p.slice('/api/sessions/'.length);
+      const modelChange = req.method === 'PUT' && /^\/api\/sessions\/[^/]+\/model$/.test(p);
+      if (modelChange || (p.startsWith('/api/sessions/') && req.method === 'PATCH')) {
+        const id = p.split('/')[3];
         const chunks = [];
         for await (const c of req) chunks.push(c);
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
         const cur = sessionsState.get(id);
         if (cur) {
-          const next = { ...cur, ...body, updated_at: new Date().toISOString() };
+          const next = { ...cur, ...(modelChange ? { model: body.model } : body), updated_at: new Date().toISOString() };
           if ('reasoningEffort' in body && body.reasoningEffort === null) next.reasoningEffort = null;
           sessionsState.set(id, next);
           return json({ session: next });
@@ -199,8 +230,8 @@ await mkdir(OUT, { recursive: true });
 
 const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 
-async function newPage({ theme = 'light', viewport = { width: 1280, height: 860 }, reducedMotion = 'no-preference' } = {}) {
-  const ctx = await browser.newContext({ viewport, deviceScaleFactor: 1, reducedMotion });
+async function newPage({ theme = 'light', viewport = { width: 1280, height: 860 }, reducedMotion = 'no-preference', deviceScaleFactor = 1 } = {}) {
+  const ctx = await browser.newContext({ viewport, deviceScaleFactor, reducedMotion });
   await ctx.addInitScript(value => { localStorage.setItem('theme', value); }, theme);
   const page = await ctx.newPage();
   const errors = [];
@@ -262,7 +293,7 @@ async function waitPopupClosedWithTrigger(page, text, timeout = 3000) {
   const trigger = page.locator('[data-model-trigger]');
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
-    if (await page.locator('[data-model-popup]').count() === 0 &&
+    if (await page.locator('[data-model-popup]').count() === 0 && await trigger.isEnabled() &&
         (await trigger.innerText()).includes(text)) return true;
     await page.waitForTimeout(50);
   }
@@ -270,9 +301,91 @@ async function waitPopupClosedWithTrigger(page, text, timeout = 3000) {
 }
 
 try {
+  {
+    const shared = MODEL_SOURCES.zcode;
+    const { ctx, page } = await newPage({ theme: 'dark' });
+    try {
+      MODEL_SOURCES.zcode = {
+        models: [
+          { modelId: 'zcode:native', name: '跟随 ZCode 设置' },
+          { modelId: 'zcode:default-openrouter/anthropic%2Fclaude-sonnet-4.6', name: 'anthropic/claude-sonnet-4.6' },
+          { modelId: 'zcode:default-openrouter/openai%2Fgpt-5.4', name: 'openai/gpt-5.4' },
+          { modelId: 'zcode:default-openrouter/x-ai%2Fgrok-4.1-fast', name: 'x-ai/grok-4.1-fast' },
+        ],
+        defaultModel: 'zcode:native', selectable: true, source: 'agent-config', configured: [],
+      };
+      await openModelPopup(page, 's-zcode');
+      const rows = page.locator('[data-model-row]');
+      ok((await rows.allInnerTexts()).join('|') === '跟随 ZCode 设置|Claude Sonnet 4.6|GPT-5.4|Grok 4.1 Fast',
+        'ZCode 网关路径按模型系列展示，保留版本与档位');
+      const icons = await rows.locator('[data-brand-avatar-mono]').evaluateAll(async els => Promise.all(els.map(async el => {
+        const style = getComputedStyle(el);
+        const img = new Image();
+        img.src = style.maskImage.slice(5, -2);
+        await img.decode();
+        return { mask: style.maskImage, light: Number(style.backgroundColor.match(/\d+/)?.[0]) > 140 };
+      })));
+      ok(new Set(icons.map(i => i.mask)).size === 3 && icons.every(i => i.light) &&
+        await rows.nth(1).locator('img').evaluate(img => img.naturalWidth > 0),
+        '深色模式的 ZCode、GPT 和 Grok 图标各自可解码并呈浅色，Claude 保留原色');
+    } finally {
+      MODEL_SOURCES.zcode = shared;
+      await ctx.close();
+    }
+  }
+  {
+    const { ctx, page } = await newPage();
+    await openModelPopup(page, 's-gateways');
+    const menu = page.locator('[data-model-popup]');
+    const active = menu.locator('[data-model-row="1"]');
+    ok(await menu.locator('[data-model-row]').count() === 4 && await menu.locator('[data-configured-model]').count() === 1 &&
+      await menu.locator('[data-configured-model]').getAttribute('data-model-id') === 'new-model',
+      '相同服务商的目录项与配置项去重，禁用项不回流，配置独有项保留一条');
+    ok(await menu.locator('[data-model-unverified]').count() === 0 && await active.locator('[data-model-multiplier]').innerText() === '0.5x',
+      '优先采用完整目录项，保留倍率');
+    ok((await menu.locator('[data-model-source]').allTextContents()).join(',') === 'Gateway,Another',
+      '不同服务商的同名模型分别注明来源');
+    ok((await menu.locator('[data-model-id="openai/gpt-6.2-astra-fast"]').innerText()).includes('GPT-6.2 Astra Fast') &&
+       await menu.locator('[data-model-id="openrouter/auto"] [data-brand-avatar-mono]').count() === 0 &&
+       await menu.locator('[data-model-id="openrouter/auto"] img').count() === 1,
+      '多段 GPT 名称保留版本和速度，OpenRouter Auto 不套用 Qoder 档位');
+    await menu.locator('[data-model-row]').nth(1).click();
+    ok(await waitPopupClosedWithTrigger(page, 'DeepSeek-V4-Flash') && sessionsState.get('s-gateways').model === otherId,
+      '同名模型切换到另一服务商时保留完整路由');
+    await ctx.close();
+  }
+  for (const theme of ['light', 'dark']) {
+    const { ctx, page, errors } = await newPage({ theme, deviceScaleFactor: 2 });
+    const trigger = await openModelPopup(page, 's-codex');
+    const menu = page.locator('[data-model-popup]');
+    const current = menu.locator('[data-model-row="1"]');
+    ok(await menu.locator('[data-model-id]').count() === 9 && await menu.locator('[data-configured-group]').count() === 0 &&
+      await menu.locator('.tabular-nums').first().innerText() === '9', theme + ' 本机默认模型在 Codex 目录里只出现一次，计数一致');
+    const label = (await current.innerText()).trim();
+    ok(await current.getAttribute('data-model-id') === codexId && label.startsWith('GPT-6.3') &&
+      (await trigger.innerText()).includes(label) && !(await menu.innerText()).includes('未验证'),
+      theme + ' 唯一勾选项与芯片同名，保留原始模型 ID');
+    const icons = menu.locator('[data-brand-avatar-mono]');
+    const mask = await trigger.locator('[data-brand-avatar-mono]').evaluate(el => getComputedStyle(el).maskImage);
+    ok(await icons.count() === 9 && mask.startsWith('url(') &&
+      await icons.evaluateAll((els, url) => els.every(el => getComputedStyle(el).maskImage === url), mask),
+      theme + ' GPT 菜单与输入框使用同一枚单色图标');
+    await menu.screenshot({ path: join(OUT, 'codex-' + theme + '.png') });
+    await menu.locator('[data-model-id="gpt-6.2-sol"]').click();
+    ok(await waitPopupClosedWithTrigger(page, 'GPT-6.2 Sol') && sessionsState.get('s-codex').model === 'gpt-6.2-sol',
+      theme + ' 切换模型提交完整原始 ID');
+    await trigger.click();
+    await menu.locator('[data-model-id="' + codexId + '"]').click();
+    ok(await waitPopupClosedWithTrigger(page, label) && sessionsState.get('s-codex').model === codexId,
+      theme + ' 切回本机默认模型仍保留原始 ID');
+    ok(!errors.length, theme + ' Codex 菜单无页面异常', errors.join(' | '));
+    await ctx.close();
+  }
   for (const theme of ['light', 'dark']) {
     console.log(`\n[${theme}] 目录模型（含推理档位）`);
     const { ctx, page, errors } = await newPage({ theme });
+    // Each theme starts on the effort-capable model, independent of the previous keyboard selection.
+    sessionsState.set('s-alpha', { ...SESSIONS.find(s => s.id === 's-alpha') });
     const trigger = await openModelPopup(page, 's-alpha');
     ok(await trigger.evaluate(el => el.tagName === 'BUTTON') && !(await trigger.innerText()).includes('模型由 Agent 决定'),
       `${theme} 芯片是按钮而非灰色死标签`);
@@ -332,12 +445,55 @@ try {
     await ctx.close();
   }
 
+  {
+    const { ctx, page } = await newPage({ viewport: { width: 390, height: 800 }, reducedMotion: 'reduce' });
+    const first = CATALOG_MODELS[0];
+    const session = sessionsState.get('s-alpha');
+    const model = 'gpt-6.3-astra';
+    CATALOG_MODELS[0] = { modelId: model, name: 'GPT-6.3-Astra', reasoning: {
+      levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].map(value => ({ value, label: value })),
+    } };
+    sessionsState.set('s-alpha', { ...session, model, reasoning_effort: 'xhigh' });
+    try {
+      await page.goto(base + '/chat/s-alpha', { waitUntil: 'networkidle' });
+      const name = page.locator('[data-model-trigger]');
+      const effort = page.locator('[data-model-effort]');
+      ok(await name.innerText() === 'GPT-6.3 Astra' && await effort.innerText() === '极高', '模型名与实时档位分开显示');
+      await effort.click();
+      const back = page.locator('[data-back-to-models]');
+      ok(await back.innerText() === 'GPT-6.3 Astra' && await page.locator('[data-effort-label]').innerText() === '极高',
+        '点档位直接打开卡片，型号与输入框完全一致');
+      const patch = page.waitForRequest(r => r.method() === 'PATCH' && r.url().endsWith('/sessions/s-alpha') && r.postDataJSON().reasoningEffort === 'persistent');
+      await page.locator('[data-effort-persistent]').click();
+      await patch;
+      ok(await effort.innerText() === '持续' && sessionsState.get('s-alpha').model === model, '持续档独立提交，原始模型 ID 不变');
+      await back.click();
+      ok((await page.locator('[data-model-id="gpt-6.3-astra"]').innerText()).includes('GPT-6.3 Astra'), '卡片点模型名返回同名模型行');
+    } finally {
+      await ctx.close();
+      CATALOG_MODELS[0] = first;
+      sessionsState.set('s-alpha', session);
+    }
+  }
+
   console.log('\n[Qoder 模型倍率]');
   {
     const { ctx, page } = await newPage({ viewport: { width: 320, height: 800 } });
     await openModelPopup(page, 's-qoder');
+    ok(await page.locator('[data-open-reasoning]').count() === 1, '未逐项声明档位的 Qoder 模型继承原生强度控制');
     for (const view of ['选择模型', '管理模型']) {
       if (view === '管理模型') await page.locator('[data-model-manage]').click();
+      const original = await page.locator('[data-model-popup] svg[data-model-initial="F"]').evaluateAll(icons => {
+        const icon = icons[0];
+        const bolt = icon?.querySelector('path');
+        const letter = icon?.querySelector('text');
+        return icons.length === 1 && icon.getAttribute('viewBox') === '0 0 24 24' &&
+          bolt?.getAttribute('d') === 'M11 19.4 9.3 21V14H4.2L14 3v6.5h5.3L17 12' &&
+          bolt.getAttribute('stroke') === 'currentColor' && bolt.getAttribute('stroke-width') === '2' &&
+          letter?.textContent === 'F' && letter.getAttribute('x') === '17.5' && letter.getAttribute('y') === '22' &&
+          letter.getAttribute('text-anchor') === 'middle' && letter.getAttribute('font-size') === '11';
+      });
+      ok(original, `Qoder ${view} 未知型号 Future 保留原版开口闪电和内嵌首字母`);
       const rates = page.locator('[data-model-multiplier]');
       ok((await rates.allTextContents()).join(',') === '0.18x,0.8x,未知' &&
         !!(await rates.last().getAttribute('title', { timeout: 1500 }))?.includes('/model'),
@@ -410,7 +566,7 @@ try {
     const { ctx, page, errors } = await newPage({ theme });
     const trigger = await openModelPopup(page, 's-' + id);
     ok(await page.locator('[data-model-multiplier]').count() === 0, '全部未声明倍率的目录不添加倍率栏');
-    const row = page.locator('[data-model-row][data-model-readonly="1"]:has([data-model-current-tag])');
+    const row = page.locator(id === 'pi' ? '[data-model-row="1"]' : '[data-model-row][data-model-readonly="1"]:has([data-model-current-tag])');
     const mask = await row.locator('[data-brand-avatar-mono]').evaluate(el => getComputedStyle(el).maskImage);
     await page.keyboard.press('Escape');
     const icon = trigger.locator('[data-brand-avatar-mono]');
@@ -418,6 +574,15 @@ try {
        (await icon.boundingBox()).width === 17, id + ' 收起后仍显示与当前行相同的 DeepSeek 图标');
     ok(await trigger.getAttribute('title') === sharedModel + '（' + sharedService + '）' && !sessionsState.get('s-' + id).model,
       id + ' 完整保留服务名且未改写会话模型');
+    if (id === 'pi') {
+      await trigger.click();
+      const rows = page.locator('[data-model-row]');
+      await rows.first().waitFor();
+      ok(await rows.count() === 3, '已绑定助手可在对话框选择服务中的三个模型');
+      await rows.filter({ hasText: otherSharedModel }).click();
+      ok(await waitPopupClosedWithTrigger(page, otherSharedModel) && sessionsState.get('s-pi').model === otherSharedModel,
+        '切换共享模型后会话与输入框一致');
+    }
     await page.screenshot({ path: join(OUT, 'shared-' + id + '.png') });
     ok(!errors.length, id + ' 无页面错误', errors.join(' | '));
     await ctx.close();
@@ -457,13 +622,15 @@ try {
     await page.locator('[data-model-manual-entry]').click();
     await page.locator('[data-model-manual-input]').fill('gemini-3-pro');
     await page.locator('[data-model-manual-confirm]').click();
-    ok(await waitPopupClosedWithTrigger(page, 'gemini-3-pro'),
+    ok(await waitPopupClosedWithTrigger(page, 'Gemini 3 Pro') && sessionsState.get('s-beta').model === 'gemini-3-pro',
       '手动确认标定通过后关闭菜单并更新芯片');
 
     // 手动模式下也可点配置模型组，选中即关
     await trigger.click();
+    ok(await page.locator('[data-configured-unverified]').innerText() === '本机配置（未验证）',
+      '仅存在于本机配置里的模型仍可选，标出来源和未验证状态');
     await page.locator('[data-configured-model]').first().click();
-    ok(await waitPopupClosedWithTrigger(page, 'cfg-beta-1'),
+    ok(await waitPopupClosedWithTrigger(page, '配置里的 Beta 模型') && sessionsState.get('s-beta').model === 'cfg-beta-1',
       '手动模式下本机配置模型组可选中并关闭菜单');
 
     ok(!await page.evaluate(() => document.body.innerText.includes('模型由 Agent 决定')), '手动模式无灰色死标签文案');

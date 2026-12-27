@@ -1,5 +1,8 @@
 import { api } from '../api';
 
+export type ChatFileLocation = { image?: Blob; video?: boolean; path: string; relative: string | null; size: number; sessionId: string };
+export const ATTACH_CHAT_FILE = 'clab:attach-chat-file';
+
 export function mediaTime(seconds: number): string {
   const total = Math.floor(seconds);
   const minutes = Math.floor(total / 60);

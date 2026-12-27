@@ -80,6 +80,7 @@ const FROZEN_IDS = [
   'grok-build',
   'devin-cli',
   'codebuddy-code',
+  'mimo-desktop',
   'mimo-code',
   'minimax-code',
   'glm-acp-agent',
@@ -122,6 +123,7 @@ const KIND_TO_SURFACE: Record<string, string[]> = {
   sdk: ['sdk', 'cli'],
   cli: ['cli'],
   acp: ['acp'],
+  mcp: ['desktop'],
   http: ['http'],
 };
 

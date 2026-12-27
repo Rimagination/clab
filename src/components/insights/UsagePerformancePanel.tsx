@@ -1,3 +1,4 @@
+import { modelName } from '../../modelPresentation';
 import { useEffect, useState } from 'react';
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import { USAGE_WINDOWS, type UsageDashboard, type UsageDimension, type UsageRequest, type UsageScope, type UsageWindow } from '../../../shared/usage-dashboard';
@@ -143,7 +144,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
   const count = (value: number | null) => value === null ? missing : <span title={number.format(value)}>{compact.format(value)}</span>;
   const seconds = (value: number | null) => value === null ? missing : `${number.format(value / 1000)}${t('insights.usage.secondsUnit')}`;
   const routeModel = (row: { model: string | null; modelReported: boolean }) => row.model === null ? missing
-    : row.modelReported ? row.model : t('insights.usage.requested', { model: row.model });
+    : row.modelReported ? modelName(row.model) : t('insights.usage.requested', { model: modelName(row.model) });
   const provider = (row: { provider: string | null; host: string | null; agentId: string | null }) =>
     row.provider ?? row.host ?? (row.agentId ? t('insights.usage.localRoute', { name: agentsById.get(row.agentId)?.name ?? row.agentId })
       : t('insights.usage.unknownProvider'));
@@ -184,7 +185,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
           <EnumSelect size="compact" label={t('insights.usage.model')} value={model}
             options={[
               { value: '', label: t('insights.usage.allModels') },
-              ...(data?.models ?? []).map(value => ({ value, label: value })),
+              ...(data?.models ?? []).map(value => ({ value, label: modelName(value) })),
             ]}
             onChange={value => {
               setModel(value);
@@ -267,7 +268,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
                       <span>{name}</span><small>{row.status === 'replied' ? t('insights.usage.imported') : row.provider ?? row.host ?? t('insights.usage.nativeRoute')}</small>
                     </span>
                   </td>
-                  <td className="usage-secondary usage-optional" title={row.requestedModel ?? undefined}>{row.requestedModel ?? missing}</td>
+                  <td className="usage-secondary usage-optional" title={row.requestedModel ?? undefined}>{row.requestedModel ? modelName(row.requestedModel) : missing}</td>
                   <td className="usage-secondary usage-optional">{row.sessionKind === null ? missing
                     : t(row.sessionKind === 'group' ? 'insights.usage.groupSession' : 'insights.usage.localSession')}</td>
                   <td title={row.model === null ? undefined : row.modelReported ? row.model : t('insights.usage.requested', { model: row.model })}>
@@ -339,7 +340,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
                   </button>
                   <MetricBar value={row.firstTextMs} maximum={stats.latency} label={t('insights.usage.firstText')} unit="ms"
                     samples={row.firstTextSamples} formatter={number} t={t} />
-                  <MetricBar value={row.tokensPerSecond} maximum={stats.speed} label={t('insights.usage.speed')} unit="tok/s"
+                  <MetricBar value={row.tokensPerSecond} maximum={stats.speed} label={t('insights.usage.speed')} unit="TPS"
                     samples={row.speedSamples} formatter={number} t={t} />
                   <p className="usage-route-count" aria-label={`${t('insights.usage.calls')} ${row.calls}, ${t('insights.usage.limited')} ${row.rateLimited}`}>
                     {number.format(row.calls)} <span>/</span> <span data-warning={row.rateLimited > 0 || undefined}>{number.format(row.rateLimited)}</span>

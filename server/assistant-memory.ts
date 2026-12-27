@@ -1,8 +1,100 @@
 import { ASSISTANT_MEMORY_LIMIT, ASSISTANT_MEMORY_SOURCE, ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
+import { preferencesIn, skipLearningText } from './assistant/observations.js';
 import { redactForStorage } from './kb/redact.js';
-import { createMemory, listMemories, normalizeClaim } from './memstore/store.js';
+import { createMemory, listMemories, normalizeClaim, invalidateMemory, supersedeMemory, type MemoryInput } from './memstore/store.js';
 
 export const assistantMemoryScope = { scope: 'session', scopeKey: ASSISTANT_SESSION_ID } as const;
+
+const preferences = () => listMemories({ ...assistantMemoryScope, status: 'active', limit: 500 });
+
+export function confirmedPreferences() {
+  return preferences().filter(row => row.author === 'user' && row.type === 'preference').map(row => row.claim);
+}
+
+// A single style choice can supersede a previous choice in the same dimension.
+// Never automatically retire compound or task-scoped instructions.
+function previousChoice(claim: string, rows: ReturnType<typeof preferences>) {
+  const single = (s: string) => {
+    if (/[，,；;。\n]|(?:以及|同时|并且|而且|另外)/.test(s)) return;
+    const fields = preferencesIn(s);
+    if (fields.length === 1 && !fields[0].key.startsWith('local:')) return fields[0];
+  };
+  const next = single(claim);
+  if (!next) return;
+  return rows.find(row => {
+    if (row.subject !== 'personal:style') return false;
+    const prev = single(row.claim);
+    return prev?.key === next.key && prev.label !== next.label;
+  });
+}
+
+const scopedHabit = /^(?:(?:以后|今后|从现在起)[^。！？?!；;]{1,35}都|每次[^。！？?!；;]{1,35}时[，,]?(?:都)?)(?:先|要|用|按|附|带|别|不要|尽量|保留|采用|遵循|标明|注明|请)[^。！？?!；;]{1,55}[。！!]?$/u;
+
+export function saveLearningCorrection(value: unknown) {
+  const claim = typeof value === 'string' ? value.trim() : '';
+  if (!normalizeClaim(claim) || claim.length > 120 || /[\r\n]/.test(claim) || skipLearningText(claim)) {
+    throw new Error('请填写一条简短的长期偏好，去掉临时要求、敏感信息和链接。');
+  }
+  const rows = preferences();
+  if (rows.some(row => row.normalized_claim === normalizeClaim(claim))) return;
+  const input: MemoryInput = {
+    ...assistantMemoryScope, type: 'preference', subject: scopedHabit.test(claim) ? 'personal:habit' : 'personal:style', claim,
+    author: 'user', status: 'active', confidence: 1, volatility: 'stable',
+    evidence: [{ convKey: ASSISTANT_MEMORY_SOURCE, quote: claim }],
+  };
+  const old = previousChoice(claim, rows);
+  if (!(old ? supersedeMemory(old.id, input, 'user').created : createMemory(input))) {
+    throw new Error('偏好未保存，原判断保留。请在记忆页核对。');
+  }
+}
+
+export function personalStyle(request?: string) {
+  // Task-specific habits go through the relevance-ranked private recall path.
+  return preferences().filter(row => row.subject?.startsWith('personal:') &&
+    (request == null || row.subject !== 'personal:habit')).slice(0, 6).map(row => row.claim);
+}
+
+/** Only direct, explicit instructions establish enduring preferences. */
+export function profileCommand(text: string, replay: boolean): string | undefined {
+  if (/[？?]$/.test(text)) return;
+  if (/^以后回答时[，,]?请?$/.test(text)) return '请补充你希望我怎样回答。';
+  if (/^remember that i prefer$/i.test(text)) return 'Please add your preference.';
+  if (text === '我的偏好' || text === '查看我的偏好') {
+    const rows = preferences();
+    return rows.length ? rows.slice(0, 20).map(row => row.claim).join('\n') : '暂时没有已启用的私有偏好。';
+  }
+  const forget = text.match(/^(?:忘掉|忘记|不再使用)(?:这条偏好|这条记忆|偏好)[：:，,\s]*(.+)$/);
+  const replace = text.match(/^把偏好[：:\s]*[「“](.+)[」”]改成[「“](.+)[」”]$/);
+  const nickname = text.match(/^(?:以后|今后|从现在起)(?:请)?叫我([^，,。！？?!]{1,24})$/);
+  const style = /^(?:以后|今后|从现在起)(?:请)?(?:回答|回复|说话|跟我说话|和我说话|称呼我|用.{1,20}(?:回答|回复|跟我说话))[^。！？?!；;]{1,95}$/.test(text) ||
+    /^Remember that I prefer .{1,150}$/i.test(text);
+  const habit = !style && scopedHabit.test(text);
+  if (!forget && !replace && !nickname && (style || habit) && skipLearningText(text)) return;
+  if (!forget && !replace && !nickname && !style && !habit) return;
+  if (replay) return '重新生成不会修改已保存的偏好。';
+  if (redactForStorage(text).redactedCount) return '请去掉凭据信息再保存。';
+  const oldText = forget?.[1] ?? replace?.[1];
+  const subject = nickname ? 'personal:name' : habit ? 'personal:habit' : 'personal:style';
+  const rows = preferences();
+  const old = rows.find(row => oldText ? row.normalized_claim === normalizeClaim(oldText) :
+    nickname && row.subject === subject) ?? (!oldText && style ? previousChoice(text, rows) : undefined);
+  if (oldText && !old) return '没有找到完全匹配的私有记忆。可以先说「我的偏好」查看原文。';
+  if (forget && old) {
+    invalidateMemory(old.id, 'user');
+    return '已停用这条私有记忆，今后不再使用。原聊天记录仍保留。';
+  }
+  const claim = replace?.[2] || text;
+  if (claim.length > ASSISTANT_MEMORY_LIMIT) return '这条偏好太长了，请写短一些。';
+  const input: MemoryInput = {
+    ...assistantMemoryScope, type: 'preference', subject: oldText ? old?.subject : subject,
+    claim, author: 'user', status: 'active', confidence: 1, volatility: 'stable',
+    evidence: [{ convKey: ASSISTANT_MEMORY_SOURCE, quote: text }],
+  };
+  if (rows.some(row => row.normalized_claim === normalizeClaim(claim))) return '这条偏好已在使用。';
+  const saved = old ? supersedeMemory(old.id, input, 'user').created : createMemory(input);
+  return saved ? (nickname ? '好，以后就叫你' + nickname[1] + '。' : '记住了。' + claim + '。') + '已更新助理私有记忆。'
+    : '未能保存，请在记忆页核对。';
+}
 
 export function assistantMemoryCommand(input: string, name: string): string | undefined {
   let text = input.trim();

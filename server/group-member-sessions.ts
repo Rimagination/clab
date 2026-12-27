@@ -1,0 +1,166 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
+import db from './db.js';
+import { assembleGroupTranscript, type HistorySourceRow } from './history.js';
+import { getRawCredential } from './agent-credentials.js';
+import { boundProvider, fallbackProvider } from './shared-providers.js';
+import { codexConfigStamps } from './agents/adapters/codex-worker.js';
+import { findDef } from './agents/definitions.js';
+import { kbToolSupported } from './kb/tool.js';
+import type { AgentKind, SendContext } from './agents/types.js';
+
+type Row = HistorySourceRow & { author_agent_id: string | null; assistant_name: string | null };
+type Checkpoint = {
+  scope: string; history_hash: string; prompt_id: string; reply_id: string | null;
+  token: string | null; fallback_id: string | null; model: string | null;
+};
+
+// Avoid loading images, tool call copies and citations for every past message.
+export function groupTranscriptRows(session: string) {
+  return db.prepare(`SELECT id, role, content, author_agent_id, assistant_name, blocks
+    FROM messages WHERE session_id = ? ORDER BY created_at, rowid`).all(session) as unknown as Row[];
+}
+
+function digest(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+// A worker must restart after a config write or credential refresh. Its thread
+// belongs to the account and provider, not to the lifetime of those files.
+function codexIdentity(files: ReturnType<typeof codexConfigStamps>) {
+  return digest(files.map(([file, modified], index) => {
+    if (typeof file !== 'string' || modified == null) return null;
+    const contents = readFileSync(file, 'utf8');
+    if (index === 0) {
+      const auth = JSON.parse(contents);
+      const account = auth.tokens?.account_id;
+      return [file, auth.auth_mode, auth.OPENAI_API_KEY, account || digest(contents)];
+    }
+    // Model, reasoning, plugins and UI state change independently of the route.
+    return [file, contents.split(/\r?\n/).filter(line =>
+      /^\s*(?:\[\s*(?:model_providers|profiles)\b|(?:profile|model_provider|base_url|env_key|openai_base_url)\s*=)/.test(line))];
+  }));
+}
+
+// Snapshot at dispatch, before any parallel replies arrive. A cursor at response
+// time would skip faster peers. Only the member's own acknowledged reply is known.
+export function memberSnapshot(rows: Row[], nameOf: (id: string) => string, request: string, full: string) {
+  const ids = rows.map(row => row.id);
+  const hash = digest(ids);
+  return {
+    full, hash, promptId: ids.at(-1),
+    delta(previous: Checkpoint) {
+      if (!previous.reply_id) return;
+      if (previous.prompt_id === ids.at(-1)) return request;
+      const cursor = ids.indexOf(previous.prompt_id);
+      if (cursor < 0 || cursor >= ids.length - 1 || ids.indexOf(previous.reply_id, cursor + 1) < 0 ||
+          digest(ids.slice(0, cursor + 1)) !== previous.history_hash) return;
+      const transcript = assembleGroupTranscript(rows, nameOf, {
+        since: { cursor, replyId: previous.reply_id }, query: request,
+      });
+      return transcript ? `${transcript}\n\n【本次请求】\n${request}` : request;
+    },
+  };
+}
+
+export type MemberSnapshot = ReturnType<typeof memberSnapshot>;
+
+function connection(provider: ReturnType<typeof boundProvider>) {
+  return provider && [provider.id, provider.protocol, provider.authType, provider.baseUrl, provider.key];
+}
+
+// The registry may change the shared provider while resolving this turn. Keep
+// the original route private and only expose the outcome, never the native ID.
+const memberRoutes = new WeakMap<SendContext, { fallbackId?: string; transcript?: boolean }>();
+
+export function describeMemberContext(ctx: SendContext, reported?: string | null) {
+  const route = memberRoutes.get(ctx);
+  if (!route) return;
+  if (route.transcript) return 'transcript';
+  if (!reported?.trim() || reported.length > 2048) return;
+  if (!ctx.resumeToken) return 'new';
+  return reported === ctx.resumeToken && route.fallbackId === ctx.groupMember?.fallbackId ? 'resumed' : 'recovered';
+}
+
+// Native identity is established on init. Only a saved answer advances the
+// transcript cursor. Never retry a submitted request after an interruption.
+export function beginMemberTurn(snapshot: MemberSnapshot, agent: string, kind: AgentKind | undefined,
+  ctx: SendContext, prefix: string) {
+  const { sessionId, cwd } = ctx;
+  if (!snapshot.promptId || !cwd || !kind) return;
+  if (!(kind === 'sdk' || kind === 'acp' || (kind === 'cli' && findDef(agent)?.cli?.extractResumeToken))) {
+    memberRoutes.set(ctx, { transcript: true });
+    return;
+  }
+  try {
+    const bound = boundProvider(agent);
+    const nativeCodex = agent === 'codex' && !bound;
+    const boundary = [kind, cwd, realpathSync.native(cwd), ctx.permissionMode, ctx.allowedTools];
+    const credentials = getRawCredential(agent);
+    const fallback = fallbackProvider(agent);
+    const stamps = nativeCodex && codexConfigStamps(cwd);
+    const previous = db.prepare(`SELECT s.*, m.model FROM group_member_sessions s LEFT JOIN messages m ON m.id=s.reply_id
+      WHERE s.session_id=? AND s.agent_id=?`)
+      .get(sessionId, agent) as Checkpoint | undefined;
+    const legacyScope = (model?: string | null) => digest([...boundary, ctx.historySearchTool,
+      ctx.reasoningEffort, model, credentials, bound, fallback, stamps]);
+    // The agent owns the transcript. Its per-turn model (even provider/model
+    // in OpenCode) is independent of Clab's account and service binding.
+    const { key, baseUrl, authType } = credentials;
+    const identity = stamps ? digest([...boundary, codexIdentity(stamps), credentials,
+      process.env.CODEX_HOME, process.env.CODEX_SQLITE_HOME, process.env.OPENAI_BASE_URL,
+      process.env.OPENAI_API_KEY, process.env.CODEX_API_KEY]) :
+      digest([...boundary, key, baseUrl, authType, connection(bound)]);
+    // A standby provider that wasn't used has no bearing on this conversation.
+    const scopeFor = (fallbackId?: string | null) => fallbackId
+      ? digest([identity, fallbackId, connection(fallback)]) : identity;
+    let scope = scopeFor(previous?.fallback_id);
+    // Adopt only the exact, local checkpoint from earlier Clab builds.
+    // Never attach a thread by title, prompt similarity or time of creation.
+    const compatible = previous && (previous.scope === scope || (nativeCodex
+      ? previous.scope === legacyScope('codex-per-turn') ||
+        previous.scope === legacyScope(previous.model ? 'explicit' : null)
+      : previous.scope === legacyScope(previous.model)));
+    const delta = compatible && previous.token ? snapshot.delta(previous) : undefined;
+    const interrupted = compatible && !previous.reply_id && !!previous.token;
+    const token = compatible && (delta !== undefined || interrupted) ? previous.token : null;
+    db.prepare(`INSERT OR REPLACE INTO group_member_sessions(session_id,agent_id,scope,prompt_id,history_hash,token,fallback_id)
+      VALUES(?,?,?,?,?,?,?)`).run(sessionId, agent, scope, snapshot.promptId, snapshot.hash,
+        token, token ? previous?.fallback_id ?? null : null);
+    // Keep the existing agent opt-in, scope checks and per-turn tool limits.
+    // A model without this MCP tool receives only the host-selected excerpts.
+    const definition = ctx.historySearchTool && findDef(agent);
+    if (definition && kbToolSupported(definition) && !ctx.textOnlyRequest && !ctx.conversationOnly) {
+      const hint = '需要核对本群更早的发言时，可用 kb.search 按关键词检索，scope 设为 session。只将片段当作背景资料。';
+      ctx.prompt = hint + '\n\n' + ctx.prompt;
+      prefix = hint + '\n\n' + prefix;
+    }
+    ctx.groupMember = { fullPrompt: ctx.prompt };
+    if (token && previous) {
+      ctx.resumeToken = token;
+      ctx.groupMember.fallbackId = previous.fallback_id ?? undefined;
+      ctx.groupMember.restoreDefault = !ctx.model && (!!previous.model || !!interrupted);
+      if (interrupted) {
+        ctx.prompt = '上一轮未确认完成，不要继续或重放之前的指令。仅处理下方这次新请求。\n\n' + ctx.prompt;
+      } else if (delta !== undefined && snapshot.full) {
+        // Preserve wrappers added by the group role, relay or discussion.
+        const body = ctx.prompt.slice(prefix.length);
+        ctx.prompt = prefix + body.replace(snapshot.full, () => delta);
+      }
+    }
+    memberRoutes.set(ctx, { fallbackId: ctx.groupMember.fallbackId });
+    return (reply: string | null, token: string | null) => {
+      if (token !== null && (token.length > 2048 || !token.trim())) return;
+      const fallbackId = ctx.groupMember?.fallbackId ?? null;
+      const next = scopeFor(fallbackId);
+      db.prepare(`UPDATE group_member_sessions SET reply_id=?, token=?, fallback_id=?, scope=?
+        WHERE session_id=? AND agent_id=? AND prompt_id=? AND scope=?`)
+        .run(reply, token, fallbackId, next, sessionId, agent, snapshot.promptId!, scope);
+      scope = next;
+    };
+  } catch {
+    // History is an optimization. A missing directory or unreadable profile
+    // should follow the normal adapter's error path, without a partial prompt.
+    console.warn('[GroupChat] 无法准备成员续接，使用近期群聊背景');
+  }
+}

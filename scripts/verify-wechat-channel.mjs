@@ -8,6 +8,7 @@ import express from 'express';
 import { createMessage, createSession, getMessagesBySession, updateSession } from '../server/db.ts';
 import { createWechatApi, WECHAT_ORIGIN, wechatOrigin } from '../server/wechat-api.ts';
 import { createWechatChannel } from '../server/wechat-channel.ts';
+import { checkPersonal, personalSnapshot } from '../server/assistant/personal.ts';
 import { registry } from '../server/agents/registry.ts';
 import { registerResearchBookRoutes } from '../server/research-book.ts';
 
@@ -168,7 +169,7 @@ try {
   updateSession('book', { title: '《时空智能零基础入门》课题组', cwd: workspace, agent_ids: '["codex","zcode","antigravity"]' });
   updateSession('another', { title: '另一个课题组' });
   writeFileSync(path.join(process.env.CLAB_DATA_DIR, 'model-catalog.json'), JSON.stringify({
-    version: 4, fetchedAt: Date.now(), agents: { codex: ['fixture-codex'] }, providers: {}, defaults: { codex: 'fixture-codex' },
+    version: 5, fetchedAt: Date.now(), agents: { codex: ['fixture-codex'] }, providers: {}, defaults: { codex: 'fixture-codex' },
   }));
   const stages = [];
   let needsFigure = false;
@@ -178,6 +179,12 @@ try {
     const candidate = realAgent(id);
     return ['codex', 'antigravity'].includes(id) && candidate
       ? { ...candidate, status: { ...candidate.status, availability: 'ready' } } : candidate;
+  };
+  // The choice of controller now comes from the ready roster.
+  registry.list = () => ['codex','antigravity'].map(id=>registry.get(id));
+  registry.modelsFor = async id => {
+    const modelId = id === 'codex' ? 'fixture-codex' : 'gemini-4-neon';
+    return [{ modelId, name:modelId }];
   };
   let failCodexSwitch = false;
   registry.stream = async function* (agent, { prompt, conversationOnly, permissionMode, model }) {
@@ -292,6 +299,13 @@ try {
   const reset = await request('/models', 'POST', { followDefault: true }, 200);
   assert.equal(reset.followsDefault, true);
   assert.equal(reset.current.agentId, 'codex');
+  events.push({ msgs: [message(72, '十分钟后提醒我整理组会稿')] });
+  await until(() => replies.some(item => item.context === 'context-72' && item.text.includes('我会在')), 'assistant saved a reminder');
+  const due = personalSnapshot().items.find(item => item.title === '整理组会稿').due;
+  checkPersonal(due + 1000);
+  checkPersonal(due + 2000);
+  await until(() => replies.some(item => item.context === 'context-72' && item.text.includes('到提醒时间了')), 'reminder returns to the originating private chat');
+  assert.equal(replies.filter(item => item.context === 'context-72').length, 2);
   console.log('PASS: WeChat pairing, legacy sessions, assistant group lookup, chapter execution, progress and reviewed before/after.');
 } finally {
   channel.stop();

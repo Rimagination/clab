@@ -120,7 +120,7 @@ function scanComponents(banned: string[]): Array<{ file: string; line: number; w
   return hits;
 }
 
-function contracts(mutatedBanned?: string[]): void {
+function contracts(mutatedBanned?: string[]): boolean {
   const banned = mutatedBanned ?? BANNED_WORDS;
 
   const zh = readI18nValues('src/i18n/zh.ts');
@@ -138,10 +138,12 @@ function contracts(mutatedBanned?: string[]): void {
     assert.equal(hits.length, 0, hits.slice(0, 3).map(h => `${h.file}:${h.line} ${h.word}`).join(' / '));
   });
 
+  let missedSample = false;
   check('自检：样本含禁词必须被抓到', () => {
     const sample = '保存 保存后本页面将刷新。';
     const hits = findBanned(sample, banned);
-    assert.ok(hits.includes('本页面'), '样本禁词未被抓到');
+    missedSample = !hits.includes('本页面');
+    assert.ok(!missedSample, '样本禁词未被抓到');
   });
 
   if (!probe) {
@@ -159,16 +161,17 @@ function contracts(mutatedBanned?: string[]): void {
       );
     });
   }
+  return missedSample;
 }
 
 async function run(): Promise<void> {
   console.log(probe ? `UI 文案治理闸门（探针模式：${probe}）` : 'UI 文案治理闸门（AGENTS.md §10）');
-  const mutation = probe === 'no-blacklist' ? (list: string[]) => list.filter(w => w !== '本页面') : undefined;
-  contracts(mutation);
+  const mutation = probe === 'no-blacklist' ? BANNED_WORDS.filter(w => w !== '本页面') : undefined;
+  const missedSample = contracts(mutation);
   console.log(`\n═══ 结果：${pass} 通过 / ${fail} 失败 ═══`);
   if (probe) {
-    if (fail === 0) {
-      console.error(`探针失败：变异（${probe}）后闸门仍然全绿——探针无效`);
+    if (!mutation || fail !== 1 || !missedSample) {
+      console.error('探针失败：移除「本页面」后，应当只有禁词样本自检失败。');
       process.exit(1);
     }
     console.log(`探针有效：变异后 ${fail} 条变红（按预期）`);

@@ -3,6 +3,8 @@ import type { PullRequestWatchItem } from '../../shared/pull-request-watch';
 import type { RemoteScheduleInbox, ScheduleAttention } from '../../shared/schedule';
 import { ArrowUpRight } from 'lucide-react';
 import type { ResearchAttentionItem } from '../../shared/research-queue';
+import type { AssistantTask } from '../../shared/assistant-tasks';
+import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 import type { InboxRecord, WorkNotice } from '../../shared/workbench';
 import type { FleetNotice } from '../../shared/fleet';
 import { openWorkspace, fleetRequest, refreshFleet, useFleet, type WorkspaceHost } from '../fleet';
@@ -14,10 +16,13 @@ import { PermissionCard } from './PermissionCard';
 import { changeLabels, markWatchRead, useWatches } from './PullRequestWatch';
 import { ScheduleAttentionDetail, useRemoteScheduleAttention } from './ScheduleAttention';
 
-export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[]) {
+type LocalNotice = WorkNotice | (Omit<WorkNotice, 'kind'> & { kind: 'personal' | 'external' });
+type InboxNotice = LocalNotice | FleetNotice;
+
+export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[], visibleChatId?: string) {
   const [records, setRecords] = useState<InboxRecord[]>();
   const { hosts: workspaces } = useFleet();
-  const [notices, setNotices] = useState<WorkNotice[]>([]);
+  const [notices, setNotices] = useState<LocalNotice[]>([]);
   const [local, setLocal] = useState<ScheduleAttention[]>([]);
   const [offline, setOffline] = useState(false);
   const { locale } = useTranslation();
@@ -94,7 +99,7 @@ export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[])
       add({ type: 'approval', item, host, title: host?.data?.sessions.find(s => s.id === sessionId)?.title || request.toolName,
         id: eventId('approval', host?.id, sessionId, request.requestId), at: item.receivedAt });
     };
-    const addNotice = (item: FleetNotice, host?: WorkspaceHost) => {
+    const addNotice = (item: InboxNotice, host?: WorkspaceHost) => {
       add({ type: 'notice', item, host, title: item.title, id: eventId(item.kind, host?.id, item.sessionId, item.id),
         at: Date.parse(item.at ?? '') || 0, done: item.resolved });
     };
@@ -128,12 +133,16 @@ export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[])
       rows.push({ type: 'record', kind: recordedKind(record.id), id: record.id, at: record.at, title: record.title || '',
         done: true, ignored: record.state === 'ignored' });
     }
-    const pending = rows.filter(row => !row.done).sort((a, b) => b.at - a.at);
+    // A local failure already has recovery actions in the open chat. Keep it
+    // pending elsewhere, without acknowledging it or hiding real decisions.
+    const pending = rows.filter(row => !row.done && !(visibleChatId && !row.host && row.type === 'notice' &&
+      row.item.sessionId === visibleChatId && (row.item.kind === 'failed' || row.item.kind === 'interrupted')))
+      .sort((a, b) => b.at - a.at);
     const history = rows.filter(row => row.done).sort((a, b) => b.at - a.at);
     const hidden = new Set(records?.map(record => record.id));
     const visibleWatches = records || offline ? watches?.filter(item => !item.notificationId || !hidden.has(watchKey(item))) : undefined;
     return { hosts, pending: records || offline ? pending : [], history, visibleWatches };
-  }, [local, locale, remote.hosts, permissions, decisions, notices, records, watches, workspaces, offline]);
+  }, [local, locale, remote.hosts, permissions, decisions, notices, records, watches, workspaces, offline, visibleChatId]);
 
   async function update(state: InboxRecord['state'] | 'restore', ids: string[], title?: string) {
     const response = await api.post('/api/workbench/inbox/history', {
@@ -152,12 +161,12 @@ const eventId = (kind: string, host: string | undefined, source: string, id: str
   JSON.stringify([kind, host || '', source, id]);
 // Recover the event type after a transient request leaves the source. Keep prompts
 // and permission payloads out of history, and translate labels at display time.
-function recordedKind(id: string): FleetNotice['kind'] | 'approval' | 'pr' | 'schedule' | 'research' | 'record' {
+function recordedKind(id: string): InboxNotice['kind'] | 'approval' | 'pr' | 'schedule' | 'research' | 'record' {
   let kind: unknown;
   try { kind = JSON.parse(id)?.[0]; } catch { return 'record'; }
   switch (kind) {
     case 'question': case 'decision': case 'approval': case 'pr': case 'schedule':
-    case 'failed': case 'interrupted': case 'queue': return kind;
+    case 'failed': case 'interrupted': case 'queue': case 'personal': return kind;
     case 'research': case 'assistant': return 'research';
     default: return 'record';
   }
@@ -165,7 +174,7 @@ function recordedKind(id: string): FleetNotice['kind'] | 'approval' | 'pr' | 'sc
 const watchKey = (item: PullRequestWatchItem) => eventId('pr', '', item.id, item.notificationId!);
 
 export type InboxRow = { id: string; title: string; at: number; done?: boolean; ignored?: boolean; host?: WorkspaceHost } & (
-  | { type: 'notice'; item: FleetNotice }
+  | { type: 'notice'; item: InboxNotice }
   | { type: 'approval'; item: PendingPermission }
   | { type: 'pr'; item: PullRequestWatchItem }
   | { type: 'schedule'; item: ScheduleAttention; machine: RemoteScheduleInbox }
@@ -173,6 +182,32 @@ export type InboxRow = { id: string; title: string; at: number; done?: boolean; 
   | { type: 'record'; kind: ReturnType<typeof recordedKind> }
 );
 export type WorkInbox = ReturnType<typeof useWorkInbox>;
+
+export type AssistantInbox = Pick<WorkInbox, 'pending' | 'history' | 'ready'>;
+
+/** The sidebar and the assistant toolbar receive the same requests on different refresh cycles. */
+export function assistantAttention(inbox: AssistantInbox, tasks: Pick<AssistantTask, 'id' | 'waiting' | 'waitingId' | 'requestId'>[]) {
+  const members = new Set([ASSISTANT_SESSION_ID, ...tasks.map(task => task.id)]);
+  const pending = inbox.pending.filter(row => !row.host &&
+    (row.type === 'approval' || row.type === 'notice' || row.type === 'research') &&
+    members.has(row.item.sessionId));
+  const events = new Set(pending.map(row => row.id));
+  let approval = pending.some(row => row.type === 'approval');
+  let question = pending.some(row => row.type === 'notice' && row.item.kind === 'question');
+  if (inbox.ready) for (const task of tasks) {
+    if (!task.waiting) continue;
+    const id = eventId(task.waiting, '', task.id, task.waitingId ?? task.requestId ?? task.id);
+    if (inbox.history.some(row => row.id === id)) continue;
+    events.add(id);
+    if (task.waiting === 'approval') approval = true;
+    else question = true;
+  }
+  const blocked = pending.filter(row => row.type === 'notice' &&
+    (row.item.kind === 'failed' || row.item.kind === 'interrupted')).length;
+  const phase = !events.size ? undefined : approval ? 'approval' : question ? 'question' :
+    blocked === events.size ? 'failed' : 'decision';
+  return { pending, events, phase } as const;
+}
 
 export interface InboxActions {
   work: WorkInbox;
@@ -284,6 +319,12 @@ export function WorkInboxDetail({ row, title, work, onSession, onReview, onOpen,
     </>;
   }
   const item = row.item;
+  if (item.kind === 'external') return <>
+    <p>{en ? 'This session is waiting for input. Reply in the original client.' : '外部会话正在等待输入，请在原客户端处理。'}</p>
+    <button type="button" className="tc-btn-secondary w-fit" onClick={() => onSession(item.sessionId)}>
+      {en ? 'Sync and view' : '同步并查看原会话'}
+    </button>
+  </>;
   const question = !row.done && (item.kind === 'question' || item.kind === 'decision');
   const handle = async () => {
     const action = item.kind === 'decision' ? 'decision' : item.kind === 'question' ? 'questions' : 'review';
@@ -301,7 +342,9 @@ export function WorkInboxDetail({ row, title, work, onSession, onReview, onOpen,
     <div className="flex flex-wrap gap-2">
       {question && <button type="button" className="tc-btn-brand" disabled={busy || !draft.trim()} onClick={() => act(handle)}>
         {item.kind === 'decision' ? en ? 'Reply' : '提交答复' : en ? 'Reply to member' : '回复成员'}</button>}
-      {openChat(item.sessionId)}
+      {openChat(item.sessionId, item.kind === 'personal' ? item.id : undefined)}
+      {!row.done && item.kind === 'personal' && <button type="button" className="tc-btn-secondary" disabled={busy}
+        onClick={() => act(handled)}>{en ? 'Mark read' : '标为已读'}</button>}
       {!row.done && (item.kind === 'failed' || item.kind === 'interrupted') && <button type="button"
         className="tc-btn-secondary" disabled={busy} onClick={() => act(handle)}>{en ? 'Mark reviewed' : '标为已处理'}</button>}
     </div>

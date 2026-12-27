@@ -260,7 +260,7 @@ console.log('\n[2] 完成态默认收成一条摘要，点摘要线展开步骤�
   ok((await summary.getAttribute('aria-expanded')) === 'false', '完成态默认折叠（aria-expanded=false）');
   ok((await page.locator('[data-flow-steps]').count()) === 0, '折叠态下步骤流不挂载');
   const collapsedSummary = (await summary.innerText()).replace(/\n/g, ' ');
-  ok(collapsedSummary.includes('6 步'), '折叠时摘要保留步数', collapsedSummary);
+  ok(collapsedSummary.includes('7 步'), '折叠步数与展开的 5 个工具和 2 条思考一致', collapsedSummary);
 
   // 收起态才是日常视图（长会话里绝大多数消息都是收起状态），单独留一张图
   await page.screenshot({ path: join(OUT, 'a36-collapsed.png'), fullPage: false });
@@ -304,15 +304,15 @@ console.log('\n[2] 完成态默认收成一条摘要，点摘要线展开步骤�
   ok(steps[0].line === 'SettingsPage.tsx', '文件步骤单行显示文件名', steps[0].line);
   ok(steps[2].line === '构建前端', '命令步骤优先显示操作说明', steps[2].line);
   const commandStep = page.locator('[data-flow-row="t3"]');
-  await commandStep.getByRole('button').click();
+  await commandStep.locator('.pf-step-head').click();
   const sourceCommand = commandStep.locator('[data-flow-command]');
   ok(await sourceCommand.innerText() === 'npm run build', '点开单步显示原始命令');
   ok(await commandStep.locator('[data-flow-output]').innerText() === 'built in 2m 12s', '同一步显示已保存的输出');
   const commandFont = await sourceCommand.evaluate(el => getComputedStyle(el).fontFamily.toLowerCase());
   ok(/mono|consolas|courier/.test(commandFont), '原始命令用等宽字体', commandFont.split(',')[0]);
-  await commandStep.getByRole('button').click();
+  await commandStep.locator('.pf-step-head').click();
   ok(steps[0].diff === '+109 -16', '编辑行显示真实 diff', String(steps[0].diff));
-  ok(steps[1].diff === '±0', '无 diff 数据的文件步骤显示 ±0（不是留空）', String(steps[1].diff));
+  ok(steps[1].diff === null, '读取文件不显示虚假的变更数量', String(steps[1].diff));
   ok(steps[3].diff === '+30', '写入行只报新增（不编造删除）', String(steps[3].diff));
   ok(steps[2].diff === null, '非文件步骤不带 diff 位', String(steps[2].diff));
 
@@ -356,7 +356,7 @@ console.log('\n[2] 完成态默认收成一条摘要，点摘要线展开步骤�
   );
   ok(thinkRows.length === 2, '两条思考都在同一条流程里（开头一条 + 构建后一条）', String(thinkRows.length));
   ok(thinkRows.every(r => r.inFlow), '思考行都在流程内（不回退旧 ThinkingView）');
-  ok(thinkRows.every(r => r.verb.includes('深度思考')), '思考行动词是「深度思考」', thinkRows.map(r => r.verb).join(','));
+  ok(thinkRows.every(r => r.verb === '思考'), '多步活动里的思考使用同一短标题', thinkRows.map(r => r.verb).join(','));
   ok(thinkRows.every(r => !r.verb.includes('字')), '行上不再有字数 chip', thinkRows.map(r => r.verb).join(','));
 
   // 点开构建后的那条思考：参考页形态 = 左竖线思考原文，不再有「思考全文」面板
@@ -426,21 +426,13 @@ console.log('\n[7b] 停止后侧边栏立即重拉（不等 5 秒轮询）');
   const running = page.locator('[data-task-section="chat.tasks.running"] + [data-conversation-item="s3"]');
   ok(await running.isVisible(), '初始：长任务位于运行中分组');
 
-  /**
-   * 先让轮询跑过一次，把下一次轮询推到约 4.5 秒之后。
-   *
-   * 不这么做的话，「1.5 秒内数字变了」也可能只是恰好撞上轮询 ——
-   * 那就证明不了是 `notifyRunsChanged` 起的作用（假绿）。
-   */
-  await page.waitForTimeout(5200);
+  // 有活动任务时约每秒刷新。等一次真实轮询后固定页面时钟，
+  // 保持 Date.now() < nextPoll，以便独立验证停止事件触发的刷新。
+  await page.waitForResponse(response => response.url().includes('/api/runs/active'));
+  await page.clock.setFixedTime(new Date());
 
   bgRunsEmpty = true; // 服务端那边这条 run 已经结束（用户点了停止）
 
-  /* 反证：**不派发事件**的 2 秒内，数字必须还是 1。
-     没有这一条，「2 秒内变 0」也可能只是轮询恰好撞上（5s 周期里 2s 的窗口
-     并非不可能）。先证明「不通知就不会变」，后面那句「通知后 68ms 就变」
-     才真的说明是事件起的作用 —— 等价于把监听删掉再跑一次的反向探针，
-     但不用重新 build。 */
   await page.waitForTimeout(2000);
   ok(await running.isVisible(), '不派发事件时 2 秒内不会自己更新（轮询还没到）');
 
@@ -453,7 +445,7 @@ console.log('\n[7b] 停止后侧边栏立即重拉（不等 5 秒轮询）');
   const dt = Date.now() - t0;
 
   ok(changed, '事件触发后立刻重拉到空列表', `${dt}ms`);
-  ok(dt < 2000, '远早于 5s 轮询间隔（证明靠的是事件，不是轮询）', `${dt}ms`);
+  ok(dt < 2000, '冻结轮询时，停止事件仍能在 2 秒内刷新', `${dt}ms`);
   ok(await page.locator('[data-conversation-item="s3"]').isVisible(), '停止后会话仍在侧边栏');
   const summary = await page.locator('#msg-m2 [data-flow-summary]').innerText();
   ok(summary.includes('结果未回传'), '原消息保留未回传状态', summary);
@@ -527,7 +519,8 @@ console.log('\n[9] 改版接线：单聊过程回合走 ProcessFlow（源码级�
   const chat = await readFile(join(ROOT, 'src/components/ChatMessages.tsx'), 'utf8');
   ok(chat.includes('<ProcessFlow'), 'ChatMessages 挂载 ProcessFlow（一轮 = 一条流）');
   ok(chat.includes('durationMs={message.durationMs}'), '流程时钟接服务端盖章的整轮时长');
-  ok(chat.includes('if (!imageMode && hasInlineProcess(blocks))'), '支持的回复整轮走行内流程');
+  ok(chat.includes('if (hasInlineProcess(blocks))') && !chat.includes('<AgentTrace') && !chat.includes('<ThinkingView'),
+    '单聊、群聊和带图回复的活动都走行内流程');
   const flow = await readFile(join(ROOT, 'src/components/ProcessFlow.tsx'), 'utf8');
   // 剥掉注释再判：封存说明的注释里会**提到**旧方案的名字，那不算借鉴。
   // 用 indexOf 手工剥，不在验证脚本里写正则字面量（转义层次太容易错）。

@@ -11,13 +11,21 @@
 
 import { AGENT_DEFS, RETIRED_AGENT_IDS, findDef, eventSourceOf } from './definitions.js';
 import type { AgentDefinition } from './definitions.js';
-import { createProvider, AcpAdapter, HttpAdapter } from './adapters/index.js';
+import { createProvider, AcpAdapter, CliAdapter, HttpAdapter } from './adapters/index.js';
 import { CodexSdkAdapter } from './adapters/codex-sdk.js';
 import { familyHintsFor } from './familyHints.js';
 import { installEnv } from './installEnv.js';
 import { recoveryHintFor, appendFailureAdvice } from './recovery.js';
-import { getModelsForAgent, mergeModelOptions, type ModelOption } from './modelCatalog.js';
-import { permissionSupportFor } from './permissions.js';
+import { discoverInstalledModels, getModelsForAgent, mergeModelOptions, type ModelOption } from './modelCatalog.js';
+import { createInstallScan } from './probe.js';
+import { configStamp, fileStamp } from './agentDiscovery.js';
+import { checkVerification, forgetVerification, rememberVerification } from './verification.js';
+import { invalidateWorkbuddyProfile } from './wbProductProfile.js';
+import { invalidateSdkModelCache } from '../model-cache.js';
+import { locateClaudeSdk } from './claudeSdkLocator.js';
+import { activeRuntime } from './runtimeFiles.js';
+import { resolveVendorComponentBinary } from './vendorComponents.js';
+import { modeUnavailable, permissionSupportFor } from './permissions.js';
 import { toAgentInfo, unknownStatus } from './types.js';
 // A160：Agent 自定义 Logo（用户上传）。映射在 data/agent-appearance.json，
 // 不改定义表 —— 恢复默认 = 删映射。
@@ -30,6 +38,7 @@ import { loadAnswerLanguage } from '../answer-language.js';
 import { withGoodMotion } from '../extensions/inject.js';
 import type { EventSource } from '../../shared/blocks.js';
 // P0 诊断分类学契约：运行期错误 → 诊断分类（纯函数，shared 侧）
+import { modelRejected } from '../../shared/failed-turn.js';
 import { authDiagnosticFor, classifyErrorMessage, isAcpSessionTimeout, isNativeSessionMissingError } from '../../shared/diagnostics.js';
 import type { CanaryState, Diagnostic } from '../../shared/diagnostics.js';
 // C3 / 1.1c：全通道首字护栏。包在 stream() 返回侧，外层兜底，不动适配器。
@@ -46,6 +55,7 @@ import type {
   AgentStatus,
   InstallEnv,
   PermissionDecision,
+  PermissionMode,
   AgentEvent,
   SendContext,
 } from './types.js';
@@ -172,6 +182,10 @@ class AgentRegistry {
    */
   private inflight = new Map<string, Promise<AgentStatus>>();
   private probePass?: Promise<AgentInfo[]>;
+  private installScan?: Promise<void>;
+  private discoveryStamps = new Map<string, { config: string; binary: string }>();
+  private activeSends = new Map<string, number>();
+  private lastInstallScan = 0;
   /** 是否已经完成过至少一轮全量探测 */
   private probedOnce = false;
   /**
@@ -294,7 +308,7 @@ class AgentRegistry {
       ...(hints?.lastRequest ? { lastRequest: hints.lastRequest } : {}),
       // 每个 Agent 一句「怎么恢复」：名册与详情页的非 ready 状态都能直接给下一步。
       recoveryHint: recoveryHintFor(id),
-      permissionSupport: permissionSupportFor(id),
+      permissionSupport: permissionSupportFor(id, status.version, status.nativeAutoApproval, descriptor.kind),
       ...(env ? { installEnv: env } : {}),
     };
   }
@@ -348,7 +362,9 @@ class AgentRegistry {
 
   /** 注销一条自建 Agent。删配置时调，避免删完还能在名册里点到它 */
   unregisterCustom(id: string): void {
+    forgetVerification(id);
     this.providers.delete(id);
+    this.discoveryStamps.delete(id);
     this.statuses.delete(id);
     this.probedAt.delete(id);
     this.inflight.delete(id);
@@ -433,6 +449,28 @@ class AgentRegistry {
     return provider instanceof AcpAdapter ? provider.defaultModel : undefined;
   }
 
+  /** ACP 报告的只读清单不参与发送、自动选择或备用服务判断。 */
+  async readonlyAcpModels(id: string, refresh: boolean): Promise<{ models: ModelOption[]; defaultModel: string } | undefined> {
+    const provider = this.providers.get(id);
+    const def = findDef(id);
+    if (!(provider instanceof AcpAdapter) || def?.modelSelection === 'client') return;
+    if (def?.acp?.probeSession && (refresh || !this.statuses.has(id))) {
+      await this.probeOne(id, refresh).catch(() => undefined);
+    }
+    if (this.statuses.get(id)?.availability !== 'ready') return;
+    if (!def?.acp?.probeSession && (refresh || (!provider.defaultModel && !provider.availableModels.length))) {
+      try { await provider.discoverModels(refresh); } catch { return; }
+    }
+    const current = provider.defaultModel;
+    const models = provider.availableModels;
+    if (!current && !models.length) return;
+    return {
+      models: current && !models.some(m => m.modelId === current)
+        ? [{ modelId: current, name: current }, ...models] : models,
+      defaultModel: current ?? '',
+    };
+  }
+
   async fallbackModelFor(id: string, knownModels?: ModelOption[]) {
     const provider = fallbackProvider(id);
     if (!provider) return;
@@ -469,9 +507,23 @@ class AgentRegistry {
    * 它只接收一个 `id`，没有「顺手把别人也探一遍」的分支。
    * `probeAll()` 是循环调用 `probeOne()`，**不是**反过来。
    */
-  private startProbe(id: string, provider: AgentProvider): Promise<AgentStatus> {
+  private startProbe(id: string, provider: AgentProvider, coldInstall = false): Promise<AgentStatus> {
+    // 在启动 CLI 前取样，避免漏掉握手过程中刚完成的外部登录。
+    const def = findDef(id);
+    const config = def && !def.http ? configStamp(def) : undefined;
+    const previous = this.discoveryStamps.get(id);
+    const changed = previous && (previous.config !== config ||
+      previous.binary !== fileStamp(this.statuses.get(id)?.binaryPath));
+    const record = (status: AgentStatus) => {
+      if (config !== undefined) {
+        // WorkBuddy 探测本身可能落盘新的产品快照。
+        const baseline = id === 'workbuddy' && def && status.availability === 'ready' ? configStamp(def) : config;
+        this.discoveryStamps.set(id, { config: baseline, binary: fileStamp(status.binaryPath) });
+      }
+      this.storeProbeStatus(id, status, changed);
+    };
     const task = (async (): Promise<AgentStatus> => {
-      const budget = this.probeBudgetFor(provider);
+      const budget = coldInstall ? 90_000 : this.probeBudgetFor(provider);
       const live = provider.probe().catch((err: unknown): AgentStatus => {
         const message = (err as Error)?.message || String(err);
         return {
@@ -506,14 +558,14 @@ class AgentRegistry {
         this.storeProbeStatus(id, status);
         void live.then(real => {
           if (this.providers.get(id) !== provider || this.statuses.get(id)?.probedAt !== status.probedAt) return;
-          this.storeProbeStatus(id, real);
+          record(real);
           this.probedAt.set(id, Date.now());
         }).catch(() => {});
         return status;
       }
 
       if (this.providers.get(id) !== provider) return status;
-      this.storeProbeStatus(id, status);
+      record(status);
       this.probedAt.set(id, Date.now());
       return status;
     })().finally(() => {
@@ -551,6 +603,15 @@ class AgentRegistry {
 
     await this.probeTask(id, provider);
     return this.get(id);
+  }
+
+  /** 首次安装时 ACP 可能需要初始化配置。不要沿用安装前的探测结果或缩短首次握手。 */
+  async verifyInstalledRuntime(id: string): Promise<AgentStatus | undefined> {
+    const pending = this.inflight.get(id);
+    if (pending) await pending;
+    const provider = this.providers.get(id);
+    if (!provider) return;
+    return this.inflight.get(id) ?? this.startProbe(id, provider, true);
   }
 
   /**
@@ -686,7 +747,7 @@ class AgentRegistry {
       async () => {
         while (queue.length) {
           const id = queue.shift()!;
-          await this.probeOne(id, force);
+          if (!this.isSending(id)) await this.probeOne(id, force);
         }
       }
     );
@@ -725,10 +786,38 @@ class AgentRegistry {
    * 前端轮询拿结果。
    */
   ensureProbedInBackground(): void {
-    if (this.probedOnce || this.inflight.size > 0) return;
+    if (this.probedOnce || this.probePass) return;
     void this.probeAll().catch(err =>
       console.error('[Registry] 后台探测失败:', (err as Error).message)
     );
+  }
+
+  /** 多窗口共用扫描。忙碌时不消费变化，留到下一次前台检查。 */
+  async discoverInstalled(hidden: ReadonlySet<string>): Promise<void> {
+    if (this.installScan) return this.installScan;
+    // 只对 PATH 扫描限频，刚安装后马上配置也能被识别。
+    const present = Date.now() - this.lastInstallScan >= 2_000 ? createInstallScan() : undefined;
+    if (present) this.lastInstallScan = Date.now();
+    this.installScan = Promise.all([...this.statuses].map(async ([id, status]) => {
+      if (hidden.has(id) || this.inflight.has(id) || this.activeSends.has(id)) return;
+      const def = findDef(id);
+      if (!def || def.http || def.unsupportedReason) return;
+      if (status.availability === 'not-installed' && id !== 'mimo-desktop') {
+        if (!present) return;
+        const sdkAdded = id === 'claude' && status.sdkMissing && locateClaudeSdk();
+        const component = def.acp?.managedComponent;
+        if (!sdkAdded && !activeRuntime(id) && !(component && resolveVendorComponentBinary(component)) && !await present(def)) return;
+      } else {
+        const last = this.discoveryStamps.get(id);
+        if (!last || (last.config === configStamp(def) && last.binary === fileStamp(status.binaryPath))) return;
+      }
+      if (this.statuses.get(id) !== status || this.activeSends.has(id) || this.inflight.has(id)) return;
+      const provider = this.providers.get(id);
+      if (provider instanceof AcpAdapter && !provider.prepareExternalDiscovery()) return;
+      if (id === 'workbuddy') invalidateWorkbuddyProfile();
+      await this.probeOne(id, true);
+    })).then(() => {}).finally(() => { this.installScan = undefined; });
+    return this.installScan;
   }
 
   /**
@@ -780,20 +869,47 @@ class AgentRegistry {
     return { timedOut };
   }
 
-  private storeProbeStatus(id: string, status: AgentStatus): AgentStatus {
+  private storeProbeStatus(id: string, status: AgentStatus, externalChange = false): AgentStatus {
     const previous = this.statuses.get(id);
     // 成功创建 ACP 会话后，较早的登录或 Google 连接失败已经失效。
     const confirmedSession = status.availability === 'ready' &&
       (status.credentialVerified || findDef(id)?.acp?.probeSession);
-    const staleFailure = (diagnostic?: Diagnostic) => confirmedSession && diagnostic && diagnostic.at <= status.probedAt &&
-      (diagnostic.class === 'auth_missing' || diagnostic.class === 'auth_expired' || (id === 'antigravity' && diagnostic.class === 'network'));
-    const next = {
+    const staleFailure = (diagnostic?: Diagnostic) => diagnostic && diagnostic.at <= status.probedAt && (
+      (confirmedSession && (diagnostic.class === 'auth_missing' || diagnostic.class === 'auth_expired' ||
+        (id === 'antigravity' && diagnostic.class === 'network'))) ||
+      (id === 'mimo-desktop' && status.availability === 'ready' && diagnostic.class !== 'ok')
+    );
+    // 旧账号、旧模型或旧程序的成功记录不能验证新的配置。
+    const saved = checkVerification(id, status);
+    const resetEvidence = saved === 'invalid' || (!saved && (externalChange || !!previous && (
+      status.availability === 'not-installed' ||
+      !!previous.binaryPath && !!status.binaryPath && previous.binaryPath !== status.binaryPath ||
+      !!previous.version && !!status.version && previous.version !== status.version)));
+    const next: AgentStatus = {
       ...withProbeOutcome(status),
-      lastCanary: staleFailure(previous?.lastCanary?.diagnostic) ? undefined : previous?.lastCanary,
-      lastDiagnostic: staleFailure(previous?.lastDiagnostic) ? undefined : previous?.lastDiagnostic,
+      catalogRevision: (previous?.catalogRevision ?? 0) + Number(externalChange),
+      lastCanary: resetEvidence || staleFailure(previous?.lastCanary?.diagnostic) ? undefined : previous?.lastCanary,
+      lastDiagnostic: resetEvidence || staleFailure(previous?.lastDiagnostic) ? undefined : previous?.lastDiagnostic,
     };
+    if (saved && saved !== 'invalid' && !next.lastCanary && !next.lastDiagnostic) {
+      if (saved.source === 'canary') next.lastCanary = { state: 'ok', at: saved.at };
+      else next.lastDiagnostic = { class: 'ok', source: 'runtime', at: saved.at };
+    }
     this.statuses.set(id, next);
+    if (next.installed && next.availability !== 'unknown') {
+      const changed = externalChange || !!previous && (!previous.installed ||
+        previous.binaryPath !== next.binaryPath || previous.version !== next.version ||
+        (previous.availability !== 'ready' && next.availability === 'ready'));
+      if (changed && id === 'workbuddy') invalidateSdkModelCache('WorkBuddy 配置更新');
+      const adapter = this.providers.get(id);
+      const probeList = adapter instanceof CliAdapter ? adapter.takeModelList(next) : undefined;
+      if (!previous || changed) discoverInstalledModels(id, next.binaryPath, changed, probeList);
+    }
     return next;
+  }
+
+  isSending(id: string): boolean {
+    return this.activeSends.has(id);
   }
 
   recordCanary(id: string, entry: CanaryState): void {
@@ -806,14 +922,20 @@ class AgentRegistry {
         : previousCheck.diagnostic;
       entry = { ...entry, diagnostic };
     }
-    this.statuses.set(id, { ...prev, lastCanary: entry });
+    if (entry.state === 'ok') rememberVerification(id, prev, { source: 'canary', at: entry.at });
+    if (entry.state === 'failed') forgetVerification(id);
+    this.statuses.set(id, {
+      ...prev, lastCanary: entry,
+      lastDiagnostic: entry.state === 'failed' && prev.lastDiagnostic?.class === 'ok' ? undefined : prev.lastDiagnostic,
+    });
   }
 
   /** 把运行时错误回写到状态里，让名册页能显示「上次为什么失败」 */
   recordError(id: string, message: string): void {
     // 原生会话不存在只影响这一条会话（换新会话即可），不代表 Agent 本身出了故障；
     // 不写回名册，避免把一次可恢复的会话问题显示成 Agent 异常。
-    if (isNativeSessionMissingError(message)) return;
+    if (isNativeSessionMissingError(message) || modelRejected(message)) return;
+    forgetVerification(id);
     const prev = this.statuses.get(id);
     if (!prev) return;
     // 运行期失败同样要可执行：401/403 → 重新登录，429 → 额度/限流，ENOENT → 未安装。
@@ -831,6 +953,7 @@ class AgentRegistry {
     this.statuses.set(id, {
       ...prev,
       lastError: annotated,
+      lastCanary: prev.lastCanary?.state === 'ok' ? undefined : prev.lastCanary,
       lastDiagnostic: {
         class: diagClass,
         at: new Date().toISOString(),
@@ -859,9 +982,26 @@ class AgentRegistry {
     return provider instanceof HttpAdapter || provider instanceof CodexSdkAdapter;
   }
 
+  canEnforce(id: string, mode: PermissionMode): boolean {
+    const agent=this.get(id);
+    return !!agent && permissionSupportFor(id,agent.status.version,agent.status.nativeAutoApproval,agent.kind).enforced.includes(mode);
+  }
+
+  // Text-only members may reply even when a tool-capable peer is using full access.
+  modeError(id: string, mode: PermissionMode) {
+    const agent = this.get(id);
+    if (!agent) return '成员不存在';
+    return modeUnavailable(agent, { permissionMode: mode }, agent.status.version, agent.status.nativeAutoApproval);
+  }
+
   stream(id: string, ctx: SendContext): AsyncIterable<AgentEvent> | null {
     const provider = this.providers.get(id);
     if (!provider || (ctx.isolatedReview && !this.supportsIsolatedReview(id))) return null;
+    // The CLI adapter verifies the binary actually selected, including cold starts.
+    if (provider.descriptor.kind !== 'cli') {
+      const message=modeUnavailable(provider.descriptor,ctx,this.statuses.get(id)?.version);
+      if (message) return (async function*(){ yield {type:'error' as const,message}; })();
+    }
     // 用前校验：每个会话第一次发消息时做一次（只读本地文件，不发网络请求）。
     // 失败会写回名册，界面上的绿点会在下一次刷新时撤回。
     this.validateCredentialOnce(id, provider, ctx.sessionId);
@@ -871,12 +1011,17 @@ class AgentRegistry {
       && (!ctx.allowedTools || ctx.allowedTools.includes('file') || ctx.allowedTools.includes('tools'));
     const request: SendContext = ctx.isolatedReview ? {
       sessionId: ctx.sessionId, prompt: ctx.prompt, model: ctx.model, signal: ctx.signal, isolatedReview: true,
+      noProviderFallback: ctx.noProviderFallback,
+      ...(ctx.promptSuggestion && { promptSuggestion: ctx.promptSuggestion }),
     } : {
       ...ctx,
       prompt: !ctx.pureMode && ctx.goodMotion ? withGoodMotion(ctx.prompt, localFiles) : ctx.prompt,
       systemPrompt: ctx.pureMode ? ctx.systemPrompt : withUserIdentity(ctx.systemPrompt),
       answerLanguage: ctx.pureMode ? 'auto' : (ctx.answerLanguage ?? loadAnswerLanguage()),
     };
+    if (ctx.groupMember && !ctx.pureMode && ctx.goodMotion) {
+      ctx.groupMember.fullPrompt = withGoodMotion(ctx.groupMember.fullPrompt, localFiles);
+    }
     // C3 / 1.1c：全通道首字护栏（外层兜底）。只守首字前，超时交给 turn-runner
     // 的既有 catch/finish 发 error + run_end。CLAB_REGISTRY_FIRST_TOKEN_GUARD=0
     // 批量回传推理的 ACP 在首个可见事件前也可能静默。探测仍沿用独立的短预算。
@@ -885,30 +1030,47 @@ class AgentRegistry {
     const send = (input: SendContext) => this.sendWithFallback(id, provider, input);
     const guarded = process.env.CLAB_REGISTRY_FIRST_TOKEN_GUARD === '0' ? send(request)
       : withFirstTokenGuard(signal => send({ ...request, signal }), { signal: request.signal, timeoutMs });
-    return canary ? guarded : this.observeResponse(id, provider, guarded);
+    return canary ? guarded : this.observeResponse(id, provider, guarded, request.signal);
   }
 
   private async *sendWithFallback(id: string, provider: AgentProvider, ctx: SendContext): AsyncIterable<AgentEvent> {
-    const candidate = fallbackProvider(id);
+    this.activeSends.set(id, (this.activeSends.get(id) ?? 0) + 1);
+    try {
+      yield* this.sendToProvider(id, provider, ctx);
+    } finally {
+      const remaining = (this.activeSends.get(id) ?? 1) - 1;
+      if (remaining) this.activeSends.set(id, remaining);
+      else this.activeSends.delete(id);
+    }
+  }
+
+  private async *sendToProvider(id: string, provider: AgentProvider, ctx: SendContext): AsyncIterable<AgentEvent> {
+    const candidate = ctx.noProviderFallback ? undefined : fallbackProvider(id);
     if (candidate && (!ctx.model || ctx.model === sharedModelValue(id, candidate))) {
       const fallback = await this.fallbackModelFor(id);
       if (fallback) ctx = { ...ctx, model: sharedModelValue(id, fallback), sharedProviderFallbackId: fallback.id };
     }
+    const member = ctx.groupMember;
+    if (member) {
+      if (ctx.resumeToken && member.fallbackId !== ctx.sharedProviderFallbackId) {
+        ctx = { ...ctx, resumeToken: null, prompt: member.fullPrompt };
+      }
+      member.fallbackId = ctx.sharedProviderFallbackId;
+    }
     if (!ctx.signal?.aborted) yield* provider.send(ctx);
   }
 
-  private async *observeResponse(id: string, provider: AgentProvider, stream: AsyncIterable<AgentEvent>): AsyncIterable<AgentEvent> {
+  private async *observeResponse(id: string, provider: AgentProvider, stream: AsyncIterable<AgentEvent>, signal?: AbortSignal): AsyncIterable<AgentEvent> {
     let answered = false;
     let failed = false;
     for await (const event of stream) {
       if (event.type === 'error') failed = true;
       if (event.type === 'text' && event.content.trim()) answered = true;
-      if (event.type === 'done' && answered && !failed && this.providers.get(id) === provider) {
+      if (event.type === 'done' && answered && !failed && !signal?.aborted && this.providers.get(id) === provider) {
         const prev = this.statuses.get(id) ?? unknownStatus();
-        this.statuses.set(id, {
-          ...prev,
-          lastDiagnostic: { class: 'ok', source: 'runtime', at: new Date().toISOString() },
-        });
+        const lastDiagnostic = { class: 'ok', source: 'runtime', at: new Date().toISOString() } as const;
+        rememberVerification(id, prev, lastDiagnostic);
+        this.statuses.set(id, { ...prev, lastDiagnostic });
       }
       yield event;
     }
@@ -954,10 +1116,13 @@ class AgentRegistry {
    * 不该知道哪个 Agent 背后是 SDK、哪个是子进程 CLI。
    */
   prewarm(id: string, ctx: SendContext): void {
+    const selected = this.providers.get(id);
+    if (!selected || this.activeSends.has(id)) return;
     try {
       const fire = () => {
         try {
-          this.providers.get(id)?.prewarm?.({
+          if (this.activeSends.has(id) || this.providers.get(id) !== selected) return;
+          selected.prewarm?.({
             ...ctx,
             systemPrompt: ctx.pureMode ? ctx.systemPrompt : withUserIdentity(ctx.systemPrompt),
             answerLanguage: ctx.pureMode ? 'auto' : (ctx.answerLanguage ?? loadAnswerLanguage()),
@@ -982,7 +1147,9 @@ class AgentRegistry {
       // 这里挂到进行中的探测上：探测结果若是 ready 立刻预热，否则照旧不预热
       // （未登录 / 未安装仍然不白起进程）。
       if (availability === undefined || availability === 'unknown') {
-        const pending = this.inflight.get(id);
+        // The selected conversation should not wait behind the whole roster.
+        const pending = this.inflight.get(id) ?? (selected.descriptor.kind !== 'http' && !this.isFresh(id)
+          ? this.probeTask(id, selected) : undefined);
         if (pending) {
           void pending
             .then(status => {

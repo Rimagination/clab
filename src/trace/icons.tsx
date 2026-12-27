@@ -5,32 +5,32 @@
  * 失败红 / 等待确认琥珀）。所以这里只做「类型 → 图标」的纯函数，颜色由
  * CSS 的 `.pf-step.is-*` / `.pf-panel-row.is-*` 控制。
  *
- * 未知工具名回退 Terminal，绝不报错 —— CLI 的工具名各家不一，回退是常态。
+ * 没有专用图标的工具使用通用插件图标。
  */
 import {
-  Brain,
+  SquareEqual,
   FileText,
   Search,
   Globe,
   Pencil,
   FilePlus,
-  FlaskConical,
-  Terminal,
+  SquareTerminal,
   Bot,
   Plug,
   ShieldAlert,
   MessageSquare,
+  Image,
   type LucideIcon,
 } from 'lucide-react';
-import { VERIFY_CMD_RE } from '../../shared/trace';
+
+export const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set(['bash', 'shell', 'execute', 'exec_command', 'run_command', 'powershell']);
 
 /**
  * @param kind     thinking = 思考，tool = 工具
  * @param toolName 小写工具名
- * @param cmd      shell 工具的 command（判 test/lint/build 归「验证」）
  */
-export function flowIcon(kind: 'thinking' | 'tool', toolName: string, cmd = ''): LucideIcon {
-  if (kind === 'thinking') return Brain;
+export function flowIcon(kind: 'thinking' | 'tool', toolName: string): LucideIcon {
+  if (kind === 'thinking') return SquareEqual;
   const n = toolName;
   if (n === 'task') return Bot;
   if (n === 'read' || n === 'readfile' || n === 'read_file') return FileText;
@@ -38,12 +38,10 @@ export function flowIcon(kind: 'thinking' | 'tool', toolName: string, cmd = ''):
   if (n === 'websearch' || n === 'webfetch') return Globe;
   if (n === 'edit' || n === 'editfile' || n === 'multiedit' || n === 'str_replace_editor') return Pencil;
   if (n === 'write' || n === 'writefile' || n === 'create_file') return FilePlus;
-  if (n === 'bash' || n === 'shell' || n === 'execute') {
-    return VERIFY_CMD_RE.test(cmd) ? FlaskConical : Terminal;
-  }
-  if (/mcp/i.test(n)) return Plug;
+  if (SHELL_TOOL_NAMES.has(n)) return SquareTerminal;
+  if (n === 'imagegeneration') return Image;
   if (/permission|approval|authoriz/i.test(n)) return ShieldAlert;
-  return Terminal;
+  return Plug;
 }
 
 /** 是否「等待确认」（权限类工具）：图标用盾牌 + 琥珀色 */

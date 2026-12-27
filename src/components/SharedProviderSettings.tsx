@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleAlert, Download, MessageCircle, Plus, Unplug } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
+import { AssistantHandoffButton, connectionFailure } from './AssistantHandoff';
 import { sharedProviderAgents as names, type ProviderSettings as SharedState, type ProviderSource, type ProviderView } from '../../shared/shared-providers';
 import { dialectLabel } from '../../shared/providerUrl';
 import { endpointForAgent, providerEndpoints } from '../../shared/provider-endpoints';
@@ -10,14 +11,18 @@ import { useTranslation } from '../i18n';
 import { emitCredentialsChanged } from '../lib/credentialEvents';
 import { AgentAvatar } from './AgentAvatar';
 import { ModelAvatar } from './ModelAvatar';
+import { brandForUrl, serviceCatalog } from '../serviceCatalog';
+import { ServiceLogo, ServicePicker } from './ServicePicker';
 import { EnumSelect } from './EnumSelect';
 import { ProviderSettings, type ProviderSpec } from './ProviderSettings';
 import { SharedServiceEditor, protocols, serviceRequest } from './SharedServiceEditor';
 import { ServiceBindings, agentIds, agentNames, compatible, linked, type BindingEdit } from './ServiceBindings';
 import './model-services.css';
+import { ServiceModels } from './ServiceModels';
+import { activeModels, modelSelection, soleModel } from '../../shared/shared-providers';
 
 type Item = ProviderView | ProviderSpec;
-type Test = { ok: boolean; detail?: string };
+type Test = { ok: boolean; detail?: string; model?: string };
 type TestResult = { ok: boolean; steps?: { step?: string; ok: boolean; detail?: string; latencyMs?: number }[]; error?: string };
 type Page =
   | { kind: 'list' }
@@ -29,8 +34,7 @@ type Page =
 
 const list: Page = { kind: 'list' };
 const direct = (item: Item): item is ProviderSpec => 'models' in item;
-const modelName = (item: Item) => direct(item) ? item.models.join(', ') : item.model;
-const icon = (item: Item) => <ModelAvatar size={26} id={item.name} name={direct(item) ? item.models[0] : item.model} />;
+const modelName = (item: Item) => (direct(item) ? item.models : activeModels(item)).join(', ');
 const arrow = <ChevronRight size={16} className="ms-arrow" aria-hidden="true" />;
 
 function TestStatus({ result }: { result?: Test }) {
@@ -43,11 +47,19 @@ function TestStatus({ result }: { result?: Test }) {
 
 function isFallback(state: SharedState, p: ProviderView) {
   if (state.fallbackProviderId !== undefined) return state.fallbackProviderId === p.id;
-  return agentIds.some(a => !state.bindings[a] && compatible(a, p) && !state.providers.some(other => other !== p && compatible(a, other)));
+  return !!(p.model || soleModel(p)) && agentIds.some(a => !state.bindings[a] && compatible(a, p) &&
+    !state.providers.some(other => other !== p && compatible(a, other)));
 }
 
-export function SharedProviderSettings({ targetId, onSaved }: { targetId: string | null; onSaved?: () => void }) {
-  const { t } = useTranslation();
+export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
+  targetId: string | null; onSaved?: () => void; onLogin: (id: string) => void;
+}) {
+  const { t, locale } = useTranslation();
+  const catalog = useMemo(() => serviceCatalog(t), [t, locale]);
+  const icon = (item: Item) => {
+    const brand = brandForUrl(catalog, item.baseUrl);
+    return brand ? <ServiceLogo brand={brand} /> : <ModelAvatar size={24} id={item.name} />;
+  };
   const [state, setState] = useState<SharedState>();
   const [contacts, setContacts] = useState<ProviderSpec[]>([]);
   const [contactError, setContactError] = useState(false);
@@ -57,6 +69,7 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
   const [error, setError] = useState('');
   const [tests, setTests] = useState<Record<string, Test>>({});
   const [testing, setTesting] = useState<ProviderProtocol>();
+  const [testRoute, setTestRoute] = useState<ProviderProtocol>();
   const [reload, setReload] = useState(0);
   const root = useRef<HTMLDivElement>(null);
 
@@ -90,9 +103,10 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
   useLayoutEffect(() => {
     const scroll = root.current?.closest('.settings-scroll');
     if (scroll) scroll.scrollTop = 0;
-  }, [page]);
+  }, [page.kind]);
 
   function go(next: Page) {
+    setTestRoute(undefined);
     setError('');
     setPage(next);
   }
@@ -122,7 +136,10 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
   }
   function setFallback(value: string) {
     void run(async () => {
-      const next = await serviceRequest<SharedState>('/fallback', 'put', { providerId: value === 'off' ? null : value });
+      const selected = standbyOptions.find(o => o.value === value);
+      const providerId = value === 'off' ? null : value === 'auto' ? 'auto' : selected?.providerId;
+      const model = selected?.model;
+      const next = await serviceRequest<SharedState>('/fallback', 'put', { providerId, model });
       setState(next);
       changed(t('service.fallbackUpdated'));
     });
@@ -134,7 +151,8 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
       return { ...edit, previousId: old?.providerId ?? null, previousModel: old?.model ?? '' };
     });
     void run(async () => {
-      const next = await serviceRequest<SharedState>('/bindings', 'put', { changes, contact });
+      const catalog = page.kind === 'manage' ? { id: page.item.id, previous: modelSelection(page.item) } : undefined;
+      const next = await serviceRequest<SharedState>('/bindings', 'put', { changes, contact, catalog });
       setState(next);
       const updated = page.kind === 'manage' && next.providers.find(p => p.id === page.item.id);
       if (updated) go({ kind: 'detail', item: updated });
@@ -142,9 +160,10 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
       changed(t('service.updated'));
     });
   }
-  function saveShared(provider: ProviderView) {
+  function saveShared(provider: ProviderView, updated?: SharedState) {
     const existing = state?.providers.some(p => p.id === provider.id);
-    setState(prev => prev && ({ ...prev, providers: existing
+    if (updated) setState(updated);
+    else setState(prev => prev && ({ ...prev, providers: existing
       ? prev.providers.map(p => p.id === provider.id ? provider : p)
       : [...prev.providers, provider] }));
     setTests(prev => {
@@ -154,26 +173,29 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
       return next;
     });
     go({ kind: existing ? 'detail' : 'manage', item: provider });
-    changed(t('sharedProvider.saved'));
+    changed(updated ? undefined : t('sharedProvider.saved'));
   }
-  function test(item: Item, protocol?: ProviderProtocol) {
+  function test(item: Item, protocol?: ProviderProtocol, model?: string) {
+    if (!direct(item) && !model && !soleModel(item)) return setTestRoute(protocol);
+    setTestRoute(undefined);
     void run(async () => {
       let result: TestResult;
       if (direct(item)) {
         const res = await api.post('/api/agents/custom/test', { headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ agentId: item.id, baseUrl: item.baseUrl, dialect: item.dialect, model: item.models[0] }) });
-        result = await res.json();
-        if (!res.ok) throw new Error(result.error || t('sharedProvider.testFailed'));
+          body: JSON.stringify({ agentId: item.id, baseUrl: item.baseUrl, dialect: item.dialect, model: item.models[0] }) }).catch(() => null);
+        const data = await res?.json().catch(() => null);
+        result = res?.ok && data ? data : { ok: false, error: data?.error || t('sharedProvider.testFailed') };
       } else {
         setTesting(protocol);
-        try { result = await serviceRequest<TestResult>('/' + item.id + '/test', 'post', { protocol }); }
+        try { result = await serviceRequest<TestResult>('/' + item.id + '/test', 'post', { protocol, model: model || soleModel(item) }); }
         catch (e) { result = { ok: false, error: (e as Error).message }; }
         finally { setTesting(undefined); }
       }
       const step = result.steps?.find(s => s.step === 'chat' && protocol) ?? result.steps?.find(s => !s.ok) ?? result.steps?.at(-1);
       const detail = result.error || step?.detail;
       const key = protocol ? item.id + '/' + protocol : item.id;
-      setTests(prev => ({ ...prev, [key]: { ok: result.ok, detail } }));
+      const tested = direct(item) ? item.models[0] : model || soleModel(item);
+      setTests(prev => ({ ...prev, [key]: { ok: result.ok, detail, model: tested } }));
     });
   }
   function remove(item: Item) {
@@ -192,7 +214,13 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
   if (!state) return error ? <div role="alert">{error} {retry}</div> : <p className="tc-hint">{t('settings.provider.loading')}</p>;
   const home = page.kind === 'list';
   const services: Item[] = [...state.providers, ...contacts];
-  const fallback = state.fallbackProviderId === null ? 'off' : state.fallbackProviderId ?? 'auto';
+  const standby = state.providers.find(p => p.id === state.fallbackProviderId);
+  const standbyOptions = state.providers.flatMap(p => activeModels(p).map(model => ({
+    providerId: p.id, model, value: JSON.stringify([p.id, model]),
+    label: t('service.fallbackOption', { name: p.name, model }),
+  })));
+  const fallback = standby ? JSON.stringify([standby.id, state.fallbackModel || standby.model || soleModel(standby)])
+    : state.fallbackProviderId === undefined ? 'auto' : 'off';
   const item = page.kind === 'detail' || page.kind === 'remove' ? page.item : undefined;
   const used = item && !direct(item) ? linked(state, item.id) : [];
   function summary(p: Item) {
@@ -203,7 +231,7 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
 
   return <div ref={root} className="ms-root" data-shared-provider-settings>
     <fieldset disabled={busy} aria-busy={busy} className="ms-editor">
-      {!home && page.kind !== 'direct' && <button type="button" className="ms-back" data-service-back onClick={back}>
+      {!home && page.kind !== 'direct' && (page.kind !== 'shared' || page.item) && <button type="button" className="ms-back" data-service-back onClick={back}>
         <ChevronLeft size={16} />{t('service.back')}
       </button>}
       {home && <>
@@ -225,7 +253,7 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
               data-shared-provider={direct(p) ? undefined : p.id} data-direct-provider={direct(p) ? p.id : undefined}>
               {icon(p)}
               <span className="ms-grow"><strong className="ms-clip" title={p.name}>{p.name}</strong>
-                <span className="ms-clip ms-sub" title={modelName(p)}>{modelName(p)}</span>
+                <span className="ms-clip ms-sub" title={modelName(p)}>{modelName(p) || t('service.noneActive')}</span>
               </span>
               <span className="ms-uses" title={agentNames(agents)}>
                 {direct(p) || (p.contactModels && !agents.length) ? <><MessageCircle size={16} />{t('service.direct')}</> : agents.length
@@ -244,7 +272,7 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
             <div className="ms-grow"><strong>{t('service.fallback')}</strong><p className="ms-sub">{t('service.fallbackHint')}</p></div>
             <EnumSelect label={t('service.fallback')} value={fallback} disabled={busy} onChange={setFallback}
               options={[{ value: 'off', label: t('service.off') }, { value: 'auto', label: t('service.auto') },
-                ...state.providers.map(p => ({ value: p.id, label: p.name }))]} />
+                ...standbyOptions]} />
           </div>
         </div>
         <p className="tc-hint">{t(fallback === 'auto' ? 'service.autoHint' : fallback === 'off' ? 'service.offHint' : 'service.selectedHint')}</p>
@@ -266,8 +294,10 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
           </button>)}
         </div> : <p className="tc-hint">{t('sharedProvider.noImport')}</p>)}
       </>}
-      {page.kind === 'shared' && <SharedServiceEditor item={page.item} onCancel={back} onSaved={saveShared}
-        affected={page.item && 'id' in page.item ? agentNames(linked(state, page.item.id)) : ''} />}
+      {page.kind === 'shared' && (page.item
+        ? <SharedServiceEditor item={page.item} onCancel={back} onSaved={saveShared}
+            affected={'id' in page.item ? agentNames(linked(state, page.item.id)) : ''} />
+        : <ServicePicker catalog={catalog} onCancel={back} onSaved={saveShared} onLogin={onLogin} />)}
       {page.kind === 'direct' && <ProviderSettings item={page.item} onCancel={back} onChanged={refreshDirect} />}
       {page.kind === 'manage' && <ServiceBindings provider={page.item} state={state} save={saveBindings} cancel={back} />}
       {page.kind === 'detail' && item && <>
@@ -282,6 +312,8 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
           </div>
         </div>
         {direct(item) && <p className="tc-hint">{tests[item.id]?.detail || t('service.testHint')}</p>}
+        {direct(item) && tests[item.id]?.ok === false && <AssistantHandoffButton kind="model" disabled={busy}
+          items={[[item.name, item.dialect, tests[item.id].model, connectionFailure(tests[item.id].detail)].join('  ')]} />}
         <div className="clab-setting-surface ms-box">
           {direct(item) && <>
             <div className="ms-info"><span>{t('sharedProvider.protocol')}</span><span>{dialectLabel(item.dialect)}</span></div>
@@ -292,9 +324,10 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
             <span>{[item.contactModels && t('service.direct'), agentNames(used)].filter(Boolean).join(', ') || t('service.unused')}</span>
           </div>}
           <div className="ms-info"><span>API Key</span><span>{t('service.noKey')}</span></div>
-          <div className="ms-info"><span>{t(direct(item) ? 'service.directModels' : 'sharedProvider.modelId')}</span><span>{modelName(item)}</span></div>
+          {direct(item) && <div className="ms-info"><span>{t('service.directModels')}</span><span>{modelName(item)}</span></div>}
         </div>
         {direct(item) ? <p className="tc-hint">{t('service.directHint')}</p> : <>
+          <ServiceModels key={item.id} provider={item} onSaved={saveShared} />
           <h3 className="tc-section-title">{t('service.autoProtocols')}</h3>
           <div className="clab-setting-surface ms-box" data-service-routes>
             {providerEndpoints(item).map(route => {
@@ -307,13 +340,21 @@ export function SharedProviderSettings({ targetId, onSaved }: { targetId: string
                 </div>
                 <div className="ms-actions">
                   <TestStatus result={result} />
-                  <button className="tc-btn-secondary" data-test-service={route.protocol}
+                  {testRoute === route.protocol
+                    ? <EnumSelect label={t('service.testWith')} value="" onChange={model => test(item, route.protocol, model)}
+                        options={[{ value: '', label: t('service.testWith'), disabled: true },
+                          ...activeModels(item).map(value => ({ value, label: value }))]} />
+                    : <button className="tc-btn-secondary" data-test-service={route.protocol} disabled={!activeModels(item).length}
                     aria-label={t('sharedProvider.test') + ' ' + protocols[route.protocol]}
                     onClick={() => test(item, route.protocol)}>
                     {t(testing === route.protocol ? 'sharedProvider.testing' : 'sharedProvider.test')}
-                  </button>
+                  </button>}
                 </div>
-                {result && !result.ok && <span className="ms-danger" role="alert">{result.detail}</span>}
+                {result && !result.ok && <>
+                  <span className="ms-danger" role="alert">{result.detail}</span>
+                  <AssistantHandoffButton kind="model" disabled={busy}
+                    items={[[item.name, route.protocol, result.model, connectionFailure(result.detail)].join('  ')]} />
+                </>}
               </div>;
             })}
           </div>

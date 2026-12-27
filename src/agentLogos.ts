@@ -1,4 +1,6 @@
 import { AGENT_LOGOS, type AgentLogo } from './basicAgentLogos';
+import { parseModelRouteValue } from '../shared/model-route';
+import { parseZcodeModelId, ZCODE_NATIVE_MODEL } from '../shared/zcode-model';
 import brandSources from './assets/brand-logos/sources.json';
 export { AGENT_LOGOS, type AgentLogo } from './basicAgentLogos';
 
@@ -38,7 +40,7 @@ const agentBrands: Record<string, string> = {
 };
 
 function logoForKey(key?: string): AgentLogo | undefined {
-  return key ? brandLogos.get(key) ?? AGENT_LOGOS[key] : undefined;
+  return key ? brandLogos.get(key) ?? (Object.prototype.hasOwnProperty.call(AGENT_LOGOS, key) ? AGENT_LOGOS[key] : undefined) : undefined;
 }
 
 export function getAgentLogo(id?: string, icon?: string): AgentLogo | undefined {
@@ -46,56 +48,104 @@ export function getAgentLogo(id?: string, icon?: string): AgentLogo | undefined 
 }
 
 const modelFamilies: [brand: string, pattern: RegExp][] = [
-  ['openai', /^(?:openai|chatgpt|gpt|o[134](?:[\s.-]|$)|dall[- ]?e|text-embedding)/],
-  ['anthropic', /^(?:anthropic|claude)/],
-  ['gemini', /^(?:google|gemini|gemma|imagen|veo|nano[- ]banana)/],
+  ['chatgpt', /^(?:chatgpt|gpt|o[134](?:[\s.-]|$))/],
+  ['openai', /^(?:openai|dall[- ]?e|text-embedding|codex-(?:mini|spark))/],
+  ['anthropic', /^(?:anthropic|claude|(?:opus|sonnet|haiku)(?:[\s.-]|$))/],
+  ['gemini', /^(?:google|gemini|auto-gemini-|gemma|imagen|veo|nano[- ]banana)/],
+  ['cursor-composer', /^(?:cursor[- ]+)?composer[- ]\d/],
+  ['cognition', /^(?:cognition|swe[- ](?:\d|grep\b|check\b))/],
+  ['nous-research', /^(?:nous[- ]?research|(?:nous[- ])?hermes[- ]\d)/],
+  ['github-copilot', /^(?:github[- ])?copilot[- ]fusion\b/],
   ['deepseek', /^deep[- ]?seek/],
   ['qwen', /^(?:qwen|通义|千问)/],
   ['zhipu', /^(?:z[. -]?ai|zhipu|智谱|glm|chatglm|cogview)/],
   ['kimi', /^(?:kimi|moonshot|月之暗面)/],
   ['doubao', /^(?:doubao|豆包|seedream|seedance|seed[- ])/],
   ['minimax', /^(?:mini[- ]?max|abab)/],
-  ['grok', /^(?:grok|x[. -]?ai)/],
+  ['grok-model', /^grok(?:[- .\d]|$)/],
+  ['grok', /^x[. -]?ai/],
   ['mimo', /^(?:xiaomi|小米|mimo)/],
   ['mistral', /^(?:mistral|mixtral|magistral|codestral|devstral|pixtral)/],
   ['perplexity', /^(?:perplexity|sonar)/],
-  ['meta', /^(?:meta|llama)/],
+  ['meta', /^(?:meta|llama|muse[- ](?:ember|spark|wonder))/],
+  ['nvidia', /^(?:nvidia|nemotron)/],
+  ['recursive', /^(?:recursive|flint(?:[- .]|$))/],
+  ['bailing', /^(?:bailing|ling[- ]\d|ring[- ]\d)/],
+  ['poolside', /^(?:poolside|laguna[- ])/],
+  ['arcee', /^(?:arcee|trinity[- ])/],
+  ['longcat', /^longcat/],
+  ['subq', /^subq(?:[- ]|$)/],
+  ['opencode-model', /^opencode(?:[- ]?(?:go|zen))?$/],
   ['baidu', /^(?:baidu|百度|ernie|文心)/],
   ['stepfun', /^(?:stepfun|阶跃|step[- ])/],
   ['sensenova', /^(?:sense(?:time|nova)|senssenova|商汤|日日新)/],
   ['amazon', /^(?:amazon|aws|nova[- .])/],
-  ['cohere', /^(?:cohere|command[- ])/],
+  ['cohere', /^(?:cohere|command[- ]|north[- ]mini)/],
   ['ai21', /^(?:ai21|jamba)/],
   ['liquid', /^(?:liquid|lfm)/],
   ['baichuan', /^(?:baichuan|百川)/],
   ['yi', /^(?:01-ai|lingyi|零一万物|yi[- ])/],
-  ['tencentcloud', /^(?:tencent|腾讯|hunyuan|混元|hy[34](?:[\s.-]|$))/],
+  ['hunyuan', /^(?:tencent[- ]?|腾讯)?(?:hunyuan|混元|hy[34](?:std|ctrl|dev|[\s.-]|$))/],
+  ['tencentcloud', /^(?:tencent|腾讯)/],
 ];
 
-/** WorkBuddy 三档模型的默认图标，取自 Qoder 对应档位：快速→轻量、均衡→性能、极致→旗舰 */
-const MODEL_TIER_LOGOS: Record<string, string> = {
-  'fast-model': 'qoder-model-lite',
-  'balanced-model': 'qoder-model-performance',
-  'deep-model': 'qoder-model-ultimate',
+// 档位沿用各自的产品名和闪电标记，不据此推断底层模型。
+const WORKBUDDY_TIER_LOGOS: Record<string, string> = {
+  'fast-model': 'workbuddy-model-fast',
+  'balanced-model': 'workbuddy-model-balanced',
+  'deep-model': 'workbuddy-model-deep',
+  'space-bunny': 'workbuddy-model-bunny',
 };
 
-/** Qoder 自身档位模型使用官方图标；其他厂商同名 "Auto" 等不要误用，因此只在无 provider 时匹配 */
 const QODER_TIER_LOGOS: Record<string, string> = {
   auto: 'qoder-model-auto',
+  自动: 'qoder-model-auto',
+  快速: 'qoder-model-performance',
+  经济: 'qoder-model-efficient',
+  极致: 'qoder-model-ultimate',
+  fast: 'qoder-model-performance', // Qoder maps "fast" to QoderModelPerformanceLine.
+  sonus: 'qoder-model-sonus',
+  smodel: 'qoder-model-sonus',
+  cantus: 'qoder-model-cantus',
+  cmodel: 'qoder-model-cantus',
   efficient: 'qoder-model-efficient',
   performance: 'qoder-model-performance',
   lite: 'qoder-model-lite',
   ultimate: 'qoder-model-ultimate',
+  qfmodel: 'qwen',
+  dfmodel: 'deepseek',
+  kmodel_latest: 'kimi',
 };
 
-export function modelLogoKey(id: string, name?: string, provider?: string): string | undefined {
-  const candidates = [...id.toLowerCase().split('/').reverse(), name?.toLowerCase(), provider?.toLowerCase()];
-  for (const candidate of candidates) {
+export function modelLogoKey(id: string, name?: string, provider?: string, agentId?: string): string | undefined {
+  if (id === ZCODE_NATIVE_MODEL) return 'zcode';
+  const route = parseZcodeModelId(id) ?? parseModelRouteValue(id);
+  // Prefer the model inside a gateway route, even for OpenRouter's :free suffix.
+  const parts = (route?.modelId ?? id).toLowerCase().split('/');
+  const leaf = parts.pop()?.trim().split(':')[0];
+  const labels = [leaf, name?.trim().toLowerCase()];
+  // 优先按模型本身认品牌。路由前缀只用于限定同名档位和最后的服务商回退。
+  const scope = (parts[parts.length - 1] || route?.providerId || provider || agentId)?.trim().toLowerCase();
+  const qoder = scope === 'qoder' || scope === 'qoder-cn' || scope === 'qoder cn';
+  const workbuddy = scope === 'workbuddy';
+  if (scope === 'openai' && leaf === 'chat-latest') return 'chatgpt';
+  for (const value of labels) {
+    if (!value) continue;
+    // Auto / Fusion 等路由名会重名，只在来源明确时使用对应产品的标志。
+    if (value === 'auto' && scope === 'gemini') return 'gemini';
+    if (value === 'coder-model' && (scope === 'qwen-code' || scope === 'qwen-oauth')) return 'qwen';
+    if ((value === 'auto' || value === 'composer') && scope === 'cursor') return 'cursor-composer';
+    if (/^fusion(?:[- ](?:standard|high|max))?$/.test(value)) {
+      if (scope === 'github-copilot' || scope === 'github copilot' || scope === 'copilot-cli') return 'github-copilot';
+      if (scope === 'devin-cli' || scope === 'devin') return 'devin';
+    }
+    const tier = (qoder && QODER_TIER_LOGOS[value]) || (workbuddy && WORKBUDDY_TIER_LOGOS[value]);
+    if (typeof tier === 'string') return tier;
+  }
+  for (const candidate of [...labels, ...parts.reverse(), route?.providerId?.toLowerCase(), provider?.toLowerCase()]) {
     if (!candidate?.trim()) continue;
-    const value = candidate.trim();
-    const key = MODEL_TIER_LOGOS[value]
-      ?? (!provider ? QODER_TIER_LOGOS[value] : undefined)
-      ?? modelFamilies.find(([, pattern]) => pattern.test(value))?.[0]
+    const value = candidate.trim().replace(/_/g, '-');
+    const key = modelFamilies.find(([, pattern]) => pattern.test(value))?.[0]
       ?? agentBrands[value] ?? value;
     if (logoForKey(key)) return key;
   }

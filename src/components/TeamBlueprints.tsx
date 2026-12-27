@@ -1,13 +1,13 @@
-import { useState } from 'react';
-import { Check, Copy, FileCheck2, Plus, UsersRound } from 'lucide-react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { Check, Copy, FileCheck2, Plus } from 'lucide-react';
 import './team-blueprints.css';
-import { capabilities, type Blueprint, type BlueprintHome, type FunctionRole } from '../../shared/team-lab';
+import { blueprintReviewPolicy, capabilities, featuredBlueprintIds, type Blueprint, type BlueprintHome, type BlueprintReviewPolicy, type FunctionRole } from '../../shared/team-lab';
 import { EnumSelect } from './EnumSelect';
 import { SettingDisclosure } from './SettingDisclosure';
 import { downloadTeamJSON, teamRequest } from './teamTools';
 import type { OrchestrationMode } from '../../shared/orchestration';
 
-const first = ['question','review-writing','perspective','paper'];
+type BlueprintSummary = {name?:string; policy:BlueprintReviewPolicy};
 const emptyRole = (): FunctionRole => ({ title: '', duty: '', capability: 'chat' });
 const empty: Blueprint = { name: '', roles: [emptyRole()], steps: [], tools: [], deliverable: '', acceptance: '', calls: 8, review: false, notes: '' };
 const input = 'tc-input w-full min-w-0';
@@ -15,12 +15,21 @@ const line = 'flex flex-wrap items-center gap-2';
 const ability = { chat:'对话', write:'写作', code:'编程', search:'检索', tools:'工具', image:'图像' };
 type Draft = { spec: Blueprint; parent?: string };
 
-export function TeamBlueprints({ sessionId, mode }: { sessionId: string; mode:OrchestrationMode }) {
-  return <Library key={sessionId} sessionId={sessionId} mode={mode} />;
+interface TemplateProps {
+  sessionId: string;
+  mode: OrchestrationMode;
+  coordinator?: string;
+  autoReview?: boolean;
+  verification?: (policy?:BlueprintReviewPolicy) => ReactNode;
 }
-function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode }) {
+export function TeamBlueprints(props: TemplateProps) {
+  return <Library key={props.sessionId} {...props} />;
+}
+function Library({ sessionId, mode, coordinator, autoReview, verification }: TemplateProps) {
   const path = '/api/team-blueprints/' + encodeURIComponent(sessionId);
   const [home, setHome] = useState<BlueprintHome>();
+  const [summary, setSummary] = useState<BlueprintSummary>();
+  const [opened, setOpened] = useState(false);
   const [chosen, setChosen] = useState('');
   const [picks, setPicks] = useState<string[]>([]);
   const [draft, setDraft] = useState<Draft>();
@@ -29,7 +38,31 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
   const [error, setError] = useState('');
   const version = home?.versions.find(v => v.id === chosen);
   const current = home?.versions.find(v => v.id === home.active);
+  const active = home ? current?.spec : summary;
   const spec = version?.spec;
+  const coordinated = ['dispatch', 'leader', 'supervisor'].includes(mode);
+  const strict = mode === 'supervisor' || (mode === 'dispatch' && autoReview);
+  useEffect(() => {
+    const controller = new AbortController();
+    if (!opened) {
+      void teamRequest<BlueprintSummary>(path+'?summary=1',undefined,controller.signal)
+        .then(data=>{ if (!controller.signal.aborted) setSummary(data); })
+        .catch(()=>{ /* Opening the editor retries the full request. */ });
+      return () => controller.abort();
+    }
+    setBusy(true);
+    void teamRequest<BlueprintHome>(path,undefined,controller.signal).then(data => {
+      if (controller.signal.aborted) return;
+      if (!data?.versions?.length) throw new Error('未能读取团队分工，请重新展开。');
+      setHome(data);
+      // Refresh role availability without discarding unsaved picks or edits.
+      if (!chosen) choose(data,data.active || featuredBlueprintIds[0]);
+    }).catch(e => { if (!controller.signal.aborted) setError(e.message); })
+      .finally(() => { if (!controller.signal.aborted) setBusy(false); });
+    return () => controller.abort();
+  }, [path,coordinator,opened]);
+  const invalidPick = spec?.roles.some((r, i) => picks[i] &&
+    !home?.options.some(m => m.id === picks[i] && m.capabilities.includes(r.capability)));
   const reviewer = home?.reviewers?.find(a => !picks.includes(a.id) &&
     spec?.roles.every(r => home.options.some(m => m.id !== a.id && m.capabilities.includes(r.capability))));
   function choose(data: BlueprintHome, id: string) {
@@ -41,10 +74,11 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
     setBusy(true);
     setError('');
     try {
-      const data = await teamRequest<BlueprintHome>(path, action ? { action, expected: home?.active, ...body } : undefined);
+      const data = await teamRequest<BlueprintHome>(path, action ? { action, expected: home?.active,
+        expectedCoordinator: home?.coordinator, ...body } : undefined);
       setHome(data);
       setDraft(undefined);
-      choose(data, action === 'publish' ? data.versions[0].id : data.active || first[0]);
+      choose(data, action === 'publish' ? data.versions[0].id : data.active || featuredBlueprintIds[0]);
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
@@ -74,14 +108,14 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
     ...d, deliverable: d.deliverable.trim() || undefined, acceptance: d.acceptance.trim() || undefined,
     steps:d.steps.filter(Boolean).length ? d.steps.filter(Boolean) : undefined, tools:d.tools.filter(Boolean),
   } });
-  return <SettingDisclosure className="clab-setting-surface" label="团队模板" icon={UsersRound}
+  return <><SettingDisclosure className="clab-setting-surface" label="团队分工"
+    hint={active?.name || (home || summary ? '按任务自动匹配，可选用模板固定职责' : undefined)}
     onToggle={e => {
       const node = e.currentTarget;
-      if (node.open && !draft) {
-        void sync().then(() => {
-          if (node.open && node.isConnected) node.scrollIntoView({ block:'start', behavior:'instant' });
-        });
-      }
+      if (node.open) {
+        setOpened(true);
+        node.scrollIntoView({ block:'start', behavior:'instant' });
+      } else if (!home) setOpened(false);
     }}>
     <fieldset disabled={busy} data-team-template className="min-w-0 space-y-3 text-body break-words">
       {!d && current && <p className="flex items-center gap-1.5 text-secondary text-[var(--td-brand-color)]">
@@ -120,7 +154,7 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
       </> : home && spec && version && <>
         <div className="team-template-chooser">
           <EnumSelect size="field" label="预览团队模板" value={chosen} onChange={id => choose(home,id)}
-            options={home.versions.filter((v,i,list) => more || v.id === chosen || v.id === home.active || (v.builtIn ? first.includes(v.id) : list.findIndex(a => a.family === v.family) === i))
+            options={home.versions.filter((v,i,list) => more || v.id === chosen || v.id === home.active || (v.builtIn ? featuredBlueprintIds.includes(v.id) : list.findIndex(a => a.family === v.family) === i))
               .map(v => ({ value:v.id, label:v.spec.name + (v.builtIn ? '' : ' v' + v.version) }))} />
           <button type="button" className="tc-btn-secondary" onClick={() => edit(empty)}><Plus size={14} />新建模板</button>
         </div>
@@ -133,7 +167,6 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
         </div>
         <div className="team-template-roles">
           {spec.roles.map((r,i) => {
-            const preview = home.previews[chosen][i];
             const choices = home.options.filter(a => a.capabilities.includes(r.capability));
             return <div key={i} className="team-template-role">
               <span className="team-template-position" aria-hidden="true">{i + 1}</span>
@@ -143,11 +176,16 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
                 {r.after !== undefined && <p className="text-secondary text-[var(--td-text-color-secondary)]">等待{spec.roles[r.after].title}交付</p>}
               </div>
               <div className="team-template-assignee">
-                <EnumSelect size="field" label={r.title + '的执行成员'} value={picks[i] || ''}
-                  options={[{value:'',label:preview.name ? '自动（' + preview.name + '）' : '自动匹配'},
-                    ...choices.map(a => ({ value:a.id,label:a.name }))]}
+                <EnumSelect size="field" label={r.title + '的执行成员'} value={picks[i] || ''} disabled={busy}
+                  options={[{value:'',label:'自动匹配'},
+                    ...home.memberNames.map(a => {
+                      const reason = !home.options.some(m => m.id === a.id) ? '未就绪'
+                        : !choices.some(m => m.id === a.id) ? '不支持' + ability[r.capability] : '';
+                      const hint = [coordinated && a.id === home.coordinatorAgent && '协调人', reason].filter(Boolean).join('，');
+                      return { value:a.id, label:hint ? a.name + '（' + hint + '）' : a.name, disabled:!!reason };
+                    })]}
                   onChange={value => setPicks(prev => prev.map((p,j) => i === j ? value : p))} />
-                {!choices.length && <p className="mt-1 text-secondary text-[var(--td-text-color-secondary)]">{preview.suggested ? '可邀请 ' + preview.suggested : '暂无可用成员'}</p>}
+                {!choices.length && <p className="mt-1 text-secondary text-[var(--td-text-color-secondary)]">{home.previews[chosen][i].suggested ? '可邀请 ' + home.previews[chosen][i].suggested : '暂无可用成员'}</p>}
                 {picks[i] && !choices.some(c => c.id === picks[i]) && <p role="alert">原成员不可用，请重新选择。</p>}
               </div>
             </div>;
@@ -155,20 +193,22 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
         </div>
         <div className="space-y-1.5 text-secondary leading-5 text-[var(--td-text-color-secondary)]">
           <p><span className="mr-2 font-medium text-[var(--td-text-color-primary)]">验收标准</span>{spec.acceptance}</p>
-          {(spec.review || mode==='supervisor') && mode!=='research' && <p role="status">{reviewer
+          {(spec.review || strict) && mode!=='research' && <p role="status">{reviewer
             ? reviewer.name + ' 可独立验收，派工前会复查权限。'
-            : first.includes(chosen) && mode!=='supervisor'
+            : blueprintReviewPolicy(version) === 'draft' && !strict
               ? '暂无独立验收员，本轮会交付待人工复核的草稿。'
               : '缺少独立验收员，请为验收员移除执行分工或添加成员。'}</p>}
-          {mode === 'research' ? <p>已确认的研究分工优先。</p> :
-            !['dispatch','leader','supervisor'].includes(mode) && <p>切换到智能协作、分工完成或深度研究后使用此模板。</p>}
+          {mode === 'research' && <p>已确认的研究分工优先。</p>}
           {spec.tools.length > 0 && <p>建议工具为 {spec.tools.join('、')}，需另行授权。</p>}
           {spec.notes && !version.builtIn && <p>{spec.notes}</p>}
           {version.results && <p>本群完成 {version.results.runs} 次完整评测，四组平均 {version.results.avg} 分。</p>}
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <button type="button" className="tc-btn-secondary" onClick={() => edit({ ...spec, notes:'' })}><Copy size={14}/>复制并编辑</button>
-          <button type="button" className="tc-btn-brand" onClick={() => sync('apply',{ version:chosen,picks })}>{chosen === home.active ? '更新分工' : '本群采用'}</button>
+          <button type="button" className="tc-btn-brand" disabled={invalidPick}
+            onClick={() => sync('apply',{ version:chosen,picks, ...(coordinated && {
+              coordinator: home.previewCoordinator, expectedAgent: home.coordinatorAgent,
+            }) })}>{chosen === home.active ? '更新分工' : '本群采用'}</button>
         </div>
         <div className="team-template-tools">
           <label className="flex min-h-8 items-center gap-2 text-secondary"><input type="checkbox" checked={more} onChange={e => setMore(e.target.checked)} />更多预设与历史版本</label>
@@ -188,7 +228,9 @@ function Library({ sessionId,mode }: { sessionId: string; mode:OrchestrationMode
         </div>
       </>}
       {error && <p role="alert">{error}</p>}
-      {!home && !busy && <button type="button" className="tc-btn-secondary" onClick={() => sync()}>重新加载</button>}
+      {(!home || error) && !busy && <button type="button" className="tc-btn-secondary" onClick={() => sync()}>重新加载</button>}
     </fieldset>
-  </SettingDisclosure>;
+  </SettingDisclosure>
+    {verification?.(home ? blueprintReviewPolicy(current) : summary?.policy)}
+  </>;
 }

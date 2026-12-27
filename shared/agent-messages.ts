@@ -20,6 +20,34 @@ export type AgentIntent =
   | 'done' // 任务完成
   | 'abstain'; // 弃权（明确表示不参与，抑制噪音）
 
+/** 群聊侧栏只接收公开事件，不传递编排提示词、工具结果或完整信封。 */
+export interface CommunicationEvent {
+  id: string;
+  at: string;
+  from: string;
+  to: string;
+  kind: 'start' | 'dispatch' | 'handoff' | 'question' | 'answer' | 'transfer' | 'delivery'
+    | 'confirm' | 'reject' | 'report' | 'done' | 'stopped' | 'failed' | 'pending' | 'review' | 'summary';
+  text?: string;
+  fromModel?: string;
+  toModel?: string;
+  score?: number;
+  originId?: string;
+  resultId?: string;
+  relatedId?: string;
+  childId?: string;
+  state?: 'sent' | 'answered' | 'finished' | 'failed' | 'stopped' | 'queued' | 'running' | 'waiting' | 'starting' | 'paused' | 'unanswered' | 'delivered';
+  durationMs?: number;
+  tokens?: number;
+  files?: string[];
+}
+
+export interface CommunicationTimeline {
+  revision: string;
+  events: CommunicationEvent[];
+  truncated: boolean;
+}
+
 /** 正文进信封时的硬截断：账本里已有全文，信封只做索引 */
 export const AGENT_MESSAGE_TEXT_LIMIT = 4000;
 

@@ -59,7 +59,7 @@
     },
     "verify:assistant-tasks": {
       "category": "needs-built-app",
-      "reason": "用浏览器打开助理任务树，验证真实委派链及暂停、继续、停止、重试和改派。"
+      "reason": "验证助理私有偏好、跨进程跟进与回执，再用浏览器检查跟进列表、委派链及暂停、继续、停止、重试和改派。"
     },
     "verify:fleet": {
       "category": "needs-built-app",

@@ -9,6 +9,7 @@ const { default: db, appendGroupState, createSession, getMessagesBySession, getS
 const { ASSISTANT_SESSION_ID } = await import('../shared/assistant-session.ts');
 const { app } = await import('../server/index.ts');
 const { startTurnUsage, finishTurnUsage } = await import('../server/turn-records.ts');
+const { updateBlackboard, getTaskBlackboard, pinToBlackboard, buildBlackboardPrefix } = await import('../server/blackboard.ts');
 const agents = ['codex', 'qoder'];
 const sessionId = 'group-intent-fixture';
 const at = new Date().toISOString();
@@ -50,6 +51,8 @@ registry.probeSingle = async id => { probes++; return registry.get(id); };
 registry.probeOne = async (id, force) => { if (force) forcedProbes++; return registry.get(id); };
 const calls = [];
 let releaseStreaming;
+let advance;
+const holdStage = () => new Promise(resolve => { advance = resolve; });
 registry.stream = async function* (id, ctx) {
   const routing = ctx.prompt.includes('候选成员及能力') && ctx.prompt.includes('"assignments"');
   calls.push({ id, routing, prompt: ctx.prompt, sessionId: ctx.sessionId });
@@ -57,7 +60,12 @@ registry.stream = async function* (id, ctx) {
   await wait(100);
   if (id === 'qoder' && ctx.prompt.includes('检查运行中的状态')) {
     const released = new Promise(resolve => { releaseStreaming = resolve; });
+    await holdStage();
     yield { type: 'thinking', content: '正在核对测试数据' };
+    await holdStage();
+    yield { type: 'tool', id: 'img', name: 'ImageGeneration', input: {} };
+    await holdStage();
+    yield { type: 'tool_result', toolId: 'img', content: 'ok' };
     yield { type: 'text', content: '我正在整理结果。' };
     await released;
   }
@@ -83,6 +91,34 @@ const send = async (message, options = {}) => (await (await request('/api/group-
 const readBoard = async () => (await (await request(blackboard)).json()).state;
 
 try {
+  const room = 'decision-fixture';
+  createSession({ id: room, title: '决策判断', kind: 'group', model: '', agent_ids: JSON.stringify(agents),
+    orchestration: 'discussion', created_at: at, updated_at: at });
+  const pending = '请你确认是否采用「书里的街角，巷口的故事」。';
+  const report = {agentId:'codex', name:'Codex', status:'ok', text: '推荐采用甲方案。' + pending + '我决定采用乙方案。'};
+  appendGroupState({ sessionId: room, plan: '周末夜读会', decisions: [pending, '建议采用甲方案。'],
+    openQuestions: [], notes: [], evidence: [], updatedBy: 'orchestrator' });
+  assert.deepEqual(getTaskBlackboard(room).decisions, []);
+  assert.deepEqual(getTaskBlackboard(room).open_questions, [pending]);
+  assert.doesNotMatch(buildBlackboardPrefix(room), /已定决策/);
+  const discussion = updateBlackboard(room, { userMessage: '请讨论夜读会主题。', continueTask: false, reports: [
+    { ...report, phase:'debate', text:'Codex，请你确认是否采用这项假设？' },
+    { ...report, phase:'converge', text:'会后调查是否有人继续交谈。你确认采用这个主题吗？' },
+  ] });
+  assert.deepEqual(discussion.open_questions, ['你确认采用这个主题吗？']);
+  assert.deepEqual(discussion.decisions, []);
+  for (const text of ['要不要采用甲方案？', '如果采用方案 A，成本如何？', '我建议采用方案 A。', '我还没决定用哪个方案。', '我不采用甲方案。']) {
+    const state = updateBlackboard(room, { userMessage:text, continueTask:false, reports:[report] });
+    assert.deepEqual(state.decisions, [], text);
+    assert(state.open_questions.includes(pending));
+  }
+  for (const text of ['我选乙', '就用第二个。', '我们决定采用乙方案。', '确认采用「街角夜读」。']) {
+    const state = updateBlackboard(room, { userMessage:text, continueTask:false, reports:[report] });
+    assert.deepEqual(state.decisions, [text]);
+  }
+  pinToBlackboard(room, 'decision', '保留二十个座位。');
+  assert(getTaskBlackboard(room).decisions.includes('保留二十个座位。'));
+  console.log('PASS user choices, pending confirmations, manual pins and older group records');
   assert.equal(await readBoard(), null);
   await send('你们好');
   assert.deepEqual(calls.map(item => item.id), ['codex']);
@@ -156,6 +192,8 @@ try {
   slowProbeId = 'qoder';
   const afterProbeTimeout = await send('@Qoder 回报身份');
   assert.equal(afterProbeTimeout.find(event => event.type === 'run_start')?.agentId, 'qoder');
+  assert.deepEqual(afterProbeTimeout.filter(e => e.type === 'group_stage').map(e => e.stage), ['checking','preparing']);
+  assert.ok(!afterProbeTimeout.some(e => e.type === 'group_note' && e.text.includes('正在检查成员状态')));
   assert.equal(calls.length, count + 2);
   assert.equal(calls.at(-1).id, 'qoder');
   slowProbeId = undefined;
@@ -208,11 +246,26 @@ try {
     assert.equal(await page.getByText('本轮详情', { exact: true }).count(), 0);
     assert.equal(await page.locator('[data-provider-receipt]').count(), 0);
     assert.doesNotMatch(await page.locator('body').innerText(), /27,271/);
-    assert.match(await page.locator('[data-blackboard-bar] summary').innerText(), /任务已解决/);
+    assert.equal(await page.locator('[data-blackboard-bar],.tc-round-board').count(), 0);
 
     const composer = page.locator('t-chat-sender textarea').first();
+    slowProbeId = 'qoder';
+    registry.ensureProbed = async () => { await holdStage(); return { timedOut: [] }; };
     await composer.fill('@Qoder 请检查运行中的状态。');
     await composer.press('Enter');
+    const checking = page.locator('[data-group-stage="checking"]');
+    await checking.waitFor({timeout: 6000});
+    slowProbeId = undefined;
+    advance();
+    await page.locator('[data-stream-phase="waiting"]').getByText(/等待首次响应/).waitFor();
+    assert.equal(await checking.count(), 0);
+    // 等待模拟服务端进入当前阶段后再释放，避免前端比模拟数据流先返回。
+    for (let n = 0; n < 50 && !releaseStreaming; n++) await wait(20);
+    advance();
+    await page.locator('[data-stream-phase="thinking"]').getByText(/正在思考/).waitFor();
+    advance();
+    await page.locator('[data-stream-phase="tool"]').getByText(/正在生成图像/).waitFor();
+    advance();
     const streaming = page.getByText('Qoder 正在回复', { exact: true });
     await streaming.waitFor();
     await streaming.locator('xpath=ancestor::*[@data-message-id][1]').locator('[data-flow-answer]').waitFor();
@@ -223,41 +276,62 @@ try {
       const avatar = row.querySelector('[data-agent-avatar]');
       const answer = row.querySelector('[data-flow-answer]');
       return { lefts: [avatar, answer, status].map(item => item?.getBoundingClientRect().left),
-        processVisible: Boolean(row.querySelector('[data-flow-summary]')) };
+        summaries: row.querySelectorAll('[data-flow-summary]').length,
+        stepsVisible: Boolean(row.querySelector('[data-flow-steps]')) };
     });
     assert.ok(geometry.lefts.every(left => typeof left === 'number'));
     assert.ok(Math.max(...geometry.lefts) - Math.min(...geometry.lefts) <= 1);
-    assert.equal(geometry.processVisible, false);
-    releaseStreaming();
-    await streaming.waitFor({ state: 'hidden' });
-
+    assert.equal(geometry.summaries, 1);
+    assert.equal(geometry.stepsVisible, false);
+    await streaming.click();
+    await page.locator('[data-stream-status] [data-flow-steps]').waitFor();
+    await streaming.click();
+    // 浮层可覆盖消息，但不能挤短滚动区或跟随正文滚走。
     const scroller = page.locator('[data-chat-scroll]');
+    const viewport = await scroller.boundingBox();
     await scroller.evaluate(container => { container.scrollTop = 0; });
     const jump = page.locator('[data-jump-latest]');
-    await jump.waitFor();
-    const [jumpBox, scrollBox] = await Promise.all([jump.boundingBox(), scroller.boundingBox()]);
-    assert.ok(jumpBox && scrollBox && jumpBox.y >= scrollBox.y + scrollBox.height - 1);
+    await jump.locator('i').first().waitFor();
+    const [jumpBox, inputBox] = await Promise.all([jump.boundingBox(), page.locator('[data-chat-composer]').boundingBox()]);
+    assert.deepEqual(await scroller.boundingBox(), viewport);
+    assert.ok(jumpBox && inputBox && jumpBox.y + jumpBox.height <= inputBox.y);
+    assert.ok(Math.abs(jumpBox.x + jumpBox.width / 2 - inputBox.x - inputBox.width / 2) <= 1);
+    assert.equal(await scroller.locator('[data-jump-latest]').count(), 0);
+    assert.equal(await jump.locator('i').count(), 3);
+    const waitForArrow = visible => page.waitForFunction(value => {
+      const arrow = document.querySelector('[data-jump-latest] svg');
+      return arrow && Number(getComputedStyle(arrow).opacity) === value;
+    }, Number(visible));
+    await waitForArrow(false);
+    await jump.hover();
+    await waitForArrow(true);
+    await page.mouse.move(0, 0);
+    await waitForArrow(false);
+    releaseStreaming();
+    await streaming.waitFor({ state: 'hidden' });
+    await waitForArrow(true);
+    assert.equal(await jump.locator('i').count(), 0);
     await jump.click();
     await jump.waitFor({ state: 'hidden' });
+    assert.ok(await scroller.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight <= 1));
 
-    const replyChip = page.locator('[data-group-model-trigger]');
-    assert.equal((await replyChip.innerText()).trim(), '智能协作');
-    await replyChip.click();
-    await page.locator('[data-group-model-menu]').getByText('协调人 Codex').waitFor();
-    await page.keyboard.press('Escape');
-    const settings = page.locator('[data-titlebar] [data-right-panel-toggle]');
-    await settings.click();
-    await page.locator('[data-group-reply-owner]').click();
+    assert.equal(await page.locator('[data-group-model-trigger]').count(), 0);
+    await page.getByRole('button',{name:'智能体协作',exact:true}).click();
+    const owner = page.locator('[data-group-reply-owner]');
+    assert.match(await owner.innerText(), /Codex/);
+    await owner.click();
     await page.getByRole('option', { name: '我的助理（Codex）', exact: true }).click();
-    await replyChip.click();
-    await page.locator('[data-group-model-menu]').getByText('协调人 我的助理').waitFor();
-    await page.keyboard.press('Escape');
+    await owner.getByText(/我的助理/).waitFor();
+    await page.getByRole('button',{name:'关闭智能体协作'}).click();
     assert.equal(getSession(sessionId).group_reply_owner, ASSISTANT_SESSION_ID);
-    await settings.click();
-    await composer.fill('@Qoder hi');
-    assert.equal((await replyChip.innerText()).trim(), 'Qoder');
+    await page.locator('[data-coordinator-picker]').getByText('我的助理').waitFor();
+    assert.equal(await page.locator('[data-coordinator-model]').count(), 0);
+    assert.match(await page.locator('[data-group-controls]').innerText(), /gpt-5\.4/i);
+    await composer.fill('@Qo');
+    await page.getByRole('option',{name:'Qoder',exact:true}).click();
+    assert.equal(await composer.inputValue(), '@Qoder ');
     await composer.fill('Qoder 为什么不可用');
-    assert.match(await replyChip.innerText(), /Clab 连接检查/);
+    assert.equal(await page.locator('[data-composer-mentions]').count(), 0);
   }
   console.log('Group defaults, one-turn overrides, assistant identity and binding, local checks, usage and task blackboard passed.');
 } finally {

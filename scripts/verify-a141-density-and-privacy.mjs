@@ -374,6 +374,19 @@ console.log('\n[3] 模型芯片宽度随名字自适应');
   ok(over.w >= 231 && over.w <= 233, '病态长名顶到 232px 上限', `${over.w}px`);
   ok(over.truncated === true, '病态长名才省略，完整名仍在 title 里', `title=${JSON.stringify(over.title)}`);
   ok(over.title === OVERFLOW_MODEL.name, 'title 是完整模型名（悬停可看全）');
+  const footer = page.locator('[slot="footer-prefix"]');
+  for (const width of [720, 520, 340]) {
+    await footer.evaluate((el, width) => el.closest('.tc-chat-column').style.maxWidth = width + 'px', width);
+    const metrics = await footer.evaluate(el => {
+      const model = el.querySelector('[data-model-trigger]').getBoundingClientRect();
+      const agent = el.querySelector('[data-chat-agent-switch], [data-draft-agent]').getBoundingClientRect();
+      return { aligned: agent.top === model.top && agent.right <= model.left, height: el.clientHeight,
+        fits: el.scrollWidth <= el.clientWidth && model.right <= el.getBoundingClientRect().right + 1 };
+    });
+    ok(metrics.aligned && metrics.fits && (width < 520 || metrics.height === 32),
+      `${width}px 输入框内助手与超长模型名对齐，无溢出`, JSON.stringify(metrics));
+  }
+  await footer.evaluate(el => el.closest('.tc-chat-column').style.removeProperty('max-width'));
   ok(over.w - auto.w >= 100, '长短名宽度差 ≥ 100px —— 真的是内容驱动，不是固定值',
     `${auto.w} → ${over.w}`);
   ok(auto.text === 'Auto' && long.text === 'DeepSeek-V4.1-Flash (sg)', '芯片文本就是模型名本身');
@@ -834,7 +847,8 @@ console.log('\n[6] 输入区四颗选择器的箭头统一 14px');
   );
   const railSrc = await readFile(join(ROOT, 'src/components/NavRail.tsx'), 'utf8');
   ok(
-    !/scale-y-100|rounded-full bg-\[var\(--td-brand-color\)\]/.test(railSrc),
+    // The update shortcut's top-right notification dot is independent of active navigation.
+    !/scale-y-100|rounded-full bg-\[var\(--td-brand-color\)\]/.test(railSrc.slice(railSrc.indexOf('export function NavRail'))),
     '源码里没有左侧品牌色指示条'
   );
   ok(

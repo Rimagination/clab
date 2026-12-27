@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  changeTab,
   getCdpInfo,
   getNavState,
   goBack,
@@ -106,10 +107,12 @@ function saveLastUrl(url: string): void {
 
 export function WorkspaceBrowser({
   isolated = false,
+  onCloseLastTab,
   onSendFeedback,
   onInsertFeedback,
 }: {
   isolated?: boolean;
+  onCloseLastTab: () => void;
   onSendFeedback?: (prompt: string) => void | Promise<unknown>;
   onInsertFeedback?: (prompt: string) => void;
 }) {
@@ -131,7 +134,7 @@ export function WorkspaceBrowser({
     setEditing(false);
     setPicked(null);
     setPickNote('');
-    if (changed && !nav.url && !nav.loading) {
+    if (changed && !nav.localFile && !nav.url && !nav.loading) {
       setInput('');
       addressRef.current?.focus({preventScroll:true});
     }
@@ -169,7 +172,7 @@ export function WorkspaceBrowser({
     void getNavState().then(state => {
       if (cancelled) return;
       if (state) setNav(state);
-      if (isolated) return;
+      if (isolated || state?.localFile) return;
       const current = state?.url ?? '';
       if (current && current !== 'about:blank') {
         saveLastUrl(current);
@@ -307,8 +310,11 @@ export function WorkspaceBrowser({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {nav.activeTab && nav.tabs && <BrowserTabs nav={nav}>
-        <PageRecorder key={nav.activeTab} id={nav.activeTab} disabled={!pageLoaded}/>
+      {nav.activeTab && nav.tabs && <BrowserTabs nav={nav} onTab={(action, id) => {
+        if (action === 'close' && nav.tabs?.length === 1 && nav.activeTab === id) onCloseLastTab();
+        else void changeTab(action, id);
+      }}>
+        <PageRecorder key={nav.activeTab} id={nav.activeTab} disabled={!pageLoaded && !nav.localFile}/>
       </BrowserTabs>}
       {/* 工具栏 */}
       <div
@@ -366,7 +372,8 @@ export function WorkspaceBrowser({
               e.currentTarget.blur();
             }
           }}
-          placeholder="http://localhost:5173"
+          placeholder={nav.localFile || 'http://localhost:5173'}
+          title={nav.localFile}
           aria-label="预览地址"
           spellCheck={false}
           className="min-w-0 flex-1 rounded-md px-2 py-1 text-secondary outline-none"
@@ -419,7 +426,7 @@ export function WorkspaceBrowser({
             }).clab;
             void clab?.externalOpen?.(url);
           }}
-          disabled={!nav.url || nav.url === 'about:blank'}
+          disabled={!pageLoaded}
           title="在系统浏览器打开"
           aria-label="在系统浏览器打开"
           className="tc-icon-btn h-8 w-8 shrink-0 disabled:opacity-40"

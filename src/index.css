@@ -173,10 +173,13 @@ select:focus-visible {
    * 浅色主题品牌色是深色 → 白字；深色主题品牌色**反转为浅灰** → 深字。
    * 各处写死 #fff 的话，深色主题下按钮会变成「浅灰底 + 白字」，几乎不可读。 */
   --tc-on-brand: #ffffff;
-  --tc-send-fill: #660874;
-  --tc-send-hover: #79178a;
-  --tc-send-active: #540661;
+  /* 发送键与主按钮共用预设。石墨没有彩色覆盖，底色和箭头随深浅模式一起反转。 */
+  --tc-send-fill: var(--tc-accent-btn, var(--td-brand-color));
+  --tc-send-hover: var(--tc-accent-btn-hover, var(--td-brand-color-hover));
+  --tc-send-active: var(--tc-accent-btn-active, var(--td-brand-color-active));
+  --tc-send-on: var(--tc-accent-on, var(--tc-on-brand));
   /* 内容缩略图的固定印刷色，和主题按钮分开。 */
+  --tc-resource-audio: #660874;
   --tc-resource-blue: #2763d3;
   --tc-resource-paper: #a22c36;
   --tc-resource-github: #202631;
@@ -585,7 +588,7 @@ select:focus-visible {
   /* 品牌色 —— 深色下必须反过来提亮。
    *
    * 石墨黑在 #121212 上等于消失，所以深色主题的品牌色是**浅灰**：
-   * 按钮变成「浅灰底 + 深字」，气泡、导航激活条同理。
+   * 按钮变成「浅灰底 + 深字」，导航激活条同理。
    * 这不是妥协，是中性品牌色的必然 —— 一个色值不可能同时压住白底和黑底。 */
   --td-brand-color: #e5e5e5;
   --td-brand-color-hover: #fafafa;
@@ -605,9 +608,7 @@ select:focus-visible {
   --td-brand-color-8: #c6c6c6;
   /* 深色主题品牌色是浅灰 → 品牌底上的文字用深色 */
   --tc-on-brand: #171717;
-  --tc-send-fill: #9c5da7;
-  --tc-send-hover: #9d5ea8;
-  --tc-send-active: #914f9d;
+  --tc-resource-audio: #9c5da7;
 
   /* 背景色 - 深色模式
    * 2026-11-06：TDesign 的「控件填充面」跟着 `--tc-surface-raised` 抬到
@@ -806,9 +807,12 @@ select:focus-visible {
   --font-ui: system-ui, 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
   --td-font-family: var(--font-ui);
   --td-font-family-medium: var(--font-ui);
-  --tc-type-reading-size: 15px;
-  --tc-type-reading-line: 1.72;
-  --tc-type-composer-line: 22px;
+  --tc-type-reading-font: var(--font-ui);
+  --tc-type-reading-size: 14px;
+  --tc-type-reading-line: 1.625;
+  --tc-type-composer-line: calc(var(--tc-type-reading-size) * 1.5);
+  --tc-type-code-font: var(--font-mono);
+  --tc-type-code-size: 12px;
   --tc-icon-inline: 14px;
   --tc-icon-action: 16px;
   --tc-icon-nav: 20px;
@@ -1275,24 +1279,35 @@ select:focus-visible {
 [data-titlebar-history]:disabled { background: transparent; color: var(--td-text-color-disabled); cursor: default; }
 
 [data-panel-layout-controls] { -webkit-app-region: no-drag; }
-[data-panel-layout-controls] button[aria-expanded='true'] {
+[data-panel-layout-controls] button[aria-expanded='true'],
+[data-thread-panel-toggle][aria-expanded='true'] {
   background: var(--tc-fill-selected);
   color: var(--td-text-color-primary);
 }
-[data-panel-layout-controls] button:disabled {
+[data-panel-layout-controls] button:disabled,
+[data-thread-panel-toggle]:disabled {
   background: transparent;
   color: var(--td-text-color-disabled);
   cursor: default;
 }
 #conversation-details {
-  top: calc(var(--tc-titlebar-height) + 4px);
-  right: clamp(8px, calc(100vw - 328px), calc(3 * var(--tc-caption-width) + 8px));
-  width: min(320px, calc(100vw - 16px));
-  max-height: calc(100dvh - var(--tc-titlebar-height) - 12px);
+  width: min(320px, 100cqw);
+  max-height: calc(100dvh - var(--tc-titlebar-height) - var(--tc-header-height) - 12px);
   color: var(--td-text-color-primary);
 }
-#conversation-details dt { color: var(--td-text-color-secondary); }
-[data-platform='darwin'] #conversation-details { right: 8px; }
+@container chat-row (max-width: 380px) {
+  #conversation-details {
+    right: -32px;
+    width: min(320px, calc(100cqw - 8px));
+  }
+}
+#conversation-details .tc-list-item:focus-visible {
+  outline: 2px solid var(--td-brand-color);
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  #conversation-details :is(.tc-list-item, input) { min-height: 44px; }
+}
 
 /* Narrow web previews have less room than the desktop window's minimum width. */
 @media (max-width: 510px) {
@@ -1971,6 +1986,7 @@ h4 {
   /* 浮层表面色的非玻璃态兜底：与 --td-bg-color-container 同值，
      保证「不开窗口玻璃」时弹层看起来和以前一模一样 */
   --tc-overlay-surface: #fafafa;
+  --tc-choice-surface: var(--tc-overlay-surface);
   --tc-overlay-surface-strong: #ffffff;
   --tc-glass-border: rgba(0, 0, 0, 0.08);
   --tc-glass-blur: 18px;
@@ -2097,6 +2113,21 @@ h4 {
  *
  * 遮罩本身也一起收在这里：`--tc-mask-soft` 是「还能看见背后」的那一档，
  * 配半透明底才有意义 —— 实色底加深遮罩只会让界面变黑一块。 */
+.clab-close-window {
+  margin: auto;
+  width: min(408px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  color: var(--td-text-color-primary);
+  border: 0;
+  -webkit-app-region: no-drag;
+}
+.clab-close-window::backdrop { background: var(--tc-mask-soft); }
+.clab-close-destination { box-shadow: inset 0 0 0 1px var(--tc-edge); }
+.clab-close-destination:hover { background: var(--tc-fill-hover); }
+.clab-close-quit { color: var(--td-error-color); }
+.clab-close-quit:hover { background: var(--td-error-color-focus); }
+.clab-close-window button:not(.tc-btn-secondary):focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: 2px; }
+
 .tc-dialog {
   background-color: var(--tc-glass-bg);
   border: 1px solid var(--tc-glass-border);
@@ -2133,10 +2164,16 @@ h4 {
 }
 
 [data-settings-panel] {
+  /* 设置控件和菜单保留实色，窗口与面板背景仍跟随透明度。 */
+  --tc-solid: var(--td-brand-color);
   --td-bg-color-component: var(--tc-surface-raised-2);
   --td-bg-color-component-hover: var(--tc-surface-raised-3);
   --td-bg-color-container-hover: var(--tc-surface-raised-2);
   --td-bg-color-container-active: var(--tc-surface-raised-3);
+}
+
+html[data-clab-glass='1'] [data-settings-panel] {
+  --td-bg-color-component-disabled: var(--tc-surface-raised-2);
 }
 
 /* =====================================================================
@@ -2226,6 +2263,7 @@ html[data-clab-glass='1'] {
   /* 浮层表面色：TDesign 的弹层族（Popup / Dialog / Message）与自绘浮层
      共用同一档 alpha，免得「弹窗 0.9、下拉 0」这种分叉。 */
   --tc-overlay-surface: rgb(250 250 250 / var(--clab-overlay-alpha, 0.9));
+  --tc-choice-surface: rgb(250 250 250 / max(0.98, var(--clab-overlay-alpha, 0.9)));
   --tc-overlay-surface-strong: rgb(255 255 255 / var(--clab-overlay-alpha, 0.9));
 
   /* ── A26：表面协调性四件套 ──────────────────────────────────────────
@@ -2265,7 +2303,6 @@ html[data-clab-glass='1'] {
    *
    * 品牌色实心的按钮（打开通讯录 / 发消息 / 发送键）上面是**反色文字**，
    * 没有底色可退让，只能给一个 alpha 下限：1.0 → 0.72。
-   * 为什么是 0.72 而不是气泡的 0.65：气泡里是长句正文，5.1:1 就够；
    * 按钮上是 2–4 个字、14px、还要传达「可点」，0.72 时合成色约 #5a5a5a，
    * 白字对比度 7.4:1，更稳。而且主按钮全页只有一两个，留一点视觉重量
    * 反而给页面一个锚点 —— 全部虚掉的界面会让人不知道从哪儿下手。
@@ -2362,6 +2399,7 @@ html[data-clab-glass='1'].dark {
   --tc-surface-rail: rgb(27 27 28 / var(--clab-chrome-alpha, 0.72));
   --tc-glass-bg: rgb(38 38 38 / var(--clab-overlay-alpha, 0.9));
   --tc-overlay-surface: rgb(28 28 28 / var(--clab-overlay-alpha, 0.9));
+  --tc-choice-surface: rgb(28 28 28 / max(0.98, var(--clab-overlay-alpha, 0.9)));
   --tc-overlay-surface-strong: rgb(38 38 38 / var(--clab-overlay-alpha, 0.9));
 
   /* ── A26 深色：底数整体比浅色高，方向整体反过来 ──
@@ -2487,8 +2525,9 @@ html[data-clab-glass='1'].dark .t-notification {
   pointer-events: none;
 }
 
-html[data-clab-glass] .chat-choice-popup .t-popup__content {
-  background: var(--tc-surface-raised);
+.chat-choice-popup .t-popup__content {
+  /* 与通用 TDesign 弹层的 !important 规则保持相同优先级标记。 */
+  background-color: var(--tc-choice-surface) !important;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -2623,8 +2662,7 @@ html[data-clab-glow='0'] .tc-cursor-glow {
  * 处境，没有底色可退让。所以处理方式也同款 —— 换走 `--tc-solid`，
  * 下限 0.72（见上面 A26 按钮那一节的论证）。
  *
- * 只覆盖开启态：关闭态的底取自 `--td-bg-color-component`，本来就跟抬升面
- * 一起参与透明度体系，扫不出来。
+ * 设置页单独把 --tc-solid 指向实色品牌色，其他页面仍使用全局透明度下限。
  *
  * ⚠️ 这条规则**不能**只写在设置页组件里：下一个人加 Switch 时不会知道
  * 有这回事，而 verify:surface 扫的是全应用。放在全局 + 只认
@@ -2855,7 +2893,7 @@ html[data-clab-glass='1'].dark .tc-btn-brand:active:not(:disabled) {
   --td-brand-color-hover: var(--tc-send-hover);
   --td-brand-color-active: var(--tc-send-active);
   --tc-solid: var(--tc-send-fill);
-  --tc-on-brand: #fff;
+  --tc-on-brand: var(--tc-send-on);
 }
 
 html[data-clab-glass='1'] .tc-btn-brand.tc-send-button:hover:enabled {
@@ -3199,10 +3237,9 @@ html[data-clab-glass='1'] .tc-btn-brand.tc-send-button:active:enabled {
 }
 
 /* 模型、思考强度、权限三个选择弹窗共用同一套面板几何与行节奏。
-   背景继续走 --tc-overlay-surface：尊重透明度设置，同时保留至少 0.9 的
-   可读底色；模型弹窗是自绘面板，其余两个由 TDesign 渲染。 */
+   模型和 Agent 列表使用更实的底色，避免下层聊天文字透出。 */
 .clab-choice-panel {
-  background-color: var(--tc-overlay-surface);
+  background-color: var(--tc-choice-surface);
   border: 1px solid var(--tc-edge-strong);
   border-radius: var(--td-radius-large);
   box-shadow: var(--shadow-popup), var(--tc-bevel);
@@ -3603,17 +3640,27 @@ html[data-clab-glass='1'].dark .t-button--variant-base.t-button--theme-primary:h
   border-color: var(--td-component-stroke) !important;
 }
 
+:root[data-custom-ui-size] {
+  --text-caption: max(11px, calc(var(--text-body) - 2px));
+  --text-secondary: max(12px, calc(var(--text-body) - 1px));
+  --text-body-lg: calc(var(--text-body) + 1px);
+  --text-title: calc(var(--text-body) + 2px);
+  --text-title-lg: calc(var(--text-body) + 3px);
+  --text-page: calc(var(--text-body) + 4px);
+}
+
 .tc-prompt-suggestion {
   position: absolute;
   z-index: 2;
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 22px;
+  height: var(--tc-type-composer-line);
   pointer-events: none;
   color: var(--td-text-color-secondary);
+  font-family: var(--tc-type-reading-font);
   font-size: var(--tc-type-reading-size);
-  line-height: 22px;
+  line-height: var(--tc-type-composer-line);
 }
 .tc-prompt-suggestion button {
   display: grid;
@@ -3786,8 +3833,21 @@ t-chat-sender [slot='footer-prefix'] input:focus-visible {
 }
 
 /* ===== 聊天气泡 ===== */
-.tc-bubble-user {
+:root {
   --tc-user-bubble-rgb: 236 236 236;
+  --tc-user-bubble-min-opacity: 0.75;
+}
+
+:root.dark {
+  --tc-user-bubble-rgb: 38 38 38;
+  --tc-user-bubble-min-opacity: 0.85;
+}
+
+.tc-bubble-user, .tc-bubble-assistant {
+  font-family: var(--tc-type-reading-font);
+}
+
+.tc-bubble-user {
   background-color: rgb(var(--tc-user-bubble-rgb) / var(--tc-user-bubble-opacity, 1));
   color: var(--td-text-color-primary);
   border-radius: var(--tc-radius-panel) var(--tc-radius-panel) 4px var(--tc-radius-panel);
@@ -3796,12 +3856,9 @@ t-chat-sender [slot='footer-prefix'] input:focus-visible {
   line-height: var(--tc-type-reading-line);
 }
 
-.dark .tc-bubble-user {
-  --tc-user-bubble-rgb: 38 38 38;
-}
-
 html[data-clab-glass='1'] .tc-bubble-user {
-  --tc-user-bubble-opacity: var(--clab-bubble-alpha, 1);
+  /* 只限制底色透明度，切换深浅模式时同步保护文字对比度。 */
+  --tc-user-bubble-opacity: max(var(--tc-user-bubble-min-opacity), var(--clab-raised-alpha, 1));
 }
 
 .tc-bubble-assistant {
@@ -3840,6 +3897,24 @@ html[data-clab-glass='1'] .tc-bubble-user {
   }
 }
 
+
+.tc-return-brief {
+  position: fixed;
+  z-index: 35;
+  inset: 56px 16px auto auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 8px 10px 12px;
+  max-width: min(420px, calc(100vw - 32px));
+  color: var(--tc-ink);
+  font-size: var(--text-body);
+  line-height: 1.6;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tc-return-brief { animation: tc-brief-in .22s ease-out; }
+  @keyframes tc-brief-in { from { translate: 0 -5px; opacity: 0; } }
+}
 
 .tc-msg-enter {
   animation: tc-msg-in var(--duration-slow) var(--ease-out) both;
@@ -4316,14 +4391,23 @@ html[data-clab-glass='1'] t-chat-sender {
   --td-brand-color: var(--tc-send-fill);
   --td-brand-color-hover: var(--tc-send-hover);
   --td-brand-color-active: var(--tc-send-active);
-  --td-text-color-anti: #fff;
+  --td-text-color-anti: var(--tc-send-on);
+}
+
+/* TDesign 的圆形发送键在交互时仍读取 --td-brand-color。 */
+[data-send-ready] t-chat-sender::part(t-chat__input__actions__item__wrapper):hover {
+  --td-brand-color: var(--tc-send-hover);
+}
+
+[data-send-ready] t-chat-sender::part(t-chat__input__actions__item__wrapper):active {
+  --td-brand-color: var(--tc-send-active);
 }
 
 t-chat-sender .tc-chat-task-action {
   --td-brand-color: var(--tc-send-fill);
   --td-brand-color-hover: var(--tc-send-hover);
   --td-brand-color-active: var(--tc-send-active);
-  --tc-on-brand: #fff;
+  --tc-on-brand: var(--tc-send-on);
   width: var(--td-comp-size-s);
   height: var(--td-comp-size-s);
   padding: 0;
@@ -4380,12 +4464,7 @@ t-chat-sender .tc-chat-task-action {
 
 /* 正文段落：统一正文字阶，避免段落与列表在 TDesign 默认样式下跳号。
  *
- * A113：用户反馈「正文太大、颜色太深，跟整个页面不协调」。改三处：
- *   1. **字号 15px → 14px**。15px 是「文档正文」的量级，而这里是 IM 消息流，
- *      周围（会话列表、时间戳、操作行）都是 12–13px，15px 显得独占一层。
- *      14px 与输入框的 15px 也拉开了「我打的」和「它回的」的层级差。
- *   2. ~~**颜色 primary → secondary**~~ —— **A116 已撤销，见下**。
- *   3. **行高 1.72 → 1.75**。字号降了，行高要略补，否则 14px 密成一团。
+ * 气泡、富文本和输入框跟随「外观 → 字体与字号」中的对话设置。
  *
  * ## A116：颜色改回 primary（用户明确要求）
  *
@@ -4403,6 +4482,7 @@ t-chat-sender .tc-chat-task-action {
 .chat-markdown t-chat-md-content::part(md_li),
 .chat-markdown t-chat-md-content::part(md_ul),
 .chat-markdown t-chat-md-content::part(md_ol) {
+  font-family: var(--tc-type-reading-font);
   font-size: var(--tc-type-reading-size);
   line-height: var(--tc-type-reading-line);
   color: var(--tc-markdown-ink, var(--td-text-color-primary));
@@ -4419,6 +4499,7 @@ t-chat-sender .tc-chat-task-action {
 .chat-markdown t-chat-md-content::part(md_h2),
 .chat-markdown t-chat-md-content::part(md_h3),
 .chat-markdown t-chat-md-content::part(md_h4) {
+  font-family: var(--tc-type-reading-font);
   color: var(--td-text-color-primary);
   font-weight: 650;
   line-height: 1.4;
@@ -4581,12 +4662,10 @@ t-chat-sender .tc-chat-task-action {
    这里不再保留 [data-wrap] 规则 —— 默认（块内横向滚动）即唯一行为。 */
 
 /* code：行内与块内共用。底色与代码块容器取同一值，
-   于是「行内是浅色小片、块内填满容器」两种情况都成立且无接缝。
-   A113：字号从 --text-body(16px) 降到 13px —— 原来比正文还大半号，
-   行内 code 在句子里格外跳。 */
+   于是「行内是浅色小片、块内填满容器」两种情况都成立且无接缝。 */
 .chat-markdown t-chat-md-content::part(md_code) {
-  font-family: var(--font-mono);
-  font-size: 13px;
+  font-family: var(--tc-type-code-font);
+  font-size: var(--tc-type-code-size);
   line-height: 1.6;
   color: var(--td-text-color-primary);
   background-color: var(--md-code-bg);
@@ -4619,6 +4698,7 @@ t-chat-sender .tc-chat-task-action {
 
 /* 表格 */
 .chat-markdown t-chat-md-content::part(md_table) {
+  font-family: var(--tc-type-reading-font);
   border-collapse: collapse;
   width: 100%;
   margin: 0 0 12px;
@@ -4629,9 +4709,8 @@ t-chat-sender .tc-chat-task-action {
   border: 1px solid var(--td-component-stroke);
   padding: 7px 11px;
   text-align: left;
-  /* A113：跟随正文降到 14px（原 --text-body-lg 16px）*/
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: var(--tc-type-reading-size);
+  line-height: var(--tc-type-reading-line);
 }
 
 .chat-markdown t-chat-md-content::part(md_th) {
@@ -5870,6 +5949,11 @@ t-chat-sender .tc-chat-task-action {
 :root {
   --tc-chat-column-max: 720px;
 }
+/* 整列只绘制一次内容底色。半透明窗口下，正文和输入区域不能再叠一层。 */
+[data-tc-column="chat"] {
+  background-color: var(--tc-surface-content);
+  border-radius: var(--tc-column-radius);
+}
 .tc-chat-column {
   width: 100%;
   max-width: var(--tc-chat-column-max);
@@ -6959,6 +7043,121 @@ details[open] > .tc-research-summary > svg { transform: rotate(90deg); }
 @container resources (max-width: 520px) {
   .tc-answer-links { grid-template-columns: minmax(0, 1fr); }
 }
+.tc-answer-links:has(.tc-delivery) {
+  max-width: none;
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-just-delivered] :is([data-answer-document-card], [data-image-bubble], [data-answer-image],
+      [data-chat-image-gallery]:not([data-answer-image] *, [data-image-bubble] *)) {
+    position: relative;
+    animation: tc-delivery-enter .32s ease-out var(--tc-delivery-delay);
+  }
+  [data-just-delivered] :is([data-answer-document-card], [data-image-bubble], [data-answer-image],
+      [data-chat-image-gallery]:not([data-answer-image] *, [data-image-bubble] *))::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    padding: 1.5px;
+    mask: linear-gradient(white 0 0) content-box, linear-gradient(white 0 0);
+    mask-composite: exclude;
+    background: linear-gradient(110deg, transparent 30%, var(--tc-activity-color), transparent 70%) 100% 0 / 350% 100%;
+    animation: tc-delivery-edge .95s ease-out var(--tc-delivery-delay) forwards;
+  }
+  @keyframes tc-delivery-enter { from { transform: translateY(3px) scale(.985); } }
+  @keyframes tc-delivery-edge { to { background-position: 0 0; } }
+}
+.tc-delivery {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding-inline-end: 8px;
+  background: var(--td-bg-color-container);
+  box-shadow: none;
+}
+.tc-delivery-main {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 12px;
+  text-align: start;
+  min-width: 0;
+  padding: 12px;
+  cursor: pointer;
+  border-radius: inherit;
+}
+.tc-delivery-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 50px;
+  margin-block: -4px;
+  padding-top: 6px;
+  border: 1px solid var(--tc-edge-strong);
+  border-radius: 4px 16px 4px 4px;
+  color: var(--td-text-color-primary);
+  background: var(--td-bg-color-container);
+  overflow: hidden;
+}
+.tc-delivery-icon::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 15px;
+  height: 15px;
+  border-bottom-left-radius: 4px;
+  background: var(--tc-fill-selected);
+}
+.chat-markdown t-chat-md-content::part(clab_file) {
+  color: var(--td-success-color);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.chat-markdown t-chat-md-content::part(clab_image_link) {
+  color: var(--td-brand-color);
+}
+.chat-markdown t-chat-md-content::part(clab_file):hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.tc-delivery-icon b {
+  width: 18px;
+  height: 20px;
+  text-align: center;
+  font: 800 var(--text-title-lg)/1.1 var(--font-ui);
+  background: var(--td-warning-color);
+  color: var(--td-bg-color-container);
+  clip-path: polygon(0 0, 100% 0, 91% 86%, 50% 100%, 9% 86%);
+}
+.tc-file-share { display: grid; gap: 8px; overflow-wrap: anywhere; }
+.tc-file-share .tc-list-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  font-size: var(--text-body-lg);
+}
+.tc-delivery .tc-answer-linkcard-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-body-lg);
+  font-weight: 600;
+}
+.tc-delivery-format {
+  font-size: var(--text-secondary);
+  line-height: 1.4;
+  color: var(--td-text-color-secondary);
+}
+.tc-delivery[data-status="failed"] .tc-delivery-format { color: var(--td-error-color); }
 .tc-answer-linkcard {
   display: flex;
   align-items: center;
@@ -7070,7 +7269,7 @@ details[open] > .tc-research-summary > svg { transform: rotate(90deg); }
 [data-resource-kind="sheet"] .tc-resource-cover { --ink: var(--td-success-color); }
 [data-resource-kind="slides"] .tc-resource-cover { --ink: var(--td-warning-color); }
 [data-resource-kind="archive"] .tc-resource-cover { --ink: var(--td-warning-color); }
-[data-resource-kind="audio"] .tc-resource-cover { --ink: var(--tc-send-fill); }
+[data-resource-kind="audio"] .tc-resource-cover { --ink: var(--tc-accent-btn, var(--tc-resource-audio)); }
 [data-resource-kind="text"] .tc-resource-cover { --ink: var(--td-text-color-secondary); }
 .tc-resource-page {
   position: relative;
@@ -7798,93 +7997,77 @@ details[open] > .tc-research-summary > svg { transform: rotate(90deg); }
 
 /* =====================================================================
    主题色预设（DESIGN-SYSTEM.md 1.3「主题色预设令牌」、PRODUCT.md 界面与文案）
-   默认 graphite 不写任何覆盖规则，逐像素保持原样；彩色预设只在主按钮/发送键、
-   焦点环与开关、左轨当前激活图标三类位置生效，不改全局 --td-brand-color。
+   默认 graphite 直接用中性品牌色；彩色预设只在用户气泡、主按钮/发送键、
+   焦点环与开关、左轨当前激活图标、活动地图和运行状态生效，不改全局 --td-brand-color。
    ===================================================================== */
 :root[data-accent-preset='tsinghua'] {
+  --tc-user-bubble-rgb: 240 229 245;
   --tc-accent-btn: #660874;
   --tc-accent-btn-hover: #55065f;
   --tc-accent-btn-active: #47044f;
   --tc-accent-on: #ffffff;
   --tc-accent-ring: #660874;
   --tc-accent-nav: #660874;
-  --tc-send-fill: #660874;
-  --tc-send-hover: #55065f;
-  --tc-send-active: #47044f;
 }
 :root[data-accent-preset='wechat'] {
+  --tc-user-bubble-rgb: 221 241 229;
   --tc-accent-btn: #06823f;
   --tc-accent-btn-hover: #066f37;
   --tc-accent-btn-active: #055d2e;
   --tc-accent-on: #ffffff;
   --tc-accent-ring: #06823f;
   --tc-accent-nav: #067338;
-  --tc-send-fill: #06823f;
-  --tc-send-hover: #066f37;
-  --tc-send-active: #055d2e;
 }
 :root[data-accent-preset='claude'] {
+  --tc-user-bubble-rgb: 249 230 221;
   --tc-accent-btn: #b85c3d;
   --tc-accent-btn-hover: #a34e31;
   --tc-accent-btn-active: #8f4329;
   --tc-accent-on: #ffffff;
   --tc-accent-ring: #b85c3d;
   --tc-accent-nav: #a34e31;
-  --tc-send-fill: #b85c3d;
-  --tc-send-hover: #a34e31;
-  --tc-send-active: #8f4329;
 }
 :root[data-accent-preset='ocean'] {
+  --tc-user-bubble-rgb: 226 235 254;
   --tc-accent-btn: #1d4ed8;
   --tc-accent-btn-hover: #1a43b8;
   --tc-accent-btn-active: #16369a;
   --tc-accent-on: #ffffff;
   --tc-accent-ring: #1d4ed8;
   --tc-accent-nav: #1d4ed8;
-  --tc-send-fill: #1d4ed8;
-  --tc-send-hover: #1a43b8;
-  --tc-send-active: #16369a;
 }
 
 :root.dark[data-accent-preset='tsinghua'] {
+  --tc-user-bubble-rgb: 53 39 63;
   --tc-accent-btn: #7b218f;
   --tc-accent-btn-hover: #8c29a3;
   --tc-accent-btn-active: #6c1b7d;
   --tc-accent-ring: #d6a4ea;
   --tc-accent-nav: #d29af0;
-  --tc-send-fill: #7b218f;
-  --tc-send-hover: #8c29a3;
-  --tc-send-active: #6c1b7d;
 }
 :root.dark[data-accent-preset='wechat'] {
+  --tc-user-bubble-rgb: 29 53 44;
   --tc-accent-btn: #0d7c43;
   --tc-accent-btn-hover: #0b6e3b;
   --tc-accent-btn-active: #095e32;
   --tc-accent-ring: #55d68b;
   --tc-accent-nav: #55d68b;
-  --tc-send-fill: #0d7c43;
-  --tc-send-hover: #0b6e3b;
-  --tc-send-active: #095e32;
 }
 :root.dark[data-accent-preset='claude'] {
+  --tc-user-bubble-rgb: 63 42 36;
   --tc-accent-btn: #b35637;
   --tc-accent-btn-hover: #9e4a2f;
   --tc-accent-btn-active: #8a4128;
   --tc-accent-ring: #efa084;
   --tc-accent-nav: #f0a58c;
-  --tc-send-fill: #b35637;
-  --tc-send-hover: #9e4a2f;
-  --tc-send-active: #8a4128;
 }
 :root.dark[data-accent-preset='ocean'] {
+  --tc-user-bubble-rgb: 34 49 75;
   --tc-accent-btn: #2457d6;
   --tc-accent-btn-hover: #2f66e5;
   --tc-accent-btn-active: #1d49ba;
   --tc-accent-ring: #93b4ff;
   --tc-accent-nav: #93b4ff;
-  --tc-send-fill: #2457d6;
-  --tc-send-hover: #2f66e5;
-  --tc-send-active: #1d49ba;
 }
 
 :root[data-accent-preset]:not([data-accent-preset='graphite']) .tc-btn-brand:not(.tc-send-button),

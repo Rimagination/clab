@@ -3,6 +3,7 @@
 type NativeKbSource = 'materials' | 'papers';
 
 export interface KnowledgeBinding {
+  paused?: boolean;
   id: string;
   kind: string;
   label: string;

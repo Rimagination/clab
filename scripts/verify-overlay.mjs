@@ -25,13 +25,13 @@
  *
  * 七类浮层，深浅两套主题各跑一遍：
  *   1. 通讯录 · 悬浮名片（hover）
- *   2. 通讯录 · 「添加」下拉
+ *   2. 通讯录 · 获取 Agent 弹窗
  *   3. 通讯录 · Agent 资料弹窗
  *   4. 消息页 · 会话右键菜单
  *   5. 消息页 · 聊天头部「更多」下拉
- *   6. 群聊 · 群设置滑出面板 + 群消息设置下拉
+ *   6. 群聊 · 群设置滑出面板
  *   7. 设置页 · 修改备注 / 删除确认
- * 外加 TDesign 的 `.t-popup__content`（模型选择下拉）。
+ * 外加输入框的 Agent、模型、群聊成员选择卡片。
  *
  * 运行：node scripts/verify-overlay.mjs（需先 npm run build）
  */
@@ -41,7 +41,7 @@ import { extname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_VERIFY_DIST || join(ROOT, 'dist');
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -180,10 +180,11 @@ async function open(page, path) {
 const MEASURE = sel => {
   const alphaOf = c => {
     if (!c) return 0;
-    const m = c.match(/rgba?\(([^)]*)\)/);
-    if (!m) return 0;
-    const parts = m[1].split(/[,/]/).map(s => s.trim()).filter(Boolean);
-    return parts.length >= 4 ? Number(parts[3]) : 1;
+    // 用 rgb(from …) 设为实色时，Chromium 会返回 color(srgb …)。
+    if (!/^(?:rgba?|color)\(/.test(c)) return 0;
+    const value = c.slice(c.indexOf('(') + 1, -1);
+    const alpha = value.includes('/') ? value.split('/')[1] : value.split(',')[3];
+    return alpha === undefined ? 1 : Number(alpha);
   };
   const el = document.querySelector(sel);
   if (!el) return { sel, found: false };
@@ -206,6 +207,7 @@ const MEASURE = sel => {
     effAlpha: Number((1 - inv).toFixed(3)),
     chain,
     bg: cs.backgroundColor,
+    alpha: alphaOf(cs.backgroundColor),
     backdrop: cs.backdropFilter,
     rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
     text: (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 24),
@@ -258,15 +260,29 @@ for (const dark of [false, true]) {
     await page.waitForTimeout(300);
   }
 
-  // ── 2. 通讯录 ·「添加」下拉 ──
+  // ── 2. 通讯录 · 获取 Agent 弹窗 ──
   {
-    await page.getByRole('button', { name: '添加' }).click();
-    await page.waitForTimeout(450);
-    // 这个下拉以前没挂 .tc-glass，底是 --td-bg-color-container（会归零）
-    await expectOverlay(page, `${tag} · 「添加」下拉`, '.tc-glass.absolute.z-30');
+    await page.locator('[data-contacts-get-agents]').click();
+    await page.locator('[data-get-agents]').waitFor();
+    await expectOverlay(page, tag + ' · 获取 Agent 弹窗', '[data-get-agents]');
     await page.keyboard.press('Escape');
     await page.mouse.click(700, 700);
     await page.waitForTimeout(300);
+  }
+
+  // 选择卡片直接覆盖正文，单独检查面板本身，避免祖先底色掩盖透字问题。
+  for (const [id, trigger, menu, label] of [
+    ['s1', '[data-chat-agent-switch]', '.chat-choice-popup .t-popup__content', 'Agent 选择'],
+    ['s1', '[data-composer-model]', '[data-model-popup]', '模型选择'],
+    ['s2', null, '[data-composer-mentions]', '群聊成员和模型'],
+  ]) {
+    await open(page, '/chat/' + id + '?glass=1');
+    if (trigger) await page.locator(trigger).click();
+    else await page.locator('t-chat-sender textarea').fill('@');
+    const panel = page.locator(menu);
+    await panel.waitFor();
+    const { alpha, bg } = await page.evaluate(MEASURE, menu);
+    ok(alpha >= 0.98, tag + ' · ' + label + '面板不透明度至少 98%', bg);
   }
 
   // ── 3. 消息页 · Agent 资料弹窗 ──
@@ -328,8 +344,11 @@ for (const dark of [false, true]) {
     }
   }
 
-  // ── 6. 群聊 · 群设置滑出面板 + 群消息设置下拉 ──
+  // ── 6. 群聊 · 群设置滑出面板 ──
   {
+    // 桌面宽屏为并排布局，低于 1024px 时才会覆盖聊天内容。
+    const desktop = page.viewportSize();
+    await page.setViewportSize({ ...desktop, width: 945 });
     await page.getByText('三剑客', { exact: false }).first().click().catch(() => {});
     await page.waitForTimeout(900);
     const gear = page.locator('[data-titlebar] [data-chat-more][data-right-panel-toggle]').first();
@@ -338,21 +357,10 @@ for (const dark of [false, true]) {
       await page.waitForTimeout(700);
       await expectOverlay(page, `${tag} · 群设置面板`, '[data-group-settings] [role="dialog"]');
       await page.screenshot({ path: join(OUT, `overlay-panel-${dark ? 'dark' : 'light'}.png`) });
-      const trig = page.locator('[data-notify-trigger]').first();
-      if (await trig.count()) {
-        await trig.click();
-        await page.waitForTimeout(450);
-        await expectOverlay(page, `${tag} · 群消息设置下拉`, '[role="listbox"]');
-        // 下拉是自定义的，Esc 不归它管 —— 再点一次触发器才收得掉。
-        // 不收掉的话它会盖住面板底部的「删除聊天记录」，下一段点击会被它拦住。
-        await trig.click();
-        await page.waitForTimeout(350);
-      } else {
-        ok(false, `${tag} · 群消息设置：找不到入口`);
-      }
     } else {
       ok(false, `${tag} · 群设置面板：找不到入口`);
     }
+    await page.setViewportSize(desktop);
   }
 
   // ── 7. 修改备注弹窗 / 删除聊天记录确认框 ──

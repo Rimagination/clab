@@ -156,16 +156,15 @@ try {
   assert.equal(await input.inputValue(), '只属于 B 的草稿');
 
   await open('g');
-  const target = page.locator('[data-group-model-trigger]');
-  await target.click();
-  const picker = page.getByRole('dialog', { name: '指定回复成员和模型' });
+  await input.fill('@');
+  const picker = page.locator('[data-composer-mentions]');
   await picker.getByRole('button', { name: '选择 WorkBuddy 的模型' }).click();
   await picker.getByRole('button', { name: '默认模型' }).click();
-  await target.getByText('WorkBuddy', { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), '@WorkBuddy ');
   await open('g2');
-  await target.getByText('智能协作', { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), '');
   await open('g');
-  await target.getByText('WorkBuddy', { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), '@WorkBuddy ');
   console.log('✓ 桌面会话往返时文字、附件和指定回复成员分别归到原会话');
   await desktop.close();
 

@@ -27,6 +27,31 @@ function shortTarget(value: string) {
   return line.length > 30 ? line.slice(0, 29) + '…' : line;
 }
 
+const COMMAND_PREFIXES = [
+  /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+[\w:.-]+|test|build|install|lint|dev)(?=\s|$)/i,
+  /^git\s+(?:diff|status|log|show|fetch|pull|branch|add|commit|push)(?=\s|$)/i,
+  /^(?:npx\s+)?(?:pytest|vitest|jest|tsc|eslint)(?=\s|$)/i,
+  /^(?:cargo|go)\s+(?:test|check|build|run)(?=\s|$)/i,
+  /^(?:node|python3?|tsx)\s+[\w./\\-]+\.(?:py|[cm]?[jt]s)(?=\s|$)/i,
+];
+
+/** Keep launchers and command arguments out of the collapsed activity line. */
+export function liveToolLabel(block: ToolBlock, t: Translate): string {
+  if (block.name?.toLowerCase() === 'imagegeneration') return t('chat.status.image');
+  const description = text(block.input?.description).replace(/\s+/g, ' ');
+  if (description) return description;
+  const command = text(block.input?.command ?? block.input?.cmd);
+  if (command) {
+    const body = commandBody(command).trim();
+    // Only show recognizable command prefixes. Full commands remain in the step detail.
+    for (const pattern of COMMAND_PREFIXES) {
+      const prefix = pattern.exec(body);
+      if (prefix) return t('chat.flow.runningCommand', { command: prefix[0] });
+    }
+  }
+  return t('chat.flow.currentStep', { step: describeToolStep(block, command, t) });
+}
+
 function describeCommand(command: string, t: Translate): string {
   const script = commandBody(command).replace(/^['"]|['"]$/g, '').trim();
   const operation = (label: MessageKey, target: string) =>
@@ -49,8 +74,7 @@ function describeCommand(command: string, t: Translate): string {
     }
     if (/kb\\?\.sqlite|知识库|knowledge/i.test(script)) return t('chat.flow.step.findKnowledge');
     if (/dataDir|chat\\?\.db/i.test(script)) return t('chat.flow.step.findDatabase');
-    const query = /\s(?:'([^']+)'|"([^"]+)")/.exec(script);
-    return query ? operation('chat.flow.step.searchCode', query[1] ?? query[2]) : t('chat.flow.step.searchCode');
+    return t('chat.flow.step.searchCode');
   }
   if (/\bsqlite3\b/i.test(script) && /\bexecute\s*\(/i.test(script)) {
     if (/\bpragma\b|\bsqlite_master\b/i.test(script)) return t('chat.flow.step.databaseSchema');
@@ -77,7 +101,10 @@ export function describeToolStep(block: ToolBlock, command: string, t: Translate
   const name = block.name?.toLowerCase() ?? '';
   const path = toolPathOf(input);
   const action = t(FILE_VERBS[name] ?? TOOL_VERBS[name] ?? 'chat.trace.verb.call');
-  const target = path ? baseName(path) : text(input?.query ?? input?.pattern ?? input?.url ?? input?.skill);
+  let target = path ? baseName(path) : text(input?.skill);
+  if (!target && input?.url) {
+    try { target = new URL(text(input.url)).hostname; } catch { /* Show only the tool name. */ }
+  }
   const label = target || block.name;
   return label ? t('chat.flow.stepTarget', { action, target: shortTarget(label) }) : action;
 }

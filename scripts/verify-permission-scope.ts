@@ -26,7 +26,8 @@
 import './lib/temp-data-dir.js';
 import { readFileSync } from 'node:fs';
 import { AsyncQueue, PendingReplies } from '../server/agents/channel.js';
-import { createCanUseToolBridge, type ApprovalMemory } from '../server/agents/adapters/sdkApproval.js';
+import { createCanUseToolBridge, SessionApprovals, type ApprovalMemory } from '../server/agents/adapters/sdkApproval.js';
+import { savePermissionRules } from '../server/permission-rules.js';
 import { AcpAdapter } from '../server/agents/adapters/acp.js';
 import { RunProjector } from '../server/agents/projector.js';
 import {
@@ -131,7 +132,7 @@ section('[B] permission-grants：真实 SQLite 上的增删查与缓存');
 // ============= [C] SDK 审批桥：有授权不弹卡，门禁仍在最前 =============
 
 /** 造一套桥接依赖。queue 由测试 drain 成数组，便于断言「发了什么事件」。 */
-function makeBridge(agentId: string | undefined, memory?: ApprovalMemory) {
+function makeBridge(agentId: string | undefined, memory?: ApprovalMemory, mode: SendContext['permissionMode'] = 'default') {
   const queue = new AsyncQueue<AgentEvent>();
   const replies = new PendingReplies<PermissionDecision>();
   const events: AgentEvent[] = [];
@@ -141,7 +142,7 @@ function makeBridge(agentId: string | undefined, memory?: ApprovalMemory) {
   const ctx = {
     sessionId: 's1',
     prompt: 'test',
-    permissionMode: 'default',
+    permissionMode: mode,
     cwd: process.cwd(),
   } as SendContext;
   const mem: ApprovalMemory = memory ?? { allow: new Set(), deny: new Set() };
@@ -167,6 +168,22 @@ const countOf = (events: AgentEvent[], type: string) =>
 
 /** 等队列 drain 跑完一轮微任务 + 宏任务 */
 const flush = () => new Promise<void>(r => setTimeout(r, 0));
+
+{
+  const sessions = new SessionApprovals();
+  const old = sessions.forTurn('s1');
+  old.allow.add('Bash');
+  ok(sessions.forTurn('s1', 'default').allow.has('Bash'), '同一档权限保留会话授权');
+  const edit = sessions.forTurn('s1', 'acceptEdits');
+  old.allow.add('Edit');
+  ok(!edit.allow.size && !sessions.forTurn('s1', 'default').allow.size, '切换权限后旧授权和迟到的答复不进入新回合');
+  const { bridge, events } = makeBridge(undefined, edit, 'acceptEdits');
+  eq((await bridge('Edit', { file_path: 'fixture.txt' })).behavior, 'allow', '自动编辑允许文件编辑');
+  eq(countOf(events, 'permission_request'), 0, '自动编辑不弹文件编辑审批');
+  const full = makeBridge(undefined, undefined, 'bypassPermissions');
+  eq((await full.bridge('Bash', { command: 'echo fixture' })).behavior, 'allow', '完全访问自动处理普通命令');
+  eq(countOf(full.events, 'permission_request'), 0, '完全访问没有普通审批卡');
+}
 
 section('[C] SDK 审批桥（生产代码）：授权命中不弹卡，门禁仍然最前');
 {
@@ -292,13 +309,13 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   const manual = { fullAccess: false, clabTools: false };
   internal.turnPermissions.set('acp-s', manual);
 
-  const ask = (id: number, toolTitle: string, options: unknown) =>
+  const ask = (id: number, toolTitle: string, options: unknown, command = 'ls') =>
     internal.handleServerRequest({
       method: 'session/request_permission',
       id,
       params: {
         sessionId: 'acp-s',
-        toolCall: { toolCallId: `t${id}`, kind: 'execute', title: toolTitle, rawInput: { command: 'ls' } },
+        toolCall: { toolCallId: `t${id}`, kind: 'execute', title: toolTitle, rawInput: { command } },
         options,
       },
     });
@@ -323,7 +340,7 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   eq(responses.length, 1, '命中即回 RPC');
   const sel = (responses[0]?.result as { outcome?: { outcome?: string; optionId?: string } })?.outcome;
   eq(sel?.outcome, 'selected', 'outcome 是 selected（协议的正常 allow 应答路径，不是 cancelled）');
-  ok(sel?.optionId === 'o1' || sel?.optionId === 'o2', `回选的是 allow 档：${sel?.optionId}`);
+  eq(sel?.optionId, 'o1', '持久授权也只回选原生单次许可');
   const note = events.find(e => e.type === 'note') as { text?: string } | undefined;
   ok(!!note?.text?.includes('acp-agent：执行命令'), `轨迹叙述写明 agent 与工具：${note?.text ?? '(无)'}`);
 
@@ -351,11 +368,25 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   internal.turnPermissions.set('acp-s', { ...manual, fullAccess: true });
   ask(6, '临时工具', ACP_OPTIONS.filter(o => o.kind !== 'allow_once'));
   await flush();
-  eq(countOf(events, 'permission_request'), 4, '全放行没有单次允许选项时不能选择永久授权');
+  eq(countOf(events, 'permission_request'), 3, '全放行没有单次允许选项时不能选择永久授权');
   ask(7, '未知协议', [{ optionId: 'other', name: 'Allow for workspace' }]);
   await flush();
-  eq(countOf(events, 'permission_request'), 5, '无法确认单次授权语义时不根据按钮文字自动同意');
-  eq(responses.length, 2, '等待用户手动确认，不替用户选永久授权');
+  eq(countOf(events, 'permission_request'), 3, '无法确认单次授权语义时不根据按钮文字自动同意');
+  eq(responses.length, 4, '无可用选项时自动拒绝或取消');
+  eq((responses[2].result as any).outcome.optionId,'o3','只有永久允许时明确拒绝本次');
+  eq((responses[3].result as any).outcome.outcome,'cancelled','没有单次拒绝时取消');
+  savePermissionRules([{tool:'Bash', decision:'allow'}, {tool:'Bash',match:'private',decision:'deny'}]);
+  try {
+    ask(8, '执行命令', ACP_OPTIONS, 'ls private');
+    ask(9, '执行命令', ACP_OPTIONS, 'rm -rf /');
+    internal.turnPermissions.set('acp-s', manual);
+    ask(10, '浏览目录', ACP_OPTIONS);
+    await flush();
+    eq(responses.slice(4).map(r => (r.result as any).outcome.optionId).join(','), 'o3,o3,o1',
+      'ACP 完全访问遵守用户禁止与高危拦截，默认模式按命令允许规则批准一次');
+  } finally {
+    savePermissionRules([]);
+  }
 }
 
 // ============= [E] 投影器：note 块 + 落库元数据 =============
@@ -424,8 +455,7 @@ section('[F] 源码契约：查表顺序、落库键来源、选择器条件渲�
   ok(aWhitelist > -1 && aGrant > -1 && aPush > -1, 'ACP 的三个判定点都在');
   ok(aGrant > aWhitelist, 'ACP 查表在场景白名单之后');
   ok(aGrant < aPush, 'ACP 命中时永远不会走到弹卡（查表在 push 之前）');
-  ok(/selectAcpOption\(options, \{ behavior: 'allow' \}\)/.test(acpSrc),
-    '自动放行走协议的正常 allow 应答路径（selectAcpOption 复用，不另造回包）');
+  ok(acpSrc.includes("once('allow_once')") && acpSrc.includes('reply(allow)'), '自动放行只走单次授权应答路径');
 
   // F3 CLI：门禁 → 持久授权 → 弹卡（公共路径上的同一把尺子）。
   const cliSrc = src('../server/agents/adapters/cli.ts');

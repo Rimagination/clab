@@ -117,6 +117,11 @@ const ACP_KIND_CATEGORY: Record<string, ToolCategory> = {
   other: 'meta',
 };
 
+/** The SDK and the bidirectional CLI use these built-in tool names. */
+export function isFileEdit(toolName: string): boolean {
+  return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName);
+}
+
 /** ACP 的工具授权请求 → 放行判定 */
 export function decideAcpToolAccess(
   allowed: readonly ScenarioTool[] | undefined,

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { Server, Cable, ChevronLeft, Database, Info, KeyRound, Layers, Lightbulb, MessageSquare,
+import { Archive, Server, Cable, ChevronLeft, Database, FlaskConical, Info, KeyRound, Layers, Lightbulb, MessageSquare,
   MonitorSmartphone, Palette, PanelsTopLeft, Search, Settings2, Shield, X, type LucideIcon } from 'lucide-react';
 import { useTranslation, type MessageKey } from '../i18n';
 import { EnumSelect } from './EnumSelect';
 import { useOverflowY } from '../hooks/useOverflowY';
+import { desktopMonitor } from '../monitor/bridge';
 
 type Target = { label: MessageKey; selector: string; terms: string };
 function target(label: MessageKey, selector: string, terms: string): Target {
@@ -21,13 +22,21 @@ const groups = [
     section('profile', Settings2, [
       target('settings.profile.nickname', '[data-profile] .settings-identity', '昵称 我的资料 profile nickname'),
       target('settings.profile.avatar', '[data-profile] details', '头像 上传 avatar upload'),
-      target('settings.closeBehavior.label', '[data-close-behavior-setting]', '关闭 窗口 退出 托盘 最小化 tray exit window'),
+      target('settings.closeBehavior.label', '[data-close-behavior-setting]', '关闭 窗口 退出 托盘 悬浮窗 悬浮球 悬浮条 最小化 tray exit window'),
+      ...(desktopMonitor?.preferences ? [
+        target('settings.fold.label', '[data-minimize-setting]', '最小化 任务栏 悬浮球 悬浮条 托盘 minimize bar ball tray'),
+        target('settings.fold.edge', '[data-edge-setting]', '贴边 隐藏 吸附 悬浮球 edge hide'),
+      ] : []),
+      ...(desktopMonitor?.startupMode ? [target('settings.launch.label', '[data-startup-setting]', '启动模式 完整 协同 轻量 悬浮条 startup launch full combined lightweight')] : []),
+      ...(desktopMonitor ? [target('settings.monitor', '[data-monitor-setting]', '桌面 悬浮条 监控 任务 托盘 HUD desktop monitor')] : []),
+      ...(desktopMonitor?.createShortcut ? [target('settings.launch.shortcut', '[data-lightweight-shortcut]', '轻量模式 桌面快捷方式 lightweight desktop shortcut')] : []),
       target('settings.linkOpen.label', '[data-link-open-setting]', '链接 浏览器 网页 browser link'),
       target('settings.shortcuts', '[data-shortcuts]', '快捷键 全局搜索 键盘 keyboard bindings shortcuts'),
     ]),
     section('appearance', Palette, [
       target('settings.theme', '[data-themes]', '深色 浅色 系统 明暗 theme dark light'),
       target('settings.appearance.accentPreset', '[data-accent-cards]', '主题色 颜色 石墨 紫藤 竹青 赤陶 深海 accent color'),
+      target('settings.type.title', '[data-typography]', '字号 字体 大小 文字 气泡 聊天 对话 正文 代码 界面 行距 行高 font size type spacing chat code'),
       target('settings.interfaceLanguage.label', '[data-interface-language-setting]', '语言 中文 英文 language locale'),
       target('settings.answerLanguage.label', '[data-answer-language-setting]', '语言 中文 英文 reply language'),
       target('settings.transparency.label', '[data-transparency]', '透明 玻璃 transparency opacity'),
@@ -41,10 +50,10 @@ const groups = [
     section('workspace', PanelsTopLeft, [
       target('settings.panes', '[data-pane-widths]', '面板 侧栏 列表 宽度 sidebar width layout'),
       target('sched.title', '[data-schedules-entry]', '定时 计划 自动化 schedule cron automation'),
-      target('nav.extensions', '[data-extensions-entry]', '技能 插件 工具 skills mcp tools extensions'),
+      target('nav.extensions', '[data-extensions-entry]', '技能 插件 工具 skills mcp tools extensions EasyRAG 研究工作台'),
       target('organize.automatic', '[data-auto-organize]', '会话 自动归档 空闲 工作树 清理 PR settle archive cleanup'),
-      target('chat.history.archived', '[data-archived-chats]', '会话 归档 恢复 archive threads'),
     ]),
+    section('archived', Archive),
   ] },
   { key: 'models', items: [
     section('login', KeyRound, [
@@ -56,7 +65,7 @@ const groups = [
       target('sharedProvider.title', '[data-shared-provider-settings]', '共享 服务商 provider openai anthropic deepseek API 套餐 第三方'),
       target('service.manage', '[data-service-list]', '助手绑定 使用助手 直接对话 Claude Code Codex Pi ZCode agent bindings'),
       target('service.fallback', '[data-service-fallback]', '自动 备用 fallback'),
-      target('settings.login.method4', '[data-provider-add]', '自定义 厂商 直接对话 provider base url'),
+      target('service.add', '[data-provider-add]', '添加服务 预设 自定义 厂商 直接对话 百炼 火山方舟 智谱 小米 套餐 provider base url token plan coding plan'),
     ]),
     section('models', Layers, [
       target('settings.models.title', '[data-model-catalog]', '模型 刷新 缓存 refresh catalog'),
@@ -67,7 +76,15 @@ const groups = [
     section('memory', Lightbulb),
     section('knowledge', Database, [
       target('settings.kb.indexTitle', '[data-kb-index-section]', '索引 回填 重建 index rebuild'),
-      target('settings.kb.sourcesTitle', '[data-kb-sources-section]', '知识库 资料源 rag sources'),
+      target('settings.kb.page.sources', '[data-kb-sources-section]', '知识库 资料源 sources'),
+      target('settings.kb.addSourceTitle', '.kb-source-catalog', '文件夹 笔记 文献 PDF'),
+      target('settings.kb.kind.zotero', '[data-kb-kind="zotero"]', 'zotero.sqlite'),
+      target('settings.kb.kind.endnote', '[data-kb-kind="endnote"]', '.enl'),
+      target('settings.kb.kind.mendeley', '[data-kb-kind="mendeley"]', 'Mendeley Desktop'),
+      target('settings.kb.kind.citavi', '[data-kb-kind="citavi"]', '.ctv6'),
+      target('settings.kb.kind.notion', '[data-kb-kind="notion"]', 'notion.db'),
+      target('settings.kb.kind.obsidian', '[data-kb-kind="obsidian"]', 'Obsidian Markdown'),
+      target('settings.kb.kind.feishu', '[data-kb-kind="feishu"]', '飞书 应用密钥 只读授权 Feishu Lark App ID App Secret'),
       target('settings.kb.scopeTitle', '[data-kb-policy-section]', '知识库 范围 检索 scope'),
       target('settings.kb.excludedTitle', '[data-kb-excluded-section]', '知识库 排除 恢复 excluded'),
       target('settings.kb.toolTitle', '[data-kb-tool-section]', '知识库 主动检索 agent tools'),
@@ -86,6 +103,9 @@ const groups = [
     section('channels', Cable, [
       target('wechatSettings.title', '[data-wechat-binding]', '微信 私人助理 wechat'),
       target('settings.collab.interop', '[data-interop]', '多机协作 节点 互联 a2a agent'),
+    ]),
+    section('labs', FlaskConical, [
+      target('settings.labs.evaluation', '[data-team-lab]', '评测 历史评测 四组 对照 盲评 评分 协作 实验室 labs team evaluation benchmark'),
     ]),
     section('about', Info, [
       target('settings.about.groupAbout', '[data-about-version-line]', '更新 版本 反馈 日志 update version feedback'),

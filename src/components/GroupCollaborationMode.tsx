@@ -1,34 +1,34 @@
 import { useState } from 'react';
-import { groupModeSkill } from '../group-mode-skills';
 import { useTranslation } from '../i18n';
 import { groupModeLabel, type OrchestrationMode } from '../types';
 import { GroupModePicker } from './GroupModePicker';
-import { SettingDisclosure } from './SettingDisclosure';
 
-export function GroupCollaborationMode({ mode, onChange }: {
+export function GroupCollaborationMode({ mode, onChange, advanced, disabled, autoReview }: {
   mode: OrchestrationMode;
-  onChange: (mode: OrchestrationMode) => void;
+  onChange: (mode: OrchestrationMode) => Promise<boolean>;
+  advanced?: boolean;
+  autoReview?: boolean;
+  disabled?: boolean;
 }) {
-  const en = useTranslation().locale === 'en';
+  const { locale, t } = useTranslation();
+  const en = locale === 'en';
   const [preview, setPreview] = useState<OrchestrationMode | null>(null);
-  const candidate = preview ?? mode;
-  const skill = groupModeSkill(candidate);
-
-  return <section aria-label={en ? 'Collaboration mode' : '协作模式'} className="clab-setting-surface">
-    <GroupModePicker mode={candidate} saved={mode} onChange={setPreview} />
-    {!!skill?.sections.length && <SettingDisclosure className="px-1" label={en ? 'View mode rules' : '查看模式规则'}>
-      <dl className="space-y-2 text-caption text-[var(--td-text-color-secondary)]" data-group-mode-skill={skill.name}>
-        {skill.sections.map(section => <div key={section.title}>
-          <dt className="font-medium text-[var(--td-text-color-primary)]">{section.title}</dt>
-          <dd className="mt-0.5 whitespace-pre-line leading-relaxed">{section.instruction}</dd>
-        </div>)}
-      </dl>
-    </SettingDisclosure>}
-    {candidate !== mode && <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--tc-edge)] px-3.5 py-2">
-      <span className="text-caption text-[var(--td-text-color-secondary)]">{en ? 'Current mode' : '当前使用'} {groupModeLabel(mode, en)}</span>
+  const [saving, setSaving] = useState(false);
+  async function apply() {
+    if (!preview || saving) return;
+    setSaving(true);
+    try {
+      if (await onChange(preview)) setPreview(null);
+    } finally { setSaving(false); }
+  }
+  return <section aria-label={advanced ? (en ? 'Preferred method' : '指定方式') : t('newGroup.workMode')}
+    data-mode-preview={!advanced && preview && preview !== mode ? '' : undefined} className="clab-setting-surface">
+    <GroupModePicker mode={preview ?? mode} saved={mode} onChange={setPreview} advanced={advanced} autoReview={autoReview} />
+    {preview && preview !== mode && <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--tc-edge)] px-3.5 py-2">
+      <span className="text-caption text-[var(--td-text-color-secondary)]">{en ? 'Currently using' : '当前使用'} {groupModeLabel(mode, en)}</span>
       <div className="flex gap-2">
-        <button type="button" className="tc-btn-secondary" onClick={() => setPreview(null)}>{en ? 'Cancel' : '取消'}</button>
-        <button type="button" className="tc-btn-brand" onClick={() => { onChange(candidate); setPreview(null); }}>{en ? 'Switch mode' : '切换模式'}</button>
+        <button type="button" className="tc-btn-secondary" disabled={saving} onClick={() => setPreview(null)}>{en ? 'Cancel' : '取消'}</button>
+        <button type="button" className="tc-btn-brand" disabled={saving || disabled} onClick={() => void apply()}>{en ? 'Apply' : '确认切换'}</button>
       </div>
     </div>}
   </section>;

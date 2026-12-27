@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { MessagePlugin, Switch } from 'tdesign-react';
-import type { ProviderView } from '../../shared/shared-providers';
+import { activeModels, type ProviderView } from '../../shared/shared-providers';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
 import { EnumSelect } from './EnumSelect';
@@ -14,6 +14,7 @@ export function PromptSuggestionSetting() {
   const { t } = useTranslation();
   const [prefs, setPrefs] = useState<Preferences>();
   const [providers, setProviders] = useState<ProviderView[]>([]);
+  const [automatic, setAutomatic] = useState<{ id?: string; model?: string }>();
   const [failed, setFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   useEffect(() => {
@@ -23,7 +24,9 @@ export function PromptSuggestionSetting() {
       if (!res.ok) throw new Error();
       return res.json();
     };
-    void Promise.all([get('/api/preferences'), get('/api/shared-providers')]).then(([settings, services]) => {
+    void Promise.all([get('/api/preferences'), get('/api/shared-providers'),
+      get('/api/prompt-suggestions/automatic').catch(() => ({}))]).then(([settings, services, selected]) => {
+      setAutomatic(selected);
       setProviders(services.providers ?? []);
       setPrefs(settings);
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
@@ -48,10 +51,17 @@ export function PromptSuggestionSetting() {
   if (failed) return <p role="alert">{t('settings.suggestions.failed')}</p>;
   if (!prefs) return null;
   const enabled = prefs.promptSuggestionsEnabled !== false;
-  const provider = prefs.promptSuggestionProviderId ?? '';
+  const provider = prefs.promptSuggestionProviderId ?? 'auto';
+  const predicted = providers.find(p => p.id === automatic?.id);
+  const autoHint = predicted ? [predicted.name, automatic?.model].filter(Boolean).join(' ') : t('settings.suggestions.same');
   const options = [
-    { value: '', label: t('settings.suggestions.same') },
-    ...providers.map(p => ({ value: p.id, label: p.name, hint: p.model })),
+    { value: 'auto', label: t('settings.suggestions.auto'), hint: autoHint },
+    { value: 'current', label: t('settings.suggestions.same') },
+    ...providers.map(p => {
+      const enabled = activeModels(p).length > 0;
+      return { value: p.id, label: p.name, disabled: !enabled,
+        hint: enabled ? p.model || t('settings.suggestions.auto') : t('service.noneActive') };
+    }),
   ];
   if (!options.some(o => o.value === provider)) options.push({ value: provider, label: t('settings.suggestions.missing') });
   return (
@@ -69,13 +79,14 @@ export function PromptSuggestionSetting() {
         {enabled && <div className="clab-setting-row">
           <div className="clab-setting-row__text">
             <h3 className="clab-setting-row__heading">{t('settings.suggestions.source')}</h3>
-            <p className="clab-setting-row__hint">{t('settings.suggestions.privacy')}</p>
+            {provider === 'auto' && <p className="clab-setting-row__hint break-words">{autoHint}</p>}
+            <p className="clab-setting-row__hint">{provider === 'current'
+              ? t('settings.suggestions.restricted') : t('settings.suggestions.privacy')}</p>
           </div>
           <div className="clab-setting-row__control">
-            {options.length === 1 ? <span className="text-secondary">{options[0].label}</span> :
             <EnumSelect label={t('settings.suggestions.source')} size="field" showHints value={provider}
-              options={options} disabled={saving || options.length === 1}
-              onChange={value => void save({ promptSuggestionProviderId: value || null })} />}
+              options={options} disabled={saving}
+              onChange={value => void save({ promptSuggestionProviderId: value })} />
           </div>
         </div>}
       </div>

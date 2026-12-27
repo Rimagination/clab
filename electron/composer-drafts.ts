@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { recordStartup, startupErrorFields } from './startup-log.js';
 
-const draftKey = /^clab\.(conversationDraft|savedDrafts|draftFiles|draftSession)\.[\w-]{1,120}$/;
+const draftKey = /^clab\.(conversationDraft|savedDrafts|draftFiles|draftSession|turnEdit)\.[\w-]{1,120}$/;
 const legacyKey = /^clab\.(conversationDraft|savedDrafts)\.[\w-]{1,120}$/;
 
 function previousPorts(dir: string): number[] {

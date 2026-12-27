@@ -217,6 +217,12 @@ export function registerSource(
   return true;
 }
 
+/** 只撤销一个入口的登记。多个助手可以指向同一条物理路径。 */
+export function forgetSource(itemId: string, agentId: string, sourcePath: string): void {
+  db.prepare('DELETE FROM extension_source WHERE item_id = ? AND agent_id = ? AND path = ?')
+    .run(itemId, agentId, sourcePath);
+}
+
 /** 本次扫描没见到的来源要清掉，否则「N 处重复」会永远显示旧数字 */
 export function pruneSources(itemId: string, seenPaths: readonly string[]): void {
   const keep = new Set(seenPaths);

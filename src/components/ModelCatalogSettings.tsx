@@ -1,3 +1,4 @@
+import { modelName, modelSourceHints, uniqueCatalogModels } from '../modelPresentation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, MessagePlugin } from 'tdesign-react';
 import { ChevronDown, RefreshCw } from 'lucide-react';
@@ -5,6 +6,8 @@ import { useTranslation, type MessageKey, type Translate } from '../i18n';
 import { api } from '../api';
 import { AgentAvatar } from './AgentAvatar';
 import { ModelAvatar } from './ModelAvatar';
+import { agentCatalogKey } from '../agentModels';
+import type { RegisteredAgent } from '../types';
 
 /**
  * 「模型清单」设置分区。
@@ -58,6 +61,7 @@ const CATALOG_AGENTS: Array<{
   { id: 'qoder', label: 'Qoder', source: 'qodercli --list-models', sourceKey: 'settings.models.sourceCli' },
   { id: 'qoder-cn', label: 'Qoder CN', source: 'qoderclicn --list-models', sourceKey: 'settings.models.sourceCli' },
   { id: 'codex', label: 'Codex', source: 'codex debug models', sourceKey: 'settings.models.sourceCli' },
+  { id: 'gemini', label: 'Gemini', source: 'gemini models list --output-format json', sourceKey: 'settings.models.sourceCli' },
   { id: 'cursor', label: 'Cursor', source: 'cursor-agent models', sourceKey: 'settings.models.sourceCli' },
   { id: 'pi', label: 'Pi', source: 'pi --list-models', sourceKey: 'settings.models.sourceCli' },
 ];
@@ -67,6 +71,7 @@ const LABELS: Record<string, string> = {
   qoder: 'Qoder',
   'qoder-cn': 'Qoder CN',
   codex: 'Codex',
+  gemini: 'Gemini',
   cursor: 'Cursor',
   pi: 'Pi',
   workbuddy: 'WorkBuddy',
@@ -87,6 +92,7 @@ function relTime(ts: number, t: Translate): string {
 }
 
 interface ModelCatalogSettingsProps {
+  agents?: RegisteredAgent[];
   /** 刷新成功后通知父级重取模型列表（否则模型菜单还是旧的） */
   onRefreshed?: () => void;
 }
@@ -94,6 +100,7 @@ interface ModelCatalogSettingsProps {
 interface ModelNameEntry {
   modelId: string;
   name: string;
+  providerName?: string;
   verified?: boolean;
 }
 
@@ -103,7 +110,7 @@ interface DetailState {
   models: ModelNameEntry[] | null;
 }
 
-export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps) {
+export function ModelCatalogSettings({ agents, onRefreshed }: ModelCatalogSettingsProps) {
   const { t } = useTranslation();
   const [data, setData] = useState<CatalogSummary | null>(null);
   const [loading, setLoading] = useState(true);
@@ -116,23 +123,29 @@ export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps)
   // 展开时才拉一次，刷新后整块作废；epoch 防止刷新后旧请求写回新状态。
   const [details, setDetails] = useState<Record<string, DetailState>>({});
   const detailEpoch = useRef(0);
+  const rosterKey = CATALOG_AGENTS.map(({ id }) => agentCatalogKey(agents?.find(a => a.id === id))).join();
 
   const load = useCallback(async () => {
+    const epoch = detailEpoch.current;
     try {
       const res = await api.get('/api/model-catalog');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setData((await res.json()) as CatalogSummary);
+      const summary = await res.json() as CatalogSummary;
+      if (epoch !== detailEpoch.current) return;
+      setData(summary);
       setError(null);
     } catch (err) {
-      setError((err as Error).message || t('settings.models.loadFailedShort'));
+      if (epoch === detailEpoch.current) setError((err as Error).message || t('settings.models.loadFailedShort'));
     } finally {
-      setLoading(false);
+      if (epoch === detailEpoch.current) setLoading(false);
     }
   }, [t]);
 
   useEffect(() => {
+    detailEpoch.current++;
+    setDetails({});
     void load();
-  }, [load]);
+  }, [load, rosterKey]);
 
   const refresh = async () => {
     setRefreshing(true);
@@ -203,24 +216,25 @@ export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps)
       .then(async res => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = (await res.json()) as {
-          models?: Array<{ modelId?: string; name?: string; verified?: boolean }>;
+          models?: Partial<ModelNameEntry>[];
         };
         const list: ModelNameEntry[] = Array.isArray(json.models)
           ? json.models
               .filter(
-                (m): m is { modelId: string; name?: string; verified?: boolean } =>
+                (m): m is Partial<ModelNameEntry> & { modelId: string } =>
                   !!m && typeof m.modelId === 'string'
               )
               .map(m => ({
                 modelId: m.modelId,
-                name: typeof m.name === 'string' && m.name ? m.name : m.modelId,
+                name: modelName(m.modelId, m.name),
+                providerName: typeof m.providerName === 'string' ? m.providerName : undefined,
                 verified: m.verified,
               }))
           : [];
         if (epoch !== detailEpoch.current) return;
         setDetails(prev => ({
           ...prev,
-          [agentId]: { loading: false, error: list.length === 0, models: list.length ? list : null },
+          [agentId]: { loading: false, error: list.length === 0, models: list.length ? uniqueCatalogModels(list) : null },
         }));
       })
       .catch(() => {
@@ -356,6 +370,7 @@ export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps)
                           </p>
                         );
                       }
+                      const sources = modelSourceHints(detail.models);
                       return (
                         <ul className="m-0 list-none p-0">
                           {detail.models.map(m => (
@@ -366,8 +381,9 @@ export function ModelCatalogSettings({ onRefreshed }: ModelCatalogSettingsProps)
                               title={m.modelId}
                               data-catalog-model={m.modelId}
                             >
-                              <ModelAvatar id={m.modelId} name={m.name} size={18} />
+                              <ModelAvatar agentId={row.id} id={m.modelId} name={m.name} provider={m.providerName} size={18} />
                               <span className="truncate">{m.name}</span>
+                              {sources.get(m.modelId) && <span className="truncate text-caption text-[var(--td-text-color-secondary)]">{sources.get(m.modelId)}</span>}
                               {m.verified === false && (
                                 <span
                                   className="shrink-0 text-caption"

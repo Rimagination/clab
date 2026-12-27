@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import db, { createMessage, getSession, updateSession } from './db.js';
 import { isSessionWorkActive } from './run-hub.js';
+import { checkPersonal } from './assistant/personal.js';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../shared/assistant-session.js';
 import type { ResearchAttentionItem, ResearchDecision } from '../shared/research-queue.js';
 
@@ -77,11 +78,16 @@ export function noticeNewResearchDecisions(items: ResearchAttentionItem[]): void
 }
 
 export function startAssistantWatch(readAttention: () => ResearchAttentionItem[]): () => void {
+  const followups = setInterval(() => {
+    try { checkPersonal(); }
+    catch (error) { console.warn('[Assistant] 跟进检查失败', error); }
+  }, 5000);
+  followups.unref();
   const timer = setInterval(() => {
     if (!getSession(ASSISTANT_SESSION_ID)) return;
     try { noticeNewResearchDecisions(readAttention()); }
     catch (error) { console.warn('[Assistant] 无法同步新的待办', error); }
   }, 20_000);
   timer.unref();
-  return () => clearInterval(timer);
+  return () => { clearInterval(timer); clearInterval(followups); };
 }

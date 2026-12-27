@@ -4,8 +4,7 @@
  *   [1] 状态圆点**不描边**（在线点不再带一圈容器色描边）；
  *       B1 起按形状分档：在线 = 实心无描边，非在线 = 1.5px 空心环
  *   [2] 板块分割线取消（`--tc-divider` = transparent），控件描边仍在
- *   [3] 透明度全局化：抬升面（气泡/卡片/弹窗）与 TDesign 容器族一起变，
- *       拉到 100% 时 alpha 归零 —— 但**文字仍是不透明的实色**
+ *   [3] 透明度拉到 100% 时普通表面归零，用户气泡仍保护五档主题的正文对比度
  *   [4] 鼠标光斑：跟随移动、离开淡出、非玻璃模式不亮
  *   [5] 控制台无错误
  *
@@ -191,7 +190,7 @@ console.log('\n[1] 状态圆点：不描边');
     );
   }
 
-  await page.click('nav button[title="通讯录"]');
+  await page.locator('[data-nav-rail]').getByRole('button', { name: '通讯录', exact: true }).click();
   await page.waitForTimeout(1000);
   const inContacts = await collect();
   ok(inContacts.length > 0, '通讯录的头像也带状态圆点', `${inContacts.length} 个`);
@@ -215,8 +214,8 @@ console.log('\n[1] 状态圆点：不描边');
   const hollow = dots.filter(d => d.shape === 'hollow');
   ok(solid.length > 0 && hollow.length > 0, 'B1：两种形状都出现在界面上', `实心 ${solid.length} / 空心 ${hollow.length}`);
   ok(
-    dots.every(d => (d.status === '在线' || d.status === '未登录') === (d.shape === 'solid')),
-    'B1 + S3-2：在线/未登录 = 实心，其余 = 空心',
+    dots.every(d => ['可用', '在线', '未登录'].includes(d.status) === (d.shape === 'solid')),
+    'B1 + S3-2：可用、在线和未登录为实心，其余为空心',
     dots.map(d => `${d.status}:${d.shape}`).join(' | ')
   );
   ok(
@@ -451,12 +450,10 @@ console.log('\n[3] 透明度：全局表面 + 拉到底彻底透明，文字仍�
   const b = await readSurfaces(pageB);
   ok(Number(b.chrome) === 0 && Number(b.content) === 0 && Number(b.raised) === 0, '100%：三个 alpha 全部为 0', `${b.chrome}/${b.content}/${b.raised}`);
   ok(b.surfaceRaisedAlpha === 0, '100%：抬升面（卡片/输入框）彻底透明', `${b.surfaceRaised} → ${b.surfaceRaisedAlpha}`);
-  ok(b.bubbleAlpha === 0, '100%：消息气泡彻底透明', String(b.bubbleAlpha));
+  ok(b.bubbleAlpha === 0, '100%：普通组件底色彻底透明', String(b.bubbleAlpha));
   ok(b.bubbleColorAlpha === 1, '100%：气泡里的文字仍是不透明实色（读得清的前提）', b.bubbleColor);
   ok(b.tdContainerAlpha === 0, '100%：TDesign 容器（弹窗）也归零', `${b.tdContainer} → ${b.tdContainerAlpha}`);
-  // 用户气泡保留最低不透明度，让文字在玻璃桌面背景上可读。
-  ok(b.userBubbleAlpha === 0.65, '100%：用户气泡停在下限 0.65', String(b.userBubbleAlpha));
-  ok(a.userBubbleAlpha !== null && a.userBubbleAlpha > 0.8, '默认 28%：用户气泡仍是较实的 0.878', String(a.userBubbleAlpha));
+  ok(Math.abs(a.userBubbleAlpha - 0.878) < 0.01, '默认 28%：用户气泡跟随抬升面', String(a.userBubbleAlpha));
   await shot(pageB, 'a25-glass-100');
 
   // 3c：不透明态（t=0）必须完全回到实色，不能留一点玻璃
@@ -467,6 +464,38 @@ console.log('\n[3] 透明度：全局表面 + 拉到底彻底透明，文字仍�
   await pageC.waitForTimeout(1200);
   const c = await readSurfaces(pageC);
   ok(Number(c.chrome) === 1 && Number(c.content) === 1 && Number(c.raised) === 1, '0%：三档都是 1.0（全不透明）', `${c.chrome}/${c.content}/${c.raised}`);
+
+  // 在同一条历史消息上切换主题。浅色叠纯黑、深色叠纯白，覆盖最不利的桌面背景。
+  const bubbleColors = {
+    graphite: ['ececec', '262626'], tsinghua: ['f0e5f5', '35273f'], wechat: ['ddf1e5', '1d352c'],
+    claude: ['f9e6dd', '3f2a24'], ocean: ['e2ebfe', '22314b'],
+  };
+  const luminance = rgb => {
+    const [r, g, b] = rgb.map(n => n / 255).map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  for (const [page, transparency] of [[pageC, 0], [pageB, 100]]) {
+    for (const dark of [false, true]) {
+      for (const [preset, colors] of Object.entries(bubbleColors)) {
+        const { bg, text } = await page.locator('.tc-bubble-user').first().evaluate((el, { dark, preset }) => {
+          document.documentElement.classList.toggle('dark', dark);
+          document.documentElement.dataset.accentPreset = preset;
+          const css = getComputedStyle(el);
+          return { bg: css.backgroundColor.match(/[\d.]+/g).map(Number), text: css.color };
+        }, { dark, preset });
+        const rgb = bg.slice(0, 3);
+        const alpha = bg[3] ?? 1;
+        const fill = Buffer.from(rgb).toString('hex');
+        const surface = luminance(rgb.map(n => Math.round(n * alpha + (dark ? 255 : 0) * (1 - alpha))));
+        const ink = luminance(text.match(/[\d.]+/g).map(Number));
+        const ratio = (Math.max(ink, surface) + 0.05) / (Math.min(ink, surface) + 0.05);
+        ok(fill === colors[Number(dark)] && Math.abs(alpha - (transparency ? (dark ? 0.85 : 0.75) : 1)) < 0.005 &&
+          text === (dark ? 'rgb(249, 250, 251)' : 'rgb(15, 17, 21)') && ratio >= 7,
+          `${transparency}% ${dark ? '深色' : '浅色'} ${preset} 气泡底色与正文对比度`,
+          `#${fill} alpha=${alpha} ${text} ${ratio.toFixed(2)}:1`);
+      }
+    }
+  }
 
   await ctxA.close();
   await ctxB.close();
@@ -552,8 +581,8 @@ console.log('\n[4] 鼠标光斑：跟随 / 离开淡出 / 非玻璃模式不亮'
     // 不再挂 `.tc-bubble-assistant`。这里钉「页面上真实可见的答案正文」，
     // 旧纯文本回合仍由前一个选择器承担；不能只读旧壳子，否则截图这一步
     // 会等一个永远不存在的节点，把整条闸门拖成超时红。
-    const answer = page.locator('[data-flow-answer] .tc-answer, .tc-bubble-assistant').first();
-    await answer.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+    const answer = page.locator('[data-flow-answer].tc-answer, .tc-bubble-assistant').first();
+    await answer.waitFor({ state: 'visible', timeout: 5000 });
     const bubble = await answer.boundingBox();
     ok(
       !!bubble && bubble.width > 0 && bubble.height > 0,

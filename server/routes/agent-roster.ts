@@ -14,6 +14,8 @@ import * as db from '../db.js';
 import { isValidAgentId, registry } from '../agents/registry.js';
 import { COMING_SOON_AGENTS } from '../agents/comingSoon.js';
 import { runCanary, scheduleAutoCanaries } from '../agents/canary.js';
+import { canBatchTest } from '../../shared/agent-runtime.js';
+import { listMiMoSessions, loadMiMoTargets, saveMiMoTarget } from '../agents/mimoDesktop.js';
 import { getLoginState, startLogin, stopLogin, writeLogin } from '../agents/loginRunner.js';
 import { hideBuiltinAgent, loadHiddenAgentIds, showBuiltinAgent } from '../agents/hiddenAgents.js';
 import type { CapabilityProfile } from '../../shared/capabilities.js';
@@ -92,6 +94,22 @@ function rosterPayload(all: Array<{ id: string }>) {
 }
 
 export function registerAgentRosterRoutes(app: Express): void {
+  const sessionsPath = '/api/agents/mimo-desktop/sessions';
+  app.get(sessionsPath, async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      res.json({ sessions: await listMiMoSessions(), targets: loadMiMoTargets() });
+    } catch (err) { res.status(503).json({ error: (err as Error).message }); }
+  });
+  app.post(sessionsPath, async (req, res) => {
+    try {
+      const sessions = await listMiMoSessions();
+      const targets = saveMiMoTarget(req.body?.kind, req.body?.id, sessions);
+      await registry.probeOne('mimo-desktop', true);
+      res.json({ sessions, targets });
+    } catch (err) { res.status(400).json({ error: (err as Error).message }); }
+  });
+
   app.get(ANTIGRAVITY_PROXY_API, (_req, res) => {
     res.set('Cache-Control', 'no-store').json(loadAntigravityProxySettings());
   });
@@ -135,9 +153,10 @@ export function registerAgentRosterRoutes(app: Express): void {
   });
 
   app.post("/api/agents/login-terminal/write", (req, res) => {
-    const data = String((req.body ?? {}).data ?? '');
-    if (!data) return res.status(400).json({ error: '缺少 data' });
-    writeLogin(data.includes('\n') ? data : data + '\r');
+    const { data = '', agentId, attemptId, key } = req.body ?? {};
+    if (typeof data !== 'string' || !writeLogin(data, agentId, attemptId, key)) {
+      return res.status(409).json({ error: '登录会话已结束或输入无效，请重试。' });
+    }
     res.json({ ok: true });
   });
 
@@ -151,7 +170,7 @@ export function registerAgentRosterRoutes(app: Express): void {
   // P1：手动「真实检测」。force = 不受 TTL 频控（用户点了按钮就要有动作）；
   // agentId 缺省 = 全部可检测的都测一遍。fire-and-forget：检测最长要等 SDK
   // 冷启动（2 分钟预算），挂住 HTTP 请求只会让前端转圈——结果由轮询收回。
-  app.post("/api/agents/canary", (req, res) => {
+  app.post("/api/agents/canary", async (req, res) => {
     try {
       const target = typeof (req.body ?? {}).agentId === 'string' ? (req.body as any).agentId : null;
       const ids = target
@@ -162,6 +181,19 @@ export function registerAgentRosterRoutes(app: Express): void {
             .map(a => a.id);
       if (target && !registry.hasAgent(target)) {
         return res.status(404).json({ error: `未知的 Agent: ${target}` });
+      }
+      if (req.body?.wait === true) {
+        // Never turn a missing target in the single-agent UI into a fleet-wide test.
+        if (!target) return res.status(400).json({ error: '请选择助手' });
+        if (req.body.batch === true) {
+          const agent = registry.get(target);
+          if (!agent || !canBatchTest(agent) || loadHiddenAgentIds().includes(target)) {
+            return res.status(409).json({ error: '助手状态已变化，已跳过。' });
+          }
+        }
+        if (registry.isSending(target)) return res.status(409).json({ error: '助手正在执行任务，请稍后测试。' });
+        const result = await runCanary(target);
+        return res.json({ ok: result.class === 'ok', diagnostic: result.class });
       }
       for (const id of ids) void runCanary(id);
       res.json({ ok: true, started: ids.length });
@@ -178,6 +210,10 @@ export function registerAgentRosterRoutes(app: Express): void {
       if (force) {
         const payload = rosterPayload(await registry.probeAll(true));
         return res.json({ ...payload, comingSoon: comingSoonList() });
+      }
+      if (req.query.discover === '1') {
+        await registry.discoverInstalled(new Set(loadHiddenAgentIds()));
+        return res.json({ ...rosterPayload(registry.list()), comingSoon: comingSoonList() });
       }
       // 冷启动时缓存是空的，此时名册里全是 unknown（前端会显示成「未接入」）。
       // 这里把探测在后台启动起来，本次仍按当前缓存如实返回，由前端轮询补齐。

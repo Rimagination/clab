@@ -34,6 +34,7 @@
  * 有代理就自己建 CONNECT 隧道，保证探测与调用走**同一条路**。
  */
 
+import { httpEffortFields } from '../../../shared/model-effort.js';
 import { ACTIVE_TURN_HARD_CAP_MS, MODEL_IDLE_TIMEOUT_MS } from '../../../shared/timing.js';
 import http from 'node:http';
 import https from 'node:https';
@@ -49,6 +50,7 @@ import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
 import { getRawCredentialKey } from '../../agent-credentials.js';
 import { sharedProviderById } from '../../shared-providers.js';
+import { activeModels } from '../../../shared/shared-providers.js';
 import { contactEndpoint } from '../../../shared/provider-endpoints.js';
 import { checkHostReachable } from '../probe.js';
 import { appendFailureAdvice, recoveryHintFor } from '../recovery.js';
@@ -268,7 +270,7 @@ export class HttpAdapter implements AgentProvider {
       const target = p?.contactModels && contactEndpoint(p);
       if (!p || !target || target.baseUrl !== this.spec.baseUrl || target.dialect !== this.spec.dialect ||
           target.authType !== this.spec.authType) return null;
-      return { key: p.key, source: '模型服务 ' + p.name };
+      return { key: p.key, source: '模型服务 ' + p.name, enabledModels: activeModels(p) };
     }
     if (this.def.credential?.injectEnv === false) {
       const saved = getRawCredentialKey(this.descriptor.id);
@@ -367,6 +369,18 @@ export class HttpAdapter implements AgentProvider {
     // 本次请求用的模型。Gemini 的模型名在路径里，所以模型必须在拼 URL 之前定下来。
     // 也必须先于 init 事件声明：init 要把本轮实际使用的模型报给前端。
     const model = ctx.model ?? this.spec.defaultModel ?? '';
+    if (credential.enabledModels && !model) {
+      yield { type: 'error', message: '请先在输入框下方选择对话模型。' };
+      return;
+    }
+    if (credential.enabledModels && !credential.enabledModels.includes(model)) {
+      yield { type: 'error', message: '此模型已停用或移除，请重新选择模型。' };
+      return;
+    }
+    if (!model && (this.descriptor.id === 'doubao' || this.descriptor.id === 'kimicode')) {
+      yield { type: 'error', message: '请先在输入框下方选择对话模型。若列表为空，请检查 API Key 后刷新模型。' };
+      return;
+    }
     if (ctx.promptSuggestion && model) {
       ctx.promptSuggestion.http = { key, model, dialect: this.spec.dialect, authType: this.spec.authType,
         url: this.spec.baseUrl ? chatUrlOf(this.spec.baseUrl, this.spec.dialect, model) : this.spec.url };
@@ -487,7 +501,7 @@ export class HttpAdapter implements AgentProvider {
             : withAnswerLanguage(
                 withExtensionsContext(
                   withMemoryContext(ctx.systemPrompt, ctx.memoryCwd),
-                  this.descriptor.id
+                  ctx.textOnlyRequest ? null : this.descriptor.id
                 ),
                 ctx.answerLanguage
               );
@@ -536,6 +550,7 @@ export class HttpAdapter implements AgentProvider {
           if (systemPrompt) body.systemInstruction = { parts: [{ text: systemPrompt }] };
         }
 
+        Object.assign(body, httpEffortFields(this.spec.dialect, model, ctx.reasoningEffort));
         const payload = JSON.stringify(body);
         const requestBytes = Buffer.byteLength(payload);
         headers['content-length'] = String(requestBytes);

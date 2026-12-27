@@ -580,6 +580,7 @@ console.log('\n[B6] 群设置：上传后同步，移除后恢复拼贴');
   await page.waitForSelector(`[data-conversation-item="${GID}"]`, { timeout: 10000 });
   await page.locator(`[data-conversation-item="${GID}"]`).click();
   await page.locator('button[aria-label="群聊设置"]').click();
+  await page.locator('[data-group-profile] > summary').click();
   await page.waitForTimeout(600);
 
   ok(await page.locator('[data-group-avatar-preview]').count() === 1, '上传入口的头像预览在（点头像也能传）');
@@ -649,6 +650,7 @@ console.log('\n[B7] 恢复默认（成员拼贴）：清 image + preset');
   await page.waitForSelector(`[data-conversation-item="${GID}"]`, { timeout: 10000 });
   await page.locator(`[data-conversation-item="${GID}"]`).click();
   await page.locator('button[aria-label="群聊设置"]').click();
+  await page.locator('[data-group-profile] > summary').click();
   await page.waitForTimeout(600);
   ok(await page.locator('[data-group-avatar-reset]').count() === 1, '有预设/图片时出现「恢复默认（成员拼贴）」');
   await page.locator('[data-group-avatar-reset]').click();

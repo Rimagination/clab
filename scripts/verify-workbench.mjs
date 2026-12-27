@@ -156,6 +156,7 @@ try {
   const failure = page.locator('[data-inbox-kind="failed"]');
   await failure.getByText('生成月度用量报告').waitFor();
   await failure.locator('[data-inbox-toggle]').click();
+  assert.ok(await failure.locator('[data-assistant-handoff="inbox"]').isVisible());
   await failure.getByRole('button', { name: '标为已处理' }).click();
   await failure.waitFor({ state: 'hidden' });
   assert.equal((await get('inbox')).items[0].resolved, true);
@@ -369,6 +370,70 @@ try {
   assert.equal(sends, 2);
   assert.deepEqual(errors, []);
   console.log('PASS open assistant tasks from global commands without dispatching a new turn');
+
+  // Exercise actual navigation and queue consumption. No external calls or retries.
+  const submitted = [];
+  await page.route('**/api/chat', async route => {
+    submitted.push(route.request().postDataJSON());
+    await route.fulfill({ status: 500, json: { error: 'fixture' } });
+  });
+  async function handoff(kind) {
+    const response = page.waitForResponse(r => r.url().endsWith('/api/chat') && r.request().method() === 'POST');
+    await page.locator('[data-assistant-handoff="' + kind + '"]').click();
+    await page.waitForURL('**/chat/clab-personal-assistant');
+    const body = (await response).request().postDataJSON();
+    assert.equal(body.sessionId, 'clab-personal-assistant');
+    assert.equal(body.assistantHandoff, true);
+    return body.message;
+  }
+  await page.goto(base + '/chat/source');
+  await page.locator('#msg-evidence').click({ button: 'right' });
+  await page.getByText('交给助理处理', { exact: true }).click();
+  const preview = page.locator('[data-message-handoff]');
+  assert.match(await preview.locator('textarea').inputValue(), /Unicorn/);
+  assert.equal(submitted.length, 0);
+  await preview.locator('input').fill('核对证据来源');
+  const messagePrompt = await handoff('message');
+  assert.match(messagePrompt, /核对证据来源/);
+  assert.match(messagePrompt, /Unicorn/);
+  assert.doesNotMatch(messagePrompt, /scratchpad|raw results|初始目标|会话预览/);
+  await page.route('**/api/workbench/inbox', route => route.fulfill({ json: { approvals: [], items: [
+    { id: 'one', sessionId: 'source', kind: 'failed', title: '同步失败', detail: 'token=not-for-model' },
+    { id: 'two', sessionId: 'failed', kind: 'interrupted', title: '任务中断' },
+    { id: 'three', sessionId: 'recipient', kind: 'failed', title: '取消的事项' },
+    { id: 'four', sessionId: 'child', kind: 'question', title: '等待用户答复' },
+    { id: 'self', sessionId: 'clab-personal-assistant', kind: 'failed', title: '助理自身失败' },
+  ] } }));
+  await page.route('**/api/schedules/attention', route => route.fulfill({ json: { items: [] } }));
+  await page.goto(base + '/attention');
+  await page.locator('[data-inbox-batch]').click();
+  assert.equal(await page.locator('[data-inbox-pick]').count(), 3);
+  await page.locator('[data-attention-inbox]').getByRole('button', { name: '全选', exact: true }).click();
+  await page.getByLabel('选择取消的事项').uncheck();
+  const batchPrompt = await handoff('inbox');
+  assert.match(batchPrompt, /同步失败/);
+  assert.match(batchPrompt, /任务中断/);
+  assert.doesNotMatch(batchPrompt, /取消的事项|等待用户答复|助理自身失败|not-for-model/);
+  const self = 'clab-personal-assistant';
+  const reason = '额度已达保留线，请在「用量与授权」中检查设置。';
+  message('followup', self, 'user', '你不记得了？');
+  message('reserve', self, 'assistant', reason, JSON.stringify([
+    { id: 'reserve-error', type: 'error', message: reason, errorKind: 'quota', retryable: false },
+  ]));
+  await page.reload({ waitUntil: 'networkidle' });
+  const reserveCard = page.locator('#msg-reserve [data-chat-failure]');
+  await reserveCard.getByText('这条消息没有发给模型').waitFor();
+  assert.match(await reserveCard.innerText(), /额度已达保留线/);
+  assert.doesNotMatch(await reserveCard.innerText(), /仍在处理|核对后重试|切换模型/);
+  assert.equal(await page.locator('.assistant-inbox, [data-assistant-pending]').count(), 0);
+  await reserveCard.getByRole('button', { name: '用量与授权' }).click();
+  await page.locator('[data-assistant-routing]').waitFor();
+  await page.goto(base + '/chat/source');
+  await page.locator('[data-assistant-pending="1"]').waitFor();
+  console.log('PASS inline quota recovery without a self-loop, retaining the notice elsewhere');
+  assert.equal(submitted.length, 2);
+  assert.deepEqual(errors, []);
+  console.log('PASS scoped message and selected inbox handoffs, redaction and one request per click');
 } catch (error) {
   failed = true;
   console.error(error);

@@ -35,6 +35,9 @@ console.log(`\n[1] 目录与默认文件（CLAB_DATA_DIR=${TMP}）`);
 m.bootMemory();
 ok(existsSync(m.CORE_MEMORY_PATH), 'MEMORY.md 自动创建');
 ok(existsSync(m.USER_PROFILE_PATH), 'USER.md 自动创建');
+ok(!m.readUserProfile() && !m.assembleMemoryContext().includes('## 用户偏好画像'), '空画像不注入预设');
+m.writeUserProfile('按我提供的顺序展示');
+ok(m.assembleMemoryContext().includes('按我提供的顺序展示'), '用户实际填写的画像可以注入');
 ok(existsSync(m.SKILLS_DIR), 'skills/ 目录自动创建');
 
 console.log('\n[2] token 估算与预算截断');

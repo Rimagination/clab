@@ -183,13 +183,14 @@ export interface RagTestResult {
 
 /** 设置页「测试连接」：真发一次 embedding + rerank，失败不抛给 UI。 */
 export async function testRagProvider(config: RagConfig): Promise<RagTestResult> {
+  const query = 'How can I compare research methods?';
   const out: RagTestResult = {
     embedding: { ok: false, dimensions: 0, latencyMs: 0 },
     rerank: { ok: false, latencyMs: 0 },
   };
   try {
     const result = await embedRemote(
-      ['shrub invasion decreases diversity', '光合作用与土壤水分'],
+      [query, '如何整理参考文献？'],
       config.embedding
     );
     out.embedding = {
@@ -202,11 +203,11 @@ export async function testRagProvider(config: RagConfig): Promise<RagTestResult>
   }
   try {
     const result = await rerankRemote(
-      'shrub invasion decreases diversity',
+      query,
       [
-        'Shrub invasion decreased species richness over the last 100 years.',
-        'The weather was sunny and warm.',
-        'Woody encroachment alters community stability in grasslands.',
+        'Compare the assumptions, strengths, and limitations of each research method.',
+        'The meeting starts at noon.',
+        'Explain why the chosen method suits the research question.',
       ],
       config.rerank
     );

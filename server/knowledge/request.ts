@@ -12,11 +12,14 @@ export function knowledgeRequestForPicks(citations: NonNullable<KnowledgeRequest
 }
 
 const allSources: RequestedSource[] = ['history', 'materials', 'papers'];
-const bindingKinds = ['zotero', 'folder', 'obsidian', 'notion', 'endnote', 'mendeley', 'citavi'];
+const bindingKinds = ['zotero', 'folder', 'obsidian', 'notion', 'onenote', 'feishu', 'endnote', 'mendeley', 'citavi'];
 const paperKinds = ['papers', 'paper-archive'];
 const aliases: Array<{pattern: string; groups: RequestedSource[]; kinds?: string[]}> = [
   { pattern: '历史(?:会话|对话)|聊天记录|history', groups: ['history'] },
-  { pattern: '论文库|paper library|my papers', groups: ['materials', 'papers'], kinds: ['zotero', 'endnote', 'mendeley', 'citavi', ...paperKinds] },
+  { pattern: '论文库|文献库|paper library|my papers', groups: ['materials', 'papers'], kinds: ['zotero', 'endnote', 'mendeley', 'citavi', ...paperKinds] },
+  { pattern: 'easyrag', groups: ['materials', 'papers'] },
+  { pattern: 'one\\s?note(?:笔记本?)?', groups: ['materials'], kinds: ['onenote'] },
+  { pattern: '飞书(?:云文档|文档)|feishu(?: docs)?|lark docs', groups: ['materials'], kinds: ['feishu'] },
   { pattern: '论文目录', groups: ['papers'], kinds: ['papers'] },
   { pattern: '文档(?:目录|库)|资料目录|document folders?', groups: ['materials'], kinds: ['folder'] },
   { pattern: '笔记库|笔记目录|obsidian(?:\\s+vault)?', groups: ['materials'], kinds: ['obsidian'] },
@@ -38,6 +41,7 @@ const prefix = String.raw`^${polite}\s*`;
 const byLabel = new RegExp(prefix + search + String.raw`\s*资料源\s*「(?<label>[^「」\r\n]{1,160})」\s*[:：]\s*(?<query>[\s\S]+)$`, 'iu');
 const byCollectionName = new RegExp(prefix + search + String.raw`\s*(?<label>[^「」，,：:\r\n]{1,150}?(?:文献|资料库|知识库|笔记库|论文库|资料集|目录|归档))\s*[,，:：]\s*(?<query>[\s\S]+)$`, 'iu');
 const naturalCommands = [
+  new RegExp(prefix + String.raw`(?:用|使用)\s*EasyRAG\s*` + search + String.raw`\s*(?:我的|我们的)?\s*(?<source>${source})(?:里(?:面)?|中)?`, 'iu'),
   new RegExp(prefix + search + String.raw`\s*(?:我的|我们的)?(?<source>${source})(?:里(?:面)?|中)?`, 'iu'),
   new RegExp(prefix + String.raw`(?:在|从|到|去|用|使用)\s*(?:我的|我们的)?(?<source>${source})\s*(?:里(?:面)?|中)?\s*` + search, 'iu'),
   new RegExp(prefix + String.raw`(?:用|使用|根据|参考|结合)\s*(?:我的|我们的)?(?<source>${source})(?:的资料|的记录)?\s*[,，]?\s*(?:回答|帮我回答|核对|总结|整理|解释)`, 'iu'),

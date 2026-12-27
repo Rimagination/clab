@@ -267,8 +267,9 @@ function makeDeps(opts: {
   eq(parseOrchestrationMode('unknown'), undefined, '不接受未知模式');
   eq(ORCHESTRATION_MODES.map(parseOrchestrationMode), ORCHESTRATION_MODES, '其他模式保持原值');
   eq(new Set(ORCHESTRATION_MODES).size, 11, '合并入口后保留全部执行方式');
-  eq(groupModeChoices('supervisor'), ['leader', 'supervisor', 'relay', 'broadcast', 'ai-cross'], '任务执行保留分工验收等方式');
-  eq(groupModeChoices('debate'), ['discussion', 'debate'], '辩论归入团队讨论');
+  eq(groupModeChoices('supervisor'), ['dispatch','discussion','debate','leader','supervisor','relay','ai-cross'], '自动协作保留指定方式与验收');
+  eq(groupModeChoices('debate')[0], 'dispatch', '正反辩论保留为指定方式');
+  eq(groupModeChoices('broadcast'), ['broadcast'], '独立作答不经过自动分工');
   eq(groupModeChoices('blind-review'), ['review', 'blind-review'], '盲审归入独立评审');
 }
 
@@ -395,6 +396,17 @@ function makeDeps(opts: {
   );
 }
 
+{
+  for (const [mode, prompt, expected] of [
+    ['relay','接力处理', ['a','b']],
+    ['relay','全员接力处理', ['a','b','c']],
+    ['debate','评价方案', ['a','b','c']],
+  ] as const) {
+    const {deps,calls}=makeDeps({reply:()=> '同一份意见'});
+    await runOrchestration({mode,members:['a','b','c'],prompt},deps);
+    eq(calls.map(c=>c.agentId), [...expected], mode+' 重复输出时收尾并尊重全员要求');
+  }
+}
 // ── 17. A244 广播失败记账：编排层至少说一句谁没答上来 ────────────────
 {
   const { deps, notes } = makeDeps({
@@ -423,8 +435,8 @@ function makeDeps(opts: {
   await runOrchestration({ mode: 'debate', members: ['pro', 'con', 'judge'], prompt: '辩题' }, deps);
   eq(
     calls.map(c => `${c.agentId}:${c.phase}`),
-    ['pro:debate', 'con:debate', 'con:debate', 'judge:converge'],
-    '辩论失败：失败方后续轮次跳过（正方第 2 轮不再派发）'
+    ['pro:debate', 'con:debate', 'judge:converge'],
+    '辩论失败：缺少对方观点时直接说明局限，不让另一方反复回应'
   );
   const convergePrompt = calls[calls.length - 1]!.prompt;
   ok(

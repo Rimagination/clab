@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Download, Maximize, Minimize, Pause, Play, Volume2, VolumeX } from 'lucide-react';
-import { CHAT_VIDEO_PATH } from '../../shared/chat-video';
+import { chatFileUrl } from '../../shared/chat-files';
 import { useTranslation } from '../i18n';
 import '../answer/reading.css';
 
@@ -47,7 +47,7 @@ export function AnswerVideo({ source, label, note, messageId }: { source: string
   const [time, setTime] = useState(0);
   const [poster, setPoster] = useState<string>();
   const name = label || t('chat.answer.video');
-  const url = `${CHAT_VIDEO_PATH}?${new URLSearchParams({ messageId, source })}`;
+  const url = chatFileUrl(messageId, source, 'video');
 
   useEffect(() => {
     const element = player.current;
@@ -65,6 +65,8 @@ export function AnswerVideo({ source, label, note, messageId }: { source: string
       element.removeEventListener('fullscreenchange', syncFullscreen);
     };
   }, []);
+
+  if (!url) return null;
 
   const start = () => {
     if (video.current?.paused) void video.current.play().catch(() => {});

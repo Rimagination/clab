@@ -16,6 +16,7 @@
 import './lib/temp-data-dir.js';
 
 import assert from 'node:assert';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -132,6 +133,7 @@ async function serverRoundTrip(): Promise<void> {
   const {
     createCustomCliSpec,
     customCliSpecToDefinition,
+    loadCustomCliSpecs,
     deleteCustomCliSpec,
   } = await import('../server/agents/customCliAgents.js');
   const { runCanary, startAgentHealthChecks, stopAgentHealthChecks } = await import('../server/agents/canary.js');
@@ -181,26 +183,26 @@ async function serverRoundTrip(): Promise<void> {
       capabilities: ['chat'],
     });
     ids[sp.key] = spec.id;
-    registerCustomDefs([
-      ...loadAll().map(def => def),
-    ]);
+    registerCustomDefs(loadCustomCliSpecs().map(customCliSpecToDefinition));
     registry.registerCustom(customCliSpecToDefinition(spec));
     await registry.probeOne(spec.id, true); // node 在位 → ready（wasReady=true 的上下文）
   }
-  function loadAll() {
-    // registerCustomDefs 需要「整表」；闸门里只注册这一批
-    return (specs as readonly { key: string }[]).map(() =>
-      customCliSpecToDefinition({
-        id: 'customcli-x',
-        name: 'x',
-        command: node,
-        args: [],
-        stdin: false,
-        protocol: 'jsonl',
-        capabilities: ['chat'],
-        createdAt: 0,
-      })
-    );
+  // 独立进程只做本机探测，确保成功时间确实来自磁盘，未再次发消息。
+  function coldRead(id: string) {
+    const script = `
+      import { registry } from './server/agents/registry.ts';
+      import { registerCustomDefs } from './server/agents/definitions.ts';
+      import { loadCustomCliSpecs, customCliSpecToDefinition } from './server/agents/customCliAgents.ts';
+      const defs = loadCustomCliSpecs().map(customCliSpecToDefinition);
+      registerCustomDefs(defs);
+      const id = process.argv[1];
+      registry.registerCustom(defs.find(def => def.descriptor.id === id));
+      await registry.probeOne(id, true);
+      console.log('RESULT=' + JSON.stringify(registry.get(id).diagnostic));
+    `;
+    const output = execFileSync(node, ['--import', 'tsx', '--input-type=module', '-e', script, id],
+      { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    return JSON.parse(output.split('RESULT=')[1]!.split('\n')[0]!);
   }
 
   await checkAsync('canary：正常回声 → ok', async () => {
@@ -208,6 +210,48 @@ async function serverRoundTrip(): Promise<void> {
     assert.equal(d.class, 'ok');
     const info = registry.get(ids.ok!);
     assert.equal(info?.status.lastCanary?.state, 'ok');
+  });
+  await checkAsync('重启保留测试和对话的真实时间，失败后不再恢复旧成功', async () => {
+    const id = ids.ok!;
+    assert.deepEqual(coldRead(id), registry.get(id)?.diagnostic);
+    const stream = registry.stream(id, {
+      sessionId: 'normal', prompt: 'test-private-prompt', permissionMode: 'plan', pureMode: true, conversationOnly: true,
+    });
+    assert.ok(stream);
+    for await (const _ of stream) { /* consume to done */ }
+    const actual = registry.get(id)!.diagnostic;
+    assert.equal(actual?.source, 'runtime');
+    assert.deepEqual(coldRead(id), actual);
+    const cache = fs.readFileSync(path.join(process.env.CLAB_DATA_DIR!, 'agent-verification.json'), 'utf8');
+    assert.deepEqual(Object.keys(JSON.parse(cache)[id]).sort(), ['at', 'fingerprint', 'source']);
+    assert.ok(!cache.includes('test-private-prompt') && !cache.includes('pong'));
+    registry.recordError(id, '401 Unauthorized');
+    assert.equal(coldRead(id).source, 'probe');
+    assert.equal((await runCanary(id)).class, 'ok');
+  });
+  await checkAsync('本机检测超时不抹去成功，切换凭据或程序版本只清对应助手', async () => {
+    const { rememberVerification, checkVerification, forgetVerification } = await import('../server/agents/verification.js');
+    const id = 'gemini';
+    const original = process.env.GEMINI_API_KEY;
+    const ready = { installed: true, version: '1', probedAt: new Date().toISOString(), availability: 'ready' } as const;
+    const success = { at: '2024-01-01T00:00:00.000Z', source: 'runtime' } as const;
+    try {
+      process.env.GEMINI_API_KEY = 'example-test-key';
+      rememberVerification(id, ready, success);
+      assert.equal(checkVerification(id, { ...ready, availability: 'unknown', probeState: 'timeout' }), undefined);
+      assert.deepEqual(checkVerification(id, ready), success);
+      assert.equal(checkVerification(id, { ...ready, version: '2' }), 'invalid');
+      assert.equal(checkVerification(id, ready), undefined);
+      rememberVerification(id, ready, success);
+      assert.ok(!fs.readFileSync(path.join(process.env.CLAB_DATA_DIR!, 'agent-verification.json'), 'utf8').includes('example-test-key'));
+      process.env.GEMINI_API_KEY = 'changed';
+      assert.equal(checkVerification(id, ready), 'invalid');
+      assert.ok(checkVerification(ids.ok!, registry.get(ids.ok!)!.status));
+    } finally {
+      if (original === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = original;
+      forgetVerification(id);
+    }
   });
 
   await checkAsync('canary：401（prev ready）→ auth_expired', async () => {
@@ -239,6 +283,21 @@ async function serverRoundTrip(): Promise<void> {
     };
     try {
       assert.equal((await runCanary(ids.ok!)).class, 'auth_expired');
+    } finally {
+      registry.stream = stream;
+    }
+  });
+
+  await checkAsync('部分回复后报错或缺少结束信号都不能判成功', async () => {
+    const stream = registry.stream;
+    try {
+      for (const fail of [true, false]) {
+        registry.stream = async function* () {
+          yield { type: 'text', content: 'partial' };
+          if (fail) yield { type: 'error', message: '401 Unauthorized' };
+        };
+        assert.equal((await runCanary(ids.ok!)).class, fail ? 'auth_expired' : 'unknown');
+      }
     } finally {
       registry.stream = stream;
     }

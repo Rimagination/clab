@@ -18,24 +18,25 @@
 
 import { randomUUID } from 'crypto';
 import * as db from './db.js';
+import { beginMemberTurn, describeMemberContext, type MemberSnapshot } from './group-member-sessions.js';
+import type { SendContext } from './agents/types.js';
 import { ActiveWork } from './agents/active-work.js';
 import { ACTIVE_TURN_HARD_CAP_MS } from '../shared/timing.js';
 import { RunProjector } from './agents/projector.js';
 import { finishTurnUsage, startTurnUsage } from './turn-records.js';
 import { TeamBudget } from './team-budget.js';
 import { teamScheduler } from './team-scheduler.js';
+import type { TaskControl } from './group-schedule.js';
 import { observeTurnText } from './agents/runTimingMeta.js';
 import { FORMULA_REVIEW_PROMPT } from '../shared/formula-review.js';
 import { isGroupReviewPhase } from '../shared/orchestration.js';
 import { registry } from './agents/registry.js';
-import { canEnforce } from './agents/permissions.js';
 import { requestsGoodMotion } from './extensions/inject.js';
 import { runProfileOf } from './agents/capability.js';
 import { resolveStoredModelForAgent } from './model-routing.js';
 import type { PermissionMode } from './agents/definitions.js';
 import { publishRunEvent, runHub } from './run-hub.js';
 import { isInternalPhase, type AgentTurnResult, type TurnPhase } from './orchestrator.js';
-import { distillSkill } from './skill-distill.js';
 import { buildRequestedKnowledgeContext } from './knowledge/request-context.js';
 import { assistantClabToolsAvailable } from './assistant/availability.js';
 import { CLAB_TOOLS_PROMPT } from './assistant-control.js';
@@ -51,12 +52,14 @@ import { classifyProviderFailure, mergeProviderReceipt, retainProviderFailure, t
 import type { TurnUsageReport } from '../shared/turn-usage.js';
 
 export interface TurnRunnerDeps {
+  memberHistory?: () => MemberSnapshot | undefined;
+  promptSuggestions?: import('./prompt-suggestions.js').GroupSuggestions;
   /** 所属会话 */
   session: { id: string; model?: string | null; scenario_id?: string | null; cwd?: string | null; group_memory?: string | null };
   /** 本次请求指定的模型；缺省时逐 Agent 解析 */
   model?: string;
   pinnedModels?: Partial<Record<string, string>>;
-  assistant?: { agentId: string; name: string; model?: string; sessionId: string };
+  assistant?: { agentId: string; name: string; model?: string; reasoningEffort?: string; sessionId: string };
   researchTrial?: boolean;
   /** Evaluation calls use fresh, tool-free isolated review sessions. */
   isolatedTrial?: boolean;
@@ -80,12 +83,15 @@ export interface TurnRunnerDeps {
    * （选了下拉、参数根本没下去）。合法性同样由调用方按档位表约束。
    */
   reasoningEffort?: string;
+  memberEfforts?: Readonly<Record<string, string>>;
   /** 权限模式，原样交给适配器 */
   permissionMode?: PermissionMode;
   /** 场景 id：优先级高于会话绑定的 scenario_id */
   scenarioId?: string | null;
   /** 触发这一轮的原始用户输入 —— A39 技能沉淀靠它判断「这是不是一个可复用手法」 */
   triggerPrompt?: string;
+  /** Current user explicitly requested an online lookup. */
+  lookupOnline?: boolean;
   teamRound?: boolean;
   /** 从当前用户消息解析。脚本和内部编排阶段均不授予知识库权限。 */
   knowledgeRequest?: KnowledgeRequest | null;
@@ -130,7 +136,8 @@ export interface TurnRunner {
     prompt: string,
     phase: TurnPhase,
     round?: number,
-    formatText?: (text: string) => string
+    formatText?: (text: string) => string,
+    control?: TaskControl
   ): Promise<AgentTurnResult>;
   /** 正在跑的 runId。调用方（断开宽限逻辑）只读它 */
   readonly activeRuns: ReadonlySet<string>;
@@ -144,6 +151,14 @@ export interface TurnRunner {
  */
 function allowedToolsFor(scenarioId: string | undefined, sessionScenarioId?: string | null) {
   return getScenario(scenarioId || sessionScenarioId || undefined)?.tools;
+}
+
+/** Look only at a standalone instruction in the current request, never quoted history. */
+export function explicitlyTextOnly(text: string): boolean {
+  const request = text.trim().replace(/^(?:@\S+\s+)+/u, '');
+  if (/[\r\n\x60]/u.test(request)) return false;
+  return request.split(/[，。；！,;.!]/u).some(part =>
+    /^(?:请?(?:不要|无需|禁止|不用|不必|不)(?:调用|使用)(?:任何|外部|任何外部)?工具|(?:please )?(?:no tools|(?:do not|don't) (?:use|call) (?:any )?tools))$/iu.test(part.trim()));
 }
 
 export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
@@ -180,7 +195,9 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     phase: TurnPhase,
     round?: number,
     formatText?: (text: string) => string,
-    skipReason?: string
+    skipReason?: string,
+    signal = deps.signal,
+    steering?: TaskControl['steering']
   ): Promise<AgentTurnResult> => {
     const messageId = randomUUID();
     // 内部阶段（如 dispatch 的 route）只服务于编排决策：不建气泡、不落库。
@@ -190,7 +207,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     const coordination = peer || (deps.teamRound && ['route', 'debate', 'converge', 'summary'].includes(phase));
     const isolatedReview = !!deps.isolatedTrial || isGroupReviewPhase(phase) || !!(coordination && registry.supportsIsolatedReview(agentId));
     const crossReadOnly = phase === 'cross-plan' || phase === 'cross-review' ||
-      !!(coordination && (isolatedReview || canEnforce(agentId, 'plan')));
+      !!(coordination && (isolatedReview || registry.canEnforce(agentId, 'plan')));
     const assistant = deps.assistant?.agentId === agentId ? deps.assistant : undefined;
     const clabTools = Boolean(assistant && !isolatedReview && !coordination && assistantClabToolsAvailable(agentId));
     // 旧会话可能存着已下线的模型名（如 `claude-sonnet-4`）。Tencent SDK 的
@@ -209,6 +226,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
      * 把它和 runId 绑定，后续所有 block_* 事件只带 runId。
      */
     const runId = randomUUID();
+    const promptSuggestion = visible ? deps.promptSuggestions?.start(runId, messageId, agentId, phase, resolvedModel) : undefined;
     const agentSessionId = isolatedReview || peer ? runId : assistant?.sessionId ?? session.id;
     const projector = new RunProjector({
       runId,
@@ -317,8 +335,19 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       messageId: visible ? messageId : undefined, agentId, model: resolvedModel, phase: deps.isolatedTrial ? 'benchmark' : phase,
     });
     const performance = observeTurnText();
-    const stream = !blockedReason && registry.stream(agentId, {
+    const snapshot = deps.memberHistory?.();
+    const worktree = deps.cwdFor?.(agentId);
+    const ordinary = snapshot && !blockedReason && !assistant && !worktree && visible && !isolatedReview &&
+      !crossReadOnly && !formatText && !peer;
+    const allowedTools = deps.allowedTools ?? allowedToolsFor(deps.scenarioId || undefined, session.scenario_id);
+    const context: SendContext = {
       sessionId: agentSessionId,
+      chatKind: 'group',
+      steering,
+      promptSuggestion,
+      resumeToken: null,
+      textOnlyRequest: (phase === 'mention' || (ordinary && snapshot.full === prompt)) && !knowledgeRequest && !clabTools &&
+        explicitlyTextOnly(deps.triggerPrompt ?? ''),
       prompt: promptForAgent,
       historySearchTool: knowledgeRequest?.sources.includes('history') === true && isKbToolEnabled(agentId),
       clabTools,
@@ -328,12 +357,13 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       // 统一塞一个全局值必然把其中一部分成员直接打挂
       model: resolvedModel,
       // A225：群聊隔离时每个成员各用各的检出；未命中回落共享目录
-      cwd: deps.cwdFor?.(agentId) || deps.cwd || process.cwd(),
-      reasoningEffort: deps.reasoningEffort,
+      cwd: worktree || deps.cwd || process.cwd(),
+      reasoningEffort: assistant ? assistant.reasoningEffort : (deps.memberEfforts?.[agentId] ?? deps.reasoningEffort) || undefined,
       permissionMode: isolatedReview || crossReadOnly ? 'plan' : deps.permissionMode || 'default',
-      liveWebSearch: phase === 'research-search' || phase === 'research-source-refresh',
+      liveWebSearch: phase === 'research-search' || phase === 'research-source-refresh' ||
+        (phase === 'work' && !!deps.lookupOnline && (!allowedTools || allowedTools.includes('tools') || allowedTools.includes('search'))),
       // 群聊/工作流同样受场景白名单约束：进了群不等于放开
-      allowedTools: deps.allowedTools ?? allowedToolsFor(deps.scenarioId || undefined, session.scenario_id),
+      allowedTools,
       /**
        * A209：群聊与工作流走的是另一条组装路径（这里），但**同样经过注册表**，
        * 所以不传也会拿到用户选的回答语言（`undefined` = 由注册表读偏好）。
@@ -341,9 +371,18 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
        * 掺进一句「始终用中文回答」只会干扰解析，显式钉成 `auto`。
        */
       answerLanguage: internal ? 'auto' : undefined,
-      signal: deps.signal,
-    });
+      signal,
+    };
+    const saveMember = ordinary && beginMemberTurn(snapshot, agentId,
+      registry.getProvider(agentId)?.descriptor.kind, context, injectedPrefix);
+    let memberToken: string | undefined;
+    const stream = !blockedReason && registry.stream(agentId, context);
 
+    // The cross-review itself stays private. Only announce who took over.
+    if (stream && phase === 'cross-review' && !deps.researchTrial) {
+      deps.emitFrame?.({ type: 'group_review', agentId });
+    }
+    const bubbleOpenedAt = new Date().toISOString();
     emit(projector.push({ type: 'init', sessionId: session.id, model: resolvedModel })
       .map(e => e.type === 'run_start' ? { ...e, phase, round, assistantName: assistant?.name } : e));
     if (!stream) {
@@ -354,12 +393,30 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       armIdleWatch();
       if (kbInjection) emit([projector.kbRefs(kbInjection.citations)]);
 
+      const streamStart = Date.now();
+      let firstProgress = false;
+      const interrupt = () => registry.abort(agentId,agentSessionId);
+      if (signal !== deps.signal) signal.addEventListener('abort',interrupt,{once:true});
       try {
+        if (signal.aborted) throw new Error('已停止此项');
         for await (const ev of stream) {
-          // A217：零产出恢复的控制事件。群聊/工作流这条路径本来就不落
-          // sdk_session_id（没有半空令牌要清），也不该把它交给投影器。
-          if (ev.type === 'init' && ev.invalidateResumeToken) continue;
+          if (signal.aborted) break;
+          if (!firstProgress && (ev.type === 'tool' || ev.type === 'permission_request' ||
+              ((ev.type === 'text' || ev.type === 'thinking') && ev.content.trim()))) {
+            firstProgress = true;
+            console.log('[Turn] %s firstProgressMs=%d kind=%s', agentId, Date.now() - streamStart, ev.type);
+          }
+          if (ev.type === 'init') {
+            if (ev.invalidateResumeToken || (ev.resumeToken && ev.resumeToken !== memberToken)) {
+              memberToken = ev.invalidateResumeToken ? undefined : ev.resumeToken ?? undefined;
+              if (saveMember) {
+                try { saveMember(null, memberToken ?? null); }
+                catch { console.warn('[GroupChat] 无法记录成员原生会话'); }
+              }
+            }
+          }
           performance.accept(ev);
+          runHub.observeOutput(runId, ev);
           if (ev.type === 'init' && ev.receipt) providerReceipt = mergeProviderReceipt(providerReceipt, ev.receipt);
           if (ev.type === 'init' && ev.model) reportedModel = ev.model;
           work.accept(ev);
@@ -391,31 +448,33 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
           emit(projector.push(agentSessionId !== session.id && ev.type === 'init' ? { ...ev, sessionId: session.id } : ev));
         }
       } catch (err: any) {
-        errorMsg = err?.message || String(err);
-        providerReceipt.failure = retainProviderFailure(providerReceipt.failure,
-          classifyProviderFailure(errorMsg ?? '', err?.status ?? err?.statusCode,
-            typeof err?.code === 'string' ? err.code : undefined));
-        console.error(`[Turn] ${agentId} 异常:`, errorMsg);
-        // 抛出型失败同样可能是鉴权错误（SDK 在握手期直接 throw 401），
-        // 善后逻辑与事件型错误保持同一路径
-        registry.recordError(agentId, errorMsg ?? '未知错误');
-        maybeReprobeOnAuthError(agentId, errorMsg ?? '');
-        emit(projector.push({ type: 'error', message: errorMsg ?? '未知错误' }));
+        if (!signal.aborted) {
+          errorMsg = err?.message || String(err);
+          providerReceipt.failure = retainProviderFailure(providerReceipt.failure,
+            classifyProviderFailure(errorMsg ?? '', err?.status ?? err?.statusCode,
+              typeof err?.code === 'string' ? err.code : undefined));
+          console.error(`[Turn] ${agentId} 异常:`, errorMsg);
+          registry.recordError(agentId, errorMsg ?? '未知错误');
+          maybeReprobeOnAuthError(agentId, errorMsg ?? '');
+          emit(projector.push({ type: 'error', message: errorMsg ?? '未知错误' }));
+        }
       } finally {
+        signal.removeEventListener('abort',interrupt);
         disarmIdleWatch();
       }
     }
 
-    const status = deps.signal.aborted ? 'aborted' : errorMsg ? 'error' : 'ok';
+    const status = signal.aborted ? 'aborted' : errorMsg ? 'error' : 'ok';
     if (status === 'error' && !providerReceipt.failure && !providerReceipt.notCalled) providerReceipt.failure = classifyProviderFailure(errorMsg ?? '');
-    finishTurnUsage(runId, providerReceipt.notCalled ? 'skipped' : status, turnDone ?? undefined, providerReceipt, performance.result());
+    if (ordinary && !providerReceipt.notCalled) providerReceipt.groupContext = describeMemberContext(context, memberToken);
+    const tokensPerSecond = finishTurnUsage(runId, providerReceipt.notCalled ? 'skipped' : status, turnDone ?? undefined, providerReceipt, performance.result());
     if (status === 'ok' && formatText) {
       emit(projector.push({ type: 'text', content: formatText(rawText) }));
     }
     const { closes, end } = projector.finish(status, turnDone ?? undefined);
     // closes 和 end 必须一起发：只发 closes 会让这个成员 run 永远停在活跃清单里，
     // 重连流也等不到 run_end；后续对旧 runId 的 stop 还可能误伤同一请求里的其他成员。
-    emit([...closes, end.type === 'run_end' ? { ...end, providerReceipt } : end]);
+    emit([...closes, end.type === 'run_end' ? { ...end, providerReceipt, tokensPerSecond } : end]);
     // M01：run 台账收行（与落行同口径：内部阶段不记）。
     // status 映射：ok→finished / error→failed / aborted→stopped。
     if (visible) {
@@ -453,7 +512,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     }
     if (internal) {
       console.log(`[Turn] ${agentId} 内部阶段 ${phase} 输出 ${text.length} 字（未落库、未推送）`);
-    } else if (deps.signal.aborted && blocks.length === 0) {
+    } else if (signal.aborted && blocks.length === 0) {
       // 客户端断开导致这一棒一个字都没产出：不落库，否则是个空气泡
       console.log(`[Turn] ${agentId} 被中止且无产出，跳过落库`);
     } else try {
@@ -466,38 +525,28 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
         model: (isolatedReview ? reportedModel ?? resolvedModel : resolvedModel) || null,
         author_agent_id: agentId,
         assistant_name: assistant?.name,
-        created_at: new Date().toISOString(),
+        // A user may have steered while this bubble was streaming.
+        created_at: bubbleOpenedAt,
         tool_calls: tools.length > 0 ? JSON.stringify(tools) : null,
         blocks: blocks.length > 0 ? JSON.stringify(blocks) : null,
         kb_refs: kbInjection ? JSON.stringify(kbInjection.citations) : null,
         duration_ms: turnDone?.durationMs ?? null,
         cost: turnDone?.cost ?? null,
         tokens: turnDone?.tokens ?? null,
-      });
+      }, { unread: status === 'ok' && !signal.aborted && !errorMsg });
       savedMessageId = messageId;
-
-      // A39：沉淀技能。内部阶段（ROUTE / 评审）不沉淀 ——
-      // 那是编排器的中间话术，学它等于学一套黑话。
-      if (!isolatedReview) {
-        try {
-          const r = distillSkill({
-            prompt: deps.triggerPrompt ?? '',
-            blocks,
-            durationMs: turnDone?.durationMs ?? null,
-            agentId,
-            aborted: deps.signal.aborted,
-            hadError: !!errorMsg,
-          });
-          if (r.status === 'created') console.log(`[Skill] 沉淀新技能：${r.name}`);
-          else if (r.status === 'reused') console.log(`[Skill] 命中已有技能：${r.name}（第 ${r.uses} 次）`);
-        } catch (e: any) {
-          console.error('[Skill] 沉淀失败（不影响发言）:', e?.message ?? e);
-        }
+      if (saveMember && status === 'ok' && turnDone && memberToken && text.trim()) {
+        try { saveMember(messageId, memberToken); }
+        catch { console.warn('[GroupChat] 成员续接未保存，下轮使用近期群聊背景'); }
       }
+
+      // Group and delegated runs are shared work, not personal training examples.
     } catch (dbError: any) {
       console.error(`[Turn] 保存 ${agentId} 的消息失败:`, dbError);
     }
 
+    if (!savedMessageId) promptSuggestion?.controller.abort();
+    else promptSuggestion?.observe(agentId, status, blocks, providerReceipt);
     if (!internal) {
       activeRuns.delete(runId);
       deps.emitFrame?.({
@@ -519,21 +568,25 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
 
   // 对外暴露的 runAgent：过并发信号量（A244 闸门①）。排队中的棒不计入
   // activeRuns——它还没开始跑，断线宽限与「停止」都不需要看见它。
-  const runAgent: TurnRunner['runAgent'] = async (agentId, prompt, phase, round, formatText) => {
-    const slot = await teamScheduler.acquire({ session: session.id, agent: agentId, signal: deps.signal,
+  const runAgent: TurnRunner['runAgent'] = async (agentId, prompt, phase, round, formatText, control) => {
+    const signal = control ? AbortSignal.any([deps.signal,control.signal]) : deps.signal;
+    const slot = await teamScheduler.acquire({ session: session.id, agent: agentId, signal,
       maxConcurrent, reduceConcurrency: budget && (() => budget.pressure), deadline: deps.deadline });
     if ('error' in slot) {
+      if (control?.signal.aborted) return {text:'',status:'aborted',error:'已停止此项'};
       refused = slot.error;
       if (!deps.signal.aborted) notify(slot.error);
       return { text: '', status: 'aborted', error: slot.error, skipped: true };
     }
     try {
-      if (deps.signal.aborted) return { text: '', status: 'aborted' };
+      if (signal.aborted) return { text: '', status: 'aborted' };
+      if (control?.superseded()) return { text: '', status:'aborted', superseded:true };
+      if (control) prompt = control.prompt(prompt);
       const admission = budget?.reserve(agentId, phase, prompt);
       if (admission && 'error' in admission) return { text: '', status: 'aborted', error: admission.error, skipped: true };
       let result: AgentTurnResult | undefined;
       try {
-        result = await runAgentImpl(agentId, prompt, phase, round, formatText);
+        result = await runAgentImpl(agentId, prompt, phase, round, formatText, undefined, signal, control?.steering);
         return result;
       } finally {
         admission?.settle(result ?? {});

@@ -1,4 +1,5 @@
-import { chatAudioMime, documentExtension } from '../../shared/chat-media';
+import { chatAudioMime, documentExtension, isCodeFile } from '../../shared/chat-media';
+import { chatFileTarget } from '../../shared/chat-files';
 import { videoSource } from '../../shared/video-preview';
 import type { AnswerLinkItem } from './renderPlan';
 
@@ -18,16 +19,19 @@ export function resourceInfo(item: AnswerLinkItem) {
   const filename = path.split('/').pop() ?? '';
   let decoded = filename;
   try { if (url) decoded = decodeURIComponent(filename); } catch { /* Keep malformed escapes verbatim. */ }
-  const audio = chatAudioMime(decoded) || item.mediaType?.startsWith('audio/');
-  const ext = documentExtension(decoded) ?? mediaExtension(item.mediaType) ??
+  const local = item.localFile && chatFileTarget(item.url)?.kind;
+  const audio = local ? local === 'audio' : chatAudioMime(decoded) || item.mediaType?.startsWith('audio/');
+  const image = local === 'image';
+  const movie = local === 'video';
+  const ext = (image || movie || local === 'audio' ? decoded.split('.').pop()?.toLowerCase() : undefined) ?? documentExtension(decoded) ?? mediaExtension(item.mediaType) ??
     (audio ? chatAudioMime(decoded) ? decoded.split('.').at(-1) : 'audio' : undefined) ??
     (site('arxiv.org') && path.startsWith('/pdf/') ? 'pdf' : undefined);
   const video = !ext && url ? videoSource(url) ?? (item.mediaType?.startsWith('video/')
     ? { provider: 'video', name: host, id: '' } : undefined) : undefined;
-  const kind = video ? 'video' : audio ? 'audio' : !ext ? 'web' : ext === 'pdf' ? 'pdf'
+  const kind = image ? 'image' : video || movie ? 'video' : item.localFile && isCodeFile(decoded) ? 'code' : audio ? 'audio' : !ext ? 'web' : ext === 'pdf' ? 'pdf'
     : /^(xls|csv|tsv|ods|numbers)/.test(ext) ? 'sheet' : /^(ppt|odp)/.test(ext) ? 'slides'
     : /^(md|markdown|txt|tex|html?|json)$/.test(ext) ? 'text'
-    : /^(zip|7z|rar|tar|gz)$/.test(ext) ? 'archive' : 'document';
+    : /^(zip|7z|rar|tar|gz|tgz|bz2|xz)$/.test(ext) ? 'archive' : 'document';
   const brand = ext ? '' : site('arxiv.org') ? 'arXiv' : site('36kr.com') ? '36氪'
     : site('cloud.tencent.com') ? '腾讯云' : site('github.com') ? 'GitHub' : '';
   const bare = !item.label || item.label === item.url;

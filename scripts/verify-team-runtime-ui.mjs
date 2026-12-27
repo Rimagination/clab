@@ -32,6 +32,7 @@ try {
     await page.goto(local + '/chat/' + id);
     await button(page,'智能体协作').click();
     await panel.waitFor();
+    await button(panel,'高级设置').click();
   };
   const limits = panel.getByText('运行预算与调度', { exact: true });
   const memory = panel.locator('[data-team-memory]');
@@ -45,7 +46,6 @@ try {
   };
   const workflow = page.locator('.workflow-dialog');
   const editor = async () => {
-    await panel.getByText('高级编排', { exact: true }).click();
     await panel.locator('[data-chat-workflow]').click();
     await workflow.waitFor();
   };
@@ -60,8 +60,13 @@ try {
   await open();
   await limits.click();
   await panel.locator('input[name="concurrency"]').fill('2');
+  assert.ok(await cap.evaluate(e => getComputedStyle(e.closest('fieldset')).borderLeftWidth === '0px'));
+  assert.ok(!await panel.locator('input[name="reserveUsd"]').isVisible());
   await panel.locator('input[name="usd"]').fill('0.1');
   await panel.locator('input[name="reserveUsd"]').fill('0.02');
+  await button(panel,'返回协作设置').click();
+  await button(panel,'高级设置').click();
+  assert.equal(await panel.locator('input[name="reserveUsd"]').inputValue(),'0.02');
   await save('1');
   assert.ok(await panel.evaluate(e => e.scrollWidth <= e.clientWidth + 1));
   await limits.click();
@@ -83,7 +88,7 @@ try {
   await memory.getByText('测量数据须记录单位', { exact: true }).waitFor();
   await limits.click();
   assert.equal(await cap.inputValue(), '1');
-  await panel.getByText(/预计每轮.*0.005.*11 Token/).waitFor();
+  await panel.locator('dl > div').filter({hasText:/预计每轮.*0.005.*11 Token/}).waitFor();
   await save('3');
   await editor();
   await button(workflow,'运行记录').click();

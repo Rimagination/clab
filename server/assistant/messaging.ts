@@ -23,8 +23,9 @@ import { registry } from '../agents/registry.js';
 import { deliverConversationTurn } from '../conversation-turn.js';
 import { errorTextOfBlocks, textOfBlocks, type Block } from '../../shared/blocks.js';
 import { getAssistantControlHost } from '../assistant-control.js';
+import { assistantScope, delegationMode, permitMember, refreshAllowance } from './routing.js';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
-import { parentOf, relatedSessionIds, setDelegationLink } from './session-links.js';
+import { assistantTaskIds, parentOf, relatedSessionIds, setDelegationLink } from './session-links.js';
 
 export class MessagingError extends Error {
   status: number;
@@ -47,6 +48,7 @@ interface QueuedDelivery {
   fromSessionId: string;
   text: string;
   hop: number;
+  queuedAt?: number;
   skipIfQuestionAnswered?: string;
 }
 
@@ -58,6 +60,7 @@ interface PendingQuestion {
   createdAtMs: number;
   answer?: string;
   answeredAtMs?: number;
+  deliveredAtMs?: number;
   expired: boolean;
   lateDelivered: boolean;
   listeners: Set<() => void>;
@@ -186,6 +189,8 @@ function startDelivery(session: DbSession, item: QueuedDelivery): void {
     clientMessageId: item.id,
     onAccepted: () => {
       accepted = true;
+      const question = item.skipIfQuestionAnswered && questions.get(item.skipIfQuestionAnswered);
+      if (question) question.deliveredAtMs = Date.now();
       delivering.delete(session.id);
       lastAcceptedAt.set(session.id, Date.now());
     },
@@ -197,6 +202,7 @@ function startDelivery(session: DbSession, item: QueuedDelivery): void {
     markNotDelivering();
     if (isBusyError(error)) {
       const list = queues.get(session.id) ?? [];
+      item.queuedAt ??= Date.now();
       list.unshift(item);
       queues.set(session.id, list);
       ensureTimer();
@@ -218,6 +224,7 @@ function dispatchOrQueue(targetSessionId: string, item: QueuedDelivery): { deliv
   if (existing.length >= MAX_QUEUE_PER_SESSION) {
     throw new MessagingError(429, `目标会话排队消息已满（${MAX_QUEUE_PER_SESSION} 条），请等它消化后再发`);
   }
+  item.queuedAt ??= Date.now();
   existing.push(item);
   queues.set(targetSessionId, existing);
   ensureTimer();
@@ -335,6 +342,35 @@ export function canPeerAccessSession(callerSessionId: string, targetSessionId: s
   if (callerSessionId === ASSISTANT_SESSION_ID) return true;
   return relatedSessionIds(callerSessionId).includes(targetSessionId) &&
     (targetSessionId === callerSessionId || parentOf(callerSessionId) === targetSessionId || parentOf(targetSessionId) === callerSessionId);
+}
+
+/** Only known delegation edges, without hidden routing prompts or queued text. */
+export function assistantCommunications(members: Map<string, string>) {
+  const events: import('../../shared/agent-messages.js').CommunicationEvent[] = [];
+  const queued = new Set<string>();
+  for (const [id, queue] of queues) {
+    const to = members.get(id);
+    if (!to) continue;
+    for (const item of queue) {
+      const from = members.get(item.fromSessionId);
+      if (!from || !item.queuedAt) continue;
+      if (item.skipIfQuestionAnswered) { queued.add(item.skipIfQuestionAnswered); continue; }
+      events.push({ id: 'queue-' + item.id, from, to, at: new Date(item.queuedAt).toISOString(),
+        childId: id, kind: 'dispatch', state: 'queued' });
+    }
+  }
+  for (const q of questions.values()) {
+    const from = members.get(q.fromSessionId), to = members.get(q.toSessionId);
+    if (!from || !to) continue;
+    const answer = q.answeredAtMs != null ? 'answer-' + q.id : undefined;
+    events.push({ id: q.id, from, to, childId: q.fromSessionId, kind: 'question',
+      at: new Date(q.createdAtMs).toISOString(), text: q.text.slice(0,800), relatedId: answer,
+      state: answer ? 'answered' : queued.has(q.id) ? 'queued' : q.deliveredAtMs ? 'delivered' : 'waiting',
+      durationMs: q.answeredAtMs == null ? undefined : q.answeredAtMs - q.createdAtMs });
+    if (answer) events.push({ id: answer, from: to, to: from, kind: 'answer', relatedId: q.id,
+      childId: q.fromSessionId, text: q.answer?.slice(0,800), at: new Date(q.answeredAtMs!).toISOString() });
+  }
+  return events;
 }
 
 export function pendingQuestionSenders() {
@@ -478,6 +514,15 @@ export async function sendSessionMessage(input: SendSessionMessageInput): Promis
     };
   }
 
+  const level=delegationMode(input.callerSessionId);
+  if (level && toSessionId !== ASSISTANT_SESSION_ID) {
+    if (!assistantTaskIds().includes(toSessionId) && (target.permission_mode || 'default')!==level)
+      throw new MessagingError(403,'目标会话的权限与当前委派不一致。');
+    await refreshAllowance(target.agent_id!);
+    const reason=permitMember(target.agent_id!, level, true);
+    if (reason || parentOf(toSessionId) && !assistantScope(toSessionId))
+      throw new MessagingError(403, reason || '目标会话已有其他上级。');
+  }
   if (!parentOf(toSessionId) && toSessionId !== ASSISTANT_SESSION_ID) {
     setDelegationLink(toSessionId, input.callerSessionId);
   }
@@ -497,7 +542,7 @@ export async function sendSessionMessage(input: SendSessionMessageInput): Promis
     toSessionId,
     watching,
     ...(result.delivery === 'queued'
-      ? { note: '目标会话正在执行任务，消息已按顺序排队，会在当前回合结束且目标空闲后自动投递（权限沿用目标会话自己的设置）。' }
+      ? { note: '目标会话正在执行任务，消息已按顺序排队。目标空闲后将重新核对权限并自动投递。' }
       : {}),
   };
 }

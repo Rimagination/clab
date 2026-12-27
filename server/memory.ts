@@ -145,7 +145,7 @@ function cjkGrams(text: string): string {
 
 // ── 目录与默认文件 ────────────────────────────────────────────────────────
 
-const DEFAULT_CORE = [
+const LEGACY_CORE = [
   '# 核心记忆',
   '',
   '写跨会话必须知道的事实：项目规范、环境约定、长期在做的任务。',
@@ -153,7 +153,8 @@ const DEFAULT_CORE = [
   '',
 ].join('\n');
 
-const DEFAULT_USER = [
+// Recognize the exact untouched template from earlier releases without editing user files.
+const LEGACY_USER = [
   '# 用户画像',
   '',
   '- 技术栈偏好：',
@@ -165,8 +166,8 @@ const DEFAULT_USER = [
 function ensureDirs(): void {
   if (!fs.existsSync(MEMORY_DIR)) fs.mkdirSync(MEMORY_DIR, { recursive: true });
   if (!fs.existsSync(SKILLS_DIR)) fs.mkdirSync(SKILLS_DIR, { recursive: true });
-  if (!fs.existsSync(CORE_MEMORY_PATH)) fs.writeFileSync(CORE_MEMORY_PATH, DEFAULT_CORE, 'utf8');
-  if (!fs.existsSync(USER_PROFILE_PATH)) fs.writeFileSync(USER_PROFILE_PATH, DEFAULT_USER, 'utf8');
+  if (!fs.existsSync(CORE_MEMORY_PATH)) fs.writeFileSync(CORE_MEMORY_PATH, '', 'utf8');
+  if (!fs.existsSync(USER_PROFILE_PATH)) fs.writeFileSync(USER_PROFILE_PATH, '', 'utf8');
 }
 
 // ── L4：FTS5 全文检索 ─────────────────────────────────────────────────────
@@ -346,13 +347,15 @@ export function readCoreMemory(cwd?: string | null): string {
     }
   }
   ensureDirs();
-  return fs.readFileSync(CORE_MEMORY_PATH, 'utf8');
+  const text = fs.readFileSync(CORE_MEMORY_PATH, 'utf8');
+  return text.replace(/\r\n/g, '\n').trim() === LEGACY_CORE.trim() ? '' : text;
 }
 
 /** 用户画像只有全局一份：它描述「这个人」，不随仓库变。 */
 export function readUserProfile(): string {
   ensureDirs();
-  return fs.readFileSync(USER_PROFILE_PATH, 'utf8');
+  const text = fs.readFileSync(USER_PROFILE_PATH, 'utf8');
+  return text.replace(/\r\n/g, '\n').trim() === LEGACY_USER.trim() ? '' : text;
 }
 
 interface WriteResult {
@@ -642,10 +645,11 @@ export function assembleMemoryContext(
 
   ensureDirs();
   const core = truncateToBudget(readCoreMemory(), CORE_MEMORY_BUDGET);
-  const parts = ['## 用户长期记忆（跨项目生效，只读，来自 Clab 记忆层）', '', core.text];
+  const parts: string[] = [];
+  if (core.text.trim()) parts.push('## 用户长期记忆（跨项目生效，只读，来自 Clab 记忆层）', '', core.text);
   if (includeUser) {
     const user = truncateToBudget(readUserProfile(), USER_PROFILE_BUDGET);
-    parts.push('', '## 用户偏好画像', '', user.text);
+    if (user.text.trim()) parts.push('', '## 用户偏好画像（只读）', '', user.text);
   }
 
   // 项目层：文件不存在或内容为空时**整段不出现** —— 注入一个
@@ -667,7 +671,7 @@ export function assembleMemoryContext(
     }
   }
 
-  const text = parts.join('\n');
+  const text = parts.join('\n').trimStart();
   if (memoryContextCache.size >= MEMORY_CACHE_MAX) {
     const oldest = memoryContextCache.keys().next().value;
     if (oldest !== undefined) memoryContextCache.delete(oldest);
@@ -693,7 +697,7 @@ function firstHeading(md: string): string {
 export function withMemoryContext(systemPrompt: string | undefined, cwd?: string | null): string {
   const base = (systemPrompt ?? '').trim();
   const mem = assembleMemoryContext({ cwd });
-  return base ? `${base}\n\n${mem}` : mem;
+  return base && mem ? `${base}\n\n${mem}` : base || mem;
 }
 
 // ── 启动时自愈 ────────────────────────────────────────────────────────────

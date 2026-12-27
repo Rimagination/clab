@@ -15,6 +15,7 @@ export interface ContextMenuItem {
    * 而不是靠颜色，让误点率降下来。
    */
   divider?: boolean;
+  /** 同时提供 children 时，点击主按钮执行默认操作，右箭头单独展开子菜单。 */
   onSelect?: () => void;
   onOpen?: () => void;
   children?: ContextMenuItem[];
@@ -23,6 +24,9 @@ export interface ContextMenuItem {
 }
 
 interface ContextMenuProps {
+  abovePreview?: boolean;
+  anchor?: HTMLElement;
+  align?: 'start' | 'end';
   /** 触发点的视口坐标（event.clientX / clientY） */
   x: number;
   y: number;
@@ -53,7 +57,7 @@ const EDGE_PADDING = 8;
  * 用 `mousedown` 的 **capture** 阶段监听：列表行的点击在冒泡阶段处理，
  * 不拦下来会出现「菜单已关，但顺手把底下的会话也打开了」。
  */
-export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
+export function ContextMenu({ x, y, items, onClose, label, align = 'start', anchor, abovePreview }: ContextMenuProps) {
   const { t } = useTranslation();
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
@@ -74,7 +78,7 @@ export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
     const { width, height } = el.getBoundingClientRect();
 
     // 右边放不下就翻到触发点左侧；左边再放不下就贴边
-    let left = x;
+    let left = align === 'end' ? Math.max(EDGE_PADDING, x - width) : x;
     if (left + width + EDGE_PADDING > window.innerWidth) {
       left = Math.max(EDGE_PADDING, x - width);
     }
@@ -84,7 +88,7 @@ export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
       top = Math.max(EDGE_PADDING, y - height);
     }
     setPos({ left, top });
-  }, [x, y, submenuKey, visibleItems.length]);
+  }, [x, y, submenuKey, visibleItems.length, align]);
 
   useEffect(() => {
     trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -92,7 +96,7 @@ export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
 
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
-      if (!ref.current?.contains(e.target as Node)) onClose();
+      if (!ref.current?.contains(e.target as Node) && !anchor?.contains(e.target as Node)) onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -111,16 +115,17 @@ export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
     // 关不掉菜单」。pointerdown 能穿出 shadow，且比 mousedown 更早。
     // 用 capture 是因为菜单项自己也可能 stopPropagation。
     document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown);
+    // The image viewer also handles Escape on document. Dismiss its menu first.
+    document.addEventListener('keydown', onKeyDown, abovePreview);
     window.addEventListener('resize', onClose);
     window.addEventListener('scroll', dismissOnScroll, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onKeyDown, abovePreview);
       window.removeEventListener('resize', onClose);
       window.removeEventListener('scroll', dismissOnScroll, true);
     };
-  }, [onClose]);
+  }, [onClose, anchor]);
 
   // 打开即把焦点交给第一项：键盘用户不用先 Tab 进来
   useEffect(() => {
@@ -130,7 +135,13 @@ export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
     restoreItem.current = undefined;
   }, [submenuKey]);
 
+  function openSubmenu(item: ContextMenuItem) {
+    setSubmenuKey(item.key);
+    item.onOpen?.();
+  }
+
   function handleKey(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (abovePreview && event.key.startsWith('Arrow')) event.stopPropagation();
     const entries = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'));
     const index = entries.findIndex(entry => entry === event.target);
     if (event.key === 'Escape' && submenu) {
@@ -139,7 +150,8 @@ export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
     } else if (event.key === 'ArrowLeft' && submenu) {
       goBack();
     } else if (event.key === 'ArrowRight' && entries[index]?.getAttribute('aria-haspopup') === 'menu') {
-      entries[index].click();
+      const item = visibleItems.find(item => item.key === entries[index].dataset.menuItem);
+      if (item?.children) openSubmenu(item);
     } else if (event.key === 'Tab') {
       onClose();
       trigger.current?.focus({ preventScroll: true });
@@ -162,13 +174,15 @@ export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
     <div
       ref={ref}
       role="menu"
+      data-clab-overlay=""
       aria-label={submenu?.label ?? label ?? t('chat.actions.contextMenu')}
       className="tc-glass fixed z-50 max-h-[calc(100dvh-16px)] min-w-[168px] max-w-[calc(100vw-16px)] overflow-auto rounded-lg py-1"
       style={{
         left: pos.left,
         top: pos.top,
+        zIndex: abovePreview ? 4000 : undefined,
       }}
-      onContextMenu={e => e.preventDefault()}
+      onContextMenu={e => { e.preventDefault(); e.stopPropagation(); }}
       onKeyDown={handleKey}
     >
       {submenu && (
@@ -185,31 +199,42 @@ export function ContextMenu({ x, y, items, onClose, label }: ContextMenuProps) {
               role="separator"
             />
           )}
-          <button
-            type="button"
-            role="menuitem"
-            tabIndex={-1}
-            data-menu-item={item.key}
-            disabled={item.disabled}
-            aria-haspopup={item.children ? 'menu' : undefined}
-            aria-keyshortcuts={item.shortcut?.replace('Ctrl', 'Control')}
-            onClick={() => {
-              if (item.children) {
-                setSubmenuKey(item.key);
-                item.onOpen?.();
-                return;
-              }
-              onClose();
-              item.onSelect?.();
-            }}
-            className={buttonClass}
-            style={{ color: item.danger ? 'var(--td-error-color)' : 'var(--td-text-color-primary)' }}
-          >
-            {item.icon && <span className="flex shrink-0 items-center">{item.icon}</span>}
-            <span className="min-w-0 flex-1 break-words">{item.label}</span>
-            {item.shortcut && <span aria-hidden="true" className="shrink-0 text-caption text-[var(--td-text-color-secondary)]">{item.shortcut}</span>}
-            {item.children && <ChevronRight size={14} className="shrink-0 text-[var(--td-text-color-secondary)]" />}
-          </button>
+          <div className="relative">
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              data-menu-item={item.key}
+              disabled={item.disabled}
+              aria-haspopup={item.children ? 'menu' : undefined}
+              aria-keyshortcuts={item.shortcut?.replace('Ctrl', 'Control')}
+              onClick={() => {
+                if (item.children && !item.onSelect) {
+                  openSubmenu(item);
+                  return;
+                }
+                onClose();
+                item.onSelect?.();
+              }}
+              className={buttonClass}
+              style={{ color: item.danger ? 'var(--td-error-color)' : 'var(--td-text-color-primary)' }}
+            >
+              {item.icon && <span className="flex shrink-0 items-center">{item.icon}</span>}
+              <span className="min-w-0 flex-1 break-words">{item.label}</span>
+              {item.shortcut && <span aria-hidden="true" className="shrink-0 text-caption text-[var(--td-text-color-secondary)]">{item.shortcut}</span>}
+              {item.children && (item.onSelect ? <span className="w-5 shrink-0" /> :
+                <ChevronRight size={14} className="shrink-0 text-[var(--td-text-color-secondary)]" />)}
+            </button>
+            {item.children && item.onSelect && (
+              <button type="button" data-menu-expand={item.key} tabIndex={-1}
+                disabled={item.disabled} aria-haspopup="menu"
+                aria-label={item.label + ' ' + t('chat.moreActions')}
+                className="absolute inset-y-0 right-1 flex w-8 items-center justify-center rounded-lg text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-fill-hover)]"
+                onClick={() => openSubmenu(item)}>
+                <ChevronRight size={14} aria-hidden="true" />
+              </button>
+            )}
+          </div>
         </Fragment>
       ))}
     </div>,

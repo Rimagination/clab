@@ -1,44 +1,25 @@
-/**
- * 权限模式的**真实强制能力矩阵**。
- *
- * 为什么需要这个文件：`permissionMode` 一直是个「声明式」参数 —— 前端传下去，
- * 但并不是每个适配器都会把它翻译成 CLI 的实际开关。实测（2026-10-17，逐个查
- * `--help`）发现：
- *
- *   | Agent   | 是否真的强制 `plan`（只读）                          |
- *   |---------|------------------------------------------------------|
- *   | workbuddy | ✅ SDK 的 `permissionMode` + `canUseTool` 审批桥     |
- *   | gemini    | ✅ `--approval-mode plan`                            |
- *   | codex     | ✅ `-s/--sandbox read-only`（2026-10-17 修复）        |
- *   | opencode  | ❌ 没有只读/沙箱参数                                  |
- *   | hermes    | ❌ ACP 只有交互式审批，没有只读模式                    |
- *   | claude    | ✅ `--permission-mode plan`（二进制补齐后 10-17 实测） |
- *
- * 也就是说「问答场景 = 只读」这个承诺，在 5 个可用 Agent 里有 3 个是**落不了地**的。
- * 与其继续假装，不如：
- *   1. 能在适配器层落地的（codex）真的落地；
- *   2. 落不了的，把**能力边界如实暴露给 UI**，让用户在选场景/选 Agent 时就看见。
- *
- * ⚠️ 本矩阵的每一条都必须有实测依据（`--help` 输出 / 适配器源码）。**不要凭印象加**：
- * 加一个不存在的开关，就是把「假控件」换成了「假保障」，比不写更糟。
- *
- * ## A40 之后新增的一层（`permission-gate.ts`）
- *
- * 危险命令分类器与自定义规则只作用在 **SDK 适配器的 `canUseTool` 回调**上：
- * 那是唯一一个「每次工具调用都回到我们代码里」的位置。CLI / ACP 的子进程
- * 一旦拉起，参数之外的行为我们看不见也拦不住，所以那两类 Agent 的强度
- * 仍以本矩阵的启动参数为准 —— 门禁对它们是**不生效**，不是「也生效」。
+/** Runtime capability contract shared by the roster, routing and execution.
+ * A mode must be backed by the native adapter or the host approval bridge.
+ * Tool category restrictions are independent of approval mode.
  */
-
 import { findDef } from './definitions.js';
-import type { PermissionMode, PermissionSupport } from './types.js';
-import { enforcementGap, getScenario } from '../../shared/scenarios.js';
+import { nativeRestrictions } from './native-modes.js';
+import type { AgentDescriptor, PermissionMode, PermissionSupport, SendContext } from './types.js';
+import { blocksPermissionMode, enforcementGap, getScenario, PERMISSION_MODE_LABEL, restrictsDangerousTools } from '../../shared/scenarios.js';
 
 export type { PermissionSupport };
 
 export { codexSandboxFor, type CodexSandbox } from './definitions.js';
 
 const FULL: PermissionMode[] = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
+const qoderSupport: PermissionSupport = {
+  enforced: ['default', 'acceptEdits', 'bypassPermissions'],
+  limitation: '只读需要支持限制工具和 MCP 的 Qoder 1.2.6 或更高兼容版本',
+  toolWhitelist: {
+    enforced: false,
+    limitation: 'Qoder CLI 内部处理工具调用，适配器无法按场景类别拦截工具。',
+  },
+};
 
 /**
  * Agent id → 能力矩阵。
@@ -91,55 +72,25 @@ const MATRIX: Record<string, PermissionSupport> = {
   // ZCode 0.17.1 rejects ordinary writes and shell redirection in native plan
   // mode. Clab also removes ExitPlanMode for the duration of a read-only turn.
   zcode: {
-    enforced: ['plan', 'bypassPermissions'],
+    enforced: ['default', 'plan', 'bypassPermissions'],
+    limitation: '自动编辑需要支持 edit 模式的 ZCode 版本',
     toolWhitelist: { enforced: false, limitation: 'ZCode 按原生计划模式校验工具权限，Clab 未适配完整的工具类别白名单。' },
   },
   // cursor-agent -f / --yolo. Workspace trust alone does not grant tool access.
   cursor: {
-    enforced: ['bypassPermissions'],
+    enforced: ['default','bypassPermissions'],
+    limitation: 'Cursor 的计划模式不能保证只读，且不支持只自动批准文件编辑',
     toolWhitelist: { enforced: false, limitation: 'Cursor CLI 不支持按场景限制工具类别。' },
   },
 
-  // qodercli 1.1.73 --help 实测 `--permission-mode` 五值：
-  // default / accept_edits / bypass_permissions / dont_ask / auto。
-  //
-  // A76 之后这一条分两种通道，**保证强度不同**，所以必须写清楚：
-  //   - SDK 通道（默认）：`permissionMode: 'plan'` 是 SDK 自己的档位（取值域里
-  //     确实有 plan），再叠 `disallowedTools` 硬拒写盘/命令类工具，再叠
-  //     `canUseTool` 的只读白名单 —— 三层，所以 plan 记为已强制；
-  //   - CLI 回退通道：没有只读沙箱，plan 退化成 dont_ask（不询问即拒绝，
-  //     近似只读但不是沙箱级保证）。只在 SDK 包缺失/握手失败时发生，
-  //     名册的状态文案会写明当前是哪条通道。
-  //
-  // ⚠️ 这里不玩「反正大多数时候是 SDK」的模糊话术：用户在「问答」场景下
-  //    拿到的只读承诺，取决于运行期走的是哪条路，而这件事界面上能看见。
-  qoder: {
-    enforced: ['default', 'acceptEdits', 'bypassPermissions'],
-    limitation:
-      '只走 CLI 通道（2026-10-30 移除 SDK）。--permission-mode 可传 default/accept_edits/bypass_permissions/dont_ask，但 dont_ask 是「近似只读」而非沙箱级保证；没有 disallowedTools + 回调白名单那样的三层强制',
-    toolWhitelist: {
-      enforced: false,
-      limitation:
-        'CLI 通道没有 canUseTool 回调，工具调用由 qodercli 内部处理；适配器层无法按场景类别做白名单拦截',
-    },
-  },
-
-  // 国内版：与国际版同一套 CLI 参数，**但本机没有 CN 账号，运行期未实测**。
-  'qoder-cn': {
-    enforced: ['default', 'acceptEdits', 'bypassPermissions'],
-    limitation:
-      '与国际版同一套 CLI 通道（SDK 已移除）；本机无 Qoder CN 账号，运行期未实测',
-    toolWhitelist: {
-      enforced: false,
-      limitation:
-        'CLI 通道没有 canUseTool 回调；CN 通道未实测',
-    },
-  },
+  // Only versions with an explicit built-in tool list and strict MCP restriction support read-only.
+  qoder: qoderSupport,
+  'qoder-cn': qoderSupport,
 
   opencode: {
     enforced: ['default', 'bypassPermissions'],
     limitation:
-      'opencode 没有只读或沙箱参数（`opencode run --help` 实测只有 --auto / --agent），无法强制只读',
+      '只读和自动编辑需要支持独立权限配置的 OpenCode 2.6.7 或更高兼容版本',
     toolWhitelist: {
       enforced: false,
       limitation: 'opencode 没有工具级开关（`opencode run --help` 实测无相关参数）',
@@ -147,7 +98,7 @@ const MATRIX: Record<string, PermissionSupport> = {
   },
 
   hermes: {
-    enforced: ['default', 'bypassPermissions'],
+    enforced: ['default', 'acceptEdits', 'bypassPermissions'],
     limitation:
       'ACP 只提供交互式审批（session/request_permission），没有只读模式；工具是否放行取决于 Hermes 自身策略',
     toolWhitelist: {
@@ -180,48 +131,58 @@ const MATRIX: Record<string, PermissionSupport> = {
   antigravity: {
     enforced: ['default', 'acceptEdits', 'bypassPermissions'],
     deviates: ['plan'],
-    limitation: '计划档由 Antigravity 自己执行，具体工具权限仍受其设置限制。',
+    limitation: 'Antigravity 的计划模式无法保证只读',
     toolWhitelist: {
       enforced: true,
       limitation: '仅对发起 session/request_permission 的工具生效',
     },
   },
 
-  // pi 0.82.1 `--help` 实测：有 --tools / --exclude-tools（工具名白名单）与
-  // --no-tools，但**没有只读沙箱**；plan 模式来自 plan-mode 扩展（不保证装了）。
-  // 因此不声称能强制任何权限档位 —— 只读承诺在 pi 上落不了地，UI 如实提示。
-  pi: {
-    enforced: [],
-    limitation:
-      'pi 没有只读沙箱（plan 模式依赖可选扩展）；只有 --tools 工具名白名单，无法表达「只读」',
-    toolWhitelist: {
-      enforced: false,
-      limitation:
-        'pi 的 --tools 收的是工具名，与场景类别（file/shell/search）的映射未实测，不声称支持',
-    },
+  'mimo-desktop': {
+    enforced: [], externallyManaged: true,
+    limitation: '工具权限由 MiMo Desktop 的目标会话管理，请在桌面端设置并处理审批',
+    toolWhitelist: { enforced: false, limitation: 'MiMo Desktop 网关不支持按轮限制工具。' },
   },
 
-  // kimi 官方 flag 冲突规则逐字：`--prompt` 不能与 --yolo / --auto / --plan 同时使用，
-  // 非交互模式固定 auto 权限。也就是说在 `kimi -p` 这条链路上，权限档位
-  // **一个都落不了地** —— 传了 CLI 直接拒绝启动，所以一个都不传。
+  pi: {
+    // Print mode runs built-in tools without an approval dialog. Newer Pi can
+    // isolate read and edit tools independently of external extensions and MCP.
+    enforced: ['default','bypassPermissions'],
+    limitation: '只读和自动编辑需要支持工具白名单及禁用 MCP 的 Pi 1.11 或更高兼容版本',
+    toolWhitelist: { enforced: false },
+  },
   kimicli: {
-    enforced: [],
-    limitation:
-      '`kimi -p` 不能与 --plan / --yolo / --auto 组合（官方冲突规则），非交互模式固定 auto 权限；要只读只能走交互式 TUI',
-    toolWhitelist: {
-      enforced: false,
-      limitation: 'kimi 没有 argv 级工具白名单（审批与放行规则在配置文件里）',
-    },
+    // kimi -p always uses auto. --yolo, --auto and --plan conflict with -p.
+    enforced: ['bypassPermissions'],
+    limitation: 'Kimi Code 的非交互模式固定自动执行，请明确选择完全访问或更换成员',
+    toolWhitelist: { enforced: false },
+  },
+  trae: { enforced: FULL, toolWhitelist: { enforced: false } },
+  'grok-build': { enforced: FULL, toolWhitelist: { enforced: false } },
+  deveco: {
+    enforced: ['default'],
+    limitation: 'DevEco 仅在本机 run 命令明确支持 --auto 时可用完全访问',
+    toolWhitelist: { enforced: false },
   },
 };
 
 /** 取某个 Agent 的能力矩阵。未知 Agent → 不支持任何强制。 */
-export function permissionSupportFor(agentId: string): PermissionSupport {
+export function permissionSupportFor(agentId: string, version?: string, nativeAutoApproval?: boolean,
+  kind = findDef(agentId)?.descriptor.kind): PermissionSupport {
+  if (kind === 'http') return {
+    enforced: ['default','plan'], textOnly:true, limitation: '此 API 通道不执行本机工具，权限模式不影响文本回复',
+    toolWhitelist: { enforced: false },
+  };
+  if (agentId === 'deveco' && nativeAutoApproval)
+    return { ...MATRIX.deveco, enforced:['default','bypassPermissions'], limitation:'此版本 DevEco 只支持默认模式和完全访问' };
+  if (nativeRestrictions(agentId,version)) {
+    return { enforced: FULL, toolWhitelist: MATRIX[agentId].toolWhitelist };
+  }
   if (Object.hasOwn(MATRIX, agentId)) return MATRIX[agentId]!;
-  if (findDef(agentId)?.descriptor.kind === 'acp') {
+  if (kind === 'acp') {
     return {
-      enforced: ['bypassPermissions'],
-      limitation: '全放行只自动同意本次工具调用。其他权限模式由 Agent 控制。',
+      enforced: ['default','acceptEdits','bypassPermissions'],
+      limitation: '此客户端仅把需要审批的工具交给 Clab，无法保证只读',
       toolWhitelist: { enforced: true, limitation: '仅对发起审批请求的工具生效' },
     };
   }
@@ -229,8 +190,22 @@ export function permissionSupportFor(agentId: string): PermissionSupport {
 }
 
 /** 该 Agent 能否真的强制某个权限模式 */
-export function canEnforce(agentId: string, mode: PermissionMode): boolean {
-  return permissionSupportFor(agentId).enforced.includes(mode);
+export function canEnforce(agentId: string, mode: PermissionMode, version?: string): boolean {
+  return permissionSupportFor(agentId,version).enforced.includes(mode);
+}
+
+/** Check the requested mode before handing a prompt to a native process. */
+export function modeUnavailable(agent: AgentDescriptor,
+  ctx: Pick<SendContext, 'permissionMode' | 'isolatedReview' | 'conversationOnly' | 'allowedTools'>, version?: string, nativeAutoApproval?: boolean) {
+  if (agent.kind==='http' || agent.kind==='mock' || ctx.isolatedReview || ctx.conversationOnly) return;
+  const mode=ctx.permissionMode ?? 'default';
+  const support=permissionSupportFor(agent.id,version,nativeAutoApproval,agent.kind);
+  if (blocksPermissionMode(mode, support)) {
+    return `${agent.name} 无法执行「${PERMISSION_MODE_LABEL[mode]}」，本轮未调用。${support.limitation ?? '请切换权限或更换成员。'}`;
+  }
+  if ((agent.id==='opencode'||agent.id==='deveco') && mode==='bypassPermissions'
+      && ctx.allowedTools && restrictsDangerousTools(ctx.allowedTools))
+    return `${agent.name} 的自动审批无法同时遵守本场景的工具限制，本轮未调用。请更换成员或调整场景。`;
 }
 
 /**

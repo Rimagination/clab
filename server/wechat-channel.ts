@@ -13,16 +13,20 @@ import { isProjectTaskSessionReserved } from './project-task-runs.js';
 import { isSessionWorkActive } from './run-hub.js';
 import { createWechatApi, WECHAT_ORIGIN, wechatOrigin, type WechatAccount, type WechatMessage } from './wechat-api.js';
 import { chapterWatchUpdate, converseWithAssistant, type AssistantChapterRun, type AssistantMessage, type AssistantSelection } from './personal-assistant.js';
+import { currentPolicy } from './assistant/policy.js';
 import { assistantModelLabel, assistantModelOptions, loadAssistantDefault, matchAssistantModel, resolveAssistantModel, saveAssistantDefault } from './assistant-model.js';
 import { assistantHistory, ensureAssistantSession, importAssistantHistory, saveAssistantExchange, sessionAssistantModel, setAssistantSessionModel } from './assistant-session.js';
 import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
 import { registry } from './agents/registry.js';
 import { assistantMemoryCommand, rememberAssistantMemory } from './assistant-memory.js';
 import { recordAssistantAnswer } from './assistant-attention.js';
+import { personalCommand } from './assistant/personal-chat.js';
+import { activeDeliveryKeys, pendingPersonalReply, finishPersonalReply } from './assistant/personal.js';
 import type { DbSession } from './db.js';
 
 type ChapterWatch = AssistantChapterRun & { context: string };
 type Binding = WechatAccount & { sessionId?: string; cursor: string; boundAt: number; expired?: boolean;
+  followups?: Record<string, string>;
   lastReply?: string; selection?: AssistantSelection; watches?: ChapterWatch[]; history?: AssistantMessage[];
   model?: AssistantModel; assistantMigrated?: true };
 type Login = WechatLogin & { controller: AbortController; sessionId?: string; pin?: string };
@@ -119,11 +123,18 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
     const reset = /^(?:恢复默认模型|跟随默认模型|切回默认模型)[。.!！]?$/.test(command);
     const target = command.match(/^(?:请\s*|麻烦\s*|帮我\s*)*(?:把(?:私人助理的)?模型\s*)?(?:切换(?:模型)?(?:到|成|为)|换(?:成|到|用|回)|切(?:到|成|回)|改(?:用|成))\s*([^，,。!！?？\n]+?)(?=\s*[,，。!！]|\s*$)(?:\s*[,，。!！].*)?$/u)?.[1]?.replace(/(?:一下|试试|吧)?\s*\.?$/, '').trim();
     if (!reset && !target) {
+      if (currentPolicy()) return { reply: { text: '', delegate: true } };
       return { reply: await converse(text, history, account.selection, signal, current).catch(() =>
         ({ text: '这轮我没拿到完整的模型回复。你刚才的话我已经记下了。' })) };
     }
     const next = reset ? await resolveAssistantModel(loadAssistantDefault()) : await matchAssistantModel(target!);
     if (!next) return { reply: { text: `我没找到「${target}」。当前使用 ${assistantModelLabel(await resolveAssistantModel(current))}。` } };
+    const policy = currentPolicy();
+    if (policy) {
+      if (!policy.agents.includes(next.agentId) || registry.get(next.agentId)?.status.availability !== 'ready')
+        return { reply: { text: '该成员未授权或未就绪，请在 Clab 的「用量与授权」中检查。' } };
+      return { reply: { text: `已切换到 ${assistantModelLabel(next)}。请发送下一项任务。` }, model: next };
+    }
     try {
       const output = await converse(text, history, account.selection, signal, next, true);
       const prefix = `已切换到 ${assistantModelLabel(next)}。`;
@@ -134,11 +145,11 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
     }
   }
 
-  async function sendReply(account: Binding, context: string, text: string, signal: AbortSignal) {
+  async function sendReply(account: Binding, context: string, text: string, signal: AbortSignal, messageId?: string) {
     if (signal.aborted) return false;
     const message = text.length > MAX_REPLY ? `${text.slice(0, MAX_REPLY).replace(/[\uD800-\uDBFF]$/, '')}…` : text;
     try {
-      await api.send(account, context, message, signal);
+      await api.send(account, context, message, signal, messageId);
       if (signal.aborted) return false;
       replyFailed = false;
       return true;
@@ -152,9 +163,28 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
     }
   }
 
-  async function watchChapters(signal: AbortSignal) {
+  async function watchAssistant(signal: AbortSignal) {
+    let retry: { message: string; after: number } | undefined;
     while (!signal.aborted) {
       const account = binding;
+      if (account?.followups && !account.sessionId && !account.expired) {
+        const keys = Object.keys(account.followups);
+        const next = pendingPersonalReply(keys);
+        if (next && (retry?.message !== next.message || retry.after <= Date.now())) {
+          const sent = await sendReply(account, account.followups[next.delivery], next.content, signal, next.message);
+          if (signal.aborted) return;
+          if (sent || retry?.message === next.message) {
+            finishPersonalReply(next.message);
+            retry = undefined;
+          } else retry = { message: next.message, after: Date.now() + 15_000 };
+        }
+        if (binding === account && !signal.aborted) {
+          const active = activeDeliveryKeys();
+          const kept = keys.filter(key => active.has(key));
+          if (kept.length !== keys.length) save({ ...account, followups: kept.length
+            ? Object.fromEntries(kept.map(key => [key, account.followups![key]])) : undefined });
+        }
+      }
       for (const job of account?.watches ?? []) {
         if (!account || signal.aborted) return;
         const update = chapterWatchUpdate(job);
@@ -203,6 +233,13 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
         }
         if (signal.aborted || binding?.botId !== account.botId) return;
         if (session.archived_at) return send('「我的助理」已归档，可在 Clab 里恢复。');
+        const delivery = randomUUID();
+        const answer = personalCommand(text, session.title, false, delivery);
+        if (answer) {
+          if (activeDeliveryKeys().has(delivery)) save({ ...binding, followups: { ...binding.followups, [delivery]: context } });
+          saveAssistantExchange(session, text, answer);
+          return send(answer);
+        }
         const claim = assistantMemoryCommand(text, session.title);
         if (claim !== undefined) {
           const saved = saveAssistantExchange(session, text, () => rememberAssistantMemory(claim, text));
@@ -298,8 +335,8 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
     const controller = new AbortController();
     monitor = controller;
     if (!binding.sessionId) void assistantSession().catch(error => console.error('[wechat] 助理会话初始化失败', error));
-    if (!binding.sessionId) void watchChapters(controller.signal).catch(error => {
-      if (!controller.signal.aborted) console.error('[wechat] 章节回执处理失败', error);
+    if (!binding.sessionId) void watchAssistant(controller.signal).catch(error => {
+      if (!controller.signal.aborted) console.error('[wechat] 助理回执处理失败', error);
     });
     void poll(binding, controller.signal).finally(() => {
       controller.abort();
@@ -414,7 +451,7 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
         registry.getProvider(session.agent_id || '')?.resetSession?.(session.id);
         if (agentChanged) registry.getProvider(agentId)?.resetSession?.(session.id);
       }
-      return res.json({ agentId, model, switchEvent });
+      return res.json({ agentId, model, switchEvent, permissionMode:getSession(session.id)?.permission_mode });
     });
     app.post('/api/assistant/attention/:id/answer', requireLocalImManagement, (req, res) => {
       const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';

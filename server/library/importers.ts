@@ -192,7 +192,7 @@ export interface ImportResult {
   reviewRequired?: number;
 }
 
-export function importZcode(usageOnly = false, initialize = false): ImportResult {
+export function importZcode(usageOnly = false, initialize = false, prune = true): ImportResult {
   const dbPath = path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite');
   const src = openReadonly(dbPath);
   if (!src) return { source: 'zcode', imported: 0, skipped: 0, error: 'zcode db 不存在' };
@@ -360,7 +360,7 @@ export function importZcode(usageOnly = false, initialize = false): ImportResult
       imported += 1;
     }
     // 派生库跟随源库：本次扫描没有保留的会话（源已删除 / 过滤后为空）从库里移除
-    if (!usageOnly && !initialize) pruneConversations('zcode', [...kept]);
+    if (prune && !usageOnly && !initialize) pruneConversations('zcode', [...kept]);
     return { source: 'zcode', imported, skipped };
   } catch (err) {
     return { source: 'zcode', imported: 0, skipped: 0, error: (err as Error).message };
@@ -597,13 +597,13 @@ export const syncInProgress = () => !!activeSync;
 
 // This path deliberately excludes Clab chats, memory migration, pruning
 // and paper imports. Missing optional providers are normal on a new device.
-export async function runUsageImport(initialize: boolean): Promise<boolean> {
+export async function runUsageImport(initialize: boolean, review = false): Promise<boolean> {
   const results: ImportResult[] = [];
   if (fs.existsSync(path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite'))) {
-    results.push(importZcode(!initialize, initialize));
+    results.push(importZcode(!initialize && !review, initialize, !review));
   }
-  if (initialize) results.push(importChatmem(true));
-  results.push(...await importAgentHistories(!initialize, initialize));
+  if (initialize || review) results.push(importChatmem(initialize));
+  results.push(...await importAgentHistories(!initialize && !review, initialize, review));
   return !results.some(row => row.error);
 }
 

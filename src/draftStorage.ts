@@ -13,6 +13,27 @@ export const draftChanged = 'clab:composer-draft-changed';
 export const draftPrefix = 'clab.conversationDraft.';
 const localPrefix = 'clab.draftSession.';
 const filesPrefix = 'clab.draftFiles.';
+const editPrefix = 'clab.turnEdit.';
+
+export interface TurnDraft {
+  userId: string;
+  tailId: string;
+  previous: string;
+  recovered?: boolean;
+}
+
+export function readTurnDraft(id: string): TurnDraft | undefined {
+  try {
+    const item = JSON.parse(readDraftItem(editPrefix + id) || 'null');
+    if (typeof item?.userId === 'string' && typeof item.tailId === 'string' &&
+        typeof item.previous === 'string') return item;
+  } catch { /* Ignore invalid metadata. Never discard the draft text. */ }
+}
+
+export function writeTurnDraft(id: string, item?: TurnDraft) {
+  writeDraftItem(editPrefix + id, item ? JSON.stringify(item) : null);
+  window.dispatchEvent(new CustomEvent(draftChanged, { detail: editPrefix + id }));
+}
 
 // Hydrate before mounting any composer. A late response must never overwrite typing.
 export async function prepareDrafts() {
@@ -51,7 +72,7 @@ export function writeDraftItem(key: string, value: string | null) {
 }
 
 export function discardDraftItems(id: string) {
-  for (const prefix of [draftPrefix, 'clab.savedDrafts.', filesPrefix, localPrefix]) {
+  for (const prefix of [draftPrefix, 'clab.savedDrafts.', filesPrefix, localPrefix, editPrefix]) {
     writeDraftItem(prefix + id, null);
   }
 }

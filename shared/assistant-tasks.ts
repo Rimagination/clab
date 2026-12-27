@@ -10,14 +10,22 @@ export interface AssistantTask {
   status: AssistantTaskStatus;
   activity?: 'thinking' | 'writing' | 'tool' | 'idle';
   waiting?: 'approval' | 'question';
+  waitingId?: string;
   elapsedMs?: number;
   prompt?: string;
+  requestedAt?: string;
+  requestId?: string;
+  resultId?: string;
+  resultAt?: string;
+  tokens?: number;
   version: string;
 }
 
 export interface AssistantTaskSnapshot {
   tasks: AssistantTask[];
   agents: { id: string; name: string }[];
+  personalCount?: number;
+  communications?: import('./agent-messages').CommunicationEvent[];
 }
 
 export function retryableTask(task: AssistantTask) {

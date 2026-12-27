@@ -14,7 +14,7 @@ import path from 'node:path';
 import { v4 as uuidv4, validate as isUuid } from 'uuid';
 import * as db from '../db.js';
 import { registerChatFollowups } from '../chat-followups.js';
-import { registerPromptSuggestions, SuggestionSource } from '../prompt-suggestions.js';
+import { GroupSuggestions, registerPromptSuggestions, SuggestionSource } from '../prompt-suggestions.js';
 import { startSseHeartbeat } from '../sse-heartbeat.js';
 import { claimContinuation, trackContinuation, validContinuation } from '../turn-continuations.js';
 import { GROUP_TURN_IDLE_TIMEOUT_MS } from '../../shared/timing.js';
@@ -45,8 +45,12 @@ import { applyHits as extApplyHits } from '../extensions/normalize.js';
 import { buildMcpConfig, safeAgentId } from '../extensions/distribute.js';
 import { applyDrift as extApplyDrift, scanDrift as extScanDrift } from '../extensions/drift.js';
 import { mcpEmbeddedLogo, skillLogo } from '../extensions/logo.js';
+import { linkSkill, linkSkills } from '../extensions/link-skill.js';
+import { manageSkills, skillInstalls, undoSkill } from '../extensions/skill-management.js';
+import { checkUpstream, updateUpstream } from '../extensions/skill-upstream.js';
 import { isNativeKnowledgeExtension, requestsGoodMotion } from '../extensions/inject.js';
 import {
+  canLinkSkills,
   distributableTargetCount as extDistributableTargetCount,
   MATRIX_STATES as EXT_MATRIX_STATES,
   MODE_LABEL as EXT_MODE_LABEL,
@@ -56,7 +60,7 @@ import { errorTextOfBlocks, textOfBlocks, toolCallsOfBlocks, type Block, type Ru
 import { findDanglingTurn, findLocalDanglingTurn, opencodeSessionDirectory, sameDirectory } from '../dangling.js';
 import { isContinueRequest } from '../../shared/conversation-continue.js';
 import { isAutoSessionTitle } from '../../shared/session-title.js';
-import { getScenario, PERMISSION_MODE_LABEL, type PermissionMode } from '../../shared/scenarios.js';
+import { getScenario, isPermissionMode } from '../../shared/scenarios.js';
 import { parsePermissionBody } from '../../shared/permissions.js';
 import { runHub, publishRunEvent, isSessionWorkActive, hasActiveWork } from '../run-hub.js';
 import { sessionMoving, withWorkspaceWork, stopWorkspaceRequest } from '../workspace-activity.js';
@@ -65,14 +69,13 @@ import { beginRunTiming, isFirstContentEvent, noteFirstContent, observeTurnText,
 import { classifyProviderFailure, mergeProviderReceipt, retainProviderFailure, type TurnProviderReceipt } from '../../shared/turn-provider-receipt.js';
 import { isNativeSessionMissingError } from '../../shared/diagnostics.js';
 import type { TurnUsageReport } from '../../shared/turn-usage.js';
-import { takePendingPermissionMeta } from '../agents/permissionMeta.js';
+import { listPendingPermissionMeta, takePendingPermissionMeta } from '../agents/permissionMeta.js';
 import { registry } from '../agents/registry.js';
 import { describeOpenCodeFreeLimit, isOpenCodeQuotaQuestion, readOpenCodeFreeLimit } from '../agents/opencode-free-limit.js';
-import { canEnforce } from '../agents/permissions.js';
 import { findDef } from '../agents/definitions.js';
 import { RunProjector } from '../agents/projector.js';
 import { scoreAgentSkills } from '../agents/types.js';
-import { resolveStoredModelForAgent } from '../model-routing.js';
+import { boundModelForAgent, resolveStoredModelForAgent } from '../model-routing.js';
 import { getCachedDefaultModelForAgent } from '../agents/modelCatalog.js';
 import { getRawCredential } from '../agent-credentials.js';
 import { runProfileOf } from '../agents/capability.js';
@@ -89,7 +92,10 @@ import { admitProjectTaskChat, isProjectTaskSessionReserved, projectRunningTasks
   projectTaskWithRuns, PROJECT_TASK_RUN_HEADER, registerProjectTaskRunRoutes } from '../project-task-runs.js';
 import { nativeDeletionInProgress } from '../native-conversation-delete.js';
 import { redactSecret } from '../log-redact.js';
-import { assembleHistory, assembleGroupTranscript, HISTORY_TOKEN_BUDGET, historySummary } from '../history.js';
+import { lastTurn, retryNeedsReview, retryStart } from '../../shared/failed-turn.js';
+import { isFailedAssistantRow, assembleHistory, assembleGroupTranscript, HISTORY_TOKEN_BUDGET, historySummary } from '../history.js';
+import { groupTranscriptRows, memberSnapshot, type MemberSnapshot } from '../group-member-sessions.js';
+import { claimTeamRecovery, startTeamRecovery, teamRecovery, type TeamRecovery } from '../team-recovery.js';
 import { knowledgeRequestForPicks } from '../knowledge/request.js';
 import { selectedKnowledgeRefs } from '../knowledge/picks.js';
 import { buildRequestedKnowledgeContext, chatKnowledgeRequest } from '../knowledge/request-context.js';
@@ -107,11 +113,18 @@ import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assi
 import { assistantHistory, sessionAssistantModel } from '../assistant-session.js';
 import { resolveAssistantModel } from '../assistant-model.js';
 import { converseWithAssistant } from '../personal-assistant.js';
+import { personalCommand, personalContext } from '../assistant/personal-chat.js';
+import { attachPersonalRun } from '../assistant/personal.js';
+import { safeLearningSource } from '../assistant/observations.js';
+import { observeTurn } from '../assistant/learning.js';
 import { assistantMemoryCommand, asksForAssistantMemory, recallAssistantMemory, rememberAssistantMemory } from '../assistant-memory.js';
 import { assistantDecisionPrompt, captureAssistantDecision, cleanAssistantDecisionTag } from '../assistant-attention.js';
 import { assistantClabToolsAvailable } from '../assistant/availability.js';
 import { CLAB_PEER_TOOLS_PROMPT, CLAB_TOOLS_PROMPT } from '../assistant-control.js';
-import { assistantTaskIds, isDelegationMember } from '../assistant/session-links.js';
+import { assistantTaskIds, isDelegationMember, rootTask } from '../assistant/session-links.js';
+import { assistantScope, delegationMode, permitMember, refreshAllowance, routeAssistant } from '../assistant/routing.js';
+import { admitCall, currentPolicy } from '../assistant/policy.js';
+import { dispatchTask, dispatchReason } from '../assistant/dispatch.js';
 import { stopChildTasks } from '../assistant/task-tree.js';
 import { scheduleAutoReflect } from '../memstore/auto-reflect.js';
 import { writeRunCheckpoint } from '../run-checkpoint.js';
@@ -121,17 +134,19 @@ import { scanSensitive } from '../extensions/safety.js';
 import { createTurnRunner } from '../turn-runner.js';
 import { groupCallLimit } from '../team-budget.js';
 import { recordTeamLearning, teamMemoryContext } from '../team-memory.js';
-import { activeBlueprint, autoBlueprint, blueprintContext, canSetGroupModel, groupModelDefaults } from '../team-blueprints.js';
+import { activeBlueprint, autoBlueprint, blueprintContext, canSetGroupModel, groupModelSettings, validMemberEffort } from '../team-blueprints.js';
+import { blueprintReviewPolicy } from '../../shared/team-lab.js';
 import { inferGroupDecision, matchSingle } from '../smart-group.js';
-import { decideGroup, onlyMember, instructionText, wantsSingle } from '../../shared/smart-group.js';
+import { decideGroup, discussionFollowUp, onlyMember, instructionText, requestedGroupMethod, wantsSingle } from '../../shared/smart-group.js';
 import type { GroupProgressStep } from '../../shared/group-progress.js';
+import { adjustGroup, GroupSchedule } from '../group-schedule.js';
 import type { TeamEvent } from '../team-plan.js';
 import { activeResearchSessionIds, beginResearch, finishResearch, isResearchDelegated, registerResearchQueueRoutes, researchExperimentStore, submitAssignmentChat,
   researchQueueReserved, researchWaitingForDecision, researchWorkerPrompt, saveResearchProgress } from '../research-queue.js';
 import { runResearchExperiment } from '../research-experiment.js';
 import { getResearchTeamProfile, registerResearchTeamRoutes } from '../research-team.js';
 import { registerResearchBookRoutes, submitBookChat } from '../research-book.js';
-import { runOrchestration, extractMentioned, isInternalPhase } from '../orchestrator.js';
+import { runOrchestration, extractMentioned, isInternalPhase, type OrchestratorDeps } from '../orchestrator.js';
 import { isGroupReviewMode, isGroupReviewPhase, parseOrchestrationMode } from '../../shared/orchestration.js';
 import { isResearchGreeting } from '../../shared/research-queue.js';
 import { continuesGroupWork, groupAvailabilityTarget, isGroupAvailabilityQuestion, isGroupSmallTalk } from '../../shared/group-intent.js';
@@ -141,7 +156,7 @@ import { WorkflowRuns } from '../workflow-runs.js';
 import { localManagement as workflowLocalOnly } from '../local-access.js';
 import { adoptedContext, groupHistory, groupRecorder, prepareRevision, saveRevision } from '../child-records.js';
 import { createWorktrees, cleanupWorktrees, isGitWorkTree, mergeWorktree, teamWorkspaceIssue } from '../worktree.js';
-import { recoverScheduledWorktrees, registerWorktreeReviewRoutes, rememberWorktree, reopenReviewWorkspace, useReviewWorkspace } from '../worktree-review.js';
+import { forgetCleanedWorktrees, recoverScheduledWorktrees, registerWorktreeReviewRoutes, rememberWorktree, reopenReviewWorkspace, useReviewWorkspace } from '../worktree-review.js';
 import { addGrant, listGrants, removeGrant } from '../permission-grants.js';
 import {
   NotifyChannelKind,
@@ -187,10 +202,6 @@ export interface ChatRoutesDeps {
   serverPort: number | null;
   /** 进程监听端口（PORT 环境变量解析后的模块级常量） */
   port: number;
-}
-
-function isPermissionMode(mode: unknown): mode is PermissionMode {
-  return typeof mode === 'string' && Object.hasOwn(PERMISSION_MODE_LABEL, mode);
 }
 
 // Desktop sends wait for their PATCH. Reject a stale window rather than dispatching
@@ -662,6 +673,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
     regenerate = false,
     // 被重新生成顶掉的那条 assistant 消息 id（regenerate 时必带）
     replaceMessageId,
+    editTurn,
     // A207：用户对「上一轮指令未完成」确认框的答复。
     // 'continue' = 就在原 CLI 会话上继续；'fresh' = 清掉续接令牌、新建会话。
     resumeChoice: rawResumeChoice,
@@ -691,6 +703,15 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
     return res.status(409).json({ error: '这条转发正在处理，请等本轮结束。' });
   }
   const assistant = sessionId === ASSISTANT_SESSION_ID;
+  // Guest proposals are rerouted to this handler. Paired devices also share
+  // the handler, but neither is a source for desktop personalization.
+  const desktopInput = !res.locals.device && req.originalUrl.split('?')[0] === '/api/chat';
+  if (editTurn !== undefined && (!desktopInput || !editTurn || typeof editTurn.userId !== 'string' ||
+      typeof editTurn.tailId !== 'string' || typeof sessionId !== 'string' || typeof message !== 'string' ||
+      !message.trim() || regenerate || backgroundTurn || projectTaskRun || req.body.restartTicket ||
+      queueItemId !== undefined || resumePausedMessageId !== undefined)) {
+    return res.status(400).json({ error: '无法修改这一轮消息。' });
+  }
   let pickedRefs: ReturnType<typeof selectedKnowledgeRefs>;
   if (!backgroundTurn && !projectTaskRun && !regenerate && !resumePausedMessageId) {
     try { pickedRefs = selectedKnowledgeRefs(sessionId, req.body.knowledgePicks); }
@@ -703,7 +724,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   }
   const boundSession = sessionId ? db.getSession(sessionId) : undefined;
   const continuePaused = resumePausedMessageId !== undefined ||
-    (!!boundSession?.paused_message_id && !regenerate && !backgroundTurn && rawResumeChoice !== 'fresh' &&
+    (!!boundSession?.paused_message_id && !editTurn && !regenerate && !backgroundTurn && rawResumeChoice !== 'fresh' &&
       rawResumeChoice !== 'skip' && typeof message === 'string' && isContinueRequest(message));
   const pausedTask = continuePaused && boundSession?.paused_message_id && !regenerate && !backgroundTurn && !assistant
     ? db.getMessage(boundSession.paused_message_id) : undefined;
@@ -714,12 +735,33 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   if (pausedTask && isSessionWorkActive(pausedTask.session_id, true)) {
     return res.status(409).json({ error: '请等当前任务保存进度后再继续。' });
   }
-  const agentId = (assistant ? boundSession?.agent_id : requestedAgentId) ?? boundSession?.agent_id ?? 'workbuddy';
+  const linked = !assistant && typeof sessionId==='string' && assistantScope(sessionId);
+  const memberTask = linked && assistantTaskIds().includes(sessionId);
+  const memberTurn = linked && (backgroundTurn || memberTask);
+  const policy = assistant || memberTurn ? currentPolicy() : undefined;
+  const sessionMode = (backgroundTurn ? undefined : permissionMode) || boundSession?.permission_mode || (assistant ? 'plan' : 'default');
+  const fixed = (assistant ? boundSession?.agent_id : requestedAgentId) ?? boundSession?.agent_id ?? 'workbuddy';
+  const replayAgent = assistant && regenerate && typeof replaceMessageId === 'string'
+    ? db.getMessage(replaceMessageId)?.author_agent_id : undefined;
+  // Handoffs include quoted diagnostics. Do not interpret an agent name or a
+  // capability mentioned in that evidence as a routing instruction.
+  const assistantHandoff = assistant && !backgroundTurn && req.body.assistantHandoff === true;
+  const autoRoute = assistant && policy?.auto && boundSession && typeof message === 'string';
+  const needsController = autoRoute && (assistantHandoff || pickedRefs || scenarioId || boundSession.scenario_id ||
+    splitChatAttachments(message) || boundSession.handoff_context || restart);
+  const route = autoRoute
+    ? await routeAssistant(assistantHandoff ? '' : message, sessionMode, replayAgent || (needsController ? fixed : undefined)) : undefined;
+  const agentId = route?.choice?.agent ?? fixed;
+  const alternate = assistant && agentId !== fixed;
+  const managedMode = route?.choice?.permission ?? (memberTurn ? delegationMode(sessionId) : undefined);
+  if (memberTurn && !memberTask && managedMode && sessionMode!==managedMode) {
+    return res.status(403).json({error:'目标会话的权限与当前委派不一致。'});
+  }
   if ((assistant || backgroundTurn === true || boundSession?.handoff_context) && typeof sessionId === 'string' && isSessionWorkActive(sessionId, true)) {
     return res.status(409).json({ error: '该会话已有任务在执行' });
   }
   const clabTools = Boolean(
-    (assistant || (typeof sessionId === 'string' && isDelegationMember(sessionId))) && assistantClabToolsAvailable(agentId)
+    !alternate && policy?.delegate !== false && (assistant || (typeof sessionId === 'string' && isDelegationMember(sessionId))) && assistantClabToolsAvailable(agentId)
   );
 
   console.log(`\n[Chat] ========== 新请求 ==========`);
@@ -734,7 +776,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   if (permissionMode != null && !isPermissionMode(permissionMode)) {
     return res.status(400).json({ error: '权限模式不合法' });
   }
-  const requestedPermissionMode = assistant && backgroundTurn ? undefined : permissionMode || undefined;
+  const requestedPermissionMode = memberTask && managedMode ? managedMode
+    : assistant && backgroundTurn ? undefined : permissionMode || undefined;
   const provider = registry.getProvider(agentId);
   if (!provider) {
     return res.status(404).json({ error: `未知的 Agent: ${agentId}` });
@@ -752,7 +795,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   if (!session && requireExistingSession === true) return res.status(404).json({ error: '会话不存在' });
   if (session?.archived_at) return res.status(409).json({ error: '请先取消归档，再继续会话' });
   if (session?.kind === 'group') return res.status(409).json({ error: '此会话已是群聊，请刷新后再发。' });
-  if (session?.agent_id && session.agent_id !== agentId) {
+  if (!alternate && session?.agent_id && session.agent_id !== agentId) {
     return res.status(409).json({ error: '会话的 Agent 已变更，请重新打开会话后再发。' });
   }
   const now = new Date().toISOString();
@@ -761,10 +804,48 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   // 默认模型（claude-sonnet-4），对非 SDK Agent 来说那并不是用户的选择。
   // `resolveStoredModelForAgent` 还会把 Tencent SDK 清单里已下线的旧名回退成
   // undefined（不传 --model，交给 SDK 默认）。
-  const requestedModel = assistant && session ? (await resolveAssistantModel(sessionAssistantModel(session))).model
+  const requestedModel = assistant && session ? (await resolveAssistantModel(alternate ? {agentId} : sessionAssistantModel(session))).model
     : model || session?.model || undefined;
   const resolvedModel = resolveStoredModelForAgent(agentId, requestedModel);
+  if (boundModelForAgent(agentId, resolvedModel) === '') {
+    return res.status(409).json({ error: '请在对话框中选择已启用的模型后再发送。' });
+  }
   if (restart && (resolvedModel || '') !== session?.model) return res.status(409).json({ error: '原模型已变更，跳过续接。' });
+
+  // Validate before mutating session settings. withSessionWork includes
+  // requests still preparing their turn, before a run id has been created.
+  let retryRows: db.DbMessage[] | undefined;
+  let retryFailed = false;
+  let replaced: db.DbMessage[] = [];
+  let editedPrompt: db.DbMessage | undefined;
+  if (regenerate || editTurn) {
+    if (!session || isSessionWorkActive(session.id, true)) {
+      return res.status(409).json({ error: '会话正在运行或已变更，请核对后再试。' });
+    }
+    retryRows = db.getMessagesBySession(session.id);
+    const turn = lastTurn(retryRows);
+    const reply = turn?.replies.at(-1);
+    if (!turn || isScheduledAttempt(session.id, turn.prompt.id) ||
+        (editTurn ? (turn.prompt.id !== editTurn.userId || turn.tailId !== editTurn.tailId ||
+          (!reply && editTurn.unansweredContent !== turn.prompt.content) || turn.prompt.images ||
+          turn.replies.some(row => row.images)) :
+          (!reply || reply.id !== replaceMessageId || turn.prompt.content !== message ||
+            (reply.author_agent_id && reply.author_agent_id !== agentId)))) {
+      return res.status(409).json({ error: '会话已有更新或此轮不支持替换，未重复发送。请查看最新回复。' });
+    }
+    retryFailed = !editTurn && !!reply && isFailedAssistantRow(reply);
+    if (editTurn) {
+      editedPrompt = turn.prompt;
+      replaced = turn.replies;
+      retryRows = retryRows.slice(0, turn.index);
+    } else {
+      replaced = turn.replies.slice(retryFailed ? retryStart(turn.replies, isFailedAssistantRow) : -1);
+    }
+    if ((editTurn || retryFailed) && (!replaced.length || replaced.some(r => retryNeedsReview(r.blocks, r.tool_calls))) &&
+        (editTurn ? editTurn.confirmed : req.body.retryConfirmed) !== true) {
+      return res.status(409).json({ error: '上一轮可能已执行部分操作，请核对结果后确认重试。' });
+    }
+  }
 
   if (!session) {
     console.log(`[Chat] 创建新会话`);
@@ -825,29 +906,26 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   // 直接新建 CLI 会话，不把 `No conversation found` 暴露给用户。workbuddy
   // 之外的对账没有意义（水位线只属于 workbuddy），memo 短路后热路径零开销。
   const wbEpoch = agentId === 'workbuddy' ? reconcileWorkbuddyResumeTokens() : null;
-  let resumeToken = wbEpoch && wbEpoch.invalidated > 0 ? null : session.sdk_session_id;
+  let resumeToken = alternate || wbEpoch && wbEpoch.invalidated > 0 ? null : session.sdk_session_id;
 
   // A123：生效顺序与 cwd / 档位一致 —— 请求体 > 会话里存的值 > 'default'。
   // 放在续接判定之前算，因为下面要用它决定「旧线程还能不能续」。
-  const effectivePermissionMode = requestedPermissionMode ||
+  const effectivePermissionMode = managedMode || requestedPermissionMode ||
     session.permission_mode || (assistant ? 'plan' : 'default');
 
-  /**
-   * Codex 每轮通过 exec 指定沙箱。切换权限档时仍然隔离原生线程，
-   * 避免复用其他权限下保存的上下文。旧记录按默认权限比对。
-   */
+  // Clear both the persisted thread and adapter-side approvals on a mode change.
   if (
-    agentId === 'codex' &&
     resumeToken &&
     (session.sdk_thread_permission ?? 'default') !== effectivePermissionMode
   ) {
     console.log(
-      `[Chat] Codex 权限档变更（${session.sdk_thread_permission ?? '未记录'} → ${effectivePermissionMode}），丢弃续接令牌并新建线程`
+      `[Chat] ${agentId} 权限档变更（${session.sdk_thread_permission ?? '未记录'} → ${effectivePermissionMode}），丢弃续接令牌并新建线程`
     );
     db.updateSession(session.id, {
       sdk_session_id: null,
       sdk_thread_permission: null,
     });
+    await provider.resetSession?.(session.id);
     resumeToken = null;
   }
 
@@ -865,25 +943,31 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
    */
   let historyRows: db.DbMessage[] = [];
   try {
-    historyRows = db.getMessagesBySession(session.id);
+    historyRows = retryRows ?? db.getMessagesBySession(session.id);
   } catch {
     historyRows = [];
   }
 
-  const forwardRetry = !pausedTask && backgroundTurn !== true ? failedForwardRetry(session.id, historyRows, message) : undefined;
+  const forwardRetry = !editTurn && !pausedTask && backgroundTurn !== true ? failedForwardRetry(session.id, historyRows, message) : undefined;
   const explicitResumeChoice = rawResumeChoice === 'fresh' || rawResumeChoice === 'skip' || rawResumeChoice === 'continue'
     ? rawResumeChoice : null;
   // A failed forward has its own saved context. Resend it using a fresh native session.
   const automaticForwardRetry = !!forwardRetry && !explicitResumeChoice;
   const scheduledRequest = backgroundTurn === true && isScheduledAttempt(session.id, clientMessageId);
-  const continueRequested = !scheduledRequest && !regenerate && isContinueRequest(message);
-  let resumeChoice = explicitResumeChoice ?? (automaticForwardRetry ? 'fresh' : continueRequested ? 'continue' : null);
-  if (automaticForwardRetry && isSessionWorkActive(session.id, true)) {
+  const continueRequested = !editTurn && !scheduledRequest && !regenerate && isContinueRequest(message);
+  // A retry sends the saved prompt once, without an old native pending turn.
+  const lastReply = historyRows.at(-1);
+  const plainFailure = lastReply?.role === 'assistant' && isFailedAssistantRow(lastReply)
+    && !retryNeedsReview(lastReply.blocks, lastReply.tool_calls);
+  let resumeChoice = editTurn || retryFailed ? 'fresh' : explicitResumeChoice ??
+    (automaticForwardRetry || (plainFailure && !continueRequested && !backgroundTurn && !pausedTask && !restart)
+      ? 'fresh' : continueRequested ? 'continue' : null);
+  if ((automaticForwardRetry || resumeChoice === 'fresh' || resumeChoice === 'skip') && isSessionWorkActive(session.id, true)) {
     return res.status(409).json({ error: '该会话已有任务在执行' });
   }
 
   const pausedReply = pausedTask && historyRows.find(row => row.role === 'assistant' && row.id === session!.paused_reply_id);
-  const pausedGuidance = pausedTask ? [session.paused_guidance, !isContinueRequest(message) && message]
+  let pausedGuidance = pausedTask ? [session.paused_guidance, !isContinueRequest(message) && message]
     .filter(Boolean).join('\n\n') : '';
   if (pausedTask && (provider.descriptor.kind === 'acp' || !pausedReply || historyRows.at(-1)?.id !== pausedReply.id ||
       pausedReply.author_agent_id !== agentId || (pausedReply.model ?? '') !== (selectedModel ?? '') ||
@@ -952,9 +1036,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
       const lines = [
         dangling.askTool
           ? '上一轮尝试向你提问，但问题没有送达（非交互运行），模型随后可能按自己的假设继续了。'
-          : '这条会话的 CLI 里还留着一条没有得到完整回复的指令。直接续接时，新模型可能会把它当成待办事项重新执行。',
+          : '上次回复未完成，部分操作可能已经执行。请先核对结果，再决定是否沿用原会话。',
         `未完成的指令：${preview}`,
-        `判定依据：${dangling.reason}`,
       ];
       if (modelChanged) {
         lines.push(`上一轮使用的模型是 ${fromModel}，本轮将使用 ${selectedModel}。`);
@@ -967,7 +1050,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
       }
       // 契约：在用户作答之前，这一轮不会启动；任何选项都是显式选择，
       // 模型没有机会自己批准执行有副作用的操作。
-      lines.push('在你作答前这一轮不会开始，也不会自动执行安装、删除、写入这类操作。');
+      lines.push('确认前不会发送本次请求。');
 
       const recommendReason = cwdMismatch
         ? '该 CLI 会话属于另一个目录，续接会带上那个目录的上下文'
@@ -997,7 +1080,6 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
           options: [
             { action: 'continue', label: '继续那一条' },
             { action: 'fresh', label: '新建会话（带历史摘要）' },
-            { action: 'skip', label: '跳过' },
           ],
         },
       });
@@ -1011,9 +1093,9 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
    * 悄悄改掉。历史摘要只是背景，措辞里明确写了「不是待办指令」。
    */
   if (!pausedTask && (resumeChoice === 'fresh' || resumeChoice === 'skip')) {
-    db.updateSession(session.id, { sdk_session_id: null, sdk_thread_permission: null });
+    if (!editTurn && !retryFailed) db.updateSession(session.id, { sdk_session_id: null, sdk_thread_permission: null });
     resumeToken = null;
-    provider.resetSession?.(session.id);
+    await provider.resetSession?.(session.id);
     if (!session.handoff_context && provider.descriptor.kind !== 'http') freshSummary = historySummary(historyRows, { completedOnly: true });
     console.log(
       resumeChoice === 'skip'
@@ -1059,7 +1141,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
           break;
         }
       }
-      if (lastUser >= 0) rowsForHistory = rowsForHistory.filter((_, i) => i !== lastUser);
+      if (lastUser >= 0) rowsForHistory = rowsForHistory.slice(0, lastUser);
     }
     const asm = assembleHistory(rowsForHistory);
     chatHistory = asm.messages.length > 0 ? asm.messages : undefined;
@@ -1073,8 +1155,17 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   if (restart && (!resumeToken || !validContinuation(restart) || isSessionWorkActive(session.id, true))) {
     return res.status(409).json({ error: '原会话已变更，跳过续接。' });
   }
-  const userMessageId = typeof clientMessageId === 'string' && isUuid(clientMessageId) &&
-    !db.getMessage(clientMessageId) ? clientMessageId : uuidv4();
+  // No await between rechecking the snapshot and committing the replacement.
+  if (regenerate || editedPrompt) {
+    const latest = lastTurn(db.getMessagesBySession(session.id));
+    if (!latest || latest.tailId !== (editTurn?.tailId ?? replaceMessageId) ||
+        latest.prompt.content !== (editedPrompt?.content ?? message) || isSessionWorkActive(session.id, true) ||
+        db.getSession(session.id)?.archived_at) {
+      return res.status(409).json({ error: '会话已变更，请查看最新回复。' });
+    }
+  }
+  const userMessageId = editedPrompt?.id ?? (typeof clientMessageId === 'string' && isUuid(clientMessageId) &&
+    !db.getMessage(clientMessageId) ? clientMessageId : uuidv4());
   const assistantMessageId = uuidv4();
   // 已批准的启动记忆只在首轮使用；判定必须在保存本条消息之前完成。
   let isFirstTurn = false;
@@ -1087,7 +1178,18 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   try {
     // 重新生成不重复落 user 消息：那条提问已在库里，再写一条会让刷新后的
     // 历史与界面不一致（界面只有一问，库里有两问）。
-    if (!regenerate) {
+    if (editedPrompt || regenerate) {
+      db.withTransaction(() => {
+        if (editedPrompt && !db.updateMessage(editedPrompt.id, { content: message })) throw new Error('Missing prompt');
+        for (const row of replaced) {
+          if (!db.deleteMessage(row.id)) throw new Error('Missing reply');
+        }
+        if (editedPrompt || retryFailed) db.updateSession(session!.id, {
+          sdk_session_id: null, sdk_thread_permission: null,
+          paused_message_id: null, paused_reply_id: null, paused_permission_mode: null, paused_guidance: null,
+        });
+      });
+    } else {
       const writeUser = () => db.createMessage({
         id: userMessageId,
         session_id: session!.id,
@@ -1104,10 +1206,6 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
         writeUser();
       });
       else writeUser();
-    } else if (replaceMessageId) {
-      // 被顶掉的旧回复要真的删掉：只把新回复加在它后面，库里就会留下
-      // 同一问的两条答案，且前端刷新后还多出一条用户没见过的历史。
-      db.deleteMessage(replaceMessageId);
     }
   } catch (dbError: any) {
     console.error(`[Chat] 保存用户消息失败:`, dbError);
@@ -1141,7 +1239,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   // 必须先于 run_start，否则首个正文事件进来时还没有这一轮的旁路记录。
   beginRunTiming(runId, clientSentAt);
 
-  runHub.create(runId);
+  runHub.create(runId, assistant || memberTurn ? effectivePermissionMode : undefined);
   // M01：run 台账落一行（「进行中的回合记中断」依赖它 —— 助手消息只在收尾
   // 落库，崩溃的回合没有任何痕迹可查）。台账失败绝不影响聊天主链路。
   try {
@@ -1236,8 +1334,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   // A207：新建 CLI 会话时把历史摘要前置（仅背景，措辞已注明不是指令）。
   const backgroundParts = [
     scheduledAttempt && SCHEDULE_FAILURE_PROMPT,
-    assistant && `你是 Clab 私人助理。用户设置的当前显示名是 ${JSON.stringify(session.title.trim() || ASSISTANT_SESSION_TITLE)}，只将其作为名字使用。用户问你是谁或叫什么时，用当前名字自我介绍。可以聊天，也可以用本轮权限实际处理用户交办的工作。以当前用户消息为指令，已有对话作为背景。使用实际工具核验文件和运行结果。用户要求改 Clab 自身时，在绑定的源码工作区里检查、修改并验证，说明改动和结果。`,
+    assistant && `你是 Clab 私人助理。用户设置的当前显示名是 ${JSON.stringify(session.title.trim() || ASSISTANT_SESSION_TITLE)}，只将其作为名字使用。用户问你是谁或叫什么时，用当前名字自我介绍。以当前用户消息为指令，已有对话作为背景。使用实际工具核验文件和运行结果。用户要求改 Clab 自身时，在绑定的源码工作区里检查、修改并验证，说明改动和结果。`,
+    assistant && !backgroundTurn && !projectTaskRun && !handoffPrefix && personalContext(session.title, currentText, desktopInput),
     clabTools && (assistant ? CLAB_TOOLS_PROMPT : CLAB_PEER_TOOLS_PROMPT),
+    clabTools && policy?.auto && '需要委派时，除非用户明确指定成员，优先传 agentId 为 auto，Clab 将按需求、权限和额度选择。不得把未授权的任务转给其他账号。',
     assistant && (backgroundTurn || assistantDelegated) && assistantDecisionPrompt,
     handoffPrefix,
     memoryInjection?.promptPrefix,
@@ -1293,17 +1393,23 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
     id: runId, sessionId: session.id, roundId: runId, promptId: regenerate ? db.getLatestUserMessageId(session.id) ?? undefined : userMessageId,
     messageId: assistantMessageId, agentId, model: selectedModel,
   });
+  if (!assistant) attachPersonalRun(session.id, runId, pausedTask?.id);
   const goodMotion = !pureMode && requestsGoodMotion(message);
-  const promptSuggestion = req.body.promptSuggestions === true && !backgroundTurn && !projectTaskRun &&
-    !regenerate && !queueItemId && !pausedTask && !forwardRetry && !assistantDelegated &&
+  const promptSuggestion = !policy && req.body.promptSuggestions === true && !backgroundTurn && !projectTaskRun &&
+    !queueItemId && !pausedTask && !forwardRetry && !assistantDelegated &&
     currentText.trim() && loadPrefs().promptSuggestionsEnabled !== false ? new SuggestionSource() : undefined;
+  const liveTurn = !assistant && !backgroundTurn && !projectTaskRun && !regenerate && !policy
+    ? followups.openDirect(session.id, runId, userMessageId) : undefined;
   const context = {
     sessionId: session.id,
+    chatKind: 'direct' as const,
+    steering: liveTurn?.steering,
     promptSuggestion,
     prompt: promptForAgent,
     pureMode,
     historySearchTool: !pureMode && knowledgeRequest?.sources.includes('history') === true && isKbToolEnabled(agentId),
     clabTools,
+    noProviderFallback: !!policy,
     goodMotion,
     systemPrompt,
     // A63：生效顺序 请求体 > 会话里存的值 > 后端进程目录。
@@ -1320,7 +1426,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
     // （`session = { ...session, ...patch }`），所以这里读 session 即最新值；
     // 新会话分支则读请求体。`|| undefined` 把 '' → undefined，
     // 免得给 CLI 传一个空串档位。
-    reasoningEffort: (session.reasoning_effort ?? undefined) || undefined,
+    reasoningEffort: alternate ? undefined : (session.reasoning_effort ?? undefined) || undefined,
     resumeToken,
     requireNativeResume: !!restart,
     antigravityDesktop,
@@ -1334,25 +1440,64 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
     signal: ac.signal,
   } satisfies Parameters<typeof registry.stream>[1];
 
-  const memoryClaim = assistant && !backgroundTurn && !goodMotion && !knowledgeRequest ? assistantMemoryCommand(message, session.title) : undefined;
-  const appRequest = assistant && !backgroundTurn && !goodMotion && !knowledgeRequest && (
+  const directAssistant = assistant && !backgroundTurn && !projectTaskRun && !goodMotion && !knowledgeRequest && !handoffPrefix;
+  const localAnswer = directAssistant ? personalCommand(message, session.title, !!regenerate, undefined, desktopInput) : undefined;
+  const memoryClaim = directAssistant && !localAnswer ? assistantMemoryCommand(message, session.title) : undefined;
+  const appRequest = directAssistant && (
     /课题组|第\s*[零一二三四五六七八九十\d]+\s*章|这章|那章|(?:工作|任务|项目)进度|前后稿/.test(message) ||
     asksForAssistantMemory(message) || /[？?]|用什么|哪种格式/u.test(message) && privateMemories.length > 0
   );
   const openCodeLimit = agentId === 'opencode' && selectedModel && !backgroundTurn && !pausedTask && !knowledgeRequest && isOpenCodeQuotaQuestion(message)
     ? readOpenCodeFreeLimit(selectedModel) : undefined;
-  const localReply = Boolean(openCodeLimit) || memoryClaim !== undefined;
+  const localReply = Boolean(openCodeLimit) || memoryClaim !== undefined || localAnswer !== undefined;
   let providerReceipt: TurnProviderReceipt = localReply ? { notCalled: true } : {};
   const performance = observeTurnText();
+  let blocked = false;
+  const callMember = async function* () {
+    if (assistant || memberTurn) {
+      try {
+        if (policy && !route) await refreshAllowance(agentId);
+        if (ac.signal.aborted) return;
+        if (JSON.stringify(currentPolicy()) !== JSON.stringify(policy)) throw new Error('助理授权已变更，请重新发送。');
+        if (route && !route.choice) throw new Error('本轮未发送。' + (route.denied || '没有同时满足任务、权限和额度的成员') + '。请在「用量与授权」中检查设置。');
+        const reason = permitMember(agentId, effectivePermissionMode, !!memberTurn);
+        if (reason) throw new Error('本轮未发送。' + reason + '。请在「用量与授权」中检查设置。');
+        if (alternate && route?.choice && managedMode) {
+          providerReceipt = {notCalled:true};
+          registry.getProvider(fixed)?.resetSession?.(session!.id);
+          db.updateSession(session!.id, {sdk_session_id:null,sdk_thread_permission:null});
+          const content = await dispatchTask({run:runId,agent:agentId,model:selectedModel,permission:managedMode,
+            message,cwd:cwd || session!.cwd,reason:route.choice.reason,signal:ac.signal});
+          yield {type:'text' as const,content};
+          yield {type:'done' as const};
+          return;
+        }
+        admitCall(runId,agentId,route?.choice?.reason ?? dispatchReason(session!.id) ?? (assistant ? 'fixed' : 'delegate'),rootTask(session!.id));
+      } catch (err) {
+        blocked = true;
+        providerReceipt = {notCalled:true};
+        yield {type:'error' as const,message:(err as Error).message};
+        return;
+      }
+    }
+    const events = registry.stream(agentId, context);
+    if (events) yield* events;
+    else {
+      // Persist the failure through the same projector and run_end as a failed stream.
+      blocked = true;
+      providerReceipt = { notCalled: true };
+      yield { type: 'error' as const, message: 'Agent 不可用，请检查连接后重试。' };
+    }
+  };
   const stream: ReturnType<typeof registry.stream> = openCodeLimit ? (async function* () {
     yield { type: 'text' as const, content: `根据本机记录的上游限额：${describeOpenCodeFreeLimit(openCodeLimit)}` };
     yield { type: 'done' as const };
-  })() : memoryClaim !== undefined ? (async function* () {
-    const text = rememberAssistantMemory(memoryClaim, message, !regenerate);
+  })() : memoryClaim !== undefined || localAnswer !== undefined ? (async function* () {
+    const text = localAnswer ?? rememberAssistantMemory(memoryClaim!, message, !regenerate);
     db.updateSession(session!.id, { sdk_session_id: null, sdk_thread_permission: null });
     yield { type: 'text' as const, content: text };
     yield { type: 'done' as const };
-  })() : appRequest ? (async function* () {
+  })() : appRequest && !policy ? (async function* () {
     const reply = await converseWithAssistant(message, assistantHistory(session!.id).slice(0, -1),
       undefined, ac.signal, sessionAssistantModel(session!)).catch(() => undefined);
     if (reply && !reply.delegate) {
@@ -1361,30 +1506,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
       yield { type: 'done' as const };
       return;
     }
-    yield* registry.stream(agentId, context) ?? [];
-  })() : registry.stream(agentId, context);
-
-  if (!stream) {
-    acceptingPause = false;
-    res.write(`data: ${JSON.stringify({ type: "error", message: `Agent ${agentId} 不可用` })}\n\n`);
-    res.write(`data: ${JSON.stringify({ type: "done" })}\n\n`);
-    /* 必须补一条 run_end。
-       上面 writeEvents(init) 已经把 run_start 发出去了，runHub 里这条 run 因此
-       带着 sessionId 挂在 activeRuns 里；这里直接 return 会让它 finishedAt
-       永远是 null —— 后台任务胶囊会一直显示「1 个运行中」，要等 MAX_AGE_MS
-       （30 分钟）sweep 才消失。客户端多收一条 run_end 是正确行为：这一轮确实结束了。 */
-    /* closes 也必须发：finish() 会把开着的块置为终态并生成 block_close，
-       只发 .end 会让客户端的 thinking 块永远停在 streaming（永久转圈）。
-       这个早退分支此刻通常还没有开着的块，但收尾契约不该在这里分岔。 */
-    const early = projector.finish('error', undefined, takeRunTiming(runId) ?? undefined);
-    finishTurnUsage(runId, 'skipped', undefined, { notCalled: true });
-    await finishFiles().catch(() => {});
-    writeEvents(early.closes);
-    promptSuggestion?.controller.abort();
-    writeEvent(early.end);
-    followups.finish(session.id, 'error');
-    return res.end();
-  }
+    yield* callMember();
+  })() : callMember();
 
   // Only directly addressed turns with a real native resume path can continue.
   // Scheduled jobs, delegated tasks and workflows have their own delivery ledgers.
@@ -1412,16 +1535,15 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
       }
 
       performance.accept(ev);
+      runHub.observeOutput(runId, ev);
       if (ev.type === 'init' && ev.receipt) providerReceipt = mergeProviderReceipt(providerReceipt, ev.receipt);
       // 续接令牌要在投影之前处理：它属于会话状态，不是可渲染的块
-      if (ev.type === 'init' && ev.resumeToken && ev.resumeToken !== resumeToken) {
+      if (!alternate && ev.type === 'init' && ev.resumeToken && ev.resumeToken !== resumeToken) {
         newResumeToken = ev.resumeToken;
         db.updateSession(session.id, {
           sdk_session_id: ev.resumeToken,
           // 下轮续接前核对线程的权限档。
-          ...(agentId === 'codex'
-            ? { sdk_thread_permission: effectivePermissionMode }
-            : {}),
+          sdk_thread_permission: effectivePermissionMode,
         });
         console.log(`[Chat] 已保存续接令牌: ${redactSecret(ev.resumeToken)}`);
       }
@@ -1438,9 +1560,9 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
         providerReceipt.failure = retainProviderFailure(providerReceipt.failure,
           classifyProviderFailure(ev.message, ev.httpStatus, ev.providerCode));
         console.error(`[Chat] ${agentId} 报错: ${ev.message}`);
-        registry.recordError(agentId, ev.message);
+        if (!blocked) registry.recordError(agentId, ev.message);
         // 401/凭据失效 → 名册不该继续挂「在线」：立刻 force re-probe 一次
-        maybeReprobeOnAuthError(agentId, ev.message);
+        if (!blocked) maybeReprobeOnAuthError(agentId, ev.message);
       }
 
       writeEvents(projector.push(ev));
@@ -1466,10 +1588,22 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   }
 
   checkpoint?.close();
+  // A successful transport can still end without an answer. Do not assume
+  // the task was never dispatched, or treat an intentional pause as failure.
+  if (!ac.signal.aborted && !pauseRequested && !hadError && !backgroundTurn && !projectTaskRun &&
+      projector.blockList.every(block => block.type === 'raw' || block.type === 'thinking' ||
+        (block.type === 'text' && !block.text.trim()))) {
+    hadError = true;
+    writeEvents(projector.push({ type: 'error', message: '本轮没有收到可用回复，执行结果未确认。' }));
+  }
   // 收尾：关闭所有打开的块（文本/思考/工具），先于落库
   acceptingPause = false;
+  if (liveTurn) {
+    await followups.closeDirect(session.id, runId);
+    pausedGuidance = [pausedGuidance, ...liveTurn.accepted].filter(Boolean).join('\n\n');
+  }
   const runStatus = ac.signal.aborted ? 'aborted' : hadError ? 'error' : 'ok';
-  finishTurnUsage(runId, localReply ? 'skipped' : runStatus, donePayload ?? undefined, providerReceipt, performance.result());
+  const tokensPerSecond = finishTurnUsage(runId, localReply || blocked || alternate ? 'skipped' : runStatus, donePayload ?? undefined, providerReceipt, performance.result());
   // M01：run 台账收行（ok→finished / error→failed / aborted→stopped）。
   // 只有走到这里的 run 才有"正常结束"可言；harness 崩溃走不到，由下次启动清算成 interrupted。
   try {
@@ -1484,6 +1618,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
     donePayload ?? undefined,
     takeRunTiming(runId) ?? undefined
   );
+  if (end.type === 'run_end' && tokensPerSecond) end.tokensPerSecond = tokensPerSecond;
   writeEvents(closes);
 
   // 落库助手消息（E2：整条块序列一次写入，刷新后与流式中同一份数据）
@@ -1514,7 +1649,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
       // 一对一里这个端点固定只服务一个 Agent，直接记下它；
       // 群聊时同一会话会有多个作者，由编排引擎逐个写入
       author_agent_id: agentId,
-      created_at: new Date().toISOString(),
+      created_at: liveTurn?.accepted.length ? now : new Date().toISOString(),
       // tool_calls 保留：老版本前端/导出逻辑仍读它
       tool_calls: toolCalls.length > 0 ? JSON.stringify(toolCalls) : null,
       // 真正驱动渲染的是这一列（顺序、思考位置、工具状态都在里面）
@@ -1523,7 +1658,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
       duration_ms: donePayload?.durationMs ?? null,
       cost: donePayload?.cost ?? null,
       tokens: donePayload?.tokens ?? null,
-    });
+    }, { unread: runStatus === 'ok' && !ac.signal.aborted });
     const persistReply = () => {
       if (runStatus === 'ok' && backgroundTurn === true && clientMessageId === userMessageId) {
         writeScheduleStepReply(session.id, userMessageId, assistantMessageId, writeReply);
@@ -1536,27 +1671,22 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
         db.updateSession(session.id, { handoff_context: null });
       });
     } else persistReply();
+    if (desktopInput && runStatus === 'ok' && !backgroundTurn && !projectTaskRun && !regenerate && !pausedTask &&
+        !handoffPrefix && !forwardRetry && !pureMode && !localReply && !goodMotion && !assistantDelegated) {
+      const enrolled = observeTurn(session.id, userMessageId, agentId, currentText, Date.parse(now), assistantMessageId);
+      if (enrolled && !assistant) {
+        scheduleAutoReflect(session.id, userMessageId, agentId, Date.parse(now));
+        try {
+          const r = safeLearningSource(currentText) && distillSkill({ prompt: currentText, blocks, durationMs: donePayload?.durationMs ?? null,
+            agentId, aborted: ac.signal.aborted, hadError });
+          if (r && r.status === 'created') console.log('[Skill] 沉淀新技能', r.name);
+        } catch { console.error('[Skill] 沉淀失败（不影响聊天）'); }
+      }
+    }
     if (runStatus === 'ok' && forwardRetry) completeForwardRetry(session.id, forwardRetry.id);
     if (assistant && runStatus === 'ok' &&
       (assistantDelegated || (backgroundTurn && Date.now() - Date.parse(now) >= 60_000))) {
       captureAssistantDecision(assistantMessageId, assistantResult);
-    }
-
-    // A39：技能自动沉淀。放在落库之后 —— 只有**真正留下来的**轨迹才值得学。
-    // 整段包 try：它只是聊天流程的副产品，任何一个异常都不该让这轮回复失败。
-    try {
-      const r = distillSkill({
-        prompt: message,
-        blocks,
-        durationMs: donePayload?.durationMs ?? null,
-        agentId,
-        aborted: ac.signal.aborted,
-        hadError,
-      });
-      if (r.status === 'created') console.log(`[Skill] 沉淀新技能：${r.name}`);
-      else if (r.status === 'reused') console.log(`[Skill] 命中已有技能：${r.name}（第 ${r.uses} 次）`);
-    } catch (e: any) {
-      console.error('[Skill] 沉淀失败（不影响聊天）:', e?.message ?? e);
     }
 
     const messages = db.getMessagesBySession(session.id);
@@ -1564,7 +1694,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
     if (!assistant && !regenerate && messages.length <= 2) {
       db.updateSession(session.id, {
         // 保留已有的委派和定时任务名称，避免首轮结束后被指令正文覆盖。
-        ...((!delegated && !scheduledAttempt) || isAutoSessionTitle(session.title)
+        ...((!delegated && !scheduledAttempt && (!editedPrompt || session.title ===
+          editedPrompt.content.slice(0, 30) + (editedPrompt.content.length > 30 ? '...' : ''))) || isAutoSessionTitle(session.title)
           ? { title: message.slice(0, 30) + (message.length > 30 ? '...' : '') } : {}),
         model: selectedModel,
       });
@@ -1583,7 +1714,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
       console.error('[Capability] 保存观测结果失败:', e?.message ?? e);
     }
   }
-  let pausedMessageId: string | null | undefined;
+  let pausedMessageId: string | null | undefined = editedPrompt || retryFailed ? null : undefined;
   if (pauseRequested) {
     const originalTask = continueRequested && historyRows.findLast(row => row.role === 'user' && !isContinueRequest(row.content));
     pausedMessageId = pausedTask?.id ?? (originalTask ? originalTask.id : userMessageId);
@@ -1600,10 +1731,15 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
     db.updateSession(session.id, { paused_guidance: pausedGuidance });
   }
   if (promptSuggestion) {
-    if (promptSuggestion.available && end.type === 'run_end' && runStatus === 'ok' && !pauseRequested && replyStored && !localReply &&
-        textOfBlocks(blocks).trim() && !followups.hasPending(session.id) && loadPrefs().promptSuggestionsEnabled !== false) {
-      suggestions.offer({ sessionId: session.id, runId, messageId: assistantMessageId,
-        userId: userMessageId, agentId, model: selectedModel, sessionModel: session.model, source: promptSuggestion });
+    promptSuggestion.observe(agentId, runStatus, blocks, providerReceipt);
+    const issue = promptSuggestion.issue;
+    const promptId = regenerate ? db.getLatestUserMessageId(session.id) : userMessageId;
+    if (end.type === 'run_end' && promptId && (replyStored || (pauseRequested && abortedEmpty)) &&
+        (runStatus !== 'aborted' || pauseRequested) && (!issue || promptSuggestion.canPredictGap) &&
+        !localReply && !followups.hasPending(session.id) && loadPrefs().promptSuggestionsEnabled !== false) {
+      suggestions.offer({ sessionId: session.id, runId, messageId: replyStored ? assistantMessageId : '',
+        paused: pauseRequested, issues: issue && [issue],
+        userId: promptId, agentId, model: selectedModel, sessionModel: session.model, source: promptSuggestion });
       end.canSuggestPrompt = true;
     } else promptSuggestion.controller.abort();
   }
@@ -1611,8 +1747,6 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac) => {
   followups.finish(session.id, runStatus === 'ok' && !replyStored ? 'error' : runStatus);
 
   console.log(`[Chat] 请求完成 ✓ (${agentId})`);
-  // S4：会话收尾后自动反思（防抖、静默失败）
-  scheduleAutoReflect(session.id);
   res.end();
 }));
 
@@ -1756,7 +1890,7 @@ app.delete("/api/memory/skills/:name", (req, res) => {
 
 // ── 扩展（A164）──────────────────────────────────────────────────────────
 //
-// 只读用户目录、只写自己的库。**删除只删 OPC 的副本，源文件一律不动。**
+// 导入、审阅和删除只改变 Clab 副本。用户明确选择单项同步时才能创建目标目录链接。
 // kind 只认 skill / mcp，非法值一律 400 —— 不静默纠正（见 AGENTS.md §2 的四步法）。
 
 function parseExtKind(raw: string): ExtensionKind | null {
@@ -1784,6 +1918,7 @@ app.get("/api/extensions", (_req, res) => {
     return {
       ...it,
       logoSrc: extensionLogo(it, sources),
+      linkProtected: it.kind === 'skill' && isNativeKnowledgeExtension(it.name),
       sources,
       sourceCount: sources.length,
       targetCount,
@@ -1793,8 +1928,7 @@ app.get("/api/extensions", (_req, res) => {
   res.json({
     items,
     stats: extStats(),
-    // 15 个 Agent 的完整清单（含没有技能目录的），前端按它渲染矩阵
-    targets: EXT_TARGETS,
+    targets: EXT_TARGETS.map(t => ({ ...t, canLinkSkills: canLinkSkills(t) })),
     modeLabel: EXT_MODE_LABEL,
     /* 六档状态的 label / rank / available / tone / hint。
        **排序键只在数据层定义一处**：前端按 rank 分组，不自己写状态顺序。 */
@@ -1868,6 +2002,66 @@ app.post("/api/extensions/drift/apply", (req, res) => {
     res.json(extApplyDrift(entries));
   } catch (e: any) {
     res.status(500).json({ error: e?.message || "应用差异失败" });
+  }
+});
+
+app.get('/api/extensions/installs', workflowLocalOnly, (_req, res) => {
+  res.json({ installs: skillInstalls() });
+});
+
+app.post('/api/extensions/installs/:action', workflowLocalOnly, async (req, res) => {
+  if (!req.is('application/json') || req.get('x-clab-skill-management') !== '1') return res.sendStatus(403);
+  const { action } = req.params;
+  const { entries, undo, name, latest } = req.body ?? {};
+  try {
+    if (action === 'check') return res.json({ upstream: await checkUpstream() });
+    if (hasActiveWork()) return res.status(409).json({ error: '有任务正在运行，请在任务结束后操作。' });
+    if (action === 'upstream' && typeof name === 'string' && typeof latest === 'string') {
+      return res.json(await updateUpstream(name, latest));
+    }
+    if (action === 'undo' && typeof undo === 'string') {
+      if (!undoSkill(undo)) return res.status(409).json({ error: '原位置或备份已变化，无法安全撤销。' });
+      return res.json({ ok: true });
+    }
+    if ((action === 'uninstall' || action === 'update') && Array.isArray(entries) && entries.length &&
+        entries.length <= (action === 'uninstall' ? 1 : 500) &&
+        entries.every(e => typeof e?.target === 'string' && (action === 'uninstall' || typeof e.source === 'string')) &&
+        new Set(entries.map(e => e.target)).size === entries.length) {
+      return res.json({ results: manageSkills(entries, action === 'uninstall') });
+    }
+    return res.status(400).json({ error: '请重新选择技能和目标助手。' });
+  } catch (e) {
+    const msg = (e as Error).message;
+    return res.status(409).json({ error: /^[\u4e00-\u9fff]/.test(msg) || msg.startsWith('GitHub 查询失败')
+      ? msg : '操作未完成，请检查网络和安装目录后重试。' });
+  }
+});
+
+app.post('/api/extensions/skills/link', workflowLocalOnly, (req, res) => {
+  const { from, to, entries } = req.body ?? {};
+  if (!req.is('application/json') || typeof from !== 'string' || typeof to !== 'string' ||
+      !Array.isArray(entries) || !entries.length || entries.length > 200 ||
+      entries.some(e => typeof e?.name !== 'string' || !e.name || typeof e.sourceHash !== 'string' || !e.sourceHash)) {
+    return res.status(400).json({ error: '请选择来源、目标和 1 到 200 项技能。' });
+  }
+  try {
+    return res.json({ results: linkSkills(from, to, entries) });
+  } catch {
+    return res.status(500).json({ error: '无法核对技能，请检查本机目录并刷新扩展。' });
+  }
+});
+
+app.post('/api/extensions/skill/:name/link', workflowLocalOnly, (req, res) => {
+  const { from, to, sourceHash } = req.body ?? {};
+  if (!req.is('application/json') || typeof from !== 'string' || typeof to !== 'string' ||
+      typeof sourceHash !== 'string' || !sourceHash) {
+    return res.status(400).json({ error: '请选择来源、目标和要同步的技能。' });
+  }
+  try {
+    const result = linkSkill(req.params.name, from, to, sourceHash);
+    return res.status(result.outcome === 'conflict' ? 409 : 200).json(result);
+  } catch {
+    return res.status(500).json({ error: '同步未能确认，请检查本机目录并刷新扩展。重试不会覆盖已有文件。' });
   }
 });
 
@@ -2416,9 +2610,16 @@ app.put("/api/permission-rules", (req, res) => {
 });
 
 app.get("/api/runs/active", (req, res) => {
-  if (req.query.power === "1") return res.json({ awake: loadPrefs().keepAwakeWhileWorking !== false && hasActiveWork() });
+  if (req.query.power === "1") {
+    const busy = hasActiveWork();
+    return res.json({ busy, awake: loadPrefs().keepAwakeWhileWorking !== false && busy });
+  }
   const exclude = typeof req.query.exclude === "string" ? req.query.exclude : "";
-  const runs = runHub.activeRuns().filter(r => r.sessionId !== exclude);
+  const approvals = listPendingPermissionMeta();
+  const runs = runHub.activeRuns().filter(r => r.sessionId !== exclude)
+    .map(run => ({ ...run, activity: approvals.some(a => a.sessionId === run.sessionId && a.agentId === run.agentId)
+      ? 'approval' : runHub.activity(run.runId) }));
+  if (req.query.sidebar === '1') return res.set('Cache-Control', 'no-store').json({ runs, unread: db.unreadReplies() });
   if (req.query.research !== '1') return res.json({ runs });
   res.json({ runs, researchSessionIds: activeResearchSessionIds().filter(id => id !== exclude) });
 });
@@ -2528,19 +2729,66 @@ app.get("/api/runs/:runId/stream", (req, res) => {
  *   turn_done   —— 该 Agent 发言结束
  *   group_note  —— 编排过程说明（谁被跳过、主控选了谁、第几棒）
  */
-app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefined
+app.get('/api/group-chat/recovery', workflowLocalOnly, (req,res) => {
+  const id = req.query.sessionId;
+  if (typeof id !== 'string') return res.json(null);
+  if (groupChatBusy.has(id)) return res.status(202).json(null);
+  res.json(teamRecovery(id)?.view ?? null);
+});
+
+app.post('/api/group-chat/adjust', workflowLocalOnly, async (req,res) => {
+  const {sessionId,roundId} = req.body ?? {};
+  if (typeof sessionId !== 'string' || typeof roundId !== 'string') return res.status(400).json({error:'缺少群聊或轮次。'});
+  const error = req.body.queueItemId !== undefined
+    ? await followups.steer(sessionId, req.body.queueItemId, req.body.version,
+        (text, paths) => adjustGroup(sessionId, roundId, { action:'steer', text }, paths))
+    : await adjustGroup(sessionId, roundId, req.body);
+  if (error === 'queued') return req.body.queueItemId !== undefined
+    ? res.status(202).json({ queued: true })
+    : res.status(409).json({ error: '当前成员暂时无法接收运行中引导。' });
+  if (error) return res.status(409).json({error});
+  res.json({ok:true});
+});
+
+app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefined && req.body?.teamRecovery === undefined && req.body?.editTurn === undefined
   ? next() : workflowLocalOnly(req,res,next), withWorkspaceWork(async (req, res, ac) => {
   const receivedAt = Date.now();
+  const { editTurn } = req.body;
+  if (editTurn !== undefined && (res.locals.device || req.originalUrl.split('?')[0] !== '/api/group-chat' ||
+      !editTurn || typeof editTurn.userId !== 'string' || typeof editTurn.tailId !== 'string' ||
+      !Array.isArray(editTurn.replyIds) || typeof req.body.sessionId !== 'string' ||
+      req.body.teamRecovery !== undefined || req.body.childRevision !== undefined || req.body.inviteFromMessage ||
+      req.body.queueItemId !== undefined || req.body.backgroundTurn || req.header(PROJECT_TASK_RUN_HEADER) ||
+      req.get('x-clab-research-worker'))) {
+    return res.status(400).json({ error: '无法修改这一轮群聊消息。' });
+  }
+  let resuming: ReturnType<typeof claimTeamRecovery> | undefined;
+  if (req.body.teamRecovery !== undefined) {
+    const { teamRecovery: recovery, sessionId: id, controlId } = req.body;
+    if (typeof id !== 'string' || typeof recovery?.ticket !== 'string' || req.header(PROJECT_TASK_RUN_HEADER))
+      return res.status(400).json({error:'恢复请求无效。'});
+    if (groupChatBusy.has(id) || sessionMoving(id) || isProjectTaskSessionReserved(id) || researchQueueReserved(id))
+      return res.status(409).json({error:'该群正在处理任务，请稍后再继续。'});
+    try {
+      resuming = claimTeamRecovery(id,recovery.ticket,recovery.confirm === true);
+      const original = db.getSession(id)!;
+      // Only use the saved request. A retry may not substitute a new prompt, directory or permission.
+      req.body = { ...resuming.options, sessionId:id, controlId, requireExistingSession:true,
+        message:db.getMessage(resuming.origin)!.content, agentIds:JSON.parse(original.agent_ids!),
+        orchestration:original.orchestration, permissionMode:original.permission_mode };
+    } catch (error) { return res.status(409).json({error:(error as Error).message}); }
+  }
   const {
     sessionId,
     requireExistingSession,
     clientMessageId,
-    message,
     inviteFromMessage,
+    queueItemId,
     backgroundTurn,
     scheduleWorkspaceRun,
     replyTarget,
     replyModels,
+    replyEfforts,
     agentIds = [],
     orchestration: requestedMode = 'dispatch',
     model,
@@ -2568,6 +2816,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     title,
   } = req.body;
 
+  const message = editTurn ? editTurn.message : req.body.message;
   const scheduledMessage = backgroundTurn === true && typeof clientMessageId === 'string' ? clientMessageId : undefined;
   let pickedRefs: ReturnType<typeof selectedKnowledgeRefs>;
   if (!backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER)) {
@@ -2579,6 +2828,11 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
   }
   if (typeof message !== 'string' || !message.trim()) {
     return res.status(400).json({ error: "消息不能为空" });
+  }
+
+  if ((queueItemId !== undefined && (queueItemId !== clientMessageId || typeof sessionId !== 'string' || inviteFromMessage || backgroundTurn)) ||
+      (typeof sessionId === 'string' && !followups.admit(sessionId, queueItemId, message, true))) {
+    return res.status(409).json({ error: '群聊正在发送队列消息或设置已变更，请核对后再试。' });
   }
 
   if (permissionMode != null && !isPermissionMode(permissionMode)) return res.status(400).json({ error: '权限模式不合法' });
@@ -2616,10 +2870,10 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     ? JSON.parse(existingSession.agent_ids ?? '[]')
     : Array.isArray(agentIds) ? agentIds.filter((id): id is string => typeof id === 'string') : [];
   let isReview = isGroupReviewMode(orchestration);
-  if (isReview && (invitation || replyTarget !== undefined || replyModels !== undefined)) {
+  if (isReview && (invitation || replyTarget !== undefined || replyModels !== undefined || replyEfforts !== undefined)) {
     return res.status(400).json({ error: '评审模式按群规则送审。请直接发送原稿。' });
   }
-  const mentioned = isReview || invitation || workerItem || backgroundTurn === true
+  const mentioned = resuming || isReview || invitation || workerItem || backgroundTurn === true
     ? [] : extractMentioned(message, [...new Set(registeredMembers)], id => registry.get(id)?.name ?? id);
   if (replyTarget !== undefined && (
     invitation || workerItem || backgroundTurn === true ||
@@ -2627,7 +2881,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     !registry.get(replyTarget.agentId) ||
     (replyTarget.modelId !== undefined && (typeof replyTarget.modelId !== 'string' || !replyTarget.modelId.trim() || replyTarget.modelId.length > 512))
   )) return res.status(400).json({ error: '请选择群聊中的有效成员与模型。' });
-  const named = !mentioned.length && !replyTarget && orchestration === 'dispatch' && !invitation && !backgroundTurn
+  const named = !resuming && !mentioned.length && !replyTarget && orchestration === 'dispatch' && !invitation && !backgroundTurn
     ? onlyMember(splitChatAttachments(message)?.text ?? message, registeredMembers.map(id=>({id,name:registry.get(id)?.name ?? id}))) : undefined;
   const directRecipients = mentioned.length ? mentioned : replyTarget ? [replyTarget.agentId as string] : named ? [named] : [];
   // 多选的收件人只由正文点名决定。先校验所有指定模型，再启动任一成员。
@@ -2650,13 +2904,26 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     }
     directModels[id] = modelId;
   }
+  // One turn only. Scope each choice to the addressed member, never to the group session.
+  const directEfforts: Record<string, string> = Object.create(null);
+  if (replyEfforts !== undefined) {
+    if (!replyEfforts || typeof replyEfforts !== 'object' || Array.isArray(replyEfforts)) {
+      return res.status(400).json({ error: '请为本轮点名的群成员选择推理强度。' });
+    }
+    for (const [id, value] of Object.entries(replyEfforts)) {
+      if (!directRecipients.includes(id) || !validMemberEffort(value)) {
+        return res.status(400).json({ error: '所选成员或推理强度无效。' });
+      }
+      directEfforts[id] = value;
+    }
+  }
   const directed = directRecipients.length > 0;
   let revision: ReturnType<typeof prepareRevision>;
   if (req.body.childRevision !== undefined) {
     const choice = req.body.childRevision;
     if (!existingSession || existingSession.kind !== 'group' || !choice || typeof choice.id !== 'string' ||
         typeof choice.version !== 'string' || message.length > 12000 || mentioned.length || !replyTarget ||
-        invitation || backgroundTurn || replyTarget.modelId || replyModels || workerItem || isReview ||
+        invitation || backgroundTurn || replyTarget.modelId || replyModels || replyEfforts || workerItem || isReview ||
         orchestration !== (existingSession.orchestration || 'dispatch') || req.header(PROJECT_TASK_RUN_HEADER) ||
         isProjectTaskSessionReserved(existingSession.id) || cwd || permissionMode || systemPrompt || scenarioId ||
         model || req.body.knowledgePicks || worktree !== undefined || sessionMoving(existingSession.id)) {
@@ -2668,7 +2935,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
   }
   if (!directed && !invitation && existingSession?.kind === 'group' && usesGroupReplyOwner(orchestration) &&
     typeof expectedReplyOwner === 'string' && groupReplyOwnerOf(existingSession.group_reply_owner, registeredMembers) !== expectedReplyOwner) {
-    return res.status(409).json({ error: '群默认回复人已变更。请刷新会话后重试。' });
+    return res.status(409).json({ error: '群协调人已变更。请刷新会话后重试。' });
   }
   function handleResearchCommand(bookSession: NonNullable<typeof existingSession>) {
     if (directed || invitation || workerItem || orchestration !== 'research') return false;
@@ -2703,7 +2970,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     });
     return handled;
   }
-  if (existingSession && handleResearchCommand(existingSession)) return;
+  if (!editTurn && existingSession && handleResearchCommand(existingSession)) return;
   const configuredTeam = typeof sessionId === 'string' && orchestration === 'research' && !invitation && !directed ? getResearchTeamProfile(sessionId) : undefined;
   if (!directed && !invitation && !workerItem && orchestration === 'research' && typeof sessionId === 'string' && researchWaitingForDecision(sessionId)) {
     return res.status(409).json({ error: '请先答复研究决定，或把下一项任务加入队列。' });
@@ -2712,9 +2979,30 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     return res.status(409).json({ error: '该群正在处理任务，请稍候再发。' });
   }
 
+  let edited: ReturnType<typeof lastTurn<db.DbMessage>>;
+  if (editTurn) {
+    if (existingSession?.kind !== 'group' || (existingSession.orchestration || 'dispatch') !== mode ||
+        isProjectTaskSessionReserved(sessionId) || isSessionWorkActive(sessionId, true)) {
+      return res.status(409).json({ error: '群聊正在运行或设置已变更，请核对后再试。' });
+    }
+    edited = lastTurn(db.getMessagesBySession(sessionId));
+    // Group replies can arrive in a different order from their storage order.
+    const replies = new Set(editTurn.replyIds);
+    if (!edited || edited.prompt.id !== editTurn.userId || isScheduledAttempt(sessionId, edited.prompt.id) ||
+        edited.prompt.images || edited.replies.length !== replies.size ||
+        edited.replies.some(row => !replies.has(row.id) || row.images) ||
+        (!edited.replies.length && editTurn.unansweredContent !== edited.prompt.content)) {
+      return res.status(409).json({ error: '群聊已有更新或此轮不支持替换，未重复发送。请查看最新回复。' });
+    }
+    if (editTurn.confirmed !== true && (!edited.replies.length ||
+        edited.replies.some(row => retryNeedsReview(row.blocks, row.tool_calls)))) {
+      return res.status(409).json({ error: '请先核对本轮已执行的操作，再确认替换。' });
+    }
+  }
+
   // A244：成员去重。以前重复 id 会让同一 Agent 并发跑两次——两个子进程
   // 写同一个检出（worktree 槽位还按 agentId 收敛成一个 Map，第二批覆盖第一批）。
-  const sourceMembers = directed || isReview || (!invitation && existingSession?.kind === 'group' && typeof expectedReplyOwner === 'string')
+  const sourceMembers = edited || directed || isReview || (!invitation && existingSession?.kind === 'group' && typeof expectedReplyOwner === 'string')
     ? registeredMembers : invitation && existingSession
     ? existingSession.kind === 'group'
       ? JSON.parse(existingSession.agent_ids ?? '[]') as string[]
@@ -2767,7 +3055,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       updated_at: now,
     });
     if (handleResearchCommand(preparedSession)) return;
-  } else if (!invitation && !directed && backgroundTurn !== true) {
+  } else if (!edited && !resuming && !invitation && !directed && backgroundTurn !== true) {
     // 成员与模式以本次请求为准 —— 用户可能刚在群聊头部改过
     db.updateSession(preparedSession.id, { agent_ids: membersJson, orchestration });
     preparedSession = { ...preparedSession, agent_ids: membersJson, orchestration };
@@ -2785,14 +3073,21 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
 
   groupChatBusy.add(session.id);
   const isResearch = orchestration === 'research' && !invitation && !directed;
-  const isAiCross = orchestration === 'ai-cross' && !invitation && !directed;
   const taskPrompt = invitation?.prompt ?? workerItem?.prompt ?? message;
   const userText = invitation?.prompt ?? workerItem?.text ?? message;
   const promptText = splitChatAttachments(userText)?.text ?? userText;
+  // Apply a requested method to this turn only, after the saved preference has
+  // been recorded. Pinned roles, explicit recipients and scheduled jobs win.
+  if (orchestration === 'dispatch' && !directed && !invitation && !revision && !backgroundTurn && !resuming &&
+      !req.header(PROJECT_TASK_RUN_HEADER)) {
+    const requested = requestedGroupMethod(promptText);
+    if (requested && !wantsSingle(instructionText(promptText)) && !activeBlueprint(session.id)) orchestration = requested;
+  }
+  const isAiCross = orchestration === 'ai-cross' && !invitation && !directed;
   const ordinaryGroup = !isResearch && !isAiCross && !isReview && !invitation;
   const intentText = directed ? stripLeadingGroupMentions(promptText, directRecipients.flatMap(id => [id, registry.get(id)?.name ?? id])) : promptText;
   const smallTalk = isGroupSmallTalk(intentText);
-  const diagnostic = ordinaryGroup && !directed && !backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER)
+  const diagnostic = !resuming && ordinaryGroup && !directed && !backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER)
     && isGroupAvailabilityQuestion(promptText) && groupAvailabilityTarget(promptText, registry.list());
   const currentTask = !directed && !smallTalk && continuesGroupWork(intentText) ? getTaskBlackboard(session.id) : null;
   const continueTask = !!currentTask?.plan && !currentTask.resolved_at;
@@ -2801,17 +3096,31 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
   const selectedPlan = !directed && !invitation && !smallTalk && !explicitSingle &&
     (auto || orchestration === 'leader' || orchestration === 'supervisor') ? activeBlueprint(session.id) : undefined;
   let decision = decideGroup(intentText,!!selectedPlan);
-  if (auto && continueTask && !explicitSingle && decision.mode === 'solo') {
+  // A direct follow-up changes this turn only. Preserve explicit recipients,
+  // adopted workflows and scheduled/recovery requests.
+  const requested = ordinaryGroup && !directed && !invitation && !smallTalk &&
+    !resuming && !revision && !workerItem && !backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER)
+    ? discussionFollowUp(intentText) : undefined;
+  // A question about progress or capabilities never submits a new deliverable.
+  // Explicitly required reviews and adopted templates still gate execution.
+  const followUp = requested && (requested.followUp === 'brief' || requested.followUp === 'capability' ||
+    (!selectedPlan && orchestration !== 'supervisor' && (requested.mode === 'leader' || decision.mode === 'solo')))
+    ? requested : undefined;
+  const routeByIntent = auto || !!followUp;
+  if (followUp) decision = followUp;
+  if (auto && continueTask && !explicitSingle && !decision.followUp && decision.mode === 'solo') {
     const prior = decideGroup(currentTask!.plan!,!!selectedPlan);
     decision = {mode:prior.mode === 'discussion' ? 'discussion' : 'leader', writing:prior.writing, reason:'继续未完成的团队任务'};
   }
-  const autoTeam = auto && decision.mode === 'leader';
+  const autoTeam = routeByIntent && decision.mode === 'leader';
   const template = !directed && !invitation && !smallTalk && !explicitSingle && (autoTeam || orchestration === 'leader' || orchestration === 'supervisor')
     ? selectedPlan ?? autoBlueprint(decision.writing) : undefined;
-  let effectiveMode = template?.spec.review ? 'supervisor' :
-    auto && decision.mode !== 'solo' ? decision.mode : orchestration;
+  const verifyDelegated = auto && session.group_auto_review === 1;
+  let effectiveMode = template?.spec.review || (verifyDelegated && autoTeam) ? 'supervisor' :
+    routeByIntent && decision.mode !== 'solo' ? decision.mode : orchestration;
+  if (resuming) effectiveMode = resuming.mode;
   isReview = isGroupReviewMode(effectiveMode);
-  let directReply = ordinaryGroup && !directed && (smallTalk || explicitSingle || (auto && decision.mode === 'solo'));
+  let directReply = !resuming && ordinaryGroup && !directed && (smallTalk || explicitSingle || (routeByIntent && decision.mode === 'solo'));
   let teamRound = !directReply && !directed && !invitation && (effectiveMode === 'supervisor' || effectiveMode === 'leader');
   const owner = !directed && !invitation && (directReply || usesGroupReplyOwner(effectiveMode))
     ? groupReplyOwnerOf(session.group_reply_owner ?? (typeof controllerAgentId === 'string' ? controllerAgentId.trim() : undefined), members) : undefined;
@@ -2823,15 +3132,20 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
   // 点名只影响本条消息。即使正文包含「分工」或「继续」，也不接管群任务的进度。
   let trackTask = !directed && !smallTalk && !diagnostic && !invitation && !isReview && !directReply;
   const routingNotes: string[] = [];
-  const reviewRoundId = uuidv4();
+  const reviewRoundId = resuming?.round ?? uuidv4();
+  let schedule: GroupSchedule | undefined;
+  let recovery: TeamRecovery | undefined;
   let finishGroupFiles: (() => Promise<void>) | undefined;
   const scheduledAttempt = isScheduledAttempt(session.id, scheduledMessage) ? scheduledMessage : undefined;
   const finishWorktreeFiles: Array<() => Promise<void>> = [];
   const releaseWorkspace: Array<() => void> = [];
   let researchCompleted = false;
+  let orchestrationFinished = false;
+  let groupSuggestions: GroupSuggestions | undefined;
+  const groupOutcome = conversationOutcome(true);
   try {
     // 落库用户消息（无作者）
-    const userMessageId = workerItem?.id ?? (
+    const userMessageId = edited?.prompt.id ?? resuming?.origin ?? workerItem?.id ?? (
       typeof clientMessageId === 'string' && isUuid(clientMessageId) && !db.getMessage(clientMessageId)
         ? clientMessageId : uuidv4()
     );
@@ -2846,7 +3160,17 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
         created_at: now,
         tool_calls: null,
       };
-      if (inviteChanges) {
+      if (edited) {
+        // No await between validating the last turn and replacing it. Never insert a second prompt.
+        db.withTransaction(() => {
+          if (!db.updateMessage(userMessageId, { content: message })) throw new Error('Missing prompt');
+          for (const reply of edited.replies) {
+            if (!db.deleteMessage(reply.id)) throw new Error('Missing reply');
+          }
+          // The history trigger covers content changes. Resending identical text also needs a fresh thread.
+          db.default.prepare('DELETE FROM group_member_sessions WHERE session_id=? AND prompt_id=?').run(session.id, userMessageId);
+        });
+      } else if (inviteChanges) {
         db.default.exec('SAVEPOINT chat_invite');
         try {
           db.updateSession(session.id, inviteChanges);
@@ -2856,7 +3180,12 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
           db.default.exec('ROLLBACK TO chat_invite; RELEASE chat_invite');
           throw error;
         }
-      } else if (!workerItem || !db.getMessage(userMessageId)) {
+      } else if (queueItemId) {
+        db.withTransaction(() => {
+          followups.consume(session, userMessageId, message, false);
+          db.createMessage(userMessage);
+        });
+      } else if (!resuming && (!workerItem || !db.getMessage(userMessageId))) {
         db.createMessage(userMessage);
       }
     } catch (dbError: any) {
@@ -2867,13 +3196,21 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       });
     }
 
+    suggestions.clear(session.id);
+    if (req.body.promptSuggestions === true && !backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER) &&
+        !workerItem && !resuming && !revision && intentText.trim() && loadPrefs().promptSuggestionsEnabled !== false) {
+      groupSuggestions = new GroupSuggestions();
+    }
+
     // SSE 头
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
-    const scheduleOutcome = scheduledMessage && conversationOutcome(true);
+    const stream = ordinaryGroup && !backgroundTurn && !revision && !req.header(PROJECT_TASK_RUN_HEADER) && req.body.controlId
+      ? followups.openGroup(session.id, req.body.controlId, userMessageId) : undefined;
     const sse = (payload: Record<string, unknown>) => {
-      if (scheduleOutcome) scheduleOutcome.accept(payload);
+      groupOutcome.accept(payload);
+      stream?.emit(payload);
       if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
       if (scheduledAttempt && payload.type === 'turn_done' && typeof payload.messageId === 'string') {
         const reason = scheduleReplyError(db.getMessage(payload.messageId));
@@ -2901,7 +3238,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
 
     if (owner === ASSISTANT_SESSION_ID && !ownerAgent) {
       const replyId = uuidv4();
-      const text = '我的助理尚未绑定 Agent。请打开置顶的「我的助理」完成绑定，或在群设置里选择一位成员。';
+      const text = '我的助理尚未绑定 Agent。请打开「我的助理」完成绑定，或在群设置里选择一位成员。';
       db.createMessage({ id: replyId, session_id: session.id, role: 'assistant', content: text, author_agent_id: null,
         model: null, created_at: new Date().toISOString(), tool_calls: null,
         blocks: JSON.stringify([{ id: replyId, type: 'note', text, level: 'warn', speaker: 'clab' }]),
@@ -2941,7 +3278,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       for (const id of executionMembers()) registry.abort(id, ownerName && id === ownerAgent ? assistantRunSession : session.id);
     };
     const researchProgress = isResearch ? beginResearch(session.id, userMessageId, taskPrompt, abortRound, configuredTeam,
-      id => members.includes(id) && canEnforce(id, 'plan') && registry.get(id)?.status.availability === 'ready') : undefined;
+      id => members.includes(id) && registry.canEnforce(id, 'plan') && registry.get(id)?.status.availability === 'ready') : undefined;
     const researchTeam = researchProgress?.teamProfile;
     for (const agent of Object.values(researchTeam?.roles ?? {})) {
       if (!members.includes(agent)) members.push(agent);
@@ -2952,12 +3289,16 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       const done = isResearch ? { type: 'done', researchCompleted, researchSuperseded } :
         { type: 'done', ...((teamRound || teamIncomplete) && { teamCompleted: !teamIncomplete && !pendingHuman && !ac.signal.aborted }),
           ...(pendingHuman && !teamIncomplete && !ac.signal.aborted && {pendingHumanReview:true}) };
-      if (scheduledMessage && scheduleOutcome && !ac.signal.aborted) {
-        scheduleOutcome.accept(done);
-        const outcome = scheduleOutcome.result();
+      if (scheduledMessage && !ac.signal.aborted) {
+        groupOutcome.accept(done);
+        const outcome = groupOutcome.result();
         if (!outcome.error && outcome.messageId) completeScheduleStep(session.id, scheduledMessage, outcome.messageId);
       }
-      sse(done);
+      const offer = !ac.signal.aborted && !res.destroyed && !pendingHuman &&
+        (!isResearch || (!researchSuperseded && !researchWaitingForDecision(session.id))) && !followups.hasPending(session.id)
+        ? groupSuggestions?.take(session, userMessageId, !orchestrationFinished, directRecipients) : undefined;
+      if (offer) suggestions.offer(offer);
+      sse(offer ? { ...done, suggestionRunId: offer.runId } : done);
       res.end();
     };
     /**
@@ -2968,9 +3309,18 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     // A225：worktree 批次。在下面按需创建；createTurnRunner 的 cwdFor 用闭包取值
     let wtBatch: Awaited<ReturnType<typeof createWorktrees>> | null = null;
     // Legacy AI Cross groups without an explicit setting default to plan.
-    const turnPermission = requireExistingSession === true ? session.permission_mode : permissionMode || session.permission_mode;
+    const turnPermission = resuming ? resuming.options.permissionMode :
+      requireExistingSession === true ? session.permission_mode : permissionMode || session.permission_mode;
     const crossPermission = turnPermission || 'plan';
-    const groupDefaults = ordinaryGroup ? groupModelDefaults(session.id, members) : {};
+    const workPermission = isResearch ? 'plan' : isPermissionMode(turnPermission) ? turnPermission : isAiCross ? 'plan' : 'default';
+    const canWork = (id: string) => !registry.modeError(id, workPermission);
+    const settings = ordinaryGroup ? groupModelSettings(session.id, members) : undefined;
+    const groupDefaults = settings?.defaults ?? {};
+    const memberEfforts = { ...settings?.efforts, ...directEfforts };
+    // A different one-turn model has its own levels. An explicit reset also wins for this turn.
+    for (const [id, selected] of Object.entries(directModels)) {
+      if (selected !== groupDefaults[id] && directEfforts[id] === undefined) delete memberEfforts[id];
+    }
     const crossModels = isAiCross ? Object.fromEntries(members.map(id => [id, resolveStoredModelForAgent(id,
       model || session.model || (id === 'claude' ? getRawCredential(id).model : undefined) || getCachedDefaultModelForAgent(id))])) : undefined;
     const reviewModels = isReview ? Object.fromEntries(members.map(id => [id, resolveStoredModelForAgent(id,
@@ -2978,17 +3328,22 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     const assistantModel = assistantSession && ownerAgent && registry.getProvider(ownerAgent)
       ? await resolveAssistantModel(sessionAssistantModel(assistantSession)) : undefined;
     const budgetMs = Number(process.env.CLAB_GROUP_DEADLINE_MS);
-    const turnDeadline = budgetMs > 0 ? Date.now() + budgetMs : Infinity;
+    const turnDeadline = Math.min(resuming?.options.deadline ?? Infinity, budgetMs > 0 ? Date.now() + budgetMs : Infinity);
+    let snapshot: MemberSnapshot | undefined;
     const turn = createTurnRunner({
+      memberHistory: () => snapshot,
+      promptSuggestions: groupSuggestions,
       session: directed || isReview ? { ...session, model: '' } : session,
       enforceTeamLimits: true, deadline: turnDeadline, onBudgetNote: text => routingNotes.push(text),
       model: directed || isReview ? undefined : model,
       roundId: reviewRoundId,
       promptId: userMessageId,
+      memberEfforts,
       pinnedModels: directed ? { ...groupDefaults, ...directModels }
         : reviewModels ?? crossModels ?? researchTeam?.models ?? groupDefaults,
       assistant: ownerName && ownerAgent ? {
         agentId: ownerAgent, name: ownerName, model: assistantModel?.model,
+        reasoningEffort: assistantSession?.reasoning_effort || undefined,
         sessionId: assistantRunSession,
       } : undefined,
       // A244：请求体 > 会话里存的目录（与一对一 /api/chat 同一口径）。
@@ -3003,7 +3358,10 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       permissionMode: orchestration === 'research' ? 'plan' : isAiCross ? crossPermission : turnPermission || undefined,
       scenarioId,
       triggerPrompt: taskPrompt,
-      teamRound: teamRound || auto || (!directed && effectiveMode === 'discussion'),
+      lookupOnline: decision.lookupOnline,
+      // Only actual team coordination uses the isolated review path. Smart
+      // routing may still change the mode after this runner is constructed.
+      get teamRound() { return teamRound; },
       // workerItem.prompt 可能含旧任务与编排说明。仅本次实际提交的用户文本可授权检索。
       knowledgeRequest: backgroundTurn || req.header(PROJECT_TASK_RUN_HEADER) ? null :
         workerItem?.pickedRefs ? knowledgeRequestForPicks(workerItem.pickedRefs) :
@@ -3022,7 +3380,9 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       },
       emitBlocks: events => {
         for (const e of events) {
-          if (scheduleOutcome) scheduleOutcome.accept({ ...e });
+          if (e.type === 'run_start') console.log('[GroupChat] memberStartMs=%d', Date.now() - receivedAt);
+          if (e.type === 'run_end' || e.type === 'error') groupOutcome.accept({ ...e });
+          stream?.emit(e);
           try {
             if (!res.destroyed && !res.writableEnded) res.write(`id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`);
           } catch {
@@ -3040,17 +3400,19 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     let lastRelaySender: string | null = null;
     // S2：预算守卫与黑板素材
     const MAX_TURNS = Math.min(groupCallLimit(), turn.budget?.limits.calls ?? Infinity, template?.spec.calls ?? researchProgress?.blueprint?.spec.calls ?? Infinity);
-    let turnsUsed = 0;
+    let turnsUsed = resuming ? (db.default.prepare("SELECT count(*) AS n FROM turn_usage WHERE session_id=? AND round_id=? AND status<>'skipped'")
+      .get(session.id,reviewRoundId) as {n:number}).n : 0;
     let teamIncomplete = false;
     const recordTask = groupRecorder(session.id,userMessageId);
-    const history = teamRound || auto ? teamHistory(session.id, reviewRoundId) : undefined;
+    const history = !directed && !invitation ? teamHistory(session.id, reviewRoundId) : undefined;
     let pendingHuman = false;
     const progress = (event:GroupProgressStep) => {
       const mode = template?.spec.name ?? ({ discussion:'自由讨论',leader:'分工完成',supervisor:'分工与验收',research:'深度研究',
-        review:'分项评审',broadcast:'各自作答','blind-review':'跨厂商盲审','ai-cross':'跨厂商复核',
-        relay:'顺序接力',debate:'正反辩论',dispatch:'智能协作' })[effectiveMode];
+        review:'分项评审',broadcast:'独立作答','blind-review':'跨厂商盲审','ai-cross':'跨厂商复核',
+        relay:'顺序接力',debate:'正反辩论',dispatch:'自动协作' })[effectiveMode];
       const name = event.agentId ? displayNameOf(event.agentId) : event.status === 'pending' ? '人工复核' : '待分配';
-      sse({ ...event, type:'group_progress', roundId:reviewRoundId, mode, name });
+      sse({ ...(schedule?.track(event) ?? event), type:'group_progress', roundId:reviewRoundId, mode, name,
+        teamRound: effectiveMode === 'leader' || effectiveMode === 'supervisor' });
     };
     const questions = new Map<string, string>();
     const teamEvents: TeamEvent[] = [];
@@ -3058,7 +3420,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     const outputs = new Map<BlackboardReport, string>();
     const boardReports: BlackboardReport[] = [];
     const recordEnvelope = (input: Parameters<typeof makeAgentMessage>[0]) => {
-      const m = makeAgentMessage(input);
+      const m = makeAgentMessage({ ...input, payload: { ...input.payload, userMessageId } });
       try {
         db.insertAgentMessage(m);
       } catch {
@@ -3076,7 +3438,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       if (phase === 'converge' || phase === 'research-report') return 'report';
       return 'dispatch';
     };
-    const runAgentWithEnvelope: typeof runAgent = async (agentId, prompt, phase, round, formatText) => {
+    const runAgentWithEnvelope: OrchestratorDeps['runAgent'] = async (agentId, prompt, phase, round, formatText, taskLabel, taskId) => {
       // ── S2：预算守卫（回合数 + 墙钟 deadline）────────────────────
       // 超预算不再调用模型：回一个 aborted 结果并记 escalate 信封。
       // 这是防止编排器死循环/广播失控的硬闸。
@@ -3122,7 +3484,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
           phase,
           round: round ?? null,
           prompt: isReview ? promptForAgent : clipMessageText(promptForAgent),
-          ...(isReview ? { userMessageId, requestedModel: reviewModels?.[agentId] } : {}),
+          taskLabel: taskLabel && clipMessageText(taskLabel, 800),
+          requestedModel: reviewModels?.[agentId],
         },
       });
       // Role handoffs and discussion steps have stable task IDs of their own.
@@ -3136,17 +3499,20 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
         'research-review':'复核证据','research-source-refresh':'更新来源','research-report':'撰写报告','research-report-check':'核对报告',
       })[phase]};
       if (showStep) progress({...step,status:'running'});
-      const result = await runAgent(agentId, promptForAgent, phase, round, formatText);
+      const key = taskId ?? step.taskId;
+      const control = schedule?.start(key,phase);
+      const result = await runAgent(agentId, promptForAgent, phase, round, formatText,control);
+      schedule?.observe(key,agentId,phase,result);
       if (revision && phase === 'mention') {
         saveRevision(revision,userMessageId,result.messageId,result.status === 'ok' && !ac.signal.aborted);
       } else if (result.messageId && (!directed || directRecipients.length>1) && !directReply && !invitation && !isInternalPhase(phase) &&
           !isReview && (effectiveMode!=='discussion' || directed) && !(teamRound && phase === 'work') &&
-          !['summary','converge','research-report'].includes(phase)) {
+          !['summary','converge','debate','research-report'].includes(phase)) {
         recordTask({id:(isResearch || isAiCross ? 'locked-' : '')+step.taskId,subtask:step.task+'，'+intentText.slice(0,100),acceptance:'',
           requires:[],writes:[],dependsOn:[],covers:[]},agentId,result.status==='ok'?'done':
           result.status==='aborted'?'stopped':'failed',result,result.error);
       }
-      if (showStep) progress({...step,status:ac.signal.aborted ? 'stopped' :
+      if (showStep) progress({...step,status:ac.signal.aborted || control?.signal.aborted ? 'stopped' :
         result.status === 'ok' && result.text.trim() ? 'done' : 'failed',
         detail:isInternalPhase(phase) || isResearch ? undefined : result.text.slice(0,360)});
       const reportEnv = recordEnvelope({
@@ -3159,7 +3525,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
         payload: {
           status: result.status,
           text: isReview ? result.text : clipMessageText(result.text || ''),
-          ...(isReview ? { userMessageId, reportedModel: result.model, messageId: result.messageId } : {}),
+          reportedModel: result.model,
+          messageId: result.messageId,
           error: result.error ?? null,
           phase,
           round: round ?? null,
@@ -3171,12 +3538,13 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
         phase,
         agentId,
         status: result.status,
-        state: { round: round ?? null, turnsUsed, mode: orchestration },
+        state: { round: round ?? null, turnsUsed, mode: effectiveMode, schedule:schedule?.snapshot() },
       });
       // S2：黑板蒸馏素材（只取非内部阶段的真实产出）
       if (!isInternalPhase(phase) && phase !== 'research-report' && !(teamRound && result.text.trimStart().startsWith('CLAB_TEAM '))) {
         const report: BlackboardReport = {
           agentId,
+          phase,
           name: displayNameOf(agentId),
           status: result.status,
           text: result.status === 'ok' && formatText ? formatText(result.text) : result.text || '',
@@ -3223,18 +3591,27 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
 
     // P1：先让前端拿到 group_init，再等探测。
     // 缓存热时不发 note，避免每轮都多一条噪声。
-    const consult = auto && decision.uncertain && !backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER) && MAX_TURNS >= 4 && members.length > 1;
+    const consult = !resuming && auto && decision.uncertain && !backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER) && MAX_TURNS >= 4 && members.length > 1;
     const eligibleToProbe = isReview ? members.filter(id => registry.supportsIsolatedReview(id))
-      : invitation ? [invitation.agentId] : directed ? directRecipients : directReply && ownerAgent && !consult && !decision.skill ? [ownerAgent]
-        : isResearch ? members.filter(id => canEnforce(id, 'plan')) : executionMembers();
-    if (!researchProgress?.experimentRequest && registry.needsProbe(eligibleToProbe)) {
-      sse({ type: 'group_note', text: '正在检查成员状态，首次启动可能需要几秒…' });
+      : invitation ? [invitation.agentId] : directed ? directRecipients : directReply && ownerAgent && !consult && !decision.skill && !decision.followUp ? [ownerAgent]
+        : isResearch ? members.filter(id => registry.canEnforce(id, 'plan')) : executionMembers();
+    const checking = !researchProgress?.experimentRequest && registry.needsProbe(eligibleToProbe);
+    const prepareFiles = async () => {
+      const start = Date.now();
+      finishGroupFiles = await beginTurnFiles(session.id, reviewRoundId, cwd || session.cwd || undefined, scheduledAttempt);
+      console.log('[GroupChat] workspaceMs=%d', Date.now() - start);
+    };
+    const checkMembers = async () => {
+      const start = Date.now();
+      sse({ type: 'group_stage', stage: 'checking' });
       await registry.ensureProbed(eligibleToProbe);
-      // 探测期间用户可能已经点了停止/关掉面板；别再对着已关闭的 SSE 跑一整场。
-      if (ac.signal.aborted) {
-        console.log('[GroupChat] 探测期间客户端离开，跳过本轮');
-        return endGroupResponse();
-      }
+      console.log('[GroupChat] probeMs=%d', Date.now() - start);
+      if (!ac.signal.aborted) sse({ type: 'group_stage', stage: 'preparing' });
+    };
+    // 明确点名时无需等待路由决策。并行准备工作区与成员，二者均完成才允许执行。
+    if (checking) {
+      await Promise.all([checkMembers(), directed && !isReview && prepareFiles()]);
+      if (ac.signal.aborted) return endGroupResponse();
     }
 
     let responder = ownerAgent ?? members[0];
@@ -3245,15 +3622,15 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       if (inferred) {
         decision = inferred.decision;
         directReply = decision.mode === 'solo';
-        effectiveMode = decision.mode === 'solo' ? 'dispatch' : decision.mode;
+        effectiveMode = decision.mode === 'solo' ? 'dispatch' : verifyDelegated && decision.mode === 'leader' ? 'supervisor' : decision.mode;
         trackTask = !directReply;
         teamRound = decision.mode === 'leader';
-        if (inferred.agent && (turnPermission !== 'plan' || canEnforce(inferred.agent,'plan')))
+        if (inferred.agent && canWork(inferred.agent))
           responder = inferred.agent;
       } else routingNotes.push('本轮未取得可靠的协调建议，沿用本地判断。');
     }
-    if (auto) {
-      if (directReply) responder = matchSingle(decision, members, responder,turnPermission==='plan');
+    if (routeByIntent) {
+      if (directReply) responder = matchSingle(decision, members, responder, workPermission);
       routingNotes.push(decision.reason + (directReply ? '，' + displayNameOf(responder) : ''));
     }
     // A244：群聊背景转录。取本轮提问之前的已完成发言（末尾悬空的 user 就是
@@ -3262,17 +3639,21 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     // CLI 会话续接依旧不做（取舍见 orchestrator.ts 头注释）。
     let messageForOrchestration = revision?.prompt ?? taskPrompt;
     if (!isReview) {
-      finishGroupFiles = await beginTurnFiles(session.id, reviewRoundId, cwd || session.cwd || undefined, scheduledAttempt);
+      if (!finishGroupFiles) await prepareFiles();
+      if (ac.signal.aborted) return endGroupResponse();
       try {
-        const messages = db.getMessagesBySession(session.id);
+        const messages = groupTranscriptRows(session.id);
         // 恢复任务时只读提问当时的背景，已完成的研究步骤从结构化进度恢复。
-        const origin = isResearch || invitation ? messages.findIndex(row => row.id === userMessageId) : -1;
+        const origin = resuming || isResearch || invitation ? messages.findIndex(row => row.id === userMessageId) : -1;
         // Confirmed role changes reach agents via the scheduler. Pending proposals and expired one-offs stay out of prompts.
         const history = groupHistory(session.id,origin < 0 ? messages : messages.slice(0, origin + 1));
         const transcript = revision ? '' : assembleGroupTranscript(history, memberNameOf);
         if (transcript) {
           messageForOrchestration = `${transcript}\n\n【本次请求】\n${taskPrompt}`;
-          console.log(`[GroupChat] 注入群聊背景转录 ${transcript.length} 字`);
+        }
+        if (ordinaryGroup && !revision && !workerItem && !backgroundTurn &&
+            !scheduledMessage && !req.header(PROJECT_TASK_RUN_HEADER) && history.at(-1)?.id === userMessageId) {
+          snapshot = memberSnapshot(history, memberNameOf, taskPrompt, messageForOrchestration);
         }
       } catch (e: any) {
         console.warn('[GroupChat] 群聊背景读取失败（不影响本轮）:', e?.message ?? e);
@@ -3299,16 +3680,30 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
         if (experience) messageForOrchestration = experience + '\n\n' + messageForOrchestration;
       } catch { routingNotes.push('本轮未能读取团队经验。'); }
     }
-    // S2：广播扇出上限（broadcast 是最贵的原语，默认 ≤4 人）
+    const soloGuide = ordinaryGroup && !revision && !backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER) &&
+      (directReply || directRecipients.length === 1);
+    if (soloGuide || (!directed && !invitation && !directReply))
+      schedule = new GroupSchedule(effectiveMode, intentText, reviewRoundId, userMessageId);
+    // Limit independent answers before allocating worktrees. An offline
+    // member must not occupy a slot that could go to an available member.
     if (!directReply && !directed && effectiveMode === 'broadcast') {
-      const maxFanout = Math.min(Math.max(Number(process.env.CLAB_GROUP_MAX_FANOUT) || 4, 1), 12);
-      if (members.length > maxFanout) {
-        const droppedMembers = members.slice(maxFanout);
-        members.splice(maxFanout);
+      const maxFanout = Math.min(Math.max(Math.floor(Number(process.env.CLAB_GROUP_MAX_FANOUT) || 4), 1), 12, MAX_TURNS - turnsUsed);
+      if (schedule && members.length > maxFanout) {
+        const eligible = schedule.rank(members,{
+          isUsable:id=>registry.get(id)?.status.availability==='ready',
+          canWork,
+          history:id=>history?.get(id),
+          economyCost:id=>turn.budget?.economyCost(id),
+          skillScore:(id,task)=>scoreAgentSkills(registry.get(id)?.skills ?? [],task),
+        });
+        const selected = new Set(eligible.slice(0,Math.max(0,maxFanout)));
+        const droppedMembers = members.filter(id=>!selected.has(id));
+        members.splice(0,members.length,...members.filter(id=>selected.has(id)));
         sse({
           type: 'group_note',
-          text: `广播扇出已限额（${maxFanout} 人）：本轮跳过 ${droppedMembers.map(displayNameOf).join('、')}`,
+          text: `本轮最多安排 ${maxFanout} 人独立作答，已跳过 ${droppedMembers.map(displayNameOf).join('、')}。`,
         });
+        if (!members.length) teamIncomplete = true;
       }
     }
 
@@ -3343,11 +3738,17 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
           const recipients = directed ? directRecipients : executionMembers();
           const scheduleRun = backgroundTurn === true && typeof scheduleWorkspaceRun === 'string' && isUuid(scheduleWorkspaceRun)
             ? scheduleWorkspaceRun : undefined;
-          const recovered = scheduleRun ? await recoverScheduledWorktrees(session.id, scheduleRun, repoDir, recipients) : undefined;
+          const workspaceRun = scheduleRun ?? (teamRound && !backgroundTurn ? reviewRoundId : undefined);
+          const recovered = (scheduleRun || resuming) && workspaceRun
+            ? await recoverScheduledWorktrees(session.id, workspaceRun, repoDir, recipients) : undefined;
+          if (resuming && (recovered?.size !== resuming.slots.length || resuming.slots.some(id => !recovered?.has(id))))
+            throw Error('原工作树不完整，已停止恢复。');
           wtBatch = await createWorktrees(repoDir, recipients, session.id, recovered);
+          if (teamRound && !backgroundTurn) for (const slot of wtBatch.slots.values())
+            rememberWorktree('group', session.id, wtBatch, slot, workspaceRun);
           if (reviewWorktrees === true || backgroundTurn === true) {
             for (const slot of wtBatch.slots.values()) {
-              rememberWorktree('group', session.id, wtBatch, slot, scheduleRun);
+              if (!teamRound || backgroundTurn) rememberWorktree('group', session.id, wtBatch, slot, scheduleRun);
               releaseWorkspace.push(useReviewWorkspace(slot.dir));
               if (scheduledAttempt) finishWorktreeFiles.push(await beginTurnFiles(session.id, uuidv4(), slot.dir, scheduledAttempt));
             }
@@ -3374,46 +3775,91 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
 
       // 成员完成标记：汇合时只处理真的跑完编排的成员（中止/失败的不汇合——
       // 半途而废的改动也可能是有用的，但它没有走完编排，由用户自己在检出里看）
-      let orchestrationFinished = false;
+      if (teamRound && !backgroundTurn && !revision && !workerItem && !req.header(PROJECT_TASK_RUN_HEADER)) {
+        recovery = startTeamRecovery(session, userMessageId, reviewRoundId, effectiveMode === 'supervisor' ? 'supervisor' : 'leader',
+          { model, cwd, reasoningEffort, scenarioId, controllerAgentId, worktree, reviewWorktrees,
+            permissionMode:turnPermission, deadline:Number.isFinite(turnDeadline) ? turnDeadline : undefined,
+            knowledgePicks:req.body.knowledgePicks }, wtBatch, resuming);
+        if (resuming) routingNotes.push('从已保存的分工继续，沿用已完成的交付和本轮预算。');
+      }
+      if (schedule) {
+        if (ordinaryGroup && !isReview && !backgroundTurn && !resuming && !req.header(PROJECT_TASK_RUN_HEADER)) {
+          schedule.connect(session.id, action => {
+            // A changed plan must not be resurrected by an old recovery ticket.
+            recovery?.discard();
+            const stopped = action.action === 'stop' && schedule?.step(action.taskId);
+            if (stopped) progress(stopped);
+            const messageId = uuidv4();
+            if (action.action === 'steer') {
+              const createdAt = new Date().toISOString();
+              db.createMessage({ id: messageId, session_id: session.id, role: 'user', content: action.text,
+                model: null, author_agent_id: null, created_at: createdAt, tool_calls: null });
+              sse({ type: 'group_user', messageId, text: action.text, createdAt });
+              return;
+            }
+            const text = '已请求停止此项，其他独立任务继续。';
+            db.createMessage({id:messageId,session_id:session.id,role:'assistant',content:text,author_agent_id:null,
+              model:null,created_at:new Date().toISOString(),tool_calls:null,
+              blocks:JSON.stringify([{id:messageId,type:'note',text,level:'info',speaker:'clab'}])});
+            sse({type:'group_note',messageId,text,speaker:'clab'});
+          }, available => sse({ type: 'group_guidance', roundId: available ? reviewRoundId : null }));
+        }
+      }
       const recordBlockedMember = async (id: string, phase: 'mention' | 'work') => {
         if (ac.signal.aborted) return true;
         const agent = registry.get(id);
         const status = agent?.status;
-        const cannotEnforce = orchestration === 'research' && !canEnforce(id, 'plan');
-        // 探测超时只说明状态未知。点名和默认回复人走真实调用，由 Agent 返回结果。
-        const reason = cannotEnforce ? '此成员无法执行研究群的只读权限要求。'
+        const permissionError = agent && registry.modeError(id, workPermission);
+        // 探测超时只说明状态未知。点名和群协调人走真实调用，由 Agent 返回结果。
+        const reason = permissionError ? permissionError
           : status?.availability === 'ready' || status?.availability === 'unknown' ? undefined
             : status?.statusSummary || status?.message || '成员尚未就绪。';
         if (!reason) return false;
         await turn.skipAgent(id, phase, `${displayNameOf(id)} 已跳过。\n${reason}`);
-        if (agent && id === ownerAgent && !backgroundTurn) emitConnectionCheck(agent);
+        if (!permissionError && agent && id === ownerAgent && !backgroundTurn) emitConnectionCheck(agent);
         return true;
+      };
+      // A solo reply has no later planning step. Only the running client may
+      // accept a steer. Normal queued messages belong to the next round.
+      const runReply = async (id: string, prompt: string, phase: 'work' | 'mention') => {
+        if (!soloGuide || !schedule) return runAgentWithEnvelope(id, prompt, phase);
+        await runAgentWithEnvelope(id, prompt, phase, undefined, undefined, undefined, GroupSchedule.soloReply);
+        await schedule.pendingSteering;
       };
       try {
         if (directed) {
           await Promise.all(directRecipients.map(async id => {
             if (await recordBlockedMember(id, 'mention')) return;
-            await runAgentWithEnvelope(id, messageForOrchestration, 'mention');
+            await runReply(id, messageForOrchestration, 'mention');
           }));
         } else if (directReply) {
           const id = responder;
-          if (!(await recordBlockedMember(id, 'work'))) await runAgentWithEnvelope(id, messageForOrchestration, 'work');
+          const guidance = decision.followUp === 'capability'
+            ? '这次只是在询问能力。结合当前权限、工具和可见材料，简短说明自己能查什么、还缺什么。不要开始执行，不替其他成员承诺。'
+            : decision.followUp === 'lookup'
+              ? '承接群聊中的问题，在本轮权限和用户指定范围内实际查证。优先核对原始材料，列明实际查到的来源和仍无法核实的部分。不要把其他成员的推断当作事实。'
+              : decision.followUp === 'brief' ? '承接上文直接简答本次追问，不重复各成员的完整发言。' : '';
+          if (!(await recordBlockedMember(id, 'work')))
+            await runReply(id, guidance ? guidance + '\n\n' + messageForOrchestration : messageForOrchestration, 'work');
         } else if (invitation) {
           const id = invitation.agentId;
           if (!(await recordBlockedMember(id, 'work'))) {
             await runAgentWithEnvelope(id, messageForOrchestration, 'work');
           }
-        } else if (!ownerAgent || !(await recordBlockedMember(ownerAgent, 'work'))) await runOrchestration(
+        } else if (effectiveMode !== 'discussion' && ownerAgent && await recordBlockedMember(ownerAgent, 'work')) {
+          if (teamRound) teamIncomplete = true;
+        } else await runOrchestration(
           {
             mode: effectiveMode,
             members: executionMembers(),
             prompt: messageForOrchestration,
+            hasGroupTranscript: !!snapshot?.full && messageForOrchestration.endsWith(snapshot.full),
             taskPrompt,
             teamBrief: template && blueprintContext(template.spec, template.picks),
             fixedRoles: template?.spec.roles.map((r,i) => ({ ...r, assigned: template.picks[i] || undefined })),
             teamCriteria: template && JSON.stringify({ deliverable: template.spec.deliverable, acceptance: template.spec.acceptance }),
-            allowDraft: !!template?.builtIn && ['question','perspective','review-writing','paper'].includes(template.id)
-              && orchestration !== 'supervisor' && !backgroundTurn && !scheduledMessage && !req.header(PROJECT_TASK_RUN_HEADER),
+            allowDraft: blueprintReviewPolicy(template) === 'draft'
+              && orchestration !== 'supervisor' && !verifyDelegated && !backgroundTurn && !scheduledMessage && !req.header(PROJECT_TASK_RUN_HEADER),
             maxTurns: MAX_TURNS - turnsUsed,
             signal: ac.signal,
             researchProgress,
@@ -3423,7 +3869,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
             runExperiment: isResearch ? ({ cwd, mode, checkpoint }, required, saveCheckpoint) => runResearchExperiment(cwd, researchExperimentStore,
               researchProgress?.experiment, { mode, required, signal: ac.signal, checkpoint, saveCheckpoint }) : undefined,
             prepareExperimentReview: async ids => {
-              const eligible = ids.filter(id => canEnforce(id, 'plan'));
+              const eligible = ids.filter(id => registry.canEnforce(id, 'plan'));
               if (registry.needsProbe(eligible)) await registry.ensureProbed(eligible);
             },
             publishResearchReport: isResearch ? (id, content) => {
@@ -3443,6 +3889,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
           },
           {
             runAgent: runAgentWithEnvelope,
+            schedule,
+            teamRecovery: recovery,
             progress,
             recordTask,
             pendingHumanReview: () => { pendingHuman = true; },
@@ -3474,15 +3922,18 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
                 intent: event.kind === 'review' ? event.accepted ? 'confirm' : 'reject' :
                   event.kind === 'question' ? 'propose' : event.kind === 'answer' ? 'report' : 'handoff',
                 correlationId: event.kind === 'answer' ? questions.get(event.task) : userMessageId,
-                payload: { userMessageId, team: { ...event, text: clipMessageText(event.text, 800) } },
+                payload: { team: { ...event, text: clipMessageText(event.text, 800) } },
               });
               if (event.kind === 'question') questions.set(event.task, entry.id);
             },
             canSearch: id => id === 'codex' || (registry.get(id)?.capabilities.includes('search') ?? false),
-            canPlan: id => canEnforce(id, 'plan'),
+            canPlan: id => registry.canEnforce(id, 'plan'),
             canReview: id => registry.supportsIsolatedReview(id) && registry.get(id)?.status.availability === 'ready',
-            canWork: isAiCross ? id => canEnforce(id, crossPermission) :
-              (teamRound || effectiveMode === 'discussion') && turnPermission === 'plan' ? id => canEnforce(id, 'plan') : undefined,
+            canWork: isAiCross ? canWork :
+              // A personal assistant outside the group may coordinate, but cannot pick up group work.
+              teamRound ? id => members.includes(id) && registry.get(id)?.status.availability === 'ready' &&
+                canWork(id) :
+              effectiveMode === 'discussion' ? canWork : undefined,
             modelFor: reviewModels || crossModels ? id => (reviewModels ?? crossModels)?.[id] : undefined,
             retryReadOnlyWork: (isAiCross && crossPermission === 'plan') || (teamRound && turnPermission === 'plan'),
             skillScore: (id, task) => {
@@ -3492,22 +3943,28 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
             // 协作选人优先使用已就绪的成员。已确定的主控按与直接回复相同的规则尝试调用。
             isUsable: id => {
               if (isReview) return true;
-              if (isResearch && !canEnforce(id, 'plan')) return false;
+              if (isResearch && !registry.canEnforce(id, 'plan')) return false;
               const availability = registry.get(id)?.status.availability;
               return availability === 'ready' || (id === ownerAgent && availability === 'unknown');
             },
             unavailableLabel: isResearch ? id => {
               const availability = registry.get(id)?.status.availability;
-              const reason = !canEnforce(id, 'plan') ? '无法保证只读' : availability === 'needs-auth' ? '需重新登录'
+              const reason = !registry.canEnforce(id, 'plan') ? '无法保证只读' : availability === 'needs-auth' ? '需重新登录'
                 : availability === 'not-installed' ? '未安装' : '未就绪';
               return `${displayNameOf(id)}（${reason}）`;
             } : undefined,
           }
         );
+        schedule?.close(session.id);
+        if (schedule?.changed && (schedule.unapplied || schedule.snapshot().cancelled.length || wtBatch)) {
+          teamIncomplete = true;
+          if (schedule.unapplied && !ac.signal.aborted) sse({type:'group_note',text:'调整要求已保存，本轮没有可继续执行的步骤。'});
+        }
         if (turn.blocked && !ac.signal.aborted) {
           teamIncomplete = true;
           if (!teamRound) sse({ type: 'error', message: turn.blocked });
         }
+        if (teamRound && !ac.signal.aborted && !teamIncomplete) recovery?.finish();
         orchestrationFinished = !ac.signal.aborted && !teamIncomplete && !pendingHuman;
         if (teamRound && !ac.signal.aborted) {
           try { recordTeamLearning(session.id, userMessageId, intentText, teamEvents, orchestrationFinished); }
@@ -3522,12 +3979,10 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
           intent: orchestrationFinished ? 'done' : 'escalate',
           payload: { mode: directed ? 'mention' : effectiveMode, members, aborted: ac.signal.aborted, teamIncomplete, pendingHuman, turnsUsed, budget: MAX_TURNS },
         });
-        // S4：群聊收尾后自动反思（防抖、静默失败）
-        if (!isReview) scheduleAutoReflect(session.id);
         // S2：把本轮蒸馏进任务黑板（无新增信息时不产生新版本）
         try {
           const state = trackTask && !teamIncomplete && !ac.signal.aborted ? updateBlackboard(session.id, {
-            userMessage: intentText,
+            userMessage: schedule?.direction ? schedule.direction + '\n原始要求\n' + intentText : intentText,
             continueTask,
             reports: boardReports.filter(report => !outputs.has(report) || delivered.has(outputs.get(report)!)),
           }) : null;
@@ -3559,7 +4014,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
           label: 'done',
           phase: 'done',
           status: ac.signal.aborted ? 'aborted' : teamIncomplete ? 'error' : 'ok',
-          state: { turnsUsed, budget: MAX_TURNS, mode: orchestration },
+          state: { turnsUsed, budget: MAX_TURNS, mode: effectiveMode, schedule:schedule?.snapshot() },
         });
       } finally {
         // A244 清理规则（反转后）：只有 merged / clean 的槽位被清（在
@@ -3607,6 +4062,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
               }
             }
             await cleanupWorktrees(wtBatch, keep);
+            if (teamRound && !backgroundTurn) forgetCleanedWorktrees(wtBatch, reviewRoundId, keep);
           } else {
             // A244：被中止 / 编排抛异常——以前这里把所有检出连成果一起清掉。
             // 现在一个都不删：现场原样保留，note 告诉用户去哪找。
@@ -3622,6 +4078,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
       }
       researchCompleted = isResearch && !ac.signal.aborted && !researchProgress?.experimentRequest;
     } catch (err: any) {
+      orchestrationFinished = false;
+      if (teamRound) teamIncomplete = true;
       console.error(`[GroupChat] 编排失败:`, err);
       sse({ type: 'error', message: err?.message || '编排失败' });
     }
@@ -3632,12 +4090,15 @@ app.post("/api/group-chat", (req,res,next) => req.body?.childRevision === undefi
     await Promise.allSettled(finishWorktreeFiles.splice(0).map(finish => finish()));
     endGroupResponse();
   } finally {
+    schedule?.close(session.id);
+    groupSuggestions?.dispose();
     for (const release of releaseWorkspace) release();
     await finishGroupFiles?.().catch(() => {});
     await Promise.allSettled(finishWorktreeFiles.map(finish => finish()));
     finishGroupTurnTiming(reviewRoundId, routingNotes);
     // A244：互斥锁只在真正结束时释放（探测期间离开、500、编排异常全都会经过）
     groupChatBusy.delete(session.id);
+    followups.finish(session.id, ac.signal.aborted ? 'aborted' : groupOutcome.result().error ? 'error' : 'ok');
     if (isResearch) finishResearch(session.id, false);
   }
 }));
@@ -3785,8 +4246,9 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
 
     sse({ type: 'group_init', sessionId: session.id, orchestration: 'workflow', members, userMessageId: null });
     if (needsProbe) {
-      sse({ type: 'group_note', text: '正在检查成员状态，首次启动可能需要几秒…' });
+      sse({ type: 'group_stage', stage: 'checking' });
       await registry.ensureProbed(members);
+      if (!ac.signal.aborted) sse({ type: 'group_stage', stage: 'preparing' });
       if (ac.signal.aborted) {
         console.log('[Workflow] 探测期间客户端离开，跳过本轮');
         return res.end();

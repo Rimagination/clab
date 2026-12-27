@@ -1,13 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { CornerDownRight, ListTree, RotateCw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronRight, CornerDownRight, Lightbulb, Radar, RotateCw } from 'lucide-react';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 import { retryableTask, type AssistantTask, type AssistantTaskAction, type AssistantTaskSnapshot } from '../../shared/assistant-tasks';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
+import { DelegationTimeline } from './CommunicationTimeline';
+import { ActivityAvatar } from './ActivityAvatar';
 import { AgentAvatar } from './AgentAvatar';
 import { CompactButton } from './CompactButton';
 import { EnumSelect } from './EnumSelect';
 import { FeatureDialog } from './FeatureDialog';
+import { PersonalFollowups } from './PersonalFollowups';
+import { LearningPanel, useAssistantLearning, useSeenOffer } from './AssistantLearning';
+import { AssistantRouting } from './AssistantRouting';
+import { assistantAttention, type AssistantInbox } from './WorkInbox';
+import './assistant-toolbar.css';
 
 const endpoint = '/api/assistant/tasks';
 type Editor = { action: 'supplement' | 'reassign'; task: AssistantTask; value: string };
@@ -16,8 +23,36 @@ const time = (ms: number) => {
   return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
 };
 
-export function AssistantTaskTree({ onOpenSession, onRefresh, openRequest }: {
-  onOpenSession: (id: string) => void;
+const foldedKey = 'clab.assistant.foldedEvents';
+
+function useAssistantToolbar(events: Set<string>) {
+  const [manual, setManual] = useState(false);
+  const [folded, setFolded] = useState(() => {
+    try { return new Set<string>(JSON.parse(localStorage.getItem(foldedKey) || '[]')); }
+    catch { return new Set<string>(); }
+  });
+  const expanded = manual || [...events].some(id => !folded.has(id));
+  const fold = (keys: Iterable<string>) => {
+    setManual(false);
+    // Remember individual events so resolving one, reordering or polling cannot reopen the others.
+    const ids = [...new Set([...folded, ...keys])].slice(-300);
+    setFolded(new Set(ids));
+    try { localStorage.setItem(foldedKey, JSON.stringify(ids)); } catch { /* In-memory only. */ }
+  };
+  const toggle = () => expanded ? fold(events) : setManual(true);
+  return { expanded, toggle, fold, manual, folded };
+}
+
+export function AssistantTaskTree({ onOpenSession, onLibrary, onRefresh, openRequest, onDraft, revision, forwardLinks,
+  renderHeader, inbox, onInbox }: {
+  renderHeader: (toggle: ReactNode) => ReactNode;
+  inbox: AssistantInbox;
+  onInbox: () => void;
+  forwardLinks?: ReactNode;
+  onLibrary: (key: string) => void;
+  onOpenSession: (id: string, message?: string) => void;
+  onDraft: (text: string) => void;
+  revision: number;
   onRefresh: () => Promise<unknown>;
   openRequest?: number;
 }) {
@@ -76,6 +111,13 @@ export function AssistantTaskTree({ onOpenSession, onRefresh, openRequest }: {
     })[key];
   };
   const close = () => { setOpen(false); setEditor(undefined); setStopTargets(undefined); setError(''); };
+  const learning = useAssistantLearning(open, revision, text => { close(); onDraft(text); });
+  const offer = learning.view?.offer;
+  const { pending, events } = assistantAttention(inbox, tasks);
+  if (offer) events.add('offer:' + offer.id);
+  const { expanded, toggle, fold, manual, folded } = useAssistantToolbar(events);
+  const showOffer = offer && (manual || !folded.has('offer:' + offer.id));
+  useSeenOffer(expanded && showOffer ? offer?.id : undefined);
   const go = (task: AssistantTask) => { close(); onOpenSession(task.id); };
   const send = async (action: AssistantTaskAction, items: AssistantTask[], value?: string) => {
     if (sending.current) return;
@@ -105,10 +147,15 @@ export function AssistantTaskTree({ onOpenSession, onRefresh, openRequest }: {
       void onRefresh().catch(() => {});
     }
   };
-  if (!tasks.length && !open && !offline) return null;
-  const heading = en ? 'Delegated tasks' : '委派任务';
-  const numbers = en ? `${active.length} running, ${waiting.length} waiting, ${tasks.length} total`
-    : `${active.length} 项执行中，${waiting.length} 项等待处理，共 ${tasks.length} 项`;
+  const heading = en ? 'Follow-ups and tasks' : '跟进与任务';
+  const count = snapshot.personalCount ?? 0;
+  const numbers = en ? `${count} follow-ups, ${active.length} running, ${waiting.length} waiting`
+    : `${count} 项跟进，${active.length} 项执行中，${waiting.length} 项等待处理`;
+  const summary = offline ? (en ? 'Could not refresh tasks' : '任务刷新失败') : [
+    count && (en ? `${count} follow-ups` : `${count} 项跟进`),
+    active.length && (en ? `${active.length} running` : `${active.length} 项执行中`),
+    waiting.length && (en ? `${waiting.length} waiting` : `${waiting.length} 项等待处理`),
+  ].filter(Boolean).join(en ? ', ' : '，');
   const cancel = en ? 'Cancel' : '取消';
   const seeAll = en ? 'View all' : '查看全部';
   const stop = en ? 'Stop' : '停止';
@@ -135,7 +182,9 @@ export function AssistantTaskTree({ onOpenSession, onRefresh, openRequest }: {
             <button type="button" className="flex min-w-0 max-w-full flex-[1_1_220px] items-center gap-2 rounded text-left"
               title={task.prompt || task.title} onClick={() => go(task)}>
               {depth > 0 && <CornerDownRight size={14} aria-hidden="true" className="shrink-0 text-[var(--td-text-color-secondary)]" />}
-              <AgentAvatar id={task.agentId} name={task.agentName} tileSize={20} />
+              <ActivityAvatar phase={task.waiting ?? (task.status === 'running' ? task.activity || task.status : task.status)}>
+                <AgentAvatar id={task.agentId} name={task.agentName} tileSize={20} />
+              </ActivityAvatar>
               <span className="min-w-0">
                 <span className="block truncate text-body font-medium">{task.title}</span>
                 <span className="flex flex-wrap items-center gap-x-2 text-secondary text-[var(--td-text-color-secondary)]">
@@ -180,18 +229,57 @@ export function AssistantTaskTree({ onOpenSession, onRefresh, openRequest }: {
     </ul>;
   }
 
-  return <section className="shrink-0 border-b border-[var(--tc-divider)] px-4 py-1.5" data-assistant-tree aria-label={heading}>
-    <div className="tc-chat-column flex min-w-0 items-center gap-2">
-      <ListTree size={16} aria-hidden="true" className="shrink-0" />
-      <button type="button" className="min-w-0 flex-1 truncate text-left text-secondary" onClick={() => setOpen(true)}>
-        {offline ? (en ? 'Could not refresh tasks' : '任务刷新失败') : heading + '  ' + numbers}
-      </button>
-      <CompactButton variant="outline" onClick={() => setOpen(true)}>{seeAll}</CompactButton>
+  const toggleLabel = expanded ? (en ? 'Collapse assistant toolbar' : '收起助理工具栏')
+    : (en ? 'Expand assistant toolbar' : '展开助理工具栏');
+  return <>
+    {renderHeader(<button type="button" data-assistant-toggle className="tc-pane-button tc-pane-button--label assistant-toggle"
+      aria-label={toggleLabel} title={toggleLabel} aria-expanded={expanded} aria-controls="assistant-toolbar" onClick={toggle}>
+      <Radar size={16} strokeWidth={1.75} aria-hidden="true" />
+      <span>{en ? 'Follow-ups' : '跟进'}</span>
+      <ChevronDown size={13} aria-hidden="true" />
+      {!expanded && events.size > 0 && <i aria-hidden="true" />}
+    </button>)}
+    <section id="assistant-toolbar" hidden={!expanded} className="shrink-0 px-4 pt-1 pb-2" data-assistant-tree aria-label={heading}>
+    <div className="tc-chat-column assistant-toolbar">
+      <div className="assistant-toolbar-head">
+        <button type="button" className="assistant-tasks" onClick={() => setOpen(true)}
+          title={summary || (en ? 'Reminders, to-dos and follow-ups' : '提醒、待办与会话跟进')}>
+          <Radar size={16} strokeWidth={1.75} aria-hidden="true" />
+          <span className="truncate font-medium">{heading}</span>
+        </button>
+        {pending.length > 0 ? <button type="button" className="assistant-task-counts assistant-inbox text-secondary" onClick={onInbox}>
+          {en ? 'Needs you' : '需要我'} ({pending.length})<ChevronRight size={13} aria-hidden="true" />
+        </button> : summary && <span className="assistant-task-counts text-caption tabular-nums">{summary}</span>}
+        {forwardLinks}
+        <div className="assistant-actions">
+          <AssistantRouting revision={revision} />
+          <CompactButton variant="text" onClick={() => setOpen(true)}>
+            <span className="inline-flex items-center gap-1">{seeAll}<ChevronRight aria-hidden="true" /></span>
+          </CompactButton>
+        </div>
+      </div>
+      {offer && <button type="button" className="assistant-suggestion" data-learning-preview hidden={!showOffer}
+        title={offer.label} onClick={() => setOpen(true)}>
+        <span className="assistant-bulb"><Lightbulb size={15} aria-hidden="true" /></span>
+        <span className="assistant-suggestion-text">{offer.label}</span>
+        <span className="assistant-review">{en ? 'Review' : '看看建议'}<ChevronRight size={14} aria-hidden="true" /></span>
+      </button>}
     </div>
+    </section>
     {open && <FeatureDialog title={heading} subtitle={numbers} width={740} height={550} anchor="data-assistant-tree-dialog"
       onClose={close} actions={<button type="button" className="tc-icon-btn size-8" onClick={() => void refresh()}
         aria-label={en ? 'Refresh' : '刷新'} title={en ? 'Refresh' : '刷新'}><RotateCw size={16} /></button>}>
       <div className="clab-feature-body flex-1">
+        <LearningPanel learning={learning} onOpen={(id, message) => { close(); onOpenSession(id, message); }}
+          onLater={id => { fold(['offer:' + id]); close(); }}
+          onLibrary={key => { close(); onLibrary(key); }} />
+        <PersonalFollowups onChange={refresh} onOpen={id => { close(); onOpenSession(id); }} />
+        <h3 className="py-2 text-body font-medium">{en ? 'Delegated tasks' : '委派任务'}</h3>
+        {!!tasks.length && <details className="mb-2" data-delegation-timeline>
+          <summary className="cursor-pointer py-2 text-body">{en ? 'Communication timeline' : '通信时间线'}</summary>
+          <div className="flex h-80 flex-col"><DelegationTimeline tasks={tasks} communications={snapshot.communications}
+            open={(id, message) => { close(); onOpenSession(id, message); }} /></div>
+        </details>}
         {branch(ASSISTANT_SESSION_ID, 0)}
         {!tasks.length && <p className="tc-hint">{en ? 'No delegated tasks' : '还没有委派任务'}</p>}
       </div>
@@ -210,5 +298,5 @@ export function AssistantTaskTree({ onOpenSession, onRefresh, openRequest }: {
         </>}
       </div>}
     </FeatureDialog>}
-  </section>;
+  </>;
 }

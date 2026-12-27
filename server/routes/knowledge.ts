@@ -20,7 +20,7 @@ import { pipeline } from 'node:stream/promises';
 import { issueKnowledgePick, knowledgePick } from '../knowledge/picks.js';
 import { nativeCitationOf } from '../knowledge/request-context.js';
 import {
-  addKnowledgeSource, indexKnowledgeSource, listKnowledgeSources, removeKnowledgeSource, SourceInputError,
+  addKnowledgeSource, indexKnowledgeSource, listKnowledgeSources, pauseKnowledgeSource, removeKnowledgeSource, SourceInputError,
 } from '../knowledge/source-index.js';
 
 const SCOPES = new Set<KnowledgeScope>(['all', 'paper', 'session', 'memory']);
@@ -47,6 +47,17 @@ async function sendOriginal(res: Response, ref: Parameters<typeof openKnowledgeO
 }
 
 export function registerKnowledgeRoutes(app: Express): void {
+  app.get('/api/knowledge/onenote/sections', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const { oneNoteSections } = await import('../knowledge/source-notes.js');
+      res.json({ sections: await oneNoteSections() });
+    } catch { res.status(503).json({ error: '请打开 Windows 桌面版 OneNote，确认笔记本已同步并解锁。' }); }
+  });
+  app.get('/api/knowledge/feishu/status', async (_req, res) => {
+    const { feishuStatus } = await import('../knowledge/source-notes.js');
+    res.set('Cache-Control', 'no-store').json(await feishuStatus());
+  });
   app.get('/api/knowledge/citations/:sessionId/:messageId/:citationId/pdf', async (req, res) => {
     try {
       const { sessionId, messageId, citationId } = req.params;
@@ -78,6 +89,11 @@ export function registerKnowledgeRoutes(app: Express): void {
       return res.status(400).json({ error: '请指定来源类型和路径' });
     }
     try { return res.json({ source: addKnowledgeSource(kind,path,label) }); }
+    catch (err) { return res.status(err instanceof SourceInputError ? err.status : 500).json({ error: (err as Error).message }); }
+  });
+  app.patch('/api/knowledge/sources/:id', (req, res) => {
+    if (typeof req.body?.paused !== 'boolean') return res.status(400).json({ error: '请指定是否暂停检索' });
+    try { return res.json({ source: pauseKnowledgeSource(req.params.id, req.body.paused) }); }
     catch (err) { return res.status(err instanceof SourceInputError ? err.status : 500).json({ error: (err as Error).message }); }
   });
   app.post('/api/knowledge/sources/:id/index', async (req, res) => {

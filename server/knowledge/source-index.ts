@@ -4,8 +4,9 @@ import path from 'node:path';
 import { setImmediate as yieldToChat } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { dataDirPath } from '../paths.js';
+import { feishuDocument, oneNoteId } from '../../shared/knowledge-notes.js';
 
-export const sourceKinds = ['zotero', 'folder', 'obsidian', 'notion', 'endnote', 'mendeley', 'citavi', 'papers', 'paper-archive'] as const;
+export const sourceKinds = ['zotero', 'folder', 'obsidian', 'notion', 'onenote', 'feishu', 'endnote', 'mendeley', 'citavi', 'papers', 'paper-archive'] as const;
 export type SourceKind = typeof sourceKinds[number];
 export interface KnowledgeSource {
   id: string;
@@ -18,6 +19,7 @@ export interface KnowledgeSource {
   warnings: string[];
   warningCount: number;
   indexing: boolean;
+  paused: boolean;
 }
 interface SourceRow {
   id: string;
@@ -29,6 +31,7 @@ interface SourceRow {
   indexed_at: string | null;
   warnings: string;
   warning_count: number;
+  paused: number;
 }
 export class SourceInputError extends Error {
   constructor(message: string, readonly status = 400) { super(message); }
@@ -50,40 +53,63 @@ function registry() {
   const db = new DatabaseSync(path.join(root, 'sources.sqlite'));
   try {
     db.exec(`PRAGMA busy_timeout=5000;
+      PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS sources (
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL, path TEXT NOT NULL,
         path_key TEXT NOT NULL, generation TEXT, documents INTEGER NOT NULL DEFAULT 0,
         indexed_at TEXT, warnings TEXT NOT NULL DEFAULT '[]', warning_count INTEGER NOT NULL DEFAULT 0,
         UNIQUE(kind, path_key)
+      );
+      CREATE TABLE IF NOT EXISTS paused_sources (
+        source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE
       );`);
     return db;
   } catch (err) { db.close(); throw err; }
 }
 
 const builds = new Map<string, { result: Promise<KnowledgeSource>; controller: AbortController }>();
+const selectSources = 'SELECT *, EXISTS(SELECT 1 FROM paused_sources WHERE source_id=sources.id) AS paused FROM sources';
 const groupOf = (kind: SourceKind) => kind === 'papers' || kind === 'paper-archive' ? 'papers' as const : 'materials' as const;
 function view(row: SourceRow): KnowledgeSource {
   return {
-    id: row.id, kind: row.kind, label: row.label, path: row.path,
+    id: row.id, kind: row.kind, label: row.label, path: row.path, paused: !!row.paused,
     group: groupOf(row.kind), indexedAt: row.indexed_at, documents: row.documents,
     warnings: JSON.parse(row.warnings), warningCount: row.warning_count, indexing: builds.has(row.id),
   };
 }
 function getRow(db: DatabaseSync, id: string) {
-  const row = db.prepare('SELECT * FROM sources WHERE id=?').get(id) as unknown as SourceRow | undefined;
+  const row = db.prepare(selectSources + ' WHERE id=?').get(id) as unknown as SourceRow | undefined;
   if (!row) throw new SourceInputError('资料来源不存在', 404);
   return row;
 }
 export function listKnowledgeSources(): KnowledgeSource[] {
   const db = registry();
-  try { return (db.prepare('SELECT * FROM sources ORDER BY label,id').all() as unknown as SourceRow[]).map(view); }
+  try { return (db.prepare(selectSources + ' ORDER BY label,id').all() as unknown as SourceRow[]).map(view); }
   finally { db.close(); }
+}
+export function pauseKnowledgeSource(id: string, paused: boolean) {
+  const db = registry();
+  try {
+    getRow(db, id);
+    if (paused) db.prepare('INSERT OR IGNORE INTO paused_sources(source_id) VALUES(?)').run(id);
+    else db.prepare('DELETE FROM paused_sources WHERE source_id=?').run(id);
+    return view(getRow(db, id));
+  } finally { db.close(); }
 }
 function contains(parent: string, child: string) {
   const relative = path.relative(parent, child);
   return !relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
 }
 export function addKnowledgeSource(kind: string, filePath: string, label?: string) {
+  if (kind === 'feishu') {
+    const doc = feishuDocument(filePath);
+    if (!doc) throw new SourceInputError('请粘贴飞书新版文档或知识库页面的 HTTPS 链接。');
+    return bind(kind, doc.url, doc.type + '/' + doc.token, label?.trim() || '飞书云文档 ' + doc.token.slice(-6));
+  }
+  if (kind === 'onenote') {
+    if (!oneNoteId.test(filePath)) throw new SourceInputError('请选择一个 OneNote 分区。');
+    return bind(kind, filePath, filePath.toLowerCase(), label?.trim() || 'OneNote');
+  }
   if (!sourceKinds.includes(kind as SourceKind) || !filePath || !path.isAbsolute(filePath)) {
     throw new SourceInputError('请选择来源类型并填写本机绝对路径');
   }
@@ -93,11 +119,14 @@ export function addKnowledgeSource(kind: string, filePath: string, label?: strin
   if (contains(location, root) || contains(root, location)) throw new SourceInputError('资料路径与 Clab 自己的索引目录重叠');
   const key = process.platform === 'win32' ? location.toLowerCase() : location;
   const name = label?.trim() || path.basename(location) || kind;
+  return bind(kind, location, key, name);
+}
+function bind(kind: string, location: string, key: string, name: string) {
   const db = registry();
   try {
     db.prepare('INSERT INTO sources(id, kind, label, path, path_key) VALUES(?,?,?,?,?) ON CONFLICT(kind,path_key) DO NOTHING')
       .run(randomUUID(), kind, name.slice(0, 160), location, key);
-    return view(db.prepare('SELECT * FROM sources WHERE kind=? AND path_key=?').get(kind,key) as unknown as SourceRow);
+    return view(db.prepare(selectSources + ' WHERE kind=? AND path_key=?').get(kind,key) as unknown as SourceRow);
   } finally { db.close(); }
 }
 function indexPath(generation: string) {
@@ -197,7 +226,7 @@ async function build(id: string, signal: AbortSignal): Promise<KnowledgeSource> 
     if (!result) throw new SourceInputError('资料来源已移除或已由另一进程更新', 409);
     published = true;
     retire(row.generation);
-    return { ...view(result), indexing: false };
+    return { ...view(getRow(catalog, id)), indexing: false };
   } finally {
     target?.close();
     catalog.close();

@@ -1,0 +1,134 @@
+:root {
+  --tc-activity-color: var(--tc-accent-nav, color-mix(in srgb, var(--tc-ink) 82%, transparent));
+}
+
+@property --tc-activity-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+.activity-avatar {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+}
+/* The 20px tiles in these two lists use a 2px corner. */
+:is([data-assistant-task], [data-native-status]) .activity-avatar {
+  --tc-activity-radius: 2px;
+}
+
+.activity-avatar[data-activity]::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -3px;
+  pointer-events: none;
+  border-radius: calc(var(--tc-activity-radius, var(--tc-avatar-radius)) + 3px);
+  padding: 2px;
+  /* Keep the rounded frame fixed and cut out the center, including transparent logos. */
+  mask: linear-gradient(white 0 0) content-box, linear-gradient(white 0 0);
+  mask-composite: exclude;
+  color: var(--tc-activity-color);
+  background: currentColor;
+  opacity: .55;
+}
+.activity-avatar[data-activity=wait]::before,
+.activity-avatar[data-activity=reconnecting]::before { color: var(--td-warning-color); }
+.activity-avatar[data-activity=error]::before { color: var(--td-error-color); opacity: 0; }
+.activity-avatar[data-activity=done]::before { color: var(--td-success-color); opacity: 0; }
+.tc-unread-count {
+  position: absolute;
+  pointer-events: none;
+  z-index: 2;
+  top: -6px;
+  right: -7px;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--td-error-color-active);
+  color: white;
+  font-weight: 600;
+  line-height: 1;
+  box-shadow: 0 0 0 1.5px var(--tc-surface-chrome);
+}
+.tc-unread-count[data-rail-count] { right: 1px; top: 1px; }
+[data-group-avatar-cell] { position: relative; }
+.tc-handoff-light {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  top: calc(50% - 2px);
+  left: calc(50% - 2px);
+  width: 4px;
+  height: 4px;
+  opacity: 0;
+  border-radius: 50%;
+  background: var(--tc-activity-color);
+  box-shadow: 0 0 0 1px var(--tc-surface-raised), 0 0 5px 1px var(--tc-activity-color);
+}
+[data-group-avatar-cell][data-working] {
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px var(--tc-activity-color), 0 0 4px var(--tc-activity-color);
+}
+.activity-marker {
+  position: absolute;
+  right: -5px;
+  bottom: -4px;
+  pointer-events: none;
+  border-radius: 50%;
+  color: var(--td-warning-color-active);
+  background: var(--tc-surface-raised);
+  box-shadow: 0 0 0 1px var(--tc-surface-raised);
+}
+.activity-marker[data-tone=error] { color: var(--td-error-color); }
+.activity-marker[data-tone=done] { color: var(--td-success-color); animation: activity-complete 2.4s forwards; }
+@keyframes activity-complete { 0%, 80% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: no-preference) {
+  [data-running-preview] > [aria-hidden] {
+    animation: activity-caption-in .24s ease-out;
+  }
+  @keyframes activity-caption-in { from { opacity: .4; } }
+  .activity-avatar:is([data-activity=working], [data-activity=done])::before {
+    background: conic-gradient(from var(--tc-activity-angle),
+      transparent 0deg 220deg, currentColor 342deg 350deg, transparent 360deg)
+      color-mix(in srgb, currentColor 16%, transparent);
+    opacity: .85;
+    animation: activity-trace 2.2s linear infinite;
+  }
+  .activity-avatar[data-phase=thinking]::before {
+    animation: activity-trace 4s linear infinite, activity-breathe 2s ease-in-out infinite;
+  }
+  .activity-avatar[data-activity=wait]::before { animation: activity-breathe 2.6s ease-in-out infinite; }
+  .activity-avatar:is([data-phase=question], [data-phase=decision])::before {
+    animation: activity-question 3.2s ease-in-out infinite;
+  }
+  .activity-avatar[data-activity=reconnecting]::before { animation: activity-breathe 1s ease-out 1; }
+  .activity-avatar[data-activity=done]::before {
+    animation: activity-trace .95s ease-in-out, activity-fade .95s ease-out forwards;
+  }
+  .activity-avatar[data-activity=error]::before { animation: activity-fade .7s ease-out; }
+  [data-group-avatar-cell] { transition: box-shadow .28s ease; }
+  [data-group-avatar-cell][data-working] { animation: activity-member 2.2s ease-in-out infinite; }
+  [data-group-avatar-cell][data-working]:nth-child(even) { animation-delay: -.7s; }
+  [data-group-avatar-cell][data-working]:nth-child(3n) { animation-delay: -1.4s; }
+  [data-rail-count][data-leaving] { animation: activity-dismiss .16s ease-in forwards; }
+  @keyframes activity-trace { to { --tc-activity-angle: 360deg; } }
+  @keyframes activity-breathe { 0%, 100% { opacity: .42; } 50% { opacity: 1; } }
+  @keyframes activity-question { 0%, 26%, 54%, 100% { opacity: .4; } 13%, 39% { opacity: 1; } }
+  @keyframes activity-fade { 0%, 45% { opacity: .93; } 100% { opacity: 0; } }
+  @keyframes activity-member {
+    50% { box-shadow: 0 0 0 1px color-mix(in srgb, var(--tc-activity-color) 55%, transparent); }
+  }
+  @keyframes activity-dismiss { to { transform: scale(.5); opacity: 0; } }
+}
+@media (prefers-reduced-motion: reduce) {
+  .activity-marker[data-tone=done] { animation-timing-function: step-end; }
+}

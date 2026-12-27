@@ -181,6 +181,8 @@ async function units(): Promise<void> {
     assert.equal(classifyErrorMessage('429 Too Many Requests'), 'quota');
     assert.equal(classifyErrorMessage('凭据失效，请重新登录'), 'auth_expired');
     assert.equal(classifyErrorMessage('spawn git ENOENT'), 'not_installed');
+    assert.equal(classifyErrorMessage('model not found (model_not_found)'), 'unknown');
+    assert.equal(classifyErrorMessage('未找到模型，请切换模型'), 'unknown');
     assert.equal(classifyErrorMessage('ECONNREFUSED, connect ECONNREFUSED'), 'network');
     assert.equal(classifyErrorMessage('月球背面导致失败'), 'unknown');
   });

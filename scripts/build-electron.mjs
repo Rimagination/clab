@@ -114,6 +114,7 @@ await cp('electron/bootstrap.cjs', `${OUT_DIR}/bootstrap.cjs`);
 // Electron 直接拒绝创建窗口（报 "Unable to load preload script"），
 // 而且是**启动即崩**，不会静默降级。
 await cp('electron/preload.cjs', `${OUT_DIR}/preload.cjs`);
+await cp('electron/monitor-preload.cjs', `${OUT_DIR}/monitor-preload.cjs`);
 await cp('skills/group-chat', `${OUT_DIR}/group-chat-skills`, { recursive: true });
 
 /**

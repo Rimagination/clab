@@ -185,7 +185,7 @@ export function rawRequest(
       res.setEncoding('utf8');
       res.on('data', c => {
         raw += c;
-        if (signal && raw.length > 128 * 1024) res.destroy(new Error('模型响应过长'));
+        if (raw.length > (signal ? 128 * 1024 : 8 * 1024 * 1024)) res.destroy(new Error('模型响应过长'));
       });
       res.on('end', () => {
         clearTimeout(timer);
@@ -263,18 +263,26 @@ function explainStatus(status: number, raw: string, dialect: ProviderTestDialect
   return `请求失败（${status}）${suffix}`;
 }
 
-function parseModelIds(raw: string, dialect: ProviderTestDialect): string[] {
+export function parseModelIds(raw: string, dialect: ProviderTestDialect, chatOnly = false): string[] {
   try {
-    const o = JSON.parse(raw) as {
-      data?: Array<{ id?: string; name?: string }>;
-      models?: Array<{ id?: string; name?: string }>;
-    };
-    const arr = dialect === 'gemini' ? o.models : o.data;
+    type Entry = { id?: string; name?: string; domain?: string; task_type?: string[];
+      modalities?: { output_modalities?: string[] } };
+    const o = JSON.parse(raw) as { data?: Entry[]; models?: Entry[] };
+    const arr: Entry[] = Array.isArray(o) ? o : o.data ?? o.models ?? [];
     if (!Array.isArray(arr)) return [];
     const ids = arr
-      .map(m => (typeof m?.id === 'string' ? m.id : typeof m?.name === 'string' ? m.name : ''))
-      .filter((id): id is string => !!id)
-      .map(id => (dialect === 'gemini' ? id.replace(/^models\//, '') : id));
+      .filter(m => {
+        if (!chatOnly) return true;
+        // 方舟还返回生图、视频、音频和向量模型。优先读服务方上报的能力。
+        if (m?.domain && !['LLM', 'VLM'].includes(m.domain)) return false;
+        if (m?.task_type?.length && !m.task_type.includes('TextGeneration')) return false;
+        const outputs = m?.modalities?.output_modalities;
+        if (outputs?.length && !outputs.includes('text')) return false;
+        return !/(?:^|[-_.])(?:embedding|rerank|seedance|seedream|tts)(?:[-_.]|$)/i.test(m?.id ?? '');
+      })
+      .map(m => (typeof m === 'string' ? String(m) : typeof m?.id === 'string' ? m.id : typeof m?.name === 'string' ? m.name : ''))
+      .map(id => (dialect === 'gemini' ? id.replace(/^models\//, '') : id).trim())
+      .filter(id => !!id && id.length <= 256 && !/[\u0000-\u001f\u007f]/.test(id));
     return Array.from(new Set(ids));
   } catch {
     return [];
@@ -289,7 +297,7 @@ function parseModelIds(raw: string, dialect: ProviderTestDialect): string[] {
  * 与「地址/Key 有问题」区分开。
  */
 export async function listProviderModels(
-  input: Omit<ProviderTestInput, 'model'>
+  input: Omit<ProviderTestInput, 'model'> & { chatOnly?: boolean }
 ): Promise<ModelListResult> {
   const baseUrl = normalizeBaseUrl(input.baseUrl);
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -310,8 +318,26 @@ export async function listProviderModels(
   }
 
   if (res.status >= 200 && res.status < 300) {
-    const models = parseModelIds(res.body, input.dialect);
-    return { ok: true, models };
+    const models = new Set(parseModelIds(res.body, input.dialect, input.chatOnly));
+    // Bounded cursor pagination. Never follow a remote next URL with credentials.
+    const seen = new Set<string>();
+    const until = Date.now() + timeoutMs;
+    for (let page = 1; page < 10 && models.size < 5000 && Date.now() < until; page++) {
+      try {
+        const data = JSON.parse(res.body);
+        const gemini = input.dialect === 'gemini';
+        const cursor = gemini ? data.nextPageToken : data.has_more && data.last_id;
+        if (!cursor || typeof cursor !== 'string' || cursor.length > 4096 || seen.has(cursor)) break;
+        seen.add(cursor);
+        const next = new URL(modelsUrlOf(baseUrl));
+        next.searchParams.set(gemini ? 'pageToken' : 'after_id', cursor);
+        res = await rawRequest('GET', next.href, authHeaders(input.dialect, input.apiKey, input.authType),
+          undefined, Math.max(1, until - Date.now()));
+        if (res.status < 200 || res.status >= 300) break;
+        for (const model of parseModelIds(res.body, input.dialect, input.chatOnly)) models.add(model);
+      } catch { break; }
+    }
+    return { ok: true, models: [...models] };
   }
   if (res.status === 404 || res.status === 405 || res.status === 501) {
     // 不提供清单：给空列表，让用户手动填

@@ -24,7 +24,9 @@
  * 不做「后台继续登录」的隐式行为。
  */
 
-import { activeRuntime } from './runtimeFiles.js';
+import { activeRuntime, runtimeRoot } from './runtimeFiles.js';
+import fs from 'node:fs';
+import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { stripVTControlCharacters } from 'node:util';
 import { createRequire } from 'node:module';
@@ -96,8 +98,19 @@ export function subscribeLoginOutput(cb: (chunk: string) => void): () => void {
   return () => listeners.delete(cb);
 }
 
-export function writeLogin(data: string): void {
-  current?.write(data);
+export function writeLogin(data: string, agentId: string, attemptId: string, key?: string): boolean {
+  if (!current || !state.running || !attemptId || attemptId !== activeAttemptId || agentId !== current.agentId) return false;
+  const keys = new Map([['up', '\x1b[A'], ['down', '\x1b[B'], ['enter', '\r'], ['back', '\x1b']]);
+  if (agentId === 'pi' || agentId === 'codebuddy-code') keys.set('provider', '/login\r');
+  if (key) {
+    const action = keys.get(key);
+    if (!action || current.kind !== 'pty') return false;
+    current.write(action);
+  } else {
+    if (!data || data.length > 8192 || /[\x00-\x1f\x7f]/.test(data)) return false;
+    current.write(data + (current.kind === 'pty' ? '\r' : '\n'));
+  }
+  return true;
 }
 
 export function stopLogin(agentId?: string, attemptId?: string): void {
@@ -126,7 +139,7 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
   const acpMethodId = def.login.acpMethodId;
   const qoderCli = agentId === 'qoder';
   const museCli = agentId === 'muse-code';
-  const probedPath = acpMethodId || qoderCli || agentId === 'claude' ? registry.get(agentId)?.status.binaryPath : undefined;
+  const probedPath = command === def.descriptor.command || acpMethodId ? registry.get(agentId)?.status.binaryPath : undefined;
   const binPath = activeRuntime(agentId)?.binary ?? probedPath ?? findAgentExecutable(def, command, def.cli?.binExts);
   const target = binPath ? resolveAnyLaunchTarget(binPath) : null;
   if (acpMethodId && (!target || !binPath || target.problem || isUnresolvedShim(target, binPath))) {
@@ -135,6 +148,11 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
   if (qoderCli && (!target || !binPath || target.problem || isUnresolvedShim(target, binPath) || isIdeLauncher(target))) {
     return { error: '未找到可运行的 Qoder CLI，请检查安装后再试。' };
   }
+  if (!target || !binPath || target.problem || isUnresolvedShim(target, binPath) || isIdeLauncher(target)) {
+    return { error: '未找到可用于登录的运行组件，请在 Clab 重新检测或安装。' };
+  }
+  const loginDir = path.join(runtimeRoot, 'login', agentId);
+  fs.mkdirSync(loginDir, { recursive: true, mode: 0o700 });
   const generation = ++loginGeneration;
   if (current) stopLogin();
   activeAttemptId = attemptId;
@@ -262,9 +280,10 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
     return { started: true, pty: false };
   }
 
-  const launchCommand = target?.command ?? command;
-  const launchArgs = target ? [...target.prefixArgs, ...args] : args;
-  const launchEnv = { ...process.env, ...target?.env };
+  const launchCommand = target.command;
+  const launchArgs = [...target.prefixArgs, ...args];
+  const launchEnv = { ...process.env, ...target.env };
+  // Interactive setup may prompt for trust. Never run it in a project or the shared temp directory.
   if (qoderCli) {
     // 让 Qoder 输出官方授权地址，由 Clab 打开浏览器。
     launchEnv.BROWSER = 'www-browser';
@@ -290,7 +309,7 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
         name: 'xterm',
         cols: 100,
         rows: 30,
-        cwd: os.tmpdir(),
+        cwd: loginDir,
         env: env as Record<string, string>,
       });
       proc.onData(chunk => append(typeof chunk === 'string' ? chunk : String(chunk)));
@@ -310,15 +329,11 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
     // 静默降级会表现成「点了登录，弹窗一片空白」——失败原因必须进输出。
     if (ptyFailure) pushOutput(`\r\n[交互终端不可用：${ptyFailure}]\r\n`);
     if (def.login?.ptyRequired) {
-      const cmdLine = [command, ...args].join(' ');
-      pushOutput(
-        `\r\n[该登录流程必须交互式终端，无 TTY 的管道模式不会显示菜单。` +
-        `请在外部终端执行 ${cmdLine} 完成登录，回到应用后点「重新探测」。]\r\n`
-      );
+      pushOutput('\r\n[交互登录暂不可用，请重新打开 Clab 后重试。]\r\n');
       setState({ running: false, exitCode: -1, pty: false });
       current = null;
       return {
-        error: `无法启动交互式终端（${ptyFailure}）；请在外部终端运行 ${cmdLine} 完成登录`,
+        error: '无法启动交互登录，请重新打开 Clab 后重试。',
       };
     }
     if (ptyFailure) pushOutput('\r\n[已降级为管道版；交互菜单不可用。]\r\n');
@@ -335,7 +350,7 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
   const startPipe = (env: NodeJS.ProcessEnv = launchEnv): boolean => {
     try {
       const child: ChildProcess = spawn(launchCommand, launchArgs, {
-        cwd: os.tmpdir(),
+        cwd: loginDir,
         env,
         shell: false,
         windowsHide: qoderCli,

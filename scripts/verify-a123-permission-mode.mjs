@@ -27,7 +27,7 @@
  *   [2] 接口层     —— POST 带档 / 不带档为 NULL / PATCH 改档 / 非法值 400 且原值不动 /
  *                     清空 / **重启服务端后仍在**（持久化的唯一硬证据）
  *   [3] 适配器层   —— 桩 argv 真收到 `--permission-mode <值>`；default 会话弹权限窗、
- *                     全放行会话不弹（请求体刻意**不带** permissionMode，只靠会话里存的值）
+ *                     完全访问会话不弹（请求体刻意**不带** permissionMode，只靠会话里存的值）
  *   [4] 界面层     —— 芯片显示的是会话存的档位；点芯片换档真的落库；刷新后仍是新值
  *   [5] 源码契约   —— 五个读写点各钉一条，防止将来谁把某一环改回「本地变量自high」
  *
@@ -309,7 +309,7 @@ async function main() {
       await fetch(`${base}/api/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agentId: 'workbuddy', title: 'A123 全放行', permissionMode: 'bypassPermissions' }),
+        body: JSON.stringify({ agentId: 'workbuddy', title: 'A123 完全访问', permissionMode: 'bypassPermissions' }),
       })
     );
     bypassSid = created.session?.id ?? created.id ?? '';
@@ -393,7 +393,7 @@ async function main() {
     ok(lastPermissionModeArg() === 'default', '[3] 默认档真的传到子进程 argv', `--permission-mode ${lastPermissionModeArg()}`);
 
     const t2 = await chatOnce(base, bypassSid, 'deny');
-    ok(!t2.asked, '[3] 全放行会话：不再弹权限窗（请求体没带档位，只靠会话里存的值）', t2.types.join(' → ').slice(0, 90));
+    ok(!t2.asked, '[3] 完全访问会话：不再弹权限窗（请求体没带档位，只靠会话里存的值）', t2.types.join(' → ').slice(0, 90));
     ok(
       lastPermissionModeArg() === 'bypassPermissions',
       '[3] 会话里存的档位真的走到了子进程命令行',
@@ -401,7 +401,7 @@ async function main() {
     );
     ok(
       t2.types.includes('run_end:ok'),
-      '[3] 全放行那一轮自己跑完了（不是挂住或报错）',
+      '[3] 完全访问那一轮自己跑完了（不是挂住或报错）',
       t2.types.slice(-2).join(' → ')
     );
   }
@@ -453,7 +453,7 @@ async function main() {
         const shown = await chipText();
         ok(shown.includes('默认'), '[4] 芯片显示的是**这条会话**存的档位', shown);
 
-        // 换到「全放行」：点壳子开下拉（与 verify:a115/a116 同一姿势），
+        // 换到「完全访问」：点壳子开下拉（与 verify:a115/a116 同一姿势），
         // 选项挂在 body 下的 `.permission-select-popup` 里 —— 用全局
         // `.t-select-option` 会同时匹配到模型下拉，点下去是别的东西。
         await page.locator('[data-permission-mode-select]').first().click();
@@ -463,10 +463,10 @@ async function main() {
         let idx = -1;
         for (let i = 0; i < optCount; i++) {
           const t = (await opts.nth(i).innerText()).replace(/\s+/g, ' ').trim();
-          if (t.includes('全放行')) idx = i;
+          if (t.includes('完全访问')) idx = i;
         }
         ok(optCount === 4, '[4] 下拉里四档都在（弹窗确实打开了）', `实测 ${optCount} 项`);
-        ok(idx >= 0, '[4] 下拉里找得到「全放行」那一项', `第 ${idx + 1} 项`);
+        ok(idx >= 0, '[4] 下拉里找得到「完全访问」那一项', `第 ${idx + 1} 项`);
         if (idx >= 0) {
           /**
            * 点之前先量一次「这颗选项到底能不能被点到」。
@@ -518,11 +518,11 @@ async function main() {
           await page.waitForTimeout(500);
           const afterRealClick = await chipText();
           ok(
-            afterRealClick.includes('全放行'),
+            afterRealClick.includes('完全访问'),
             '[4] 真实鼠标点击能选中那一档（不是只有程序派发才生效）',
             afterRealClick
           );
-          if (!afterRealClick.includes('全放行')) {
+          if (!afterRealClick.includes('完全访问')) {
             console.log('      ↓ 真鼠标点不动，改用事件派发继续验后半段（结论会如实标注）');
             await opts.nth(idx).evaluate(el => el.click());
             await page.waitForTimeout(600);
@@ -530,7 +530,7 @@ async function main() {
         }
 
         const after = await chipText();
-        ok(after.includes('全放行'), '[4] 点芯片后界面立刻是新的档位', after);
+        ok(after.includes('完全访问'), '[4] 点芯片后界面立刻是新的档位', after);
         const d2 = await json(await fetch(`${base}/api/sessions/${plainSid}`));
         ok(
           (d2.session ?? d2).permission_mode === 'bypassPermissions',
@@ -542,9 +542,9 @@ async function main() {
         await page.reload({ waitUntil: 'domcontentloaded' });
         await page.locator('[data-permission-mode-select]').first().waitFor({ timeout: 25000 });
         const back = await chipText();
-        ok(back.includes('全放行'), '[4] 刷新后芯片仍是会话存的档位（回显与库里一致）', back);
+        ok(back.includes('完全访问'), '[4] 刷新后芯片仍是会话存的档位（回显与库里一致）', back);
 
-        // 建一条全放行会话，确认新建页也吃这个值
+        // 建一条完全访问会话，确认新建页也吃这个值
         const nb = await json(
           await fetch(`${base}/api/sessions`, {
             method: 'POST',

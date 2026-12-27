@@ -26,7 +26,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { once, EventEmitter } from 'node:events';
 import { AGENT_DEFS } from '../server/agents/definitions.js';
-import { CliAdapter, terminateGracefully, DEFAULT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from '../server/agents/adapters/cli.js';
+import { CliAdapter, startCliOnce, terminateGracefully, DEFAULT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from '../server/agents/adapters/cli.js';
 import { withCliShellQuoteHint } from '../shared/blocks.js';
 import {
   buildStdinUserMessage,
@@ -99,6 +99,25 @@ function ctx(extra: Partial<SendContext>): SendContext {
 }
 
 try {
+  // Only a transient failure to spawn can be repeated. An actual exit (even
+  // with no reply) may have happened after a tool ran.
+  {
+    let starts = 0;
+    const child = await startCliOnce(() => {
+      if (++starts === 1) throw Object.assign(new Error('busy'), { code: 'EBUSY', syscall: 'spawn node' });
+      return spawn(node, ['-e', 'process.exit(1)'], { windowsHide: true });
+    });
+    await once(child, 'close');
+    eq(starts, 2, '启动暂时被占用只恢复一次，进程启动后退出不再重试');
+    for (const code of ['EAGAIN', 'ENOENT']) {
+      let tries = 0;
+      await startCliOnce(() => {
+        tries++;
+        throw Object.assign(new Error(code), { code, syscall: 'spawn node' });
+      }).catch(() => {});
+      eq(tries, code === 'EAGAIN' ? 2 : 1, code + ' 启动预算');
+    }
+  }
   // ── L1-1 argv：codex 续接（exec resume 子命令，位置参数 SESSION_ID 在前）──
   console.log('\nA106-1 codex resume argv');
   {
@@ -439,6 +458,19 @@ try {
       return { events, log: readLog(logPath) };
     }
 
+    {
+      const steering: NonNullable<SendContext['steering']> = {};
+      let sent: Promise<void> | undefined;
+      const { log } = await drive('steer', { steering }, (adapter, requestId) => {
+        sent = steering.submit?.('也要核对拼写');
+        if (!sent) adapter.resolvePermission(requestId, { behavior: 'deny', message: 'missing steering' });
+      });
+      await sent;
+      const users = log.filter(item => item.msg?.type === 'user');
+      ok(!!sent && !steering.submit && users.length === 2 && JSON.stringify(users[1]).includes('也要核对拼写') &&
+        !log.some(item => item.msg?.type === 'control_request'), '同一进程追加用户消息，无中断请求');
+    }
+
     // 用例 A：用户放行 → 全链路（init/权限弹窗/allow 应答/工具结果/用量）
     {
       const { events, log } = await drive('allow', {}, (adapter, requestId) => {
@@ -505,7 +537,7 @@ try {
       ok((r?.response as { behavior?: string })?.behavior === 'allow', 'D: 自动 allow');
     }
 
-    // 用例 E：中止 → interrupt 控制请求 + 进程终止，不挂起
+    // 用例 E：派发前已取消，禁止启动 CLI。派发后的中止另测。
     {
       const logPath = path.join(root, 'log-abort.jsonl');
       fs.rmSync(logPath, { force: true });
@@ -517,15 +549,20 @@ try {
       for await (const ev of adapter.send(ctx({ signal: ac.signal }))) events.push(ev);
       delete process.env.STUB_LOG;
       ok(events.every(e => e.type === 'init'), 'E: 中止后只回收 init，不挂起', JSON.stringify(events.map(e => e.type)));
-      // interrupt 的**写入**在 Windows 上不可观测：SIGTERM 被映射成
-      // TerminateProcess，桩进程在 Node 启动完之前就被抬走，stdin 里的行
-      // 没有机会被读（信封形状本身已在 L1-4 验过）。POSIX 上桩子有机会
-      // 处理完管道内容再退，可以真验。
-      await sleep(600); // 桩的 SIGTERM 处理延迟 300ms 退出，等它把日志落盘
-      const log = readLog(logPath);
-      const irq = log.find(
+      ok(!fs.existsSync(logPath), 'E: 派发前中止，桩进程没有收到请求');
+      const live = new AbortController();
+      process.env.STUB_LOG = logPath;
+      try {
+        for await (const ev of adapter.send(ctx({ signal: live.signal }))) {
+          if (ev.type === 'permission_request') live.abort();
+        }
+      } finally {
+        delete process.env.STUB_LOG;
+      }
+      const irq = readLog(logPath).find(
         l => l.dir === 'in' && (l.msg as { request?: { subtype?: string } })?.request?.subtype === 'interrupt'
       );
+      ok(live.signal.aborted, 'E: 进程已启动时能在等待权限期间中止');
       if (isWindows) skip('E: 中止时写出 interrupt 控制请求', 'Windows 上 SIGTERM=TerminateProcess，桩进程来不及读 stdin');
       else ok(irq != null, 'E: 中止时写出 interrupt 控制请求', JSON.stringify(irq?.msg));
     }

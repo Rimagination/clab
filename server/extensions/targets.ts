@@ -21,7 +21,7 @@
  * | `native` | 该 Agent 自己就读自己的技能目录，目录里有就等于能用 | 是（事实层面） |
  * | `flag` | 需要我们传启动参数才能挂上（零写入） | 是（MCP 走 `--mcp-config`，技能走 `--plugin-dir` / `--skill`） |
  * | `prompt` | 我们拼系统提示注入（该适配器已有 `withMemoryContext`） | 是（P3，见 `inject.ts`） |
- * | `unsupported` | 既没有目录，也没有挂载接口 | — |
+ * | `unsupported` | 没有自动挂载通道，有本机技能目录时仍可手动链接 | — |
  */
 
 import fs from 'node:fs';
@@ -62,8 +62,7 @@ export interface TargetSpec {
  * `CLAB_EXT_HOME` **只在被显式设置时生效**，生产路径下不设它 = 行为与
  * `os.homedir()` 完全一致，不引入任何隐藏分支。
  *
- * 它只影响**读**的起点。本模块（及整个 `server/extensions/`）从不写任何
- * Agent 目录，这一点与这个口子无关。
+ * 同时隔离扫描目录和用户发起的技能链接。自动分发、导入与审阅不写 Agent 目录。
  *
  * ⚠️ `TARGETS` 在模块加载时就调用 `at()` 把路径算死，所以 `CLAB_EXT_HOME`
  *    必须在**进程启动前**设好（`import` 之后再改环境变量不会生效）。
@@ -90,8 +89,8 @@ export const TARGETS: readonly TargetSpec[] = [
   { agentId: 'gemini', label: 'gemini', skillsDir: at('.gemini', 'skills'), mode: 'unsupported', note: '只能读它自己的目录；官方 skills link 会写 ~/.gemini，违反零写入' },
   { agentId: 'codex', label: 'codex', skillsDir: at('.codex', 'skills'), mode: 'unsupported', note: '有目录；codex-sdk 尚未接提示词注入（需先验证它接受 systemPrompt）' },
   { agentId: 'cursor', label: 'cursor', skillsDir: at('.cursor', 'skills'), mode: 'unsupported', note: '有目录，未查到外部挂载接口' },
-  { agentId: 'opencode', label: 'opencode', skillsDir: at('.opencode', 'skills'), mode: 'unsupported', note: '有目录，未查到外部挂载接口' },
-  { agentId: 'zcode', label: 'zcode', skillsDir: at('.zcode', 'skills'), mode: 'unsupported', note: '有目录，无 --model 类外部接口' },
+  { agentId: 'opencode', label: 'opencode', skillsDir: at('.config', 'opencode', 'skills'), mode: 'unsupported', note: '同步到个人技能目录，保留旧目录的只读识别' },
+  { agentId: 'zcode', label: 'zcode', skillsDir: at('.zcode', 'skills'), mode: 'unsupported', note: '读取本机和共享技能目录，可在对比来源中手动同步独立技能' },
   { agentId: 'workbuddy', label: 'workbuddy', skillsDir: at('.workbuddy', 'skills'), mode: 'prompt', note: '有技能目录。Clab 通过腾讯 SDK 传入共享技能' },
   /* 共享目录：`~/.agents/skills` 不是某一个 Agent 的私有目录，本机 ZCode /
      其它 CLI 会直接读它（agently-mail 就装在这里）。单独列一行，来源才能如实指向
@@ -112,6 +111,22 @@ export const TARGETS: readonly TargetSpec[] = [
 
 export function targetOf(agentId: string): TargetSpec | undefined {
   return TARGETS.find(t => t.agentId === agentId);
+}
+
+/** 只向当前的个人目录写链接。旧路径仍用于查重和读取历史来源。 */
+export function skillRoots(target: TargetSpec): string[] {
+  if (!target.skillsDir) return [];
+  return target.agentId === 'opencode' ? [target.skillsDir, at('.opencode', 'skills')] : [target.skillsDir];
+}
+
+/** 已有助手配置目录即可接收第一项技能，没安装的助手不创建配置。 */
+export function canLinkSkills(target: TargetSpec): boolean {
+  if (!target.skillsDir || target.agentId === 'agents') return false;
+  try {
+    if (!fs.statSync(path.dirname(target.skillsDir)).isDirectory()) return false;
+    const entry = fs.lstatSync(target.skillsDir, { throwIfNoEntry: false });
+    return !entry || entry.isDirectory();
+  } catch { return false; }
 }
 
 /**
@@ -251,7 +266,7 @@ export const MATRIX_STATES: readonly MatrixStateMeta[] = [
     rank: 4,
     available: false,
     tone: 'muted',
-    hint: '该 Agent 自己有，但它没有把外部技能送进来的通道，因此这份无法共享给它',
+    hint: '该助手的技能目录中已有这项技能，Clab 不会再自动分发。',
   },
   {
     state: 'unsupported',
@@ -259,6 +274,6 @@ export const MATRIX_STATES: readonly MatrixStateMeta[] = [
     rank: 5,
     available: false,
     tone: 'muted',
-    hint: '该 Agent 没有接入外部技能的通道',
+    hint: '该助手不支持自动挂载。已有本机技能目录时，可在对比来源中手动同步独立技能。',
   },
 ];

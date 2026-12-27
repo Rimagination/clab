@@ -5,13 +5,14 @@ import { protocols } from './SharedServiceEditor';
 import { MessageCircle } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { AgentAvatar } from './AgentAvatar';
+import { activeModels } from '../../shared/shared-providers';
 
 export const agentIds = Object.keys(names) as SharedAgent[];
 export const compatible = (a: SharedAgent, p: ProviderView) => !!endpointForAgent(a, p);
 export const linked = (state: ProviderSettings, id: string) => agentIds.filter(a => state.bindings[a]?.providerId === id);
 export const agentNames = (agents: SharedAgent[]) => agents.map(a => names[a]).join(', ');
 
-export type BindingEdit = { agent: SharedAgent; providerId: string | null; model?: string };
+export type BindingEdit = { agent: SharedAgent; providerId: string | null };
 type Props = {
   state: ProviderSettings;
   save: (edits: BindingEdit[], contact?: ContactChange) => void;
@@ -30,13 +31,10 @@ export function ServiceBindings({ state, provider, save, cancel }: Props & { pro
   const { t } = useTranslation();
   const original = linked(state, provider.id);
   const [checked, setChecked] = useState(original);
-  const [overrides, setOverrides] = useState<Partial<Record<SharedAgent, string>>>(() =>
-    Object.fromEntries(original.map(a => [a, state.bindings[a]?.model ?? ''])));
   const [enabled, setEnabled] = useState(!!provider.contactModels);
-  const [extra, setExtra] = useState(provider.contactModels?.join(', ') ?? '');
-  const otherModels = [...new Set(extra.split(/[,，\n]/).map(s => s.trim()).filter(s => s && s !== provider.model))];
+  const available = activeModels(provider);
   const previous = provider.contactModels ?? null;
-  const models = enabled ? otherModels : null;
+  const models = enabled ? available.filter(id => id !== provider.model) : null;
   const contact = JSON.stringify(previous) === JSON.stringify(models) ? undefined : { providerId: provider.id, previous, models };
   const direct = contactEndpoint(provider);
   const canUse = agentIds.filter(a => compatible(a, provider));
@@ -44,10 +42,8 @@ export function ServiceBindings({ state, provider, save, cancel }: Props & { pro
   const current = (a: SharedAgent) => state.providers.find(p => p.id === state.bindings[a]?.providerId)?.name;
   const changes: BindingEdit[] = canUse.flatMap(agent => {
     const was = original.includes(agent);
-    if (!checked.includes(agent)) return was ? [{ agent, providerId: null } as BindingEdit] : [];
-    const model = overrides[agent]?.trim() ?? '';
-    if (was && model === (state.bindings[agent]?.model ?? '')) return [];
-    return [{ agent, providerId: provider.id, model }];
+    if (was === checked.includes(agent)) return [];
+    return [{ agent, providerId: was ? null : provider.id }];
   });
   return <>
     <h3 className="tc-section-title ms-title">{provider.name}</h3>
@@ -60,10 +56,9 @@ export function ServiceBindings({ state, provider, save, cancel }: Props & { pro
         <input type="checkbox" data-service-contact checked={enabled} disabled={!direct}
           onChange={e => setEnabled(e.target.checked)} />
       </label>
-      {enabled && <label className="ms-field ms-protocol">{t('service.additionalModels')}
-        <input className="tc-input" data-contact-models value={extra} onChange={e => setExtra(e.target.value)} />
-        <span className="tc-hint">{t('service.contactModelHint', { model: provider.model })}</span>
-      </label>}
+      {enabled && <div className="ms-field ms-protocol">{t('service.directModels')}
+        <span className="tc-hint">{available.join(', ') || t('service.noneActive')}</span>
+      </div>}
     </div>
     <h3 className="tc-section-title">{t('service.bindings')}</h3>
     <p className="tc-hint">{t('service.linkHint', { name: provider.name })}</p>
@@ -78,22 +73,13 @@ export function ServiceBindings({ state, provider, save, cancel }: Props & { pro
           <input type="checkbox" checked={checked.includes(a)}
             onChange={e => setChecked(e.target.checked ? [...checked, a] : checked.filter(id => id !== a))} />
         </label>
-        {checked.includes(a) && <label className="ms-override">
-          <span>{t('service.override')}</span>
-          <input className="tc-input" maxLength={256} aria-label={names[a] + ' ' + t('service.override')}
-            placeholder={provider.model} value={overrides[a] ?? ''}
-            onChange={e => setOverrides({ ...overrides, [a]: e.target.value })} />
-        </label>}
       </div>)}
     </div>}
     {excluded.length > 0 && <p className="tc-hint">{t('service.incompatible', { names: agentNames(excluded) })}</p>}
     {contact && !enabled && <p className="tc-hint">{t('service.contactOff')}</p>}
     {changes.length > 0 && <div role="status" className="ms-notice">
-      {changes.map(({ agent, providerId, model }) => <p key={agent}>
-        {original.includes(agent) && providerId
-          ? names[agent] + ' → ' + (model || provider.model)
-          : t('service.switch', { agent: names[agent], from: current(agent) ?? t('service.ownShort'), to: providerId ? provider.name : t('service.ownShort') })}
-        {state.bindings[agent]?.model && !model && t('service.reset')}
+      {changes.map(({ agent, providerId }) => <p key={agent}>
+        {t('service.switch', { agent: names[agent], from: current(agent) ?? t('service.ownShort'), to: providerId ? provider.name : t('service.ownShort') })}
       </p>)}
       {state.fallbackProviderId !== null && changes.some(c => !c.providerId) && <p>{t('service.fallbackHint')}</p>}
     </div>}

@@ -70,7 +70,8 @@ function list(detailId?:string) {
     const selected = adopted.get(task.parentId,task.id) as {source:string}|undefined;
     const last = latest.get(task.id) as {id:string}|undefined;
     nodes.set(task.id,{id:task.id,parentId:task.parentId,sessionId:task.id,title:task.title,agentId:task.agentId,
-      kind:'delegated',status:task.status,waiting:task.waiting,version:JSON.stringify([task.version,selected?.source,row.n,last?.id]),
+      kind:'delegated',status:task.status,waiting:task.waiting,waitingId:task.waitingId,
+      version:JSON.stringify([task.version,selected?.source,row.n,last?.id]),
       updated:row.updated || session.updated_at,count:row.n,pinned:!!session.pinned,
       changed:task.status==='finished' && !!last && (row.n>1 || !!selected) && selected?.source!==last.id});
   }
@@ -88,7 +89,12 @@ function list(detailId?:string) {
   };
   const replies = groupedOutputs();
   for (const t of groups) {
-    const node = groupNode(t,families.get(t.origin)!,busy(t.session),replies.get(t.id) ?? []);
+    const versions = replies.get(t.id) ?? [];
+    // Legacy debate turns remain addressable. Hide only unpinned, unmodified
+    // auto-generated speeches in the sidebar, never a correction or an assignment.
+    if (!detailId && !pins.has(t.id) && versions.length === 1 && versions[0].discussionSpeech &&
+        /^discussion-(open|question|answer)-\d+$/.test(t.task)) continue;
+    const node = groupNode(t,families.get(t.origin)!,busy(t.session),versions);
     node.pinned = pins.has(t.id);
     nodes.set(t.id,node);
   }
@@ -97,7 +103,7 @@ function list(detailId?:string) {
     LEFT JOIN child_outputs o ON o.message=m.id WHERE s.archived_at IS NULL ORDER BY m.created_at DESC`).all() as unknown as Native[];
   const native = new Map(records.map(row=>[row.id,row]));
   for (const row of records) {
-    const fallback = row.track || row.session_id;
+    const fallback = row.track && nodes.has(row.track) ? row.track : row.session_id;
     const parent = row.parent && nativeId(row.message,row.parent);
     let target = native.get(parent);
     const seen = new Set([row.id]);

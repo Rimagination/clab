@@ -25,7 +25,7 @@
  *   [7] R1 根因修复：--td-bg-color-specialcomponent 参与透明度
  *   [8] R4 根因修复：输入框 shadow DOM 的白底被盖掉
  *   [8b] A93：输入框去掉描边后，仍靠「底色差 + 投影」与周围区分
- *   [9] A28：开关开启态真的吃到了 --tc-solid（不是靠白名单蒙过去）
+ *   [9] 设置页的控件和展开菜单保持实色，窗口背景继续跟随透明度
  *   [10] 控制台无错误
  *
  * 运行：node scripts/verify-surface.mjs（需先 npm run build）
@@ -183,9 +183,16 @@ async function open(page, path) {
  * 与旧探针的区别：**不再按视口过滤**。元素在滚动区外也一样参与判定 ——
  * 用户看到的问题不会因为它在折叠线以下就消失。
  */
-const SCAN_OPAQUE = () => {
+const SETTINGS_CONTROLS = `[data-settings-panel] :is(
+  .settings-find, .tc-input, .t-input, .kb-input, .t-textarea__inner, .clab-select, .clab-select__panel,
+  .tc-btn-brand, .tc-btn-secondary, .t-switch, .settings-themes button, [data-accent-option],
+  .settings-font-size, .settings-font-name
+)`;
+const SCAN_OPAQUE = settingsControls => {
   const alphaOf = c => {
     if (!c) return 0;
+    // rgb(from …) 在 Chromium 中序列化为 color(srgb … [/ alpha])。
+    if (c.startsWith('color(')) return c.includes('/') ? Number(c.split('/')[1].slice(0, -1)) : 1;
     const m = c.match(/rgba?\(([^)]*)\)/);
     if (!m) return 0;
     const parts = m[1].split(/[,/]/).map(s => s.trim()).filter(Boolean);
@@ -203,8 +210,11 @@ const SCAN_OPAQUE = () => {
       if (area < 600) continue;
       const a = alphaOf(cs.backgroundColor);
       const grad = cs.backgroundImage !== 'none' && /gradient/.test(cs.backgroundImage);
-      if (a < 0.05 && !grad) continue;
+      const settingsControl = el.matches(settingsControls);
+      if (a < 0.05 && !grad && !settingsControl) continue;
       out.push({
+        settingsControl,
+        opacity: Number(cs.opacity),
         tag: el.tagName.toLowerCase(),
         cls: (typeof el.className === 'string' ? el.className : '').slice(0, 70),
         bg: cs.backgroundColor,
@@ -225,25 +235,16 @@ const SCAN_OPAQUE = () => {
  * 实色块白名单。每一条都必须写理由 —— 没有理由的「实色」就是漏改。
  *
  * 阈值定在 alpha ≥ 0.6（而不是 0.9）是有意的：0.9 只能抓住「完全没改」的，
- * 抓不到「改了一半」的。0.65 的用户气泡、0.72 的主按钮都会进来，
+ * 抓不到「改了一半」的。用户气泡和 0.72 的主按钮都会进来，
  * 于是每次跑脚本都会把「这几个为什么允许实心」重新过一遍。
  *
- * 前四条是「反色文字 / 品牌识别」的退让；后两条是 A27 加的**浮层** ——
- * 方向相反：它们不是「允许实心」，而是「必须实心」，见下面的说明。
+ * 设置控件和浮层的可读性另有独立检查。
  */
 const WHITELIST = [
-  { test: e => e.cls.includes('tc-bubble-user'), reason: '用户气泡：保留可读的灰底，下限 0.65' },
+  { test: e => e.cls.includes('tc-bubble-user'), reason: '用户气泡保留可读的主题底色，浅色下限 0.75，深色下限 0.85' },
   { test: e => e.cls.includes('tc-btn-brand'), reason: '主按钮：反色文字需深底，下限 0.72' },
-  // A28：设置页的开关。开启态是「白钮压品牌色」—— 反色内容没有底色可退让，
-  // 已由 index.css 的 `.t-switch.t-is-checked` 规则改走 --tc-solid（1.0 → 0.72），
-  // 与 tc-btn-brand 逐字同款。
-  //
-  // A67 之后光斑**默认关闭**，于是设置页上第一个被扫到的开关是**关闭态**的灰轨。
-  // 那也是 TDesign 自己的实色轨道，属于同一类「控件需要一个能看清的底」，
-  // 不是我们绕过了透明度体系 —— 所以这里按 `t-switch` 整体放行，不再只认 checked。
-  // 开启态到底有没有真吃到 --tc-solid，由 [7] 单独断言（不看白名单，直接比色值），
-  // 所以放宽这一条不会让「降档规则失效」溜过去。
-  { test: e => e.cls.includes('t-switch'), reason: '开关轨道：控件需可辨识的底（开启态走 --tc-solid 0.72，关闭态为 TDesign 默认灰轨；开启态另由 [7] 直接比色断言）' },
+  { test: e => e.settingsControl, reason: '设置控件的底色另行检查，必须完全不透明' },
+  { test: e => e.cls.includes('t-switch'), reason: '开关轨道需要可辨识的底色' },
   { test: e => e.chain.includes('t-chat-sender') && e.chain.includes('t-button'), reason: '发送键：同上，且只能经 --td-brand-color 降档' },
   { test: e => e.isAvatar, reason: 'Agent 品牌 logo：识别性优先，只降 opacity 到 0.85' },
   /**
@@ -294,6 +295,7 @@ const RESOLVE_VARS = names => {
 
 const alphaOf = c => {
   if (!c) return null;
+  if (c.startsWith('color(')) return c.includes('/') ? Number(c.split('/')[1].slice(0, -1)) : 1;
   const m = c.match(/rgba?\(([^)]*)\)/);
   if (!m) return null;
   const parts = m[1].split(/[,/]/).map(s => s.trim()).filter(Boolean);
@@ -305,6 +307,13 @@ const PAGES = [
   ['/', '通讯录'],
   ['/settings', '设置页'],
 ];
+
+function checkSettingsControls(items, label) {
+  const controls = items.filter(item => item.settingsControl);
+  const faded = controls.filter(item => item.alpha !== 1 || item.opacity !== 1);
+  ok(controls.length > 0 && !faded.length, label + '控件保持实色',
+    faded.map(item => item.cls + ' ' + item.bg).join(', ') || controls.length + ' 个控件');
+}
 
 // ============= [1] 100% 下没有白名单外的实色块 =============
 console.log('\n[1] 100% 透明度：全页扫描（含滚动区 + shadow DOM）');
@@ -325,7 +334,7 @@ for (const dark of [false, true]) {
     });
     await page.waitForTimeout(400);
 
-    const items = await page.evaluate(SCAN_OPAQUE);
+    const items = await page.evaluate(SCAN_OPAQUE, SETTINGS_CONTROLS);
     const blocked = classify(items);
     ok(
       blocked.length === 0,
@@ -338,6 +347,34 @@ for (const dark of [false, true]) {
       await page.screenshot({ path: join(OUT, `a26-blocked-${name}-${dark ? 'dark' : 'light'}.png`), fullPage: true });
     }
     await page.screenshot({ path: join(OUT, `a26-${name}-${dark ? 'dark' : 'light'}-100.png`), fullPage: true });
+    if (path === '/settings') {
+      const theme = dark ? '深色' : '浅色';
+      checkSettingsControls(items, theme + '常规设置');
+      const pane = await page.locator('.settings-content').evaluate(el => getComputedStyle(el).backgroundColor);
+      ok(alphaOf(pane) === 0, theme + '设置面板背景随窗口透明度变化', pane);
+
+      await page.setViewportSize({ width: 640, height: 640 });
+      const box = page.locator('[data-settings-panel="profile"] .clab-select').first();
+      const trigger = box.getByRole('combobox');
+      await trigger.hover();
+      await box.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+      const hover = await box.evaluate(el => getComputedStyle(el).backgroundColor);
+      ok(alphaOf(hover) === 1, theme + '下拉框悬停时保持实色', hover);
+      await trigger.press('Enter');
+      const menu = box.getByRole('listbox');
+      await menu.waitFor({ state: 'visible' });
+      await page.keyboard.press('ArrowDown');
+      const result = await menu.evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return { bg: getComputedStyle(el).backgroundColor, opacity: getComputedStyle(el).opacity,
+          fits: r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight };
+      });
+      ok(alphaOf(result.bg) === 1 && result.opacity === '1' && result.fits,
+        theme + '窄窗展开菜单保持实色且不越界', JSON.stringify(result));
+      await page.keyboard.press('Escape');
+      ok(await menu.isHidden() && await trigger.evaluate(el => el === document.activeElement),
+        theme + '下按 Esc 关闭菜单并回到触发器');
+    }
     await ctx.close();
   }
 }
@@ -506,7 +543,7 @@ for (const dark of [false, true]) {
   const ctx = await newContext(100, dark);
   /**
    * A67 之后光斑开关**默认关闭**，设置页上就不再有「开启态」的开关了 ——
-   * 而下面要断言开启态确实吃到 --tc-solid。所以在首帧前种一份「用户已打开」的偏好，
+   * 而下面要断言开启态使用实色品牌色。所以在首帧前种一份「用户已打开」的偏好，
    * 等价于「用户自己去设置页把它打开了」（与 verify:a25 [4] / a35 [7] / a37 [4] 同款处理）。
    *
    * 注意：这是**只为这一条断言**准备的夹具。[1] 的全页扫描仍跑真实默认态（光斑关着），
@@ -521,7 +558,7 @@ for (const dark of [false, true]) {
   // A28 之后设置默认落在「我的资料」；光斑开关在「外观」分区，先切过去再取样。
   await page.locator('[data-settings-section="appearance"]').first().click();
   await page.waitForTimeout(400);
-  const v = await page.evaluate(RESOLVE_VARS, ['--tc-solid', '--tc-veil', '--td-bg-color-specialcomponent', '--td-bg-color-component-disabled']);
+  const v = await page.evaluate(RESOLVE_VARS, ['--tc-solid', '--td-brand-color', '--tc-veil', '--td-bg-color-specialcomponent', '--td-bg-color-component-disabled']);
   const bodyBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   // 先证明「深色真的生效了」。不先断言这一条，深色分支一旦没切过去，
   // 后面所有深色断言都会拿浅色的值去比，报出来的错因会完全跑偏。
@@ -546,24 +583,18 @@ for (const dark of [false, true]) {
   // 禁用态不能归零，否则禁用控件彻底消失
   ok(alphaOf(v['--td-bg-color-component-disabled']) > 0.02, `${dark ? '深色' : '浅色'}：禁用底仍有极淡底（不会消失）`, v['--td-bg-color-component-disabled']);
 
-  // A28：开关开启态必须真的吃到 --tc-solid。
-  //
-  // 为什么单独立一条：上面 [1] 的白名单里放了 `.t-switch.t-is-checked`，
-  // 而白名单是按「alpha ≥ 0.6 且匹配」放行的 —— 万一 index.css 那条降档
-  // 规则因为选择器权重失效，alpha 会停在 TDesign 默认的 1.0，同样 ≤ 白名单
-  // 条件，[1] 会一声不吭地通过。那就是「验证脚本替一个没生效的修复背书」。
-  // 所以这里不看「是不是实色」，直接看「是不是那个该来的颜色」。
+  // 设置页开关用完整品牌色，仍单独验证页面根节点的透明度下限。
   const sw = await page.evaluate(() => {
-    const el = document.querySelector('.t-switch.t-is-checked');
+    const el = document.querySelector('[data-settings-panel] .t-switch.t-is-checked');
     return el ? getComputedStyle(el).backgroundColor : null;
   });
-  const swA = alphaOf(sw);
-  const solidA = alphaOf(v['--tc-solid']);
-  ok(
-    sw !== null && swA !== null && Math.abs(swA - solidA) < 0.01,
-    `${dark ? '深色' : '浅色'}：开关开启态已走 --tc-solid（不是 TDesign 默认实色）`,
-    sw ? `${sw}（--tc-solid = ${v['--tc-solid']}）` : '页面上没有开启态的开关'
-  );
+  ok(alphaOf(sw) === 1 && sw === v['--td-brand-color'],
+    (dark ? '深色' : '浅色') + '设置页开启的开关使用实色品牌色', sw || '页面上没有开启态的开关');
+  const fontRow = page.locator('[data-font-row="code"]');
+  await fontRow.getByRole('combobox').click();
+  await fontRow.locator('[role="option"][data-value="custom"]').click();
+  await fontRow.locator('.settings-font-name').waitFor({ state: 'visible' });
+  checkSettingsControls(await page.evaluate(SCAN_OPAQUE, SETTINGS_CONTROLS), (dark ? '深色' : '浅色') + '外观设置');
   await ctx.close();
 }
 

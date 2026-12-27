@@ -198,24 +198,21 @@ const scenes = {
     await hold(1.7);
     await input.fill('@');
     await hold(.75);
-    const menu = page.getByRole('dialog', { name: '指定回复成员和模型' });
+    const menu = page.locator('[data-composer-mentions]');
     await click(page.getByRole('option', { name: 'Codex', exact: true }));
     await hold(.55);
-    await click(page.locator('[data-group-model-trigger]'));
+    await write(input, '@');
     await hold(.8);
-    await click(button('Claude Code', menu));
-    await hold(.85);
     await click(button('选择 Claude Code 的模型', menu));
     await hold(1);
+    await poster('members');
     await click(button('Claude Opus 4.6', menu));
     await hold(1.25);
-    await poster('members');
-    await click(button('完成', menu));
     await write(input, '各写一版升级通知，控制在 60 字以内。');
     await hold(1.25);
     await input.press('Enter');
     await page.locator('[data-msg-list]').getByText(/20:30 恢复导出/).last().waitFor();
-    await page.locator('[data-group-model-trigger]').getByText('智能协作').waitFor();
+    await menu.waitFor({state:'hidden'});
     await page.mouse.move(5, 5);
     await page.evaluate(() => document.querySelector('[data-recorder]')?.hidePopover());
     await hold(2.8);
@@ -252,7 +249,7 @@ const scenes = {
     await click(button('切换模式', dialog));
     await hold(.85);
     await page.keyboard.press('Escape');
-    await page.locator('[data-group-model-trigger]').getByText('分工与验收').waitFor();
+    await dialog.waitFor({state:'hidden'});
     await hold(1.6);
   }],
   trace: ['/chat/s-direct', async ({page, input, hold, click, poster}) => {

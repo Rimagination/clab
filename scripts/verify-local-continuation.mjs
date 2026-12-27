@@ -391,4 +391,34 @@ console.log('PASS imported activity, cards, source filters, cache totals, privac
   console.log('PASS startup backfill, single job, no new chats');
   console.log('PASS native usage receipts, compressed rollouts, tool calls, snapshots, separate currencies and idempotence');
 }
+{
+  const { libraryDb, updateLibraryConversation, libraryStats } = await import('../server/library/store.ts');
+  const id = randomUUID();
+  const localKey = seed('codex', id);
+  const contains = opts => listConversations({ ...opts, limit: 200, project: root }).some(c => c.conv_key === localKey);
+  const chats = { archived: false };
+  const local = { archived: false, localHistory: true };
+  const archive = { archived: true };
+  const count = libraryStats(false, true).total;
+  assert(contains(local) && !contains(chats) && !contains(archive));
+  updateLibraryConversation(localKey, { archived: true });
+  seed('codex', id);
+  assert(!contains(local) && !contains(chats) && contains({ ...archive, linkedKeys: [localKey] }));
+  assert.equal(libraryStats(false, true).total, count - 1);
+  updateLibraryConversation(localKey, { archived: false });
+  assert(contains(local) && !contains(chats) && !contains(archive));
+
+  // Old imports and explicitly archived rows shared one flag. Keep both entry
+  // points until the next user choice, even across rename and re-import.
+  libraryDb().prepare('UPDATE conv SET archived = 1, local_only = NULL WHERE conv_key = ?').run(localKey);
+  updateLibraryConversation(localKey, { title: 'Legacy import' });
+  seed('codex', id);
+  assert(contains(local) && contains(archive) && !contains(chats));
+  assert(!contains({ ...archive, linkedKeys: [localKey] }));
+  updateLibraryConversation(localKey, { archived: true });
+  assert(!contains(local) && contains(archive));
+  updateLibraryConversation(localKey, { archived: false });
+  assert(contains(local) && !contains(archive) && !contains(chats));
+  console.log('PASS local imports, reimport, archive, restore and legacy library visibility');
+}
 process.exit(0);

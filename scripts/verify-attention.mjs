@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { resolveChromePath } from './lib/chrome.mjs';
+import { ACCENT_PRESETS } from '../shared/accent-preset.ts';
 
 process.env.CLAB_DATA_DIR = await mkdtemp(join(tmpdir(), 'clab-attention-'));
 process.env.CLAB_LOCAL_TOKEN = 'clab-attention-fixture';
@@ -140,6 +141,16 @@ try {
   assert.equal(resumed.task.status, 'complete');
   assert.deepEqual(resumed.task.sources, task.sources);
   assert.equal((await request(`${pendingRoute}/decision/${task.decision.id}`, 'POST', { text: '重复答复' })).status, 409);
+  // Many days exceed the former top threshold. Keep a duplicate and one
+  // outlier to exercise equal totals and the continuous upper range.
+  const totals = [0, 1, 25, 26, 52, 99, 99, 250, 1450];
+  await page.route('**/api/metrics/activity', route => route.fulfill({ json: {
+    days: Array.from({ length: 84 }, (_, i) => ({
+      date: new Date(Date.UTC(2026, 9, 5 + i)).toISOString().slice(0, 10),
+      userMessages: (totals[i] ?? 0) - (i === 6 ? 47 : 0),
+      completedRuns: i === 6 ? 47 : 0, activeSessions: 0,
+    })),
+  } }));
   await page.getByRole('button', { name: '需要我', exact: true }).click();
   await inbox.getByText('暂时没有需要关注的事项').waitFor();
   const activity = inbox.locator('[data-work-activity]');
@@ -147,6 +158,54 @@ try {
   assert.equal(await activity.evaluate(node => node.closest('details') === null), true);
   await activity.locator('[data-activity-date]').first().waitFor();
   assert.equal(await activity.locator('[data-activity-date]').count(), 84);
+  const cells = activity.locator('[data-activity-date]');
+  await cells.nth(5).click();
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await cells.nth(6).getAttribute('aria-pressed'), 'true');
+  await activity.evaluate((node, presets) => {
+    const root = document.documentElement;
+    const original = root.getAttribute('data-accent-preset');
+    const mode = root.getAttribute('theme-mode');
+    const dark = root.classList.contains('dark');
+    const days = [...node.querySelectorAll('[data-activity-date]')].slice(0, 9);
+    const strengths = days.map(el => parseFloat(getComputedStyle(el).getPropertyValue('--activity-intensity')));
+    if (strengths[0] !== 0 || strengths[8] !== 100 || strengths[5] !== strengths[6] ||
+        strengths.some((n,i) => i && i !== 6 && !(n > strengths[i-1]))) throw Error('活动强度映射不连续');
+    const peaks = new Set();
+    const gradients = new Set();
+    const ctx = document.createElement('canvas').getContext('2d');
+    for (const isDark of [false, true]) {
+      root.classList.toggle('dark', isDark);
+      root.setAttribute('theme-mode', isDark ? 'dark' : 'light');
+      const empty = new Set();
+      for (const preset of presets) {
+        root.dataset.accentPreset = preset;
+        const colors = days.map(el => getComputedStyle(el).backgroundColor);
+        if (new Set(colors).size !== 8) throw Error('不同强度没有区分');
+        if (preset === 'graphite') {
+          ctx.fillStyle = colors[8];
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+          if (Math.max(r,g,b) - Math.min(r,g,b) > 4 || (r > 128) !== isDark) {
+            throw Error('石墨主题应使用随明暗模式变化的中性灰阶');
+          }
+        }
+        empty.add(colors[0]);
+        peaks.add(colors[8]);
+        const gradient = getComputedStyle(node.querySelector('.work-activity-legend i')).backgroundImage;
+        if (!gradient.startsWith('linear-gradient')) throw Error('缺少连续图例');
+        gradients.add(gradient);
+      }
+      if (empty.size !== 1) throw Error('空白日期不应着色');
+    }
+    root.classList.toggle('dark', dark);
+    if (mode === null) root.removeAttribute('theme-mode');
+    else root.setAttribute('theme-mode', mode);
+    if (original === null) root.removeAttribute('data-accent-preset');
+    else root.setAttribute('data-accent-preset', original);
+    if (peaks.size !== 2 * presets.length || gradients.size !== peaks.size) throw Error('主题色切换未生效');
+  }, ACCENT_PRESETS);
+  console.log('PASS continuous activity map and legend across light and dark accent presets');
   await inbox.getByRole('button', { name: '历史', exact: true }).click();
   await activity.waitFor({ state: 'hidden' });
   await inbox.locator('[data-inbox-toggle]').filter({ hasText: question }).click();

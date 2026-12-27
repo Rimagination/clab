@@ -5,13 +5,14 @@ import { sanitizeHttpUrl } from '../answer/renderPlan';
 
 interface ImageBubbleProps {
   image: ImageBlock;
+  sessionId?: string | null;
 }
 
-export function ImageBubble({ image }: ImageBubbleProps) {
+export function ImageBubble({ image, sessionId }: ImageBubbleProps) {
   const { t } = useTranslation();
   const caption = image.prompt?.trim();
   const source = image.sourceUrl !== image.url && sanitizeHttpUrl(image.sourceUrl ?? '');
-  const preview = { alt: image.alt || caption || t('chat.image.generated'), src: image.url };
+  const preview = { alt: image.alt || caption || t('chat.image.generated'), src: image.url, sessionId };
 
   return (
     <div className="tc-bubble-assistant p-2" data-image-bubble>

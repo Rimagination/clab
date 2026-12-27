@@ -20,7 +20,7 @@ function hasHistory() {
 }
 
 export function usageState(): LocalUsageState {
-  if (running) return state!;
+  if (running) return state === 'initializing' || state === 'backfilling' ? state : 'syncing';
   if (syncInProgress()) return 'syncing';
   if (state === 'partial' || state === 'failed') return state;
   return hasHistory() ? 'ready' : state === 'empty' ? 'empty' : 'available';
@@ -28,11 +28,11 @@ export function usageState(): LocalUsageState {
 
 // In Electron keep large SQLite scans and transcript decompression off the
 // server thread. A source checkout can use the same importer without a build.
-function execute(initialize: boolean) {
-  if (typeof __CLAB_USAGE_WORKER__ === 'undefined') return runUsageImport(initialize);
+function execute(initialize: boolean, review = false) {
+  if (typeof __CLAB_USAGE_WORKER__ === 'undefined') return runUsageImport(initialize, review);
   return new Promise<boolean>((resolve, reject) => {
     const worker = new Worker(__CLAB_USAGE_WORKER__, {
-      eval: true, workerData: { initialize, dataDirPath, home: homedir() },
+      eval: true, workerData: { initialize, review, dataDirPath, home: homedir() },
     });
     let result: boolean | undefined;
     worker.once('message', (done: boolean) => { result = done; });
@@ -49,7 +49,17 @@ export function waitForUsageImport() {
   return running;
 }
 
-// Only the explicit button grants permission to discover new histories.
+// Explicit native-review consent allows discovery, unlike normal usage backfills.
+export async function refreshReviewLibrary() {
+  while (running) await running;
+  if (syncInProgress()) return false;
+  const job = execute(false, true);
+  running = job.then(() => {}, () => {});
+  try { return await job; }
+  finally { running = undefined; }
+}
+
+// In the usage dashboard only the explicit button grants discovery.
 // A restart resumes an interrupted first import. Normal upgrades never
 // append, replace, prune or promote chats.
 export function beginUsageImport(userInitiated = false): LocalUsageState {

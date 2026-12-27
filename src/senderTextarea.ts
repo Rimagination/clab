@@ -1,8 +1,7 @@
 /**
  * 输入框字号对齐正文（A93）。
  *
- * 反馈「输入框的文字太大，应该与正文一致」。正文段落是 15px
- * （见 index.css 里 `.chat-markdown ::part(md_p)`），而输入框实测 16px。
+ * 跟随对话字体与字号，避免输入框回退到组件默认的 16px。
  *
  * ## 为什么必须动 DOM，写 CSS 不行
  *
@@ -53,7 +52,7 @@ export function applySenderTypography(): () => void {
     styleEl = document.createElement('style');
     styleEl.setAttribute(MARK, '');
     styleEl.textContent = `textarea {
-      font-family: var(--font-ui) !important;
+      font-family: var(--tc-type-reading-font) !important;
       font-size: var(--tc-type-reading-size) !important;
       line-height: var(--tc-type-composer-line) !important;
     }`;

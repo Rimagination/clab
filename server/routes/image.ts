@@ -297,7 +297,7 @@ export function registerImageRoutes(app: Express): void {
           created_at: new Date().toISOString(),
           tool_calls: null,
           images: JSON.stringify([block]),
-        });
+        }, { unread: true });
       } catch (dbError: any) {
         console.error(`[Image] 保存图片消息失败:`, dbError);
       }

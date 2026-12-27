@@ -2,9 +2,9 @@
  * 主题色预设回归（PRODUCT.md「界面与文案」、DESIGN-SYSTEM.md 1.3「主题色预设令牌」）。
  *
  * 守的规则：
- *   1. 五档预设 graphite / tsinghua / wechat / claude / ocean，默认 graphite 与旧界面
- *      逐像素一致（--td-brand-color、骨架灰底、默认发送键紫不变；品牌螃蟹 Logo/favicon 为石墨青灰徽章，与原生任务栏一致）；
- *   2. 彩色预设只染三处：主按钮/发送键（白字对比度 ≥4.5:1）、焦点环与开关、左轨当前
+ *   1. 五档预设 graphite / tsinghua / wechat / claude / ocean，默认 graphite 的发送键
+ *      跟随中性主按钮，深浅模式下底色与箭头一起反转，品牌螃蟹 Logo/favicon 与原生任务栏一致。
+ *   2. 彩色预设用于用户消息气泡、主按钮/发送键（白字对比度 ≥4.5:1）、焦点环与开关、左轨当前
  *      激活图标（背景仍是 --tc-fill-selected 灰底）；骨架底色/边框/全局 --td-brand-color
  *      与其它 Agent 原生 Logo 不变；
  *   3. Clab 品牌位联动：TitleBar Logo、favicon、ClabAvatar、AboutPanel 图标随预设换色，
@@ -59,7 +59,6 @@ const DARK = {
   ocean: { btn: '#2457d6', hover: '#2f66e5', ring: '#93b4ff', nav: '#93b4ff' },
 };
 const ORDER = ['graphite', 'tsinghua', 'wechat', 'claude', 'ocean'];
-const DEFAULT_SEND = { light: '#660874', dark: '#9c5da7' };
 const DEFAULT_BRAND = { light: '#1f1f1f', dark: '#e5e5e5' };
 
 function hexToRgb(hex) {
@@ -310,53 +309,37 @@ async function snapshot(page) {
   });
 }
 
-async function measureSender(page) {
-  return page.evaluate(() => {
-    const toRgb = v => {
-      const s = (v || '').trim();
-      if (!s) return null;
-      if (s.startsWith('#')) {
-        const h = s.slice(1);
-        const f = h.length === 3 ? h.split('').map(c => c + c).join('') : h;
-        return `rgb(${parseInt(f.slice(0, 2), 16)}, ${parseInt(h.slice(2, 4), 16)}, ${parseInt(h.slice(4, 6), 16)})`;
-      }
-      const m = s.match(/rgba?\(\s*([\d.]+)\s*[, ]\s*([\d.]+)\s*[, ]\s*([\d.]+)/);
-      return m ? `rgb(${Math.round(+m[1])}, ${Math.round(+m[2])}, ${Math.round(+m[3])})` : s;
-    };
-    const sender = document.querySelector('t-chat-sender');
-    if (!sender?.shadowRoot) return null;
-    let wrapper = null;
-    const walk = (root, depth) => {
-      if (!root || depth > 6 || wrapper) return;
-      for (const el of root.querySelectorAll('[part]')) {
-        const p = el.getAttribute('part') || '';
-        if (p.includes('actions__item__wrapper')) { wrapper = el; return; }
-      }
-      for (const el of root.querySelectorAll('*')) {
-        if (el.shadowRoot) { walk(el.shadowRoot, depth + 1); if (wrapper) return; }
-      }
-    };
-    walk(sender.shadowRoot, 0);
-    if (!wrapper) return null;
-    let btn = null;
-    const findBtn = (root, depth) => {
-      if (!root || depth > 6 || btn) return;
-      const direct = root.querySelector('button');
-      if (direct) { btn = direct; return; }
-      for (const el of root.querySelectorAll('*')) {
-        if (el.shadowRoot) { findBtn(el.shadowRoot, depth + 1); if (btn) return; }
-      }
-    };
-    findBtn(wrapper, 0);
-    const wcs = getComputedStyle(wrapper);
-    const bcs = btn ? getComputedStyle(btn) : null;
-    return {
-      partBrand: toRgb(wcs.getPropertyValue('--td-brand-color')),
-      btnBg: bcs ? toRgb(bcs.backgroundColor) : null,
-      btnDisabled: btn ? btn.disabled : null,
-      btnColor: bcs ? toRgb(bcs.color) : null,
-    };
-  });
+async function checkSender(page, id, theme, label) {
+  // Playwright 可直接穿过 t-chat-sender 和 t-button 的两层开放 Shadow DOM。
+  const button = page.locator('[data-send-ready] t-chat-sender [part~="t-chat__input__actions__item__wrapper"] button').first();
+  const preset = (theme === 'dark' ? DARK : LIGHT)[id];
+  const ink = hexToRgb(!preset && theme === 'dark' ? '#171717' : '#ffffff');
+  async function checkState(state, background) {
+    const fill = hexToRgb(background);
+    let actual;
+    for (let i = 0; i < 20; i++) {
+      actual = await button.evaluate(el => {
+        const cs = getComputedStyle(el);
+        return { bg: cs.backgroundColor, color: cs.color, disabled: el.disabled };
+      });
+      if (!actual.disabled && actual.bg === fill && actual.color === ink) break;
+      await page.waitForTimeout(100);
+    }
+    ok(!actual.disabled && actual.bg === fill && actual.color === ink,
+      `${label} ${id}/${theme} 发送键${state}底色和箭头跟随主按钮`, JSON.stringify(actual));
+  }
+  await checkState('常态', preset?.btn ?? DEFAULT_BRAND[theme]);
+  if (id !== 'graphite') return;
+
+  await button.hover();
+  await checkState('悬停', theme === 'dark' ? '#fafafa' : '#333333');
+  await page.mouse.down();
+  try {
+    await checkState('按下', theme === 'dark' ? '#c6c6c6' : '#000000');
+  } finally {
+    await page.mouse.move(2, 2);
+    await page.mouse.up();
+  }
 }
 
 async function checkColoredPreset(page, id, theme, baseline, labelPrefix) {
@@ -386,14 +369,7 @@ async function checkColoredPreset(page, id, theme, baseline, labelPrefix) {
   ok(s.clabAvatar && s.clabAvatar.includes(`app-logo-${id}`), `${labelPrefix} ${id}/${theme} ClabAvatar 切换为对应色螃蟹图`);
   ok(JSON.stringify(s.nativeAvatars) === JSON.stringify(baseline.nativeAvatars), `${labelPrefix} ${id}/${theme} 其它 Agent 原生 Logo 完全不变`);
 
-  let sender = null;
-  for (let i = 0; i < 20; i++) {
-    sender = await measureSender(page);
-    if (sender && sender.partBrand === hexToRgb(exp.btn) && (sender.btnBg === null || sender.btnDisabled || sender.btnBg === hexToRgb(exp.btn))) break;
-    await page.waitForTimeout(100);
-  }
-  ok(sender && sender.partBrand === hexToRgb(exp.btn) && (sender.btnBg === null || sender.btnDisabled || sender.btnBg === hexToRgb(exp.btn)),
-    `${labelPrefix} ${id}/${theme} 输入框发送键实际染色`, sender ? `part=${sender.partBrand} btnBg=${sender.btnBg} disabled=${sender.btnDisabled} btnColor=${sender.btnColor}` : 'sender 未找到');
+  await checkSender(page, id, theme, labelPrefix);
 
   // 焦点环：先按一次键盘确保 keyboard modality，再聚焦左轨按钮
   await page.keyboard.press('Tab');
@@ -440,14 +416,7 @@ try {
   const baseLight = await snapshot(L.page);
   ok(baseLight.attr === 'graphite' && baseLight.rootBrand === hexToRgb('#1f1f1f') && baseLight.tBg === hexToRgb('#1f1f1f') &&
     baseLight.navColor === baseLight.sidebarAccentColor, '默认浅色为石墨（品牌 #1f1f1f、主按钮与导航图标同原样）', `nav=${baseLight.navColor} root=${baseLight.rootBrand}`);
-  ok(baseLight.sendFillVar === hexToRgb('#660874'), '默认发送键仍保留原紫色 --tc-send-fill #660874', `got=${baseLight.sendFillVar}`);
-  let defaultSender = null;
-  for (let i = 0; i < 20; i++) {
-    defaultSender = await measureSender(L.page);
-    if (defaultSender && defaultSender.btnBg === hexToRgb('#660874')) break;
-    await L.page.waitForTimeout(100);
-  }
-  ok(defaultSender && defaultSender.btnBg === hexToRgb('#660874') && defaultSender.btnColor === 'rgb(255, 255, 255)', '默认发送键实渲染背景仍是原紫色 #660874 且白字', JSON.stringify(defaultSender));
+  await checkSender(L.page, 'graphite', 'light', '[默认]');
   ok(baseLight.titleLogoAttr === 'graphite' && baseLight.titleLogoRendered &&
     baseLight.titleLogoSrc.includes('app-logo-graphite') &&
     baseLight.favicons.some(f => f.href && f.href.endsWith('/favicon.png') && f.sizes === '32x32') &&
@@ -461,8 +430,8 @@ try {
   await pickAccentInSettings(L.page, 'tsinghua');
   await closeSettingsIfOpen(L.page);
   await L.page.waitForTimeout(150);
-  await checkColoredPreset(L.page, 'tsinghua', 'light', baseLight, '[设置卡→浅色]');
   await L.page.locator('t-chat-sender textarea').first().fill('主题色发送键测试');
+  await checkColoredPreset(L.page, 'tsinghua', 'light', baseLight, '[设置卡→浅色]');
   await L.page.screenshot({ path: path.join(OUT, 'tsinghua-light-main.png') });
 
   await L.page.waitForTimeout(450); // 等 250ms 防抖 PATCH 发出
@@ -542,6 +511,7 @@ try {
   await closeSettingsIfOpen(L.page);
   await L.page.waitForTimeout(200);
   const backGraphite = await snapshot(L.page);
+  await checkSender(L.page, 'graphite', 'dark', '[从赤陶切回]');
   ok(backGraphite.attr === 'graphite' && backGraphite.tBg === hexToRgb('#e5e5e5') && backGraphite.titleLogoSrc === baseLight.titleLogoSrc &&
     backGraphite.clabAvatar && (backGraphite.clabAvatar.startsWith('data:image/svg+xml') || backGraphite.clabAvatar.includes('clab-assistant')),
     '彩色切回石墨后按钮、标题栏 Logo 与 ClabAvatar 全部还原');
@@ -555,6 +525,7 @@ try {
   await DG.page.waitForSelector('[data-send-ready]');
   await DG.page.waitForTimeout(500);
   const baseDarkClean = await snapshot(DG.page);
+  await checkSender(DG.page, 'graphite', 'dark', '[默认]');
   await DG.page.screenshot({ path: path.join(OUT, 'graphite-dark-main.png') });
   await DG.ctx.close();
   for (const id of ['ocean', 'wechat', 'tsinghua']) {

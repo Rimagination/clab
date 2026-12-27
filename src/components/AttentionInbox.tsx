@@ -1,14 +1,16 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { CircleAlert, Clock3, GitPullRequest, Inbox, CirclePause, MessageCircleQuestion, MessagesSquare, MessageSquare,
-  ChevronRight, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-react';
+  ChevronRight, ArrowDown, ArrowUp, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-react';
 import { Popconfirm } from 'tdesign-react';
 import { GuestNotice } from './GuestSharing';
 import type { ResearchAttentionItem } from '../../shared/research-queue';
+import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
 import { refreshFleet } from '../fleet';
 import { useOverflowY } from '../hooks/useOverflowY';
 import { CompactButton } from './CompactButton';
+import { AssistantHandoffButton, scheduleFailure } from './AssistantHandoff';
 import { WorkActivityMap } from './WorkActivityMap';
 import { WorkInboxDetail, type InboxActions, type InboxRow } from './WorkInbox';
 import './attention-inbox.css';
@@ -53,15 +55,17 @@ export function useAttentionInbox() {
 }
 
 const labels = {
+  external: ['外部会话待回复', 'External input needed'],
+  personal: ['助理提醒', 'Reminder'],
   approval: ['等待审批', 'Approval requested'], decision: ['等待决定', 'Decision needed'],
   failed: ['执行失败', 'Failed'], interrupted: ['已中断', 'Interrupted'],
   question: ['成员提问', 'Question'], queue: ['队列已暂停', 'Queue paused'],
   pr: ['有更新', 'Updated'], research: ['等待答复', 'Awaiting reply'],
   schedule: ['执行失败', 'Failed'], record: ['已处理', 'Handled'],
 };
-const icons = { approval: ShieldCheck, decision: MessageCircleQuestion, failed: MessageSquare,
+const icons = { external: MessagesSquare, approval: ShieldCheck, decision: MessageCircleQuestion, failed: MessageSquare,
   interrupted: MessageSquare, question: MessageCircleQuestion, queue: CirclePause,
-  pr: GitPullRequest, research: MessagesSquare, schedule: Clock3, record: Inbox };
+  pr: GitPullRequest, research: MessagesSquare, schedule: Clock3, personal: Clock3, record: Inbox };
 const kindOf = (row: InboxRow) => row.type === 'notice' ? row.item.kind : row.type === 'record' ? row.kind : row.type;
 const outcomes: Partial<Record<keyof typeof icons, [string, string]>> = {
   approval: ['审批已处理', 'Request handled'], question: ['已答复', 'Answered'],
@@ -69,8 +73,38 @@ const outcomes: Partial<Record<keyof typeof icons, [string, string]>> = {
 };
 const hostOf = (row: InboxRow) => row.type === 'schedule' && row.machine.hostId ? row.machine.hostName : row.host?.name;
 
-function InboxItem({ row, title, onRemove, onUpdate, busy, act, ...actions }: InboxActions & {
+function waitingForUser(row: InboxRow) {
+  return !row.done && ['approval','question','decision','research','external'].includes(kindOf(row));
+}
+
+function waitLabel(start: number, now: number, en: boolean) {
+  const minutes = Math.max(0, Math.floor((now - start) / 60000));
+  const h = Math.floor(minutes / 60);
+  if (!minutes) return en ? 'Just now' : '刚刚';
+  if (h >= 24) return en ? 'Waiting ' + Math.floor(h / 24) + 'd' : '已等 ' + Math.floor(h / 24) + ' 天';
+  if (h) return en ? 'Waiting ' + h + 'h' : '已等 ' + h + ' 小时';
+  return en ? 'Waiting ' + minutes + 'm' : '已等 ' + minutes + ' 分钟';
+}
+
+// Never bundle approvals, questions, remote hosts or already handled events.
+function failureSummary(row: InboxRow) {
+  if (row.host || row.done || row.ignored) return;
+  if (row.type === 'schedule' && !row.machine.hostId && row.item.run.status === 'error') {
+    return scheduleFailure(row.title, row.item.run);
+  }
+  if (row.type === 'notice' && row.item.sessionId !== ASSISTANT_SESSION_ID &&
+      (row.item.kind === 'failed' || row.item.kind === 'interrupted')) {
+    return [row.title, row.item.sessionId, row.item.kind, row.item.detail].filter(Boolean).join('  ');
+  }
+}
+
+function InboxItem({ row, title, onRemove, onUpdate, busy, act, now, jump, select, picked, togglePick, ...actions }: InboxActions & {
+  picked?: boolean;
+  togglePick: () => void;
   row: InboxRow;
+  now: number;
+  jump?: { id: string };
+  select: (id: string) => void;
   title: string;
   onRemove: () => void;
   onUpdate: (state: 'ignored' | 'restore') => void;
@@ -80,6 +114,13 @@ function InboxItem({ row, title, onRemove, onUpdate, busy, act, ...actions }: In
   const { t, locale } = useTranslation();
   const en = locale === 'en';
   const [expanded, setExpanded] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (jump?.id !== row.id) return;
+    setExpanded(true);
+    trigger.current?.focus({ preventScroll: true });
+    trigger.current?.scrollIntoView({ block: 'start' });
+  }, [jump, row.id]);
   const subject = useRef<HTMLSpanElement>(null);
   const [clipped, setClipped] = useState(false);
   useLayoutEffect(() => {
@@ -96,12 +137,14 @@ function InboxItem({ row, title, onRemove, onUpdate, busy, act, ...actions }: In
   const Icon = icons[kind];
   const machine = hostOf(row);
   const date = row.at ? new Date(row.at) : null;
+  const elapsed = date && waitingForUser(row) && waitLabel(row.at, now, en);
   const day = date && (date.toDateString() === new Date().toDateString() ? (en ? 'Today' : '今天') :
     date.toLocaleDateString(locale, { month: 'short', day: 'numeric', ...(date.getFullYear() !== new Date().getFullYear() && { year: 'numeric' }) }));
   const time = date && date.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false });
   const run = row.type === 'schedule' ? row.item.run : undefined;
   const step = run?.steps && run.steps.length > 1 ? run.steps.findIndex(entry => entry.status === 'error') + 1 : 0;
   const failed = !row.done && (kind === 'failed' || run?.status === 'error');
+  const failure = failureSummary(row);
   const outcome = run ? t('sched.resumed') : outcomes[kind]?.[en ? 1 : 0] ?? t('attention.handled');
   const status = row.ignored ? t('attention.ignored') : row.done ? outcome
     : step ? t('sched.stepFailed', { n: step }) : labels[kind][en ? 1 : 0];
@@ -121,11 +164,14 @@ function InboxItem({ row, title, onRemove, onUpdate, busy, act, ...actions }: In
   return <li className="inbox-item" data-inbox-kind={kind} data-inbox-host={row.host?.id}
     data-remote-schedule-run={run?.id} data-status={run?.status} data-expanded={expanded}>
     <div className="inbox-row tc-list-item">
+      {failure && picked !== undefined && <input type="checkbox" checked={picked} disabled={busy}
+        className="shrink-0 accent-[var(--td-brand-color)]" data-inbox-pick={row.id}
+        aria-label={(en ? 'Select ' : '选择') + title} onChange={togglePick} />}
       <button type="button" className="inbox-summary" data-inbox-toggle aria-expanded={expanded} aria-controls={detailId}
-        title={label} onClick={() => setExpanded(!expanded)}>{left}</button>
+        ref={trigger} title={label} onClick={() => { select(row.id); setExpanded(!expanded); }}>{left}</button>
       <div className="inbox-end" data-has-date={!!date}>
         {date && <time dateTime={date.toISOString()} title={date.toLocaleString(locale)}
-          className="text-secondary tabular-nums">{day} {time}</time>}
+          className="text-secondary tabular-nums">{elapsed || day + ' ' + time}</time>}
         <div className="inbox-actions">
           {row.done ? <Popconfirm placement="bottom-right" content={t('attention.removeConfirm')}
             confirmBtn={t('attention.remove')} cancelBtn={t('attention.answerCancel')} onConfirm={onRemove}>
@@ -137,12 +183,15 @@ function InboxItem({ row, title, onRemove, onUpdate, busy, act, ...actions }: In
     </div>
     {expanded && <div id={detailId} className="inbox-detail text-body">
       {clipped && <h2 className="text-body-lg font-medium">{title}</h2>}
-      {date && row.type !== 'schedule' && <p className="text-secondary text-[var(--td-text-color-secondary)]">{date.toLocaleString(locale)}</p>}
+      {date && row.type !== 'schedule' && <p className="text-secondary text-[var(--td-text-color-secondary)]">{date.toLocaleString(locale)} {elapsed}</p>}
       {machine && row.type !== 'schedule' && <p className="text-secondary text-[var(--td-text-color-secondary)]">{machine}</p>}
       {row.ignored && <p className="text-secondary text-[var(--td-text-color-secondary)]">{t('attention.ignoreHint')}</p>}
       {canRestore && <button type="button" className="tc-btn-secondary w-fit" disabled={busy}
         onClick={() => onUpdate('restore')}>{t('attention.restore')}</button>}
       <WorkInboxDetail {...actions} row={row} title={title} busy={busy} act={act} />
+      {failure && picked === undefined && <div className="mt-2">
+        <AssistantHandoffButton kind={row.type === 'schedule' ? 'schedule' : 'inbox'} items={[failure]} disabled={busy} />
+      </div>}
     </div>}
   </li>;
 }
@@ -170,19 +219,63 @@ export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions
       row.type === 'notice' && row.item.detail, row.type === 'research' && row.item.sessionTitle]
       .some(value => typeof value === 'string' && value.toLocaleLowerCase().includes(term)));
   const today = new Date().toDateString();
+  const [picks, setPicks] = useState<Set<string>>();
+  const eligible = history ? [] : visible.filter(row => failureSummary(row));
+  const selected = eligible.filter(row => picks?.has(row.id));
+  useEffect(() => setPicks(undefined), [history, term]);
   const handled = work.history.filter(row => !row.ignored && new Date(row.at).toDateString() === today).length;
   const issues = history ? [] : [...work.hosts.filter(h => h.error).map(h => h.hostName + ' ' + h.error),
     ...work.workspaces.filter(h => h.error).map(h => h.name + ' ' + h.error)];
 
-  async function act(task: () => Promise<void>) {
+  const [now, setNow] = useState(Date.now);
+  const [jump, setJump] = useState<{ id: string }>();
+  const [current, select] = useState('');
+  const [advance, setAdvance] = useState<{ from: string; next: string[] }>();
+  const queue = visible.filter(waitingForUser).map(row => row.id);
+  const move = (id: string) => { select(id); setJump({ id }); };
+  const step = (by: number) => {
+    const index = queue.indexOf(current);
+    if (!busy && queue.length) move(queue[((index < 0 ? (by > 0 ? -1 : 0) : index) + by + queue.length) % queue.length]);
+  };
+  useEffect(() => {
+    if (history || !queue.length) return;
+    const timer = setInterval(() => setNow(Date.now()), 15000);
+    return () => clearInterval(timer);
+  }, [history, queue.length]);
+  useEffect(() => {
+    if (!advance) return;
+    const next = advance.next.find(id => queue.includes(id));
+    if (!history && !queue.includes(advance.from) && next) move(next);
+    setAdvance(undefined);
+  }, [advance, history, queue]);
+  useEffect(() => {
+    if (history || !queue.length || busy) return;
+    function key(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || !event.altKey || event.ctrlKey || event.shiftKey || event.metaKey ||
+          (event.target as HTMLElement)?.closest?.('input, textarea, [contenteditable=true], [role=dialog]')) return;
+      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+      event.preventDefault();
+      step(event.key === 'ArrowDown' ? 1 : -1);
+    }
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  });
+  async function act(task: () => Promise<void>, from?: string) {
     if (pending.current) return;
     pending.current = true;
     setBusy(true); setError('');
-    try { await task(); }
+    try {
+      await task();
+      if (from && queue.includes(from)) {
+        const index = queue.indexOf(from);
+        setAdvance({ from, next: [...queue.slice(index + 1), ...queue.slice(0, index)] });
+      }
+    }
     catch (cause) { setError((cause as Error).message || t('attention.submitFailed')); }
     finally { pending.current = false; setBusy(false); }
   }
   function changeTab(next: boolean) {
+    setJump(undefined); select('');
     setHistory(next); setSearch(undefined); setError('');
     el?.scrollTo(0, 0);
   }
@@ -217,6 +310,16 @@ export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions
             className={`inbox-tab text-body-lg ${history === past ? 'font-semibold' : 'text-[var(--td-text-color-secondary)]'}`}
             onClick={() => changeTab(past)}>{past ? t('attention.history') : t('attention.pending')}</button>)}
         </div>
+        {!history && queue.length > 1 && <div className="flex items-center gap-1 text-secondary text-[var(--td-text-color-secondary)]">
+          <span>{queue.includes(current) ? queue.indexOf(current) + 1 + ' / ' + queue.length : locale === 'en' ? 'Review' : '连续处理'}</span>
+          {([-1, 1] as const).map(by => {
+            const Icon = by > 0 ? ArrowDown : ArrowUp;
+            const label = (locale === 'en' ? (by > 0 ? 'Next request' : 'Previous request') : (by > 0 ? '下一项' : '上一项')) +
+              (by > 0 ? ' (Alt+↓)' : ' (Alt+↑)');
+            return <button key={by} disabled={busy} className="tc-icon-btn h-8 w-8" title={label} aria-label={label}
+              onClick={() => step(by)}><Icon size={16} strokeWidth={1.75} /></button>;
+          })}
+        </div>}
         {history && work.history.length > 0 && !term && <Popconfirm placement="bottom-right"
           content={t('attention.clearConfirm')} confirmBtn={t('attention.clear')} cancelBtn={t('attention.answerCancel')}
           onVisibleChange={open => { if (open) clearIds.current = work.history.map(row => row.id); }}
@@ -224,6 +327,19 @@ export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions
           <CompactButton variant="text" theme="default" disabled={busy} icon={<Trash2 size={14} />}>{t('attention.clear')}</CompactButton>
         </Popconfirm>}
       </div>
+      {!history && (eligible.length > 1 || picks) && <div className="flex flex-wrap items-center gap-2 pb-1">
+        {picks && <>
+          <CompactButton variant="text" theme="default" onClick={() => setPicks(new Set(
+            selected.length === eligible.length ? [] : eligible.map(row => row.id)))}>
+            {selected.length === eligible.length ? (locale === 'en' ? 'Clear selection' : '取消全选') : (locale === 'en' ? 'Select all' : '全选')}
+          </CompactButton>
+          <AssistantHandoffButton kind="inbox" disabled={busy || work.offline}
+            items={selected.map(row => failureSummary(row)!)} count={selected.length} />
+        </>}
+        <CompactButton variant="text" theme="default" data-inbox-batch onClick={() => setPicks(picks ? undefined : new Set())}>
+          {picks ? (locale === 'en' ? 'Cancel' : '取消') : (locale === 'en' ? 'Select failed tasks' : '批量处理异常任务')}
+        </CompactButton>
+      </div>}
       {work.offline && <p role="status" className="py-1 text-secondary">{locale === 'en' ? 'Some tasks could not be refreshed.' : '部分提醒暂时无法刷新。'}</p>}
       {error && <p className="inbox-error text-body text-[var(--tc-status-danger)]" role="alert">{error}</p>}
     </div>
@@ -234,7 +350,13 @@ export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions
         {visible.length > 0 ? <ul className="min-w-0 list-none">
           {visible.map(row => {
             const title = titleOf(row);
-            return <InboxItem {...actions} key={row.id} row={row} title={title} busy={busy} act={act}
+            return <InboxItem {...actions} key={row.id} row={row} title={title} busy={busy} now={now}
+              picked={picks?.has(row.id)} togglePick={() => setPicks(prev => {
+                const next = new Set(prev);
+                if (!next.delete(row.id)) next.add(row.id);
+                return next;
+              })}
+              jump={jump} select={select} act={task => void act(task, row.id)}
               onUpdate={state => void act(() => work.update(state, [row.id], title))}
               onRemove={() => void act(() => work.update('deleted', [row.id]))} />;
           })}

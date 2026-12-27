@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { assistantMemoryScope } from '../server/assistant-memory.ts';
 import { ensureAssistantSession, setAssistantSessionModel } from '../server/assistant-session.ts';
 import { registry } from '../server/agents/registry.ts';
-import { createSession, getMessagesBySession } from '../server/db.ts';
+import { createSession, getMessagesBySession, updateSession } from '../server/db.ts';
 import { app } from '../server/index.ts';
 import { createMemory, invalidateMemory } from '../server/memstore/store.ts';
 import { reserveScheduleStep, setScheduleReservation } from '../server/schedule-receipts.ts';
@@ -13,6 +13,8 @@ import { CLAB_LOCAL_TOKEN_ENV, CLAB_TOKEN_HEADER } from '../shared/harness-proto
 
 process.env.CLAB_AUTO_REFLECT = '0';
 const assistant = ensureAssistantSession();
+// These two test agents share default mode. DeepSeek Harness cannot enforce plan mode.
+updateSession(assistant.id, { permission_mode: 'default' });
 setAssistantSessionModel(assistant, { agentId: 'codex', model: 'test-codex' });
 const now = new Date().toISOString();
 const ordinary = createSession({ id: randomUUID(), title: '普通对话', kind: 'direct', agent_id: 'deepseek-harness',
