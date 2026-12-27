@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 122 122" width="122" height="122">
+  <g id="wave"/><g id="working"/><g id="idle"/><g id="offline"/><g id="coordinating"/><g id="sleep"/><g id="look"/><g id="drag"/>
+  <style>
+    .claw { transform-origin:20px 64px }
+    .small { transform-origin:102px 80px }
+    .eyes { transform-origin:63px 78px }
+    #offline:target ~ .body .claw { transform:rotate(13deg) }
+    #offline:target ~ .body .small { transform:rotate(18deg) }
+    #offline:target ~ .eyes { transform:translateY(3px) scaleY(.55) }
+    .dream, #sleep:target ~ .eyes, #look:target ~ .eyes { display:none }
+    #sleep:target ~ .dream { display:inline }
+    #drag:target ~ .body .small { transform:rotate(-19deg) }
+    #drag:target ~ .body .claw { transform:rotate(-6deg) }
+    @media (prefers-reduced-motion:no-preference) {
+      #sleep:target ~ .body .claw { animation:rest 3.6s ease-in-out infinite }
+      #sleep:target ~ .dream circle { animation:dream 3.6s ease-in-out infinite }
+      #wave:target ~ .body .claw { animation:wave 4.5s ease-in-out infinite }
+      #working:target ~ .body .claw { animation:tap 1.2s ease-in-out infinite }
+      #working:target ~ .body .small { animation:tapSmall 1.2s -.6s ease-in-out infinite }
+      :target:not(#offline) ~ .eyes { animation:blink 4.4s ease-in-out infinite }
+      #coordinating:target ~ .eyes { animation:blink 4.4s ease-in-out infinite, glance 3.4s ease-in-out infinite }
+    }
+    @keyframes rest {
+      0%,100% { transform:rotate(11deg) }
+      50% { transform:rotate(6deg) }
+    }
+    @keyframes dream {
+      0%,100% { opacity:0 }
+      35%,65% { opacity:.85 }
+      100% { transform:translate(9px,-22px) }
+    }
+    @keyframes glance {
+      0%,45%,55%,100% { translate:0 }
+      14%,31% { translate:-5px }
+      69%,86% { translate:5px }
+    }
+    @keyframes tap {
+      0%,55%,100% { transform:rotate(-3deg) }
+      30% { transform:rotate(8deg) }
+    }
+    @keyframes tapSmall {
+      0%,55%,100% { transform:rotate(5deg) }
+      30% { transform:rotate(-14deg) translateY(3px) }
+    }
+    @keyframes wave {
+      0%,8%,29%,100% { transform:rotate(0deg) }
+      14%,24% { transform:rotate(-9deg) }
+      19% { transform:rotate(-1deg) }
+    }
+    @keyframes blink {
+      0%,47%,51%,100% { transform:scaleY(1) }
+      49% { transform:scaleY(.1) }
+    }
+  </style>
+  <g class="body" fill="#fa6649" stroke="#892c20" stroke-width="1.4" stroke-linejoin="round">
+    <path d="M12 59Q9 81 29 88C5 88 4 113 12 113C19 113 14 97 35 96C20 102 24 124 32 116Q37 104 41 103Q62 110 82 103Q86 104 90 115C98 125 104 103 89 96C109 96 104 114 111 114C120 114 117 88 94 88Q104 87 108 81L92 83C84 59 43 58 32 82Q25 78 27 61"/>
+    <path class="small" d="M107 82C122 76 111 55 99 62C93 66 107 69 102 72C97 73 93 65 91 71Q90 77 98 80L92 83"/>
+    <path fill="#bb392e" stroke="none" d="M42 102.5Q62 109 81 102.5L78 100Q62 104 45 100Z"/>
+    <g class="claw">
+      <path d="M12 65C-4 52 13 21 34 12C56 2 77 16 67 21C54 26 27 42 32 46C39 51 65 35 71 37C82 43 59 62 26.5 67"/>
+      <ellipse fill="#ffda80" stroke="none" cx="34" cy="16" rx="7" ry="3" transform="rotate(-29 34 16)"/>
+    </g>
+  </g>
+  <g fill="#ffb370">
+    <ellipse cx="45" cy="85" rx="3.3" ry="2"/>
+    <ellipse cx="81" cy="85" rx="3.3" ry="2"/>
+  </g>
+  <g class="eyes" fill="#501419">
+    <circle cx="53" cy="78" r="4.8"/>
+    <circle cx="73" cy="78" r="4.8"/>
+  </g>
+  <g class="dream" fill="none" stroke="#501419" stroke-width="3.6" stroke-linecap="round">
+    <path d="M48 79q5 6 10 0M68 79q5 6 10 0"/>
+    <circle cx="89" cy="57" r="5" stroke="#fa9479" stroke-width="2.5"/>
+  </g>
+</svg>

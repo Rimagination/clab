@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Clab · 一个助理，一支 AI 团队</title>
-  <meta name="description" content="Clab 是本地多 Agent 桌面工作区。把任务交给「我的助理」，让 Codex、Claude Code、Gemini CLI 等分头处理。用桌面悬浮窗看进度，回到对话核对资料、文件改动和交付结果。">
+  <meta name="description" content="Clab 是本地多 Agent 桌面工作区。把任务交给「我的助理」，让 Codex、Claude Code、Gemini CLI 等分头处理。用桌面小螃蟹看进度，按模型查看 Token 用量、已报费用和输出速度。">
   <meta name="theme-color" content="#ffffff">
   <link rel="canonical" href="https://clab.work/">
   <meta property="og:locale" content="zh_CN">
@@ -19,6 +19,7 @@
   <script src="demo.js" defer></script>
   <script src="showcase.js" defer></script>
   <script src="mascot.js" defer></script>
+  <script src="previews.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">跳到主要内容</a>
@@ -27,6 +28,8 @@
       <a class="wordmark" href="#top" aria-label="Clab 首页"><img src="assets/clab-icon.png" width="34" height="34" alt="">Clab<span>.</span></a>
       <nav class="main-nav" aria-label="主导航">
         <a href="#assistant">我的助理</a>
+        <a href="#monitor">小螃蟹</a>
+        <a href="#usage">用量统计</a>
         <a href="#showcase">产品演示</a>
         <a href="#demo">工作场景</a>
         <a href="#faq">常见问题</a>
@@ -63,7 +66,11 @@
           <li class="paper-task"><strong>Claude Code</strong><span>评估客户影响</span></li>
           <li class="paper-task"><strong>Gemini CLI</strong><span>起草客户通知</span></li>
         </ul>
-        <button class="paper-dispatch" type="button" aria-controls="paper-tasks" data-paper-dispatch hidden><span>演示助理分工</span><i aria-hidden="true"></i></button>
+        <div class="paper-actions">
+          <button class="paper-dispatch" type="button" aria-controls="paper-tasks" data-paper-dispatch hidden><span>演示分工</span><i aria-hidden="true"></i></button>
+          <a class="crab-link" href="#monitor"><img src="assets/monitor-crab.svg#wave" alt="" width="34" height="34">试试小螃蟹</a>
+          <a class="usage-link" href="#usage">用量统计</a>
+        </div>
         <span class="visually-hidden" role="status" data-paper-status></span>
       </div>
     </section>
@@ -86,6 +93,44 @@
         </li>
       </ol>
     </section>
+
+    <div class="wrap previews">
+      <section id="monitor" aria-labelledby="monitor-title">
+        <h2 id="monitor-title">桌面小螃蟹</h2>
+        <p class="preview-intro">等你决定时，小螃蟹会挥钳招手。悬停看进度，点开就知道哪件事需要你。</p>
+        <div class="preview-options" role="group" aria-label="桌面小螃蟹演示" hidden>
+          <button type="button" data-view="ball" aria-pressed="true">悬浮球</button>
+          <button type="button" data-view="strip" aria-pressed="false">悬浮条</button>
+          <button type="button" data-view="tasks" aria-pressed="false">任务列表</button>
+        </div>
+        <div class="monitor-stage">
+          <button class="monitor-demo" type="button" aria-label="展开示例任务列表" aria-expanded="false" hidden>
+            <span class="demo-ball"><img width="70" height="70" src="assets/monitor-crab.svg#wave" alt=""><span><b>1</b> 待决定</span></span>
+            <img class="demo-strip" src="assets/demo-strip.png" width="584" height="88" alt="每秒输出 29.6 Token，运行中、待处理、已完成各一项" hidden>
+            <img class="demo-tasks" src="assets/demo-tasks.png" width="720" height="742" alt="Claude Code 在等你确认老客户的升级方式，Gemini CLI 正在起草通知，Codex 已完成改动核对" hidden>
+          </button>
+          <noscript><img src="assets/demo-tasks.png" alt="桌面小螃蟹展开后的任务列表"></noscript>
+        </div>
+        <p class="preview-note" aria-live="polite">示例任务 · 点一下小螃蟹，查看谁在等你。</p>
+      </section>
+      <section id="usage" aria-labelledby="usage-title">
+        <h2 id="usage-title">用量统计</h2>
+        <p class="preview-intro">哪个模型用的 Token 最多？哪个回复更快？在「用量与性能」里，按模型、服务商或 Agent 比较。「已报费用」只包含服务返回的金额。</p>
+        <div class="preview-options" role="group" aria-label="切换用量示例指标" hidden>
+          <button type="button" data-metric="tokens" aria-pressed="true" data-summary="共使用 3.2M Token。">Token 用量</button>
+          <button type="button" data-metric="requests" aria-pressed="false" data-summary="共 353 次调用与回复。">调用与回复</button>
+          <button type="button" data-metric="cost" aria-pressed="false" data-summary="已报费用共 16.887 美元。">已报费用</button>
+          <button type="button" data-metric="speed" aria-pressed="false" data-summary="平均每秒输出 59.5 Token。">输出速率</button>
+        </div>
+        <a class="usage-preview" href="assets/demo-usage-tokens.png" target="_blank" rel="noopener" aria-label="放大查看用量统计">
+          <img src="assets/demo-usage-tokens.png" width="1996" height="1002" alt="近 7 天示例数据，展示 Token 用量趋势与三个模型的用量对比">
+        </a>
+        <div class="preview-note">
+          <p aria-live="polite">7 天示例数据 · <span>共使用 3.2M Token。</span></p>
+          <a href="assets/demo-usage-tokens.png" target="_blank" rel="noopener">查看大图</a>
+        </div>
+      </section>
+    </div>
 
     <section class="wrap tour" id="showcase" aria-labelledby="showcase-title">
       <h2 id="showcase-title">也可以自己带队</h2>
