@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Clab · 让你的 Agent 组成一支队伍</title>
-  <meta name="description" content="Clab 是本地多 Agent 桌面工作区。在同一段对话里切换 Agent 接着做，也能在群聊里点名、分工、独立评审和查证资料。">
+  <title>Clab · 一个助理，一支 AI 团队</title>
+  <meta name="description" content="Clab 是本地多 Agent 桌面工作区。把任务交给「我的助理」，让 Codex、Claude Code、Gemini CLI 等分头处理。用桌面悬浮窗看进度，回到对话核对资料、文件改动和交付结果。">
   <meta name="theme-color" content="#ffffff">
   <link rel="canonical" href="https://clab.work/">
   <meta property="og:locale" content="zh_CN">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Clab · 让你的 Agent 组成一支队伍">
-  <meta property="og:description" content="单聊里换一位 Agent 接手，群聊里让多位成员分工、复核，结果都留在会话里。">
+  <meta property="og:title" content="Clab · 一个助理，一支 AI 团队">
+  <meta property="og:description" content="把任务交给「我的助理」，由它分工、跟进、汇总结果。你也可以在群里点名，让不同的 Agent 一起做事、互相复核。">
   <meta property="og:image" content="https://clab.work/assets/product-team.webp">
   <meta property="og:image:alt" content="Clab 群聊中的报表服务升级讨论">
   <meta property="og:url" content="https://clab.work/">
@@ -26,9 +26,9 @@
     <div class="wrap header-inner">
       <a class="wordmark" href="#top" aria-label="Clab 首页"><img src="assets/clab-icon.png" width="34" height="34" alt="">Clab<span>.</span></a>
       <nav class="main-nav" aria-label="主导航">
-        <a href="#showcase">产品展示</a>
+        <a href="#assistant">我的助理</a>
+        <a href="#showcase">产品演示</a>
         <a href="#demo">工作场景</a>
-        <a href="#features">更多功能</a>
         <a href="#faq">常见问题</a>
       </nav>
       <a class="button button-small button-outline" href="#start">下载 Clab</a>
@@ -38,12 +38,12 @@
   <main id="main">
     <section class="wrap hero" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <p class="hero-label"><span aria-hidden="true"></span>本地多 Agent 协作桌面应用</p>
-        <h1 id="hero-title">让你的 <span lang="en">Agent</span><br>组成<span class="hero-accent">一支队伍</span>。</h1>
-        <p class="hero-description">在同一段对话里，让 ZCode 找出重复订单，换 Pi 核对金额，再让 Codex 写成脚本。也可以建群，让几位 Agent 分工、复核。</p>
+        <p class="hero-label"><span aria-hidden="true"></span>本地多 Agent 桌面工作区</p>
+        <h1 id="hero-title">一个助理，<br>一支 <span class="hero-accent"><span lang="en">AI</span> 团队</span>。</h1>
+        <p class="hero-description">把任务交给「我的助理」，让它安排你选好的 Agent 分头做，再把结果汇总给你。谁在忙，哪一步等你确认，点开「跟进」就知道。</p>
         <div class="hero-actions">
           <a class="button button-primary" href="#showcase"><span class="play-mark" aria-hidden="true"></span>看产品演示</a>
-          <a class="button button-outline" href="#demo">看工作场景</a>
+          <a class="button button-outline" href="#assistant">看助理怎么做</a>
         </div>
       </div>
       <div class="hero-art">
@@ -59,21 +59,40 @@
         <span class="hero-spark hero-spark-top" aria-hidden="true"></span>
         <span class="hero-spark hero-spark-side" aria-hidden="true"></span>
         <ul class="paper-tasks" id="paper-tasks" aria-label="产品升级分工示例">
-          <li class="paper-task"><strong>Codex</strong><span>核对变更</span></li>
-          <li class="paper-task"><strong>Claude Code</strong><span>复核影响范围</span></li>
+          <li class="paper-task"><strong>Codex</strong><span>核对改动</span></li>
+          <li class="paper-task"><strong>Claude Code</strong><span>评估客户影响</span></li>
           <li class="paper-task"><strong>Gemini CLI</strong><span>起草客户通知</span></li>
         </ul>
-        <button class="paper-dispatch" type="button" aria-controls="paper-tasks" data-paper-dispatch hidden><span>演示分工</span><i aria-hidden="true"></i></button>
+        <button class="paper-dispatch" type="button" aria-controls="paper-tasks" data-paper-dispatch hidden><span>演示助理分工</span><i aria-hidden="true"></i></button>
         <span class="visually-hidden" role="status" data-paper-status></span>
       </div>
     </section>
 
+    <section class="wrap assistant" id="assistant" aria-labelledby="assistant-title">
+      <p class="hero-label"><span aria-hidden="true"></span>交给「我的助理」</p>
+      <h2 id="assistant-title">“周五发新版，<span>帮我写份客户通知。”</span></h2>
+      <ol class="assistant-steps">
+        <li>
+          <h3><span class="tour-number" aria-hidden="true">01</span>让助理分工</h3>
+          <p>在「用量与授权」里选好成员，开启自动分派。比如让 Codex 核对改动，Claude Code 确认哪些客户会受影响，Gemini CLI 起草通知。</p>
+        </li>
+        <li>
+          <h3><span class="tour-number" aria-hidden="true">02</span>在桌面看进度</h3>
+          <p>把鼠标移到桌面的小螃蟹上，就能看到进度。如果成员问起老客户怎么升级，点开对应的子对话，直接补充要求。</p>
+        </li>
+        <li>
+          <h3><span class="tour-number" aria-hidden="true">03</span>核对草稿，改到满意</h3>
+          <p>助理汇总结果后，你可以回到原对话核对依据。确认老客户无需操作后，直接告诉助理“把这句话放在第一段”。</p>
+        </li>
+      </ol>
+    </section>
+
     <section class="wrap tour" id="showcase" aria-labelledby="showcase-title">
-      <h2 id="showcase-title">看看 Clab 怎么用</h2>
-      <p class="tour-intro">演示会按顺序播放，也可以直接点选想看的功能。</p>
+      <h2 id="showcase-title">也可以自己带队</h2>
+      <p class="tour-intro">在群里点名、安排分工，或让另一位成员独立验收。点选下方任一项，看看实际操作。</p>
       <div class="tour-content">
-        <nav class="tour-index" aria-label="看看 Clab 怎么用">
-          <a href="#product-team" id="label-team"><span class="tour-number" aria-hidden="true">01</span><span class="compact-label" aria-hidden="true">本轮点名</span><span class="full-label">这次只问两个人</span></a>
+        <nav class="tour-index" aria-labelledby="showcase-title">
+          <a href="#product-team" id="label-team"><span class="tour-number" aria-hidden="true">01</span><span class="compact-label" aria-hidden="true">本轮点名</span><span class="full-label">让两位成员各写一版</span></a>
           <a href="#product-group" id="label-group"><span class="tour-number" aria-hidden="true">02</span><span class="compact-label" aria-hidden="true">群聊分工</span><span class="full-label">给群里定个分工</span></a>
           <a href="#product-inbox" id="label-inbox"><span class="tour-number" aria-hidden="true">03</span><span class="compact-label" aria-hidden="true">文件卡片</span><span class="full-label">在对话里拿到文件</span></a>
           <a href="#product-trace" id="label-trace"><span class="tour-number" aria-hidden="true">04</span><span class="compact-label" aria-hidden="true">提示模板</span><span class="full-label">复用常写的提示词</span></a>
@@ -85,14 +104,14 @@
               <img src="assets/product-team.webp" width="2304" height="1632" alt="Codex、Claude Code 和 Gemini CLI 在群聊中讨论报表服务升级对客户的影响" loading="lazy" decoding="async">
               <video data-clip="assets/product-team.mp4" muted playsinline preload="none" aria-hidden="true"></video>
             </div>
-            <p>在群里输入 @，勾选 Codex 和 Claude Code，再单独给 Claude Code 换个模型。两人各写一版升级通知，下一条消息恢复群默认设置。</p>
+            <p>想比较两种写法？在群里输入 @，只选 Codex 和 Claude Code，各写一版升级通知。这一轮还可以单独给 Claude Code 换个模型。</p>
           </article>
           <article class="scene" id="product-group" aria-labelledby="label-group">
             <div class="product-stage">
               <img src="assets/product-group.webp" width="2304" height="1632" alt="深色模式下的智能体协作设置，已选择任务执行、分工完成和强制独立验收" loading="lazy" decoding="async">
               <video data-clip="assets/product-group.mp4" muted playsinline preload="none" aria-hidden="true"></video>
             </div>
-            <p>建群或打开「智能体协作」，从五类模式里选择。这里选「任务执行 → 分工完成」，再勾选「强制独立验收」，让其他成员检查交付。</p>
+            <p>写通知的成员可能漏掉一个例外。选「任务执行 → 分工完成」，勾选「强制独立验收」，让另一位成员对照要求检查结果。</p>
           </article>
           <article class="scene" id="product-inbox" aria-labelledby="label-inbox">
             <div class="product-stage">
@@ -128,10 +147,10 @@
     </section>
 
     <section class="wrap tour" id="demo" aria-labelledby="demo-title">
-      <h2 id="demo-title">从对账到产品发布</h2>
-      <p class="tour-intro">在原对话里换个 Agent 接着做，或把资料转到另一段会话单独复核。</p>
+      <h2 id="demo-title">换个 Agent，接着做</h2>
+      <p class="tour-intro">刚和 Pi 对完账？换 Codex 把规则写成脚本。Clab 会带上前文，你不用再解释一遍。</p>
       <div class="tour-content">
-        <nav class="tour-index" aria-label="从一条消息，接着往下做">
+        <nav class="tour-index" aria-labelledby="demo-title">
           <a href="#product-switch" id="label-switch"><span class="tour-number" aria-hidden="true">01</span><span class="compact-label" aria-hidden="true">换人续聊</span><span class="full-label">换个 Agent 接着聊</span></a>
           <a href="#product-handoff" id="label-handoff"><span class="tour-number" aria-hidden="true">02</span><span class="compact-label" aria-hidden="true">转发会话</span><span class="full-label">转到另一段会话</span></a>
           <a href="#product-research" id="label-research"><span class="tour-number" aria-hidden="true">03</span><span class="compact-label" aria-hidden="true">深度研究</span><span class="full-label">追溯研究结论</span></a>
@@ -192,18 +211,26 @@
     </dialog>
 
     <section class="wrap features" id="features" aria-labelledby="features-title">
-      <h2 id="features-title">日常工作也能接上</h2>
+      <h2 id="features-title">从查资料到核对改动</h2>
       <div class="feature-grid">
         <article class="feature">
-          <h3>把待办留在「需要我」</h3>
-          <p>在「我的助理」跟踪派出的任务。遇到审批、提问或需要确认的结果，集中处理，再从活动地图回看近期工作。</p>
+          <h3>让回答有据可查</h3>
+          <p>把飞书云文档批量加入知识库，自己选择哪些要建索引。已安装 EasyRAG 的用户还可以检索本机资料，打开原文核对引用。</p>
+        </article>
+        <article class="feature">
+          <h3>看清 Agent 改了哪些文件</h3>
+          <p>展开执行记录，查看命令和输出。回复里的文件改动卡会列出本轮修改，有可用快照时还能确认撤销。</p>
+        </article>
+        <article class="feature">
+          <h3>把要你拍板的事放在一起</h3>
+          <p>打开「需要我」，集中处理成员的提问、审批和待确认结果。想晚点再看，可以让助理记一条待办，到时提醒你。</p>
         </article>
         <article class="feature">
           <h3>让例行工作按时开始</h3>
           <p>把日报或巡检设为定时任务。普通单聊可以沿用上下文，也能每次新开一段会话。本机任务需要 Clab 保持运行。</p>
         </article>
         <article class="feature">
-          <h3>让几种方案各试一次</h3>
+          <h3>把几种方案放在一起比</h3>
           <p>输入 <code>/compare</code>，在 2 到 4 个独立会话中尝试同一个任务。对照答案、文件改动和验证结果，再决定采纳哪一版。</p>
         </article>
         <article class="feature">
@@ -216,7 +243,9 @@
     <section class="wrap faq" id="faq" aria-labelledby="faq-title">
       <h2 id="faq-title">常见问题</h2>
       <div class="faq-list">
-        <details><summary>Clab 能接入哪些 Agent？<span aria-hidden="true"></span></summary><p>可接入 Codex、Claude Code、Gemini CLI、Pi、ZCode、OpenCode 等。通讯录也支持手动添加本地命令行 Agent 或搜索 ACP 目录。登录、费用和可用模型由各服务决定。</p></details>
+        <details><summary>只接一个 Agent 也能用吗？<span aria-hidden="true"></span></summary><p>可以。先在通讯录里连接一个常用的 Agent，就能开始单聊。也可以让它担任「我的助理」，记待办、设提醒。需要分工时再添加其他成员。</p></details>
+        <details><summary>Clab 能接入哪些 Agent？<span aria-hidden="true"></span></summary><p>可以接入 Codex、Claude Code、Gemini CLI、Pi、ZCode、OpenCode、MiMo Desktop 等。也能在通讯录里添加本地命令行 Agent，或搜索 ACP 目录。登录、费用和可用模型由各服务决定。</p></details>
+        <details><summary>我能指定谁来做吗？<span aria-hidden="true"></span></summary><p>可以。在「我的助理」里，用 @ 指定执行者。开启自动分派后，助理只会在你授权且已就绪的成员中选择。遇到需要审批的操作，仍由你决定。</p></details>
         <details><summary>点名会改掉群里的分工吗？<span aria-hidden="true"></span></summary><p>只影响当前消息。点名多人时，他们分别收到同一条消息，可以各用一个模型。下一条不点名，群里就继续按原来的协作方式工作。</p></details>
         <details><summary>我的会话存在哪里？<span aria-hidden="true"></span></summary><p>会话和项目数据保存在运行 Clab 的电脑上。发给模型服务的内容取决于所用的 Agent 和配置。</p></details>
         <details><summary>手机端怎么用？<span aria-hidden="true"></span></summary><p>用手机浏览器连接已配对的电脑。查看进度和续聊时，原主机需要在线。</p></details>
@@ -225,7 +254,7 @@
 
     <section class="wrap start" id="start" aria-labelledby="start-title">
       <div class="start-card">
-        <div><h2 id="start-title">下载 Clab</h2><p>从通讯录开始单聊，或在会话列表点「＋」发起群聊。<br>上方演示来自当前开发版，下载版功能以发布说明为准。</p></div>
+        <div><h2 id="start-title">下载 Clab</h2><p>先在通讯录里连接你常用的 Agent，打开「我的助理」，交代第一件事。<br>上方介绍以 Windows 版为主，各平台功能请查看发布说明。</p></div>
         <div class="start-actions">
           <div class="start-downloads">
             <div class="start-download">
