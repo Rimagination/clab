@@ -20,5 +20,5 @@ export interface FollowupSnapshot {
   paused?: FollowupPause;
   dispatching?: string;
   lastSent?: string;
-  active?: { runId: string; userId: string; message: string };
+  active?: { runId: string; userId: string; message: string; startedAt?: number; messageId?: string };
 }

@@ -683,7 +683,9 @@ function agentModelsProvenance(source: string, note: string): Provenance {
 app.get("/api/agents/:agentId/models", async (req, res) => {
   try {
     const agentId = req.params.agentId;
-    const shared = boundProvider(agentId);
+    // The settings catalog describes the original agent, even when chat uses an API.
+    const nativeCatalog = req.query.catalog === 'native';
+    const shared = nativeCatalog ? undefined : boundProvider(agentId);
     if (shared) {
       let models = sharedModelOptions(agentId, shared);
       if (agentId === 'deepseek-harness' && models.length) {
@@ -695,7 +697,7 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
       const modelId = models.find(m => m.modelId === preferred)?.modelId || sharedModelValue(agentId, shared);
       return res.json({ models, configured: [], defaultModel: models.some(m => m.modelId === modelId) ? modelId : '',
         selectable: available, source: 'agent-config',
-        sharedProvider: { name: shared.name, model: shared.model, automatic: false, available } });
+        sharedProvider: { id: shared.id, name: shared.name, model: shared.model, automatic: false, available } });
     }
     const definition = findDef(agentId);
     /**
@@ -767,7 +769,7 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
       }
 
       if (configured.length === 0) {
-        const fallback = await registry.fallbackModelFor(agentId, models);
+        const fallback = nativeCatalog ? undefined : await registry.fallbackModelFor(agentId, models);
         if (fallback) return res.json({
           models: [{ modelId: fallback.model, name: fallback.model, providerName: fallback.name }],
           configured, defaultModel: fallback.model, selectable: false, source: 'agent-config',

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { useEffect, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
+import { SettingDisclosure } from './SettingDisclosure';
 import { InstallCard } from './InstallCard';
 import { AgentRuntimeSetup } from './AgentRuntimeSetup';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
@@ -247,6 +248,31 @@ export function AgentDetailSections({
       </>
     );
 
+  const checks = (
+    <>
+      {agent.status.installed && !['not-installed', 'unsupported'].includes(agent.status.availability) && (
+        <ConnectionTest key={agent.id} agent={agent} />
+      )}
+      {environmentStatus && (
+        <DetailRow label={t('agentDetail.environment')} value={<span data-agent-environment>{t(environmentStatus)}</span>} />
+      )}
+      {(entry === 'details' || view.key !== 'ready') && statusCopy.detail && !technicalDetail && (
+        <DetailRow label={t('agentDetail.connectionDetails')} value={<span data-agent-status-detail>{statusCopy.detail}</span>} />
+      )}
+      {view.key !== 'ready' && (
+        <div className={`${ROW_X} ${ROW_Y}`} data-agent-connection-check>
+          <GroupAgentCheck
+            agentId={agent.id}
+            agent={agent}
+            onReprobe={onReprobe}
+            canReprobe={!flat && (!showInstallCard || !onReprobe)}
+            preferAgent
+          />
+        </div>
+      )}
+    </>
+  );
+
   return (
     <>
       {show('connection') && (
@@ -259,24 +285,23 @@ export function AgentDetailSections({
         sectionProps={{ 'data-agent-connection': true, tabIndex: -1 }}
       >
         <div className={ROWS_BOX} style={ROWS_STYLE}>
-          {agent.status.installed && !['not-installed', 'unsupported'].includes(agent.status.availability) && (
-            <ConnectionTest key={agent.id} agent={agent} />
-          )}
-          {environmentStatus && (
-            <DetailRow label={t('agentDetail.environment')} value={<span data-agent-environment>{t(environmentStatus)}</span>} />
-          )}
-          {(entry === 'details' || view.key !== 'ready') && statusCopy.detail && !technicalDetail && (
-            <DetailRow label={t('agentDetail.connectionDetails')} value={<span data-agent-status-detail>{statusCopy.detail}</span>} />
-          )}
-          {view.key !== 'ready' && (
-            <div className={`${ROW_X} ${ROW_Y}`} data-agent-connection-check>
-              <GroupAgentCheck
-                agentId={agent.id}
-                agent={agent}
-                onReprobe={onReprobe}
-                canReprobe={!showInstallCard || !onReprobe}
-                preferAgent
-              />
+          {/* key 类 Agent：就地凭据配置（取 / 存 / 清 + 连通性 + 模型）。
+              不论 availability 是什么都显示 —— 已配置时用户可能想换 Key 或
+              测连通性，未配置时这就是唯一入口。编辑器与设置页「登录配置」
+              是同一块代码、同一份数据。 */}
+          {(isKeyOnly || agent.apiKeyOnly) && (
+            <div
+              className="py-2"
+              data-agent-credential-inline
+              tabIndex={-1}
+            >
+              <div className={ROW_X}>
+                <AgentCredentialEditor
+                  agentId={agent.id}
+                  onSaved={onReprobe ? () => onReprobe(agent.id) : undefined}
+                  onStartChat={onStartChat}
+                />
+              </div>
             </div>
           )}
           {agent.id === 'antigravity' && <AntigravityProxySettings />}
@@ -342,30 +367,11 @@ export function AgentDetailSections({
               />
             </div>
           )}
-
-
-          {/* key 类 Agent：就地凭据配置（取 / 存 / 清 + 连通性 + 模型）。
-              不论 availability 是什么都显示 —— 已配置时用户可能想换 Key 或
-              测连通性，未配置时这就是唯一入口。编辑器与设置页「登录配置」
-              是同一块代码、同一份数据。 */}
-          {(isKeyOnly || agent.apiKeyOnly) && (
-            <div
-              className="border-t"
-              style={{ borderColor: 'var(--tc-edge)' }}
-              data-agent-credential-inline
-              tabIndex={-1}
-            >
-              {/* A222：同理删掉「凭据配置」小标签；编辑器自己的输入框标签
-                  已经说明这一块管什么。 */}
-              <div className={ROW_X}>
-                <AgentCredentialEditor
-                  agentId={agent.id}
-                  onSaved={onReprobe ? () => onReprobe(agent.id) : undefined}
-                  onStartChat={onStartChat}
-                />
-              </div>
-            </div>
-          )}
+          {flat && (entry === 'key' || entry === 'login') ? (
+            <SettingDisclosure label={t('contacts.connectCheck')} data-profile-checks>
+              {checks}
+            </SettingDisclosure>
+          ) : checks}
         </div>
       </DetailGroup>
       )}
@@ -928,7 +934,7 @@ function DetailGroup({
   if (flat) {
     return (
       <section className="mt-4 first:mt-0" {...sectionProps}>
-        <div className="mb-1 flex items-center gap-1.5 px-4">
+        {groupKey !== 'connection' && <div className="mb-1 flex items-center gap-1.5 px-4">
           <h4
             className="m-0 text-secondary font-medium"
             style={{ color: 'var(--td-text-color-secondary)' }}
@@ -936,7 +942,7 @@ function DetailGroup({
             {title}
           </h4>
           {titleExtra}
-        </div>
+        </div>}
         {children}
       </section>
     );

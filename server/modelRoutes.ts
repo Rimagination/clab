@@ -73,7 +73,7 @@ function hasSecretField(raw: Record<string, unknown>): boolean {
 export function normalizeModelRouteInput(raw: unknown): ModelRouteInputResult {
   const r = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
   if (hasSecretField(r)) {
-    return { ok: false, error: '不要把密钥放在模型路由里；请在「设置 → 登录配置」填写凭据，这里只填引用名' };
+    return { ok: false, error: '不要把密钥放在模型路由里；请在「设置 → Agent 账号」填写凭据，这里只填引用名' };
   }
 
   const agentId = String(r.agentId ?? '').trim();

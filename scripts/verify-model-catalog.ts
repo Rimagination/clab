@@ -193,6 +193,7 @@ function honestEmptySummary(catalogSrc: string): boolean {
   eq(isFreeModel({ cost: { input: 0, output: 0 } }), true, '判定：input/output 都为 0 才算免费');
   eq(isFreeModel({ cost: { input: 0, output: 0.1 } }), false, '判定：只有 input 为 0 不算免费');
   eq(isFreeModel({ cost: { input: 0.6, output: 2.2 } }), false, '判定：有价格即付费');
+  eq(isFreeModel({ cost: { input: 0 } }), null, '判定：缺少输出价格时不能当作免费');
   eq(isFreeModel({}), null, '判定：没有 cost 字段时返回 null（不猜）');
   eq(isFreeModel(undefined), null, '判定：条目缺失时返回 null（不猜）');
 
@@ -934,9 +935,10 @@ function honestEmptySummary(catalogSrc: string): boolean {
 
   const settingsSrc = read('src/components/SettingsPage.tsx');
   ok(
-    read('src/components/SettingsNavigation.tsx').includes("key: 'models'") &&
-      settingsSrc.includes("section === 'models'") && settingsSrc.includes('<ModelCatalogSettings'),
-    '刷新：设置页必须有「模型清单」分区并挂上组件'
+    read('src/components/SettingsNavigation.tsx').includes("'[data-model-catalog]'") &&
+      settingsSrc.includes("raw === 'models'") && settingsSrc.includes('data-native-models-tab') &&
+      settingsSrc.includes('nativeModels && (') && settingsSrc.includes('<ModelCatalogSettings'),
+    '刷新：账号与模型须提供本机模型页并支持原有链接'
   );
   ok(
     settingsSrc.includes('onModelsRefreshed'),
@@ -961,7 +963,7 @@ function honestEmptySummary(catalogSrc: string): boolean {
   // ② 名字列表有稳定钩子；③ 刷新后展开区缓存被作废，不能拿旧名字冒充新结果。
   ok(
     /\/api\/agents\/\$\{encodeURIComponent\(agentId\)\}\/models/.test(panelSrc) &&
-      panelSrc.includes("'/api/models'"),
+      panelSrc.includes("models?catalog=native") && panelSrc.includes("'/api/models'"),
     '展开：CLI 与 WorkBuddy 两条模型名接口都要接（与聊天菜单同源）'
   );
   ok(
@@ -1155,7 +1157,8 @@ function honestEmptySummary(catalogSrc: string): boolean {
   );
   ok(
     /const activeEffort = reasoning\?\.levels\.find\(level => level\.value === reasoningEffort\)/.test(chatInputSrc) &&
-      /activeEffort\?\.label \?\? t\('chat\.input\.default'\)/.test(chatInputSrc),
+      chatInputSrc.includes('label={activeEffort?.label}') &&
+      read('src/components/ModelSelectPopup.tsx').includes("const text = label ?? t('chat.input.default')"),
     'A62：档位表里没有的已存值显示成「默认」，不谎报一个其实不在表里的档位'
   );
 

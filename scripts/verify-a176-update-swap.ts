@@ -961,6 +961,11 @@ function scenarioE(): void {
     '当前版本更低 → 仍需展示回滚'
   );
   ok(
+    decideBootOutcome({ state: 'installer', version: '0.2.2.2', build: 3 }, '0.2.2.1', 2).kind === 'apply-failed' &&
+      decideBootOutcome({ state: 'installer', version: '0.2.2.2', build: 3 }, '0.2.2.2', 3).kind === 'resolved',
+    'EXE 覆盖成功后清理标记，取消或未完成时提示失败'
+  );
+  ok(
     decideBootOutcome({ state: 'failed', version: '1.0.9' }, '1.0.7').kind === 'apply-failed',
     '当前版本更低 → 仍需展示交接失败'
   );

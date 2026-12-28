@@ -26,6 +26,8 @@ import { locateClaudeSdk } from './claudeSdkLocator.js';
 import { activeRuntime } from './runtimeFiles.js';
 import { resolveVendorComponentBinary } from './vendorComponents.js';
 import { modeUnavailable, permissionSupportFor } from './permissions.js';
+import { fullAccessReply } from './toolPolicy.js';
+import { currentPermissionRules } from '../permission-rules.js';
 import { toAgentInfo, unknownStatus } from './types.js';
 // A160：Agent 自定义 Logo（用户上传）。映射在 data/agent-appearance.json，
 // 不改定义表 —— 恢复默认 = 删映射。
@@ -1057,7 +1059,28 @@ class AgentRegistry {
       }
       member.fallbackId = ctx.sharedProviderFallbackId;
     }
-    if (!ctx.signal?.aborted) yield* provider.send(ctx);
+    if (ctx.signal?.aborted) return;
+    // Intercept before projection, notifications and the replay buffer. Route
+    // the decision only to the provider that owns this exact request.
+    const seenRequests = new Set<string>();
+    for await (const event of provider.send(ctx)) {
+      if (event.type === 'permission_request') {
+        if (seenRequests.has(event.requestId)) continue;
+        seenRequests.add(event.requestId);
+        const reply = fullAccessReply(ctx, event, currentPermissionRules());
+        if (reply) {
+          if (!provider.resolvePermission?.(event.requestId, reply)) {
+            yield { type: 'error', message: `${provider.descriptor.name} 未接收本次工具审批，已停止执行。` };
+            return;
+          }
+          if (reply.behavior === 'deny') {
+            yield { type: 'note', level: 'warn', text: `已跳过「${event.toolName}」，操作受限或缺少明确的单次授权。` };
+          }
+          continue;
+        }
+      }
+      yield event;
+    }
   }
 
   private async *observeResponse(id: string, provider: AgentProvider, stream: AsyncIterable<AgentEvent>, signal?: AbortSignal): AsyncIterable<AgentEvent> {

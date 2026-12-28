@@ -54,7 +54,8 @@ function normalizeLimits(result?: RateLimitResponse): QuotaReading {
       ? balance
       : null;
     if (windows.length || credits !== null) {
-      pools.push({ id, name: snapshot?.limitName ?? null, windows, credits });
+      pools.push({ id, name: snapshot?.limitName ?? null, windows, credits, independent: id !== 'codex',
+        ...(id !== 'codex' && {models:[id]}) });
     }
   }
   return pools.length ? { state: 'available', pools } : { state: 'no-data' };
@@ -130,15 +131,22 @@ interface CheckedQuota {
 let cache: { value: CheckedQuota; expiresAt: number } | undefined;
 let inFlight: Promise<CheckedQuota> | undefined;
 
-export function readCodexQuota(refresh = false): Promise<CheckedQuota> {
+let lastAccount = '';
+export function readCodexQuota(refresh = false, accountId = ''): Promise<CheckedQuota> {
+  if (accountId !== lastAccount) {
+    cache = undefined;
+    inFlight = undefined;
+    lastAccount = accountId;
+  }
   if (inFlight) return inFlight;
   if (!refresh && cache && cache.expiresAt > Date.now()) return Promise.resolve(cache.value);
   inFlight = readRateLimits().catch((): QuotaReading => ({ state: 'read-failed' })).then(reading => {
     const now = Date.now();
     const value = { checkedAt: new Date(now).toISOString(), reading };
     const ttl = reading.state === 'available' ? 45_000 : 5_000;
-    cache = { value, expiresAt: now + ttl };
+    if (inFlight === task) cache = { value, expiresAt: now + ttl };
     return value;
-  }).finally(() => { inFlight = undefined; });
-  return inFlight;
+  }).finally(() => { if (inFlight === task) inFlight = undefined; });
+  const task = inFlight;
+  return task;
 }

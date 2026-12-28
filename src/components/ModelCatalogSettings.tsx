@@ -119,7 +119,7 @@ export function ModelCatalogSettings({ agents, onRefreshed }: ModelCatalogSettin
   // T6-1（b 方案）：行可展开。展开的行 id（null = 全部收起）。
   const [expanded, setExpanded] = useState<string | null>(null);
   // 目录接口只报条数，模型名走与聊天菜单同源的接口：WorkBuddy 用 /api/models，
-  // 其余 Agent 用 /api/agents/:id/models（都是只读，不会触发枚举）。
+  // 其余 Agent 显式请求本机目录，不展示聊天中绑定的共享服务或备用模型。
   // 展开时才拉一次，刷新后整块作废；epoch 防止刷新后旧请求写回新状态。
   const [details, setDetails] = useState<Record<string, DetailState>>({});
   const detailEpoch = useRef(0);
@@ -210,7 +210,7 @@ export function ModelCatalogSettings({ agents, onRefreshed }: ModelCatalogSettin
     const url =
       agentId === 'workbuddy'
         ? '/api/models'
-        : `/api/agents/${encodeURIComponent(agentId)}/models`;
+        : `/api/agents/${encodeURIComponent(agentId)}/models?catalog=native`;
     api
       .get(url)
       .then(async res => {
@@ -420,7 +420,7 @@ export function ModelCatalogSettings({ agents, onRefreshed }: ModelCatalogSettin
           </span>
         </Button>
         <span className="text-xs" style={{ color: 'var(--td-text-color-placeholder)' }}>
-          {t('settings.models.lastFetched', { time: relTime(data?.fetchedAt ?? 0, t) })}
+            {!!data?.fetchedAt && t('settings.models.lastFetched', { time: relTime(data.fetchedAt, t) })}
         </span>
       </div>
     </div>

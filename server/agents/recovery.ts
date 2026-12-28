@@ -12,13 +12,13 @@
  *      跑不通的 `xxx login`。
  */
 import { workbuddyState } from './wbProductProfile.js';
-import { modelRejected } from '../../shared/failed-turn.js';
+import { failureEvidence, modelRejected } from '../../shared/failed-turn.js';
 import { isNativeSessionMissingError } from '../../shared/diagnostics.js';
 
 /** 每个 Agent 的「怎么恢复」一句话。键与定义表 id 一致。 */
 const RECOVERY_HINTS: Record<string, string> = {
   workbuddy:
-    '点「去登录」在应用内完成一次授权（登录态独立保存，不影响桌面端）；也可在「设置 → 登录配置 → Agent API Key」填 CODEBUDDY_API_KEY',
+    '点「去登录」在应用内完成一次授权（登录态独立保存，不影响桌面端）；也可在「设置 → Agent 账号」填 CODEBUDDY_API_KEY',
   codex: '在 Codex 名片点「登录」，在浏览器中确认 OpenAI 账号。也可以填写 OPENAI_API_KEY。',
   gemini:
     '填写 Google AI Studio API Key。使用 Google 个人账号时，请通过 Antigravity 登录。',
@@ -28,16 +28,16 @@ const RECOVERY_HINTS: Record<string, string> = {
     '在 Claude Code 名片重新登录。使用 Claude Console 时可在名片填写 API Key。',
   hermes:
     '在 Hermes 名片点「登录」，选择服务商并配置模型，然后重新检测。',
-  cursor: '在 Cursor 名片点「登录」，或在「设置 → 登录配置 → Agent API Key」填 CURSOR_API_KEY。',
+  cursor: '在 Cursor 名片点「登录」，或在「设置 → Agent 账号」填 CURSOR_API_KEY。',
   qoder:
     '在 Clab 点「授权 CLI」，按 Qoder 的提示完成授权。',
   'qoder-cn':
     '在 Qoder CN 名片点「登录」，用国内账号完成授权。',
   doubao:
-    '在「设置 → 登录配置 → Agent API Key」填 ARK_API_KEY（或 DOUBAO_API_KEY）',
+    '在「设置 → Agent 账号」填 ARK_API_KEY（或 DOUBAO_API_KEY）',
   zcode: '在 ZCode 名片点「登录」，选择 Z.AI 或 BigModel。也可绑定共享模型。',
   kimicode:
-    '在「设置 → 登录配置 → Agent API Key」填 MOONSHOT_API_KEY（或 KIMI_API_KEY）；注意它和 Kimi Code 的登录态不通用',
+    '在「设置 → Agent 账号」填 MOONSHOT_API_KEY（或 KIMI_API_KEY）；注意它和 Kimi Code 的登录态不通用',
   pi: '在 Pi 名片点「登录」，再点「选择服务商」。也可以在 Clab 绑定共享模型。',
   antigravity:
     '在 Clab 通讯录中打开 Antigravity 名片并登录。',
@@ -88,13 +88,13 @@ function workbuddyRecoveryHint(): string {
     `当前接入 ${active?.productName ?? 'WorkBuddy'}（${active?.dataFolderName ?? '内置默认值'}）`,
   ];
   if (state.drift.length > 0) {
-    parts.push('检测到官方活跃配置与内置默认值不同，应用已自动跟随官方；若仍失败，请到「设置 → 登录配置 → WorkBuddy 产品版本」确认选中的是正在使用的那个版本');
+    parts.push('检测到官方活跃配置与内置默认值不同，应用已自动跟随官方；若仍失败，请到「设置 → Agent 账号 → WorkBuddy 产品版本」确认选中的是正在使用的那个版本');
   }
   if (state.profiles.length > 1) {
-    parts.push(`本机检测到 ${state.profiles.length} 个版本，可在「设置 → 登录配置 → WorkBuddy 产品版本」一键切换`);
+    parts.push(`本机检测到 ${state.profiles.length} 个版本，可在「设置 → Agent 账号 → WorkBuddy 产品版本」一键切换`);
   }
   parts.push(
-    '点「去登录」在应用内完成一次授权（登录态独立保存，不受桌面端影响，也不会覆盖桌面端登录）；也可在「设置 → 登录配置 → Agent API Key」填 CODEBUDDY_API_KEY'
+    '点「去登录」在应用内完成一次授权（登录态独立保存，不受桌面端影响，也不会覆盖桌面端登录）；也可在「设置 → Agent 账号」填 CODEBUDDY_API_KEY'
   );
   return parts.join('；');
 }
@@ -116,7 +116,7 @@ const NETWORK_RE =
  * 先判登录会把用户引去重登一个额度用尽的账号。
  */
 export function classifyFailure(message: string): FailureKind {
-  const text = message ?? '';
+  const text = failureEvidence(message ?? '');
   if (isNativeSessionMissingError(text)) return 'session-missing';
   if (modelRejected(text)) return 'unknown';
   if (QUOTA_RE.test(text)) return 'quota';

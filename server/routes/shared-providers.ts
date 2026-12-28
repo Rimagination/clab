@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import { bindProvider, changeBindings, cleanStalePiProviders, cleanStaleZcodeProviders, providerDraftConnection, providerSettings, providerSources, removeProvider, saveProvider, saveProviderFallback, sharedProviderForTest } from '../shared-providers.js';
+import { discoverProviders, bindProvider, changeBindings, cleanStalePiProviders, cleanStaleZcodeProviders, providerDraftConnection, providerSettings, providerSources, removeProvider, saveProvider, saveProviderFallback, sharedProviderForTest } from '../shared-providers.js';
 import { listProviderModels, testProvider, type ProviderTestDialect } from '../agents/providerTest.js';
 import { invalidateAllModelCaches } from '../model-cache.js';
 import { registry } from '../agents/registry.js';
@@ -25,6 +25,8 @@ export function registerSharedProviderRoutes(app: Express, refreshContact?: (pro
   };
   const root = '/api/shared-providers';
   app.get(root, run(() => providerSettings()));
+  app.get(root + '/sources', run(() => discoverProviders()));
+  app.post(root + '/sources/file', run(req => discoverProviders({ content: req.body?.content, format: req.body?.format })));
   app.get(root + '/sources/:source', run(req => providerSources(req.params.source)));
   app.post(root, run(req => saveProvider(req.body ?? {})));
   app.post(root + '/models', async (req, res) => {

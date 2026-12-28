@@ -207,17 +207,21 @@ export function SettingsPage({
   const credentialTarget = settingsParams.get('agent');
   const raw = settingsParams.get('section');
   const serviceLink = settingsParams.get('shared') === '1' || settingsParams.has('provider');
-  const requested = serviceLink ? 'providers' : raw === 'language' ? 'appearance' : raw === 'image' ? 'login' : raw || (credentialTarget ? 'login' : 'profile');
+  const requested = serviceLink ? 'providers' : raw === 'language' ? 'appearance' : raw === 'image' || raw === 'models' ? 'login' : raw || (credentialTarget ? 'login' : 'profile');
   const [providerView, resetProviderView] = useState(0);
   const current = sections.find(item => item.key === requested) ?? sections[0];
   const section = current.key;
+  const nativeModels = section === 'login' && raw === 'models';
   const [target, setTarget] = useState<{ section: SettingsSectionKey; selector: string }>();
   const [modifiedSend, setModifiedSend] = useState(modifierRequiredForSend);
   const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
   const setSection = (key: SettingsSectionKey, selector?: string) => {
     if (key === 'providers' && section === key) resetProviderView(i => i + 1);
     setTarget(selector ? { section: key, selector } : undefined);
-    if (key !== section || settingsParams.size > 1 || raw === 'image') setSettingsParams(key === 'profile' ? {} : { section: key });
+    if (key === 'login' && (selector === '[data-model-catalog]' || selector === '[data-model-route-settings]'))
+      setSettingsParams({ section: 'models' });
+    else if (key === 'providers' && selector === '[data-agent-sources]') setSettingsParams({ section: 'providers', sources: '1' });
+    else if (key !== section || settingsParams.size > 1 || raw === 'image' || nativeModels) setSettingsParams(key === 'profile' ? {} : { section: key });
     else if (!selector) panelScrollEl?.scrollTo(0, 0);
   };
   // 登录状态
@@ -355,7 +359,7 @@ export function SettingsPage({
 
   useLayoutEffect(() => {
     if (panelScrollEl) panelScrollEl.scrollTop = 0;
-  }, [section, panelScrollEl]);
+  }, [section, nativeModels, panelScrollEl]);
 
   // A search hit can be inside a disclosure, or arrive after an async settings request.
   useEffect(() => {
@@ -637,6 +641,16 @@ export function SettingsPage({
         <div ref={panelScrollRef} className="settings-scroll tc-scroll-fade"
           role="region" aria-labelledby="settings-heading" data-fade={panelOverflowing ? '1' : undefined}>
           <div className="settings-body" data-settings-panel={section}>
+        {section === 'login' && (
+          <div className="settings-purpose">
+            <div className="ms-tabs" role="group" aria-label={t(current.label)}>
+              <button type="button" aria-pressed={!nativeModels} onClick={() => setSection('login')}>{t('settings.accountTab')}</button>
+              <button type="button" data-native-models-tab aria-pressed={nativeModels}
+                onClick={() => setSettingsParams({ section: 'models' })}>{t('settings.section.models')}</button>
+            </div>
+            <p>{t(nativeModels ? 'settings.section.modelsHint' : 'settings.accountHint')}</p>
+          </div>
+        )}
 
         {section === 'profile' && <>
           <ProfilePanel />
@@ -751,12 +765,14 @@ export function SettingsPage({
 
         {section === 'providers' && (
           <SharedProviderSettings key={providerView} onSaved={onCredentialsSaved} onLogin={id => onViewAgent(id, 'login')}
-            targetId={settingsParams.get('provider')} />
+            initialSources={settingsParams.get('sources') === '1'} targetId={settingsParams.get('provider')} />
         )}
 
-        {section === 'login' && (
+        {section === 'login' && !nativeModels && (
           <div data-agent-credentials-section>
+            {raw === 'image' && <ImageSettings initiallyOpen />}
             <AgentCredentialSettings
+              key={credentialTarget}
               agents={registeredAgents}
               hiddenAgents={hiddenAgents}
               onViewAgent={onViewAgent}
@@ -767,7 +783,7 @@ export function SettingsPage({
                 : t(loginStatus.isLoggedIn ? 'settings.login.detected' : 'settings.login.notLoggedIn')}
               workbuddyContent={workbuddyContent}
             >
-              <ImageSettings initiallyOpen={raw === 'image'} />
+              {raw !== 'image' && <ImageSettings initiallyOpen={false} />}
             </AgentCredentialSettings>
           </div>
         )}
@@ -777,7 +793,7 @@ export function SettingsPage({
             「枚举到几条、上次什么时候、从哪来」摆出来，并给一个手动刷新 ——
             否则用户碰到「官方上新了但菜单里没有」时完全没有抓手。
             T1-1：内容区大标题取消；原挂在标题旁的 ⓘ 说明降为表格下方一行小字。 */}
-        {section === 'models' && (
+        {nativeModels && (
         <div className="space-y-8">
           <ModelCatalogSettings agents={registeredAgents} onRefreshed={onModelsRefreshed} />
           {/* 用户登记的自定义 provider/model 路由。保存/删除走事件总线

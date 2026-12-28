@@ -50,6 +50,8 @@ export interface ResolvedTraceItem extends TraceItem {
 }
 
 export interface ResolveTraceOptions {
+  /** Clab still has outstanding tool calls, even if the model has sent a progress note. */
+  pendingTools?: boolean;
   /** 这一轮是否仍在流式（决定 missing 与 open 哪个成立） */
   streaming: boolean;
   /**
@@ -138,7 +140,7 @@ function resolveOne(
   if (item.kind === 'tool') {
     if (real) completion = 'real';
     else if (!opts.streaming) completion = 'missing';
-    else if (hasFollowingEvent(items, index, opts.contentStarted)) completion = 'next-event';
+    else if (!opts.pendingTools && hasFollowingEvent(items, index, opts.contentStarted)) completion = 'next-event';
     else completion = 'open';
   } else {
     // 思考不是「步骤」，没有 next-event 兜底：没回结束就仍是进行中

@@ -73,7 +73,7 @@ export async function openComposerDrafts(dir: string) {
     return {
       entries: () => db.prepare('SELECT key, value FROM drafts').all().map(row => [row.key, row.value]),
       write(key: unknown, value: unknown) {
-        if (typeof key !== 'string' || !draftKey.test(key) || typeof value !== 'string') return false;
+        if (typeof key !== 'string' || (!draftKey.test(key) && key !== 'clab.skippedFailures.v1') || typeof value !== 'string') return false;
         try {
           if (value) save.run(key, value);
           else remove.run(key);

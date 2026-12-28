@@ -29,7 +29,7 @@ import { extname, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const ROOT = process.cwd();
-const DIST = join(ROOT, 'dist');
+const DIST = process.env.CLAB_TEST_WEB_DIR || join(ROOT, 'dist');
 const OUT = join(ROOT, '.render-check');
 import { resolveChromePath } from './lib/chrome.mjs';
 const CHROME = resolveChromePath();
@@ -374,7 +374,7 @@ console.log('\n[6] 设置页分区：互斥渲染 + 副标题跟着走');
   // A83–A95 又加了「关于与隐私」→ 7 个；A115 加了「我的资料」→ 8 个。
   // 按**显式标签表**断言而不是「有几项」——A37 已经证明按数量断言的探针
   // 每次加分区都会误报一次，而按标签断言只会漏掉「该在的没在」。
-  const NAV_LABELS = ['常规', '外观', '聊天与输入', '工作区', '账号与服务', '模型服务', '模型与路由', '记忆', '知识库', '权限与审批', '远程访问', '微信与协作', '关于与隐私'];
+  const NAV_LABELS = ['常规', '外观', '聊天与输入', '工作区', '已归档会话', 'Agent 账号与模型', '模型提供商', '记忆', '知识库', '权限与审批', '远程访问', '微信与协作', '实验室', '关于与隐私'];
   const navTexts = await page.locator('[data-settings-section]').allInnerTexts();
   const navCount = navTexts.length;
   const navOk =
@@ -404,15 +404,15 @@ console.log('\n[6] 设置页分区：互斥渲染 + 副标题跟着走');
   ok(sub1, '登录分区渲染的是登录内容');
 
   ok(await page.locator('[data-settings-section="agents"]').count() === 0, '提示词模板已移到输入框');
-  await page.locator('[data-settings-section="models"]').click();
+  await page.locator('[data-native-models-tab]').click();
   await page.waitForTimeout(300);
-  ok(await page.locator('[data-settings-panel="models"]').count() > 0, '切到「模型与路由」有内容');
-  ok(await page.locator('[data-settings-panel="login"]').count() === 0, '登录分区已卸载');
+  ok(await page.locator('[data-model-catalog]').count() > 0, '切到「模型列表」有内容');
+  ok(await page.locator('[data-agent-credentials-section]').count() === 0, '账号列表已卸载');
 
   // A37：分区说明从「导航项里的一行小字」改成 `title`（用户要求去掉组件内小字）。
   // 断言随之改读属性 —— 信息仍在，只是不再常驻占一行。
   const hint = await page.evaluate(() => {
-    const nav = document.querySelector('[data-settings-section="models"]');
+    const nav = document.querySelector('[data-settings-section="login"]');
     return nav?.getAttribute('title') ?? '';
   });
   ok(hint.includes('模型清单'), '分区说明保留在 title 上（A37：不再占一行）', hint);
@@ -422,7 +422,7 @@ console.log('\n[6] 设置页分区：互斥渲染 + 副标题跟着走');
   const jump = page.locator('[data-settings-jump]');
   await jump.waitFor();
   ok(!await page.locator('nav[aria-label="设置分区"]').isVisible(), '窄屏收起左侧竖导航');
-  ok(await jump.getAttribute('data-value') === 'models', '窄屏分区选择器保留当前分区');
+  ok(await jump.getAttribute('data-value') === 'login', '窄屏分区选择器保留当前分区');
   await jump.click();
   await page.locator('[role="option"][data-value="workspace"]').click();
   await page.locator('[data-pane-widths]').waitFor();

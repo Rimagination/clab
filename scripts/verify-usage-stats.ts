@@ -312,8 +312,9 @@ async function main() {
   // ============================================================ D. 源码契约
   section();
   // D1. done 事件契约：cost 是钱、tokens 是 token 数，不许互相冒充
-  has('server/agents/types.ts', "type: 'done'; durationMs?: number; cost?: number; tokens?: number",
-    'done 事件类型含 tokens');
+  has('server/agents/types.ts', "{ type: 'done' } & TurnUsageReport", 'done 事件携带用量回执');
+  const report = /interface TurnUsageReport\s*\{([^}]*)\}/.exec(src('shared/turn-usage.ts'))?.[1] ?? '';
+  for (const field of ['durationMs', 'cost', 'tokens']) ok(report.includes(field + '?: number'), '回执包含 ' + field);
   absent('server/agents/adapters/acp.ts', 'cost: typeof usage?.totalTokens',
     'ACP 不再把 totalTokens 塞进 cost（曾经的假数据来源）');
   has('server/agents/adapters/acp.ts', 'tokens: typeof usage?.totalTokens',
@@ -365,13 +366,14 @@ async function main() {
     '群聊 turn_done 挂载用量');
   has('src/components/ChatMessages.tsx', "import { formatUsage } from '../utils/formatUsage';",
     'ChatMessages 引入 formatUsage');
-  has('src/components/ChatMessages.tsx', 'data-usage={usageText}', '用量行带 data-usage 属性（可打靶）');
+  has('src/components/ChatMessages.tsx', 'data-usage={footerUsage}', '用量行带 data-usage 属性（可打靶）');
 
   // D5. 会话导出接线
-  has('src/App.tsx', "import { exportSessionToMarkdown } from './utils/exportSession';",
+  ok(/import \{[^}]*\bexportSessionToMarkdown\b[^}]*\} from '.\/utils\/exportSession'/.test(src('src/App.tsx')),
     'App 引入导出函数');
   has('src/App.tsx', 'onExport={handleExportSession}', 'ConversationList 接上导出');
-  has('src/components/ConversationList.tsx', 'label: \'导出为 Markdown\'', '右键菜单有导出项');
+  has('src/components/ConversationActions.tsx', "label: t('chat.actions.exportMarkdown')", '右键菜单有导出项');
+  has('src/i18n/zh.ts', "'chat.actions.exportMarkdown': '导出为 Markdown'", '中文导出菜单文案');
 
   // D6. 错误兜底接线
   has('src/main.tsx', "import { ErrorBoundary } from './components/ErrorBoundary';",
@@ -380,7 +382,7 @@ async function main() {
   ok(
     // BrowserRouter 在 A115 起带了 `useTransitions={false}`，写死 `<BrowserRouter>`
     // 会把它判成「没包住」—— 守的是嵌套顺序，不是标签字面量，所以属性要放过。
-    /<ErrorBoundary>[\s\S]*<BrowserRouter[^>]*>[\s\S]*<App \/>[\s\S]*<\/BrowserRouter>[\s\S]*<\/ErrorBoundary>/.test(
+    /function LocalizedApp\(\)[\s\S]*<App \/>[\s\S]*<ErrorBoundary>[\s\S]*<BrowserRouter[^>]*>[\s\S]*<LocalizedApp \/>[\s\S]*<\/BrowserRouter>[\s\S]*<\/ErrorBoundary>/.test(
       src('src/main.tsx')
     ),
     'ErrorBoundary 包在 Router/App 外层（崩了才兜得住）'

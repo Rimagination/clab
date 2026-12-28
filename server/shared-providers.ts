@@ -1,7 +1,9 @@
+import { endpoint, field } from './provider-validation.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { scanProviders, resolveDiscoveredProvider } from './provider-discovery.js';
 import { routeToValue } from '../shared/model-route.js';
 import { dataDirPath } from './paths.js';
 import { listProfiles, readSavedClaudeProfile } from './agent-credentials.js';
@@ -35,8 +37,8 @@ function write(store: Store) {
   } finally { fs.rmSync(tmp, { force: true }); }
 }
 
-function publicProvider({ id, name, baseUrl, protocol, model, authType, endpoints, contactModels, savedModels, disabledModels }: PrivateProvider): ProviderView {
-  return { id, name, baseUrl, protocol, model, authType, ...(endpoints && { endpoints }), ...(contactModels && { contactModels }),
+function publicProvider({ id, name, baseUrl, protocol, model, authType, endpoints, contactModels, savedModels, disabledModels, balanceQuery }: PrivateProvider): ProviderView {
+  return { id, name, baseUrl, protocol, model, authType, ...(balanceQuery && {balanceQuery}), ...(endpoints && { endpoints }), ...(contactModels && { contactModels }),
     ...(savedModels && { savedModels }), ...(disabledModels && { disabledModels }) };
 }
 
@@ -54,21 +56,7 @@ export const sharedProviderForTest = sharedProviderById;
 export function providerSettings(): ProviderSettings {
   const store = read();
   return { providers: store.providers.map(publicProvider), bindings: store.bindings, fallbackProviderId: store.fallbackProviderId,
-    fallbackModel: store.fallbackModel };
-}
-
-function field(value: unknown, label: string, max = 256): string {
-  if (typeof value !== 'string' || !value.trim() || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) throw new Error(label + '无效。');
-  return value.trim();
-}
-
-function endpoint(value: unknown) {
-  let url: URL;
-  try { url = new URL(field(value, '接入地址', 2048)); } catch { throw new Error('请填写完整的接入地址。'); }
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  if ((url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) || url.search || url.hash || url.username || url.password)
-    throw new Error('接入地址须使用 HTTPS 或本机 HTTP，且不能包含账号或查询参数。');
-  return url.href.replace(/\/+$/, '');
+    fallbackModel: store.fallbackModel, nativeOnly: store.nativeOnly };
 }
 
 function nativeClaudeSource(): (ProviderSource & { key: string }) | undefined {
@@ -116,6 +104,10 @@ function zcodeSources() {
   return results;
 }
 
+export function discoverProviders(file?: { content: unknown; format: unknown }) {
+  return scanProviders(read().providers, file);
+}
+
 export function providerSources(source: unknown): ProviderSource[] {
   if (source === 'claude') {
     const saved: ProviderSource[] = listProfiles('claude').profiles.flatMap(p => {
@@ -154,7 +146,10 @@ function extraEndpoints(value: unknown, primary: ProviderEndpoint, existing?: Pr
 function connection(input: Record<string, unknown>, old?: PrivateProvider): Omit<PrivateProvider, 'id' | 'model' | 'name'> {
   let source;
   if (!old && input.source) {
-    if (input.source === 'claude') {
+    if (input.source === 'discovered') {
+      source = resolveDiscoveredProvider(field(input.sourceId, '来源'));
+      if (source && (source.authType !== input.authType || source.key && input.key)) throw new Error('来源已变更，请重新选择。');
+    } else if (input.source === 'claude') {
       const p = readSavedClaudeProfile(field(input.sourceId, '来源'));
       source = { ...p, authType: p.authType ?? 'api-key', protocol: 'anthropic-messages' };
     } else if (input.source === 'claude-local' && input.sourceId === 'user-settings') {
@@ -231,6 +226,22 @@ export function saveProviderModels(id: string, input: Record<string, unknown>) {
   return publicProvider(provider);
 }
 
+export function validateBalanceQuery(base: string, value: unknown): ProviderView['balanceQuery'] {
+  if (value == null) return;
+  const { path, field, currency } = value as Record<string, unknown>;
+  if (typeof path !== 'string' || typeof field !== 'string' || !path.trim() && !field.trim()) {
+    if (path === '' && field === '') return;
+    throw new Error('请填写余额查询路径和数值字段。');
+  }
+  const origin = new URL(base);
+  if (origin.protocol !== 'https:' || path.length > 180 || !/^\/[\w.-]+(?:\/[\w.-]+)*\/?$/.test(path) ||
+      new URL(path, origin).pathname !== path || !/^[\w-]+(?:\.[\w-]+){0,9}$/.test(field) ||
+      field.length > 160 || (currency !== 'CNY' && currency !== 'USD')) {
+    throw new Error('余额查询仅支持同一 HTTPS 服务的绝对路径和以点分隔的 JSON 字段。');
+  }
+  return { path, field, currency };
+}
+
 export function saveProvider(input: Record<string, unknown>, id?: string) {
   const store = read();
   const old = id ? store.providers.find(p => p.id === id) : undefined;
@@ -241,6 +252,8 @@ export function saveProvider(input: Record<string, unknown>, id?: string) {
   const name = field(input.name, '名称', 80);
   const model = input.model === undefined || input.model === '' ? old?.model ?? '' : field(input.model, '模型');
   const provider: PrivateProvider = { id: old?.id ?? randomUUID(), name, ...config, model };
+  provider.balanceQuery = validateBalanceQuery(config.baseUrl, input.balanceQuery === undefined
+    ? (old?.baseUrl === config.baseUrl ? old.balanceQuery : undefined) : input.balanceQuery);
   if (old?.contactModels && !contactEndpoint(provider)) throw new Error('请先关闭直接对话，或保留一个兼容的接口。');
   const added = checkedModels(input.addModels ?? []);
   const active = [...new Set([model, ...(old ? activeModels(old) : []), ...added].filter(Boolean))];
@@ -266,9 +279,11 @@ export function removeProvider(id: string) {
   write(store);
 }
 
-function setBinding(store: Store, agent: string, providerId: unknown, model: unknown) {
+function setBinding(store: Store, agent: string, providerId: unknown, model: unknown, nativeOnly = false) {
   if (!Object.hasOwn(sharedProviderAgents, agent)) throw new Error('此 Agent 尚未接入共享配置。');
   const id = agent as SharedAgent;
+  if (store.nativeOnly?.includes(id)) store.nativeOnly = store.nativeOnly.filter(a => a !== id);
+  if (providerId === null && nativeOnly === true) (store.nativeOnly ??= []).push(id);
   if (providerId === null) delete store.bindings[id];
   else {
     const provider = store.providers.find(p => p.id === providerId);
@@ -322,7 +337,9 @@ export function changeBindings(changes: unknown, contact?: unknown, catalog?: { 
     const previous = store.bindings[agent];
     if ((previous?.providerId ?? null) !== change.previousId || (previous?.model ?? '') !== change.previousModel)
       throw new Error('绑定已变更，请重新打开模型服务后再试。');
-    setBinding(store, agent, change.providerId, change.model);
+    if (change.previousNativeOnly !== undefined && change.previousNativeOnly !== !!store.nativeOnly?.includes(agent))
+      throw new Error('模型来源已变更，请重新打开后再试。');
+    setBinding(store, agent, change.providerId, change.model, change.nativeOnly);
     agents.add(agent);
   }
   write(store);
@@ -366,7 +383,9 @@ export function fallbackProvider(agent: string): PrivateProvider | undefined {
   if (!Object.hasOwn(sharedProviderAgents, agent)) return;
   const store = read();
   const id = agent as SharedAgent;
-  if (store.bindings[id] || store.fallbackProviderId === null) return;
+  // OpenCode only uses external keys after an explicit binding. Old fallback rules
+  // must not silently enroll it when this adapter becomes available.
+  if (id === 'opencode' || store.nativeOnly?.includes(id) || store.bindings[id] || store.fallbackProviderId === null) return;
   const compatible = store.providers.flatMap(provider => {
     const route = endpointForAgent(id, provider);
     return route ? [{ ...provider, ...route }] : [];
@@ -403,6 +422,26 @@ export function sharedModelOptions(agent: string, provider: PrivateProvider) {
   return (provider.enabledModels ?? [provider.model]).filter(Boolean).map(name => ({
     modelId: sharedModelValue(agent, { ...provider, model: name }), name, providerName: provider.name,
   }));
+}
+
+/** Give just this standalone OpenCode process its own provider. The model alias
+ * keeps gateway IDs (including slashes) out of OpenCode's provider/model parser. */
+export function openCodeProviderModel(env: NodeJS.ProcessEnv, provider: SharedProviderWithSecret) {
+  if (provider.protocol !== 'openai-chat-completions') throw new Error('OpenCode 需要 Chat Completions 接口。');
+  let config;
+  try { config = JSON.parse(env.OPENCODE_CONFIG_CONTENT || '{}'); }
+  catch { throw new Error('无法读取 OpenCode 的临时配置，请检查 OPENCODE_CONFIG_CONTENT。'); }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('OpenCode 临时配置无效。');
+  const id = 'clab-' + randomUUID();
+  const keyEnv = 'CLAB_OPENCODE_PROVIDER_KEY';
+  config.providers = { ...config.providers, [id]: {
+    name: 'Clab', env: [keyEnv], package: '@opencode/ai/providers/openai-compatible',
+    settings: { baseURL: provider.baseUrl },
+    models: { selected: { name: 'Clab', modelID: provider.model } },
+  } };
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
+  env[keyEnv] = provider.key;
+  return id + '/selected';
 }
 
 export function boundModelValue(agent: string, requested?: string) {

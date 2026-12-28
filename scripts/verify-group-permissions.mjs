@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import express from 'express';
 import { AGENT_DEFS, RETIRED_AGENT_IDS } from '../server/agents/definitions.ts';
 import { registry } from '../server/agents/registry.ts';
+import { ensureAssistantSession, setAssistantSessionModel } from '../server/assistant-session.ts';
 import * as db from '../server/db.ts';
 import { registerChatRoutes } from '../server/routes/chat.ts';
 import { registerSessionRoutes } from '../server/routes/sessions.ts';
@@ -72,6 +73,7 @@ app.use(express.json());
 registerChatRoutes(app, { serverPort: null, port: 0 });
 registerSessionRoutes(app);
 const original = registry.get.bind(registry);
+const realStream = registry.stream.bind(registry);
 let piVersion;
 registry.get = id => {
   const agent = original(id);
@@ -446,6 +448,89 @@ try {
     }
   }
   console.log('PASS group native session matrix: ' + native + ' stateful, ' + (agents.length - native) + ' stateless');
+
+  // Exercise the real assistant route, registry and event stream. Only the
+  // provider transport is simulated, so no client, credentials or tools run.
+  registry.stream = realStream;
+  registry.validateCredentialOnce = () => {};
+  registry.ensureProbedInBackground = () => {};
+  registry.list = () => agents.map(id => registry.get(id)).filter(Boolean);
+  const owner = ensureAssistantSession().id;
+  const controllers = agents.filter(id => registry.canEnforce(id, full));
+  const options = ['allow_always', 'reject_once', 'allow_once'].map(kind => ({ id: kind, kind, label: kind }));
+  const approval = (toolName, input, extra = {}) => ({
+    type: 'permission_request', requestId: randomUUID(), toolName, input, options, ...extra,
+  });
+  async function assistantTurn(agentId, backgroundTurn = false) {
+    const res = await fetch(origin + '/api/chat', {
+      method: 'POST', headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: owner, agentId, requireExistingSession: true,
+        message: '检查项目中的示例文件', clientMessageId: randomUUID(), backgroundTurn }),
+    });
+    const body = await res.text();
+    assert.equal(res.status, 200, agentId + ' ' + body.slice(-400));
+    assert.doesNotMatch(body, /"type":"error"/, agentId + ' ' + body.slice(-450));
+    return body;
+  }
+  db.updateSession(owner, { permission_mode: full });
+  for (const id of controllers) {
+    setAssistantSessionModel(db.getSession(owner), { agentId: id });
+    assert.equal(db.getSession(owner).permission_mode, full);
+    const provider = registry.getProvider(id);
+    const replies = [];
+    const batch = [approval('Read', {file_path: 'sample.txt'}), approval('Edit', {file_path: 'sample.txt'}),
+      approval('Bash', {command: 'echo fixture'}, {permissionMode: full})];
+    provider.send = async function* (ctx) {
+      assert.equal(toolApprovalMode(ctx), full);
+      yield* batch;
+      yield batch[0];
+      yield { type: 'text', content: 'fixture result' };
+      yield { type: 'done' };
+    };
+    provider.resolvePermission = (key, reply) => { replies.push([key, reply.behavior, reply.optionId]); return true; };
+    const body = await assistantTurn(id);
+    assert.deepEqual(replies, batch.map(e => [e.requestId, 'allow', 'allow_once']), id + ' ' + body.slice(-350));
+    assert.doesNotMatch(body, /permission_request/);
+  }
+  assert.ok(controllers.includes('antigravity') && controllers.includes('codex'));
+  console.log('PASS full access across assistant controllers: ' + controllers.join(', '));
+
+  const controller = 'antigravity';
+  setAssistantSessionModel(db.getSession(owner), { agentId: controller });
+  const transport = registry.getProvider(controller);
+  const decisions = [];
+  transport.resolvePermission = (key, reply) => { decisions.push([key, reply.behavior, reply.optionId]); return true; };
+  const before = approval('Bash', {command: 'echo before'}, {permissionMode: 'default'});
+  const after = approval('Read', {file_path: 'after.txt'});
+  const permitted = approval('Bash', {command: 'echo allowed'});
+  const forbidden = approval('Bash', {command: 'rm -rf /'});
+  const permanent = approval('Edit', {file_path: 'fixture.txt'}, {options: options.slice(0, 2)});
+  const ambiguous = approval('Read', {file_path: 'sample.txt'}, {options: [...options, {...options[2], id: 'other'}]});
+  transport.send = async function* (ctx) {
+    assert.equal(toolApprovalMode(ctx), 'default');
+    yield before;
+    assert.equal(await patch(owner, full), 200);
+    assert.equal(toolApprovalMode(ctx), full);
+    yield before;
+    yield* [permitted, forbidden, permanent, ambiguous];
+    assert.equal(await patch(owner, 'default'), 200);
+    assert.equal(toolApprovalMode(ctx), 'default');
+    yield after;
+    yield { type: 'text', content: 'fixture result' };
+    yield { type: 'done' };
+  };
+  for (const background of [false, true]) {
+    db.updateSession(owner, { permission_mode: 'default' });
+    decisions.length = 0;
+    const stream = await assistantTurn(controller, background);
+    assert.deepEqual(decisions, [[permitted.requestId, 'allow', 'allow_once'],
+      ...[forbidden, permanent, ambiguous].map(e => [e.requestId, 'deny', 'reject_once'])]);
+    assert.equal(stream.split(before.requestId).length, 2);
+    assert.ok(stream.includes(after.requestId) && !stream.includes(permitted.requestId));
+    before.requestId = randomUUID();
+    after.requestId = randomUUID();
+  }
+  console.log('PASS foreground and background controller mode changes, manual requests, unsafe and ambiguous options');
 } finally {
   server.close();
 }

@@ -17,6 +17,7 @@ import type { Request, Response } from 'express';
 import { RunProjector, type RunMeta } from '../server/agents/projector.js';
 import { applyRunEvent, textOfBlocks, type Block } from '../shared/blocks.js';
 import type { AgentEvent } from '../server/agents/types.js';
+import { mapUpdate } from '../server/agents/adapters/acp.js';
 
 const failures: string[] = [];
 const checks = { total: 0 };
@@ -108,10 +109,13 @@ makeRun('rh-1');
   eq(serverText.length, 5000, '溢出前：服务端正文是 5000 字');
 
   const buffered = replayOf(runId, 0)!;
-  const oldest = buffered[0]?.seq ?? 1;
   const newest = buffered[buffered.length - 1]?.seq ?? 1;
-  ok(oldest > 500, '裁剪：缓冲已按 4096 上限裁剪', `oldest=${oldest}`);
-  eq(newest - oldest + 1, 4096, '裁剪：保留的正是最近 4096 条');
+  eq(buffered.map(e => e.type), ['run_start', 'snapshot'], '刷新后接回长任务，先恢复消息号，再交付完整快照');
+  const restored: Block[] = [];
+  for (const event of buffered) applyRunEvent(restored, event);
+  eq(textOfBlocks(restored).length, 5000, '刷新后长回复不丢字、不重复');
+  eq(replayOf(runId, newest - 4096)!.length, 4096, '裁剪：保留的正是最近 4096 条');
+  eq(replayOf(runId, newest - 4097)![0].type, 'snapshot', '更早的事件已滚出缓冲');
 
   const out = replayOf(runId, 1)!;
   ok(out[0].type === 'snapshot', '滚出缓冲：首条必须是全量快照', out[0].type);
@@ -125,6 +129,46 @@ makeRun('rh-1');
   for (const e of out) applyRunEvent(client, e);
   eq(textOfBlocks(client), serverText, '恢复正文：快照回放后与服务端原文完全一致');
   eq(textOfBlocks(client).length, 5000, '恢复正文：没有把缓冲增量重复加一遍（应为 5000 而不是 9096）');
+  const finish = p.finish('ok');
+  for (const e of [...finish.closes, finish.end]) publishRunEvent(e);
+  eq(replayOf(runId, 0)!.map(e => e.type), ['run_start', 'snapshot', 'run_end'], '长任务在重连时结束，仍能收到终态');
+}
+
+{
+  const clock = Date.now;
+  let now = clock();
+  const runId = 'rh-progress';
+  try {
+    Date.now = () => now;
+    runHub.create(runId);
+    const p = new RunProjector({ ...meta, runId }, () => now);
+    const emit = (e: AgentEvent) => p.push(e).forEach(publishRunEvent);
+    emit({ type: 'init', sessionId: meta.sessionId });
+    emit({ type: 'tool', id: 'a', name: 'Read' });
+    emit({ type: 'tool', id: 'b', name: 'Bash' });
+    emit({ type: 'tool_result', toolId: 'b', content: 'private result' });
+    const update = (status: string, text?: string) => {
+      const event = mapUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'a', status,
+        content: text && [{ type: 'content', content: { type: 'text', text } }] });
+      if (Array.isArray(event)) event.forEach(emit);
+      else if (event) emit(event);
+    };
+    update('in_progress', 'frame 10');
+    const last = now;
+    now += 90_000;
+    update('in_progress', 'frame 10');
+    update('in_progress');
+    emit({ type: 'raw', channel: 'heartbeat', payload: { ok: true } });
+    emit({ type: 'note', text: 'status' });
+    eq(runHub.progress(runId), { lastProgressAt: last, completed: 1, pending: 1, failed: 0, messageId: meta.messageId },
+      '并发步骤独立计数，原生心跳和提示不刷新真实进展，不返回工具内容');
+    update('in_progress', 'frame 20');
+    eq(runHub.progress(runId)?.lastProgressAt, now, '工具恢复回传后解除长时间无进展状态');
+    update('completed');
+    const step = p.blockList.find(b => b.type === 'tool' && b.toolId === 'a');
+    eq(step?.type === 'tool' && step.output, 'frame 20', 'ACP 快照替换旧输出，空完成通知保留最后输出');
+    runHub.publish(p.finish('ok').end);
+  } finally { Date.now = clock; }
 }
 
 // ============= 3. run 不存在 → null（调用方据此回 404） =============

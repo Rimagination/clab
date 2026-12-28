@@ -43,7 +43,7 @@ import type {
   PermissionDecision,
   SendContext,
 } from '../types.js';
-import { decideAcpToolAccess, toolApprovalMode } from '../toolPolicy.js';
+import { decideAcpToolAccess, singleUseOption, toolApprovalMode } from '../toolPolicy.js';
 import { evaluateToolCall } from '../permission-gate.js';
 import { currentPermissionRules } from '../../permission-rules.js';
 // 「该 Agent 永久」的落库查询（2026-11-12 变体 A）：命中即在弹卡前自动放行
@@ -1097,11 +1097,12 @@ export class AcpAdapter implements AgentProvider {
       // Names are for display only. Auto-replies must use an unambiguous,
       // protocol-declared single-use option, including for denials.
       const rawOptions = Array.isArray(params.options) ? params.options : [];
-      const once = (kind: 'allow_once' | 'reject_once') => options.find(option => {
-        if (option.kind !== kind) return false;
+      const once = (kind: 'allow_once' | 'reject_once') => {
+        const option = singleUseOption(options, kind);
+        if (!option) return;
         const matching = rawOptions.filter(raw => (raw?.optionId ?? raw?.id) === option.id);
-        return matching.length === 1 && matching[0].kind === kind;
-      });
+        if (matching.length === 1 && matching[0].kind === kind) return option;
+      };
       const reply = (option?: PermissionOption) => this.rpc?.respond(msg.id, {
         outcome: option ? { outcome: 'selected', optionId: option.id } : { outcome: 'cancelled' },
       });
@@ -1840,7 +1841,10 @@ export class AcpAdapter implements AgentProvider {
 
     // 按 id 精确回选；没带 id 就按行为找第一档；找不到一律 cancelled。
     // 绝不能「退回第一个选项」—— 服务端给的顺序里第一个可能是 reject。
-    const picked = selectAcpOption(pending.options, decision);
+    // A policy rejection with no unique single-use choice must never select reject_always.
+    const cancel = decision.behavior === 'deny' && !decision.optionId &&
+      (decision.reasonCode === 'rule_blocked' || decision.reasonCode === 'timeout');
+    const picked = cancel ? null : selectAcpOption(pending.options, decision);
     this.rpc.respond(
       pending.rpcId,
       picked
@@ -1919,10 +1923,18 @@ export function mapUpdate(update: Json): AgentEvent | AgentEvent[] | null {
     }
     case 'tool_call_update': {
       const status = String(update.status ?? '');
-      if (!['completed', 'failed', 'cancelled', 'canceled'].includes(status)) return null;
+      const toolId = String(update.toolCallId ?? '');
+      if (!['completed', 'failed', 'cancelled', 'canceled'].includes(status)) {
+        // ACP replaces the displayed tool content. Status-only events and
+        // identical snapshots must not renew the visible progress clock.
+        const text = typeof update.rawOutput === 'string' ? update.rawOutput : extractText(update.content);
+        if (!toolId || !text.trim()) return null;
+        return { type: 'tool_output', toolId, content: text.length > 4000 ? '…' + text.slice(-4000) : text, snapshot: true };
+      }
       const events: AgentEvent[] = [{
         type: 'tool_result',
-        toolId: String(update.toolCallId ?? ''),
+        toolId,
+        keepOutput: update.rawOutput == null && (!update.content || (Array.isArray(update.content) && !update.content.length)),
         content: stringifyToolOutput(update),
         isError: status !== 'completed',
       }];
@@ -1987,6 +1999,7 @@ function extractText(content: unknown): string {
   }
   if (content && typeof content === 'object') {
     const c = content as Json;
+    if (c.type === 'content') return extractText(c.content);
     if (c.type === 'text' && typeof c.text === 'string') return c.text;
     if (c.type === 'resource_link') return `[${c.name ?? c.uri ?? 'link'}]`;
   }

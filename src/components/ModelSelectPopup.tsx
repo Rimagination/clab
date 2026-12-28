@@ -29,7 +29,7 @@
 import { configuredModelExtras, displayModel, modelListKey, modelName, modelSourceHints, uniqueCatalogModels } from '../modelPresentation';
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Brain, Check, ChevronRight, Infinity as InfinityIcon, Zap, Info, PencilLine, Plus, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Brain, Check, ChevronRight, Infinity as InfinityIcon, Zap, Info, PencilLine, Network, RotateCcw } from 'lucide-react';
 import { Switch, Tooltip } from 'tdesign-react';
 import type { Model, CliConfiguredModel } from '../types';
 import { modelTagKind } from '../../shared/model-tag';
@@ -136,6 +136,11 @@ function tagStyle(tag: NonNullable<Model['tag']>): React.CSSProperties {
     : { color: 'var(--td-success-color)', backgroundColor: 'var(--td-success-color-1)' };
 }
 
+function priceGroup(m: Model) {
+  const tag = modelTagKind(m.tag);
+  return !tag ? 'unknown' : tag === 'paid' ? 'paid' : 'free';
+}
+
 export function ModelSelectPopup({
   agentId,
   models: rawModels,
@@ -163,9 +168,12 @@ export function ModelSelectPopup({
 }: ModelSelectPopupProps) {
   const { t } = useTranslation();
   const allModels = useMemo(() => uniqueCatalogModels(rawModels).map(displayModel), [rawModels]);
-  const configuredModels = useMemo(() => configuredModelExtras(rawModels, rawConfigured).map(m => ({
+  const [price, setPrice] = useState<'all' | 'free' | 'paid' | 'unknown'>('all');
+  const showPrices = agentId === 'opencode' && !readonly && allModels.some(m => m.enabled !== false && modelTagKind(m.tag));
+  const filter = showPrices && (price === 'all' || allModels.some(m => m.enabled !== false && priceGroup(m) === price)) ? price : 'all';
+  const configuredModels = useMemo(() => filter === 'free' || filter === 'paid' ? [] : configuredModelExtras(rawModels, rawConfigured).map(m => ({
     ...m, label: modelName(m.id, m.label),
-  })), [rawModels, rawConfigured]);
+  })), [rawModels, rawConfigured, filter]);
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const effortTrackRef = useRef<HTMLDivElement>(null);
@@ -177,10 +185,10 @@ export function ModelSelectPopup({
   const [dragPosition, setDragPosition] = useState<number | null>(null);
   const showReasoning = (reasoningView ?? localReasoning) && !!reasoning;
   const models = useMemo(() => {
-    const enabled = allModels.filter(model => model.enabled !== false);
+    const enabled = allModels.filter(model => model.enabled !== false && (filter === 'all' || priceGroup(model) === filter));
     if (inheritLabel && !readonly) enabled.unshift({ modelId: '', name: inheritLabel });
     return enabled;
-  }, [allModels, inheritLabel, readonly]);
+  }, [allModels, inheritLabel, readonly, filter]);
   const visibleCount = models.length + (readonly ? 0 : configuredModels.length);
   const sources = useMemo(() => modelSourceHints(models, readonly ? [] : configuredModels), [models, configuredModels, readonly]);
   const selectedKey = modelListKey(readonly ? currentId || '' : value);
@@ -534,7 +542,7 @@ export function ModelSelectPopup({
         </section>
       ) : <>
       {/* ── 标题栏 ── */}
-      <QuotaHint agentId={agentId} />
+      <QuotaHint agentId={agentId} model={readonly ? currentId : value} />
       {!inline && <div
         className="flex shrink-0 items-center gap-1.5 px-3 py-2.5"
         style={{ borderBottom: '1px solid var(--tc-divider)' }}
@@ -559,6 +567,20 @@ export function ModelSelectPopup({
         </span>
       </div>}
 
+      {showPrices && !manual && <div className="shrink-0 px-2 py-1" data-model-prices>
+        <div className="flex flex-wrap gap-1">
+          {(['all', 'free', 'paid', 'unknown'] as const).map(group =>
+            (group === 'all' || allModels.some(m => m.enabled !== false && priceGroup(m) === group)) &&
+            <button type="button" key={group} data-price={group} aria-pressed={filter === group}
+              className="rounded-md px-2 py-1 text-caption hover:bg-[var(--tc-fill-hover)]"
+              style={filter === group ? {backgroundColor: 'var(--td-bg-color-component)', fontWeight: 600} : undefined}
+              onClick={() => { setPrice(group); listRef.current?.scrollTo(0, 0); }}>
+              {t(group === 'all' ? 'chat.input.priceAll' : group === 'paid' ? 'chat.input.pricePaid'
+                : group === 'free' ? 'chat.input.priceFree' : 'chat.input.priceUnknown')}
+            </button>)}
+        </div>
+        <p className="px-1 py-1 text-caption text-[var(--td-text-color-secondary)]">{t('chat.input.priceNote')}</p>
+      </div>}
       <div ref={listRef} data-model-popup-list="" className="min-h-0 flex-1 overflow-y-auto"
         style={{ maxHeight: LIST_MAX_HEIGHT }}>
       {!inline && !manual && visibleCount === 0 && (
@@ -870,7 +892,7 @@ export function ModelSelectPopup({
           )}
           <button type="button" data-model-popup-add={!readonly && !manual ? '' : undefined} data-model-popup-configure
             onClick={onAddModel} className="flex items-center gap-1.5 rounded-lg px-2 py-2 text-body hover:bg-[var(--tc-fill-hover)]">
-            <Plus size={14} aria-hidden="true" />
+            <Network size={14} aria-hidden="true" />
             {t('chat.input.configureSharedModels')}
           </button>
         </div>

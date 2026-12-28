@@ -13,15 +13,26 @@ try {
   const { saveCredential } = await import('../server/agent-credentials.js');
   const { bindProvider, boundProvider, fallbackProvider, providerForTurn, providerSettings, providerSources, removeProvider,
     saveProvider, saveProviderFallback, sharedModelValue, sharedModelOptions, boundModelValue, dshProviderPatch, zcodeProviderFile, zcodePersonalProviderFile, sharedProviderForTest,
-    changeBindings, providerDraftConnection, saveProviderModels,
+    changeBindings, providerDraftConnection, saveProviderModels, openCodeProviderModel,
     piProviderFile, cleanStalePiProviders } = await import('../server/shared-providers.js');
   const { readZcodeModels } = await import('../server/agents/agentConfigModels.js');
   const { encodeZcodeModelId, parseZcodeModelId, ZCODE_NATIVE_MODEL } = await import('../shared/zcode-model.js');
   const { acceptsProvider, sharedProviderProtocols } = await import('../shared/shared-providers.js');
   const { claudeProfileEnv } = await import('../server/agents/claudeCredentials.js');
   const secret = 'fixture-private-key';
-  const { serviceCatalog, popularServices } = await import('../src/serviceCatalog.js');
+  const { serviceCatalog, popularServices, discoveredService } = await import('../src/serviceCatalog.js');
   const brands = serviceCatalog(key => key);
+  const display = (name: string, baseUrl: string) => discoveredService(brands, { name, baseUrl });
+  for (const name of ['deepseek', 'api.deepseek.com']) {
+    const result = display(name, 'https://api.deepseek.com/anthropic');
+    assert.equal(result.name, 'DeepSeek');
+    assert.equal(result.alias, undefined);
+  }
+  assert.equal(display('openrouter', 'https://openrouter.ai/api/v1').name, 'OpenRouter');
+  assert.equal(display('minimax', 'https://api.minimaxi.com/anthropic').name, 'MiniMax');
+  assert.equal(display('OpencodeGo', 'https://opencode.ai/zen/go/v1').name, 'OpenCode Go');
+  assert.equal(display('个人账户', 'https://api.deepseek.com/anthropic').alias, '个人账户');
+  assert.equal(display('my-gateway', 'https://api.deepseek.com.example/v1').name, 'my-gateway');
   const ids = new Set(brands.map(p => p.id));
   assert.equal(ids.size, brands.length);
   assert.ok(popularServices.length <= 12 && popularServices.every(id => ids.has(id)));
@@ -96,6 +107,37 @@ try {
   assert.ok(!JSON.stringify(gateway).includes(secret));
   assert.throws(() => saveProvider({ ...gateway, endpoints: [...gateway.endpoints!, ...gateway.endpoints!] }, gateway.id));
   removeProvider(gateway.id);
+  const [primary, ...alternates] = brands.find(p => p.id === 'mimo')!.methods[0].routes;
+  const mimo = saveProvider({ ...primary, endpoints: alternates, name: 'MiMo', key: secret, model: 'gateway/mimo' });
+  assert.equal(endpointForAgent('codex', mimo), undefined);
+  assert.equal(endpointForAgent('opencode', mimo)?.baseUrl, 'https://api.xiaomimimo.com/v1');
+  const deepseek = brands.find(p => p.id === 'deepseek')!.methods[0].routes;
+  assert.equal(endpointForAgent('codex', deepseek[0])?.baseUrl, 'https://api.deepseek.com');
+  assert.equal(endpointForAgent('codex', { ...deepseek[0], endpoints: [] }), undefined);
+  saveProviderFallback(mimo.id);
+  assert.equal(fallbackProvider('opencode'), undefined);
+  const original = { agent: 'opencode', previousId: null, previousModel: '', previousNativeOnly: false };
+  changeBindings([{ ...original, providerId: mimo.id }]);
+  const env: NodeJS.ProcessEnv = { OPENCODE_CONFIG_CONTENT: '{"providers":{"old":{}}}' };
+  const [alias, modelAlias] = openCodeProviderModel(env, providerForTurn('opencode')!).split('/');
+  const openCodeConfig = JSON.parse(env.OPENCODE_CONFIG_CONTENT!);
+  assert.deepEqual(openCodeConfig.providers.old, {});
+  assert.equal(openCodeConfig.providers[alias].models[modelAlias].modelID, 'gateway/mimo');
+  assert.equal(openCodeConfig.providers[alias].settings.baseURL, primary.baseUrl);
+  assert.equal(env[openCodeConfig.providers[alias].env[0]], secret);
+  assert.ok(!env.OPENCODE_CONFIG_CONTENT!.includes(secret));
+  assert.throws(() => openCodeProviderModel({ OPENCODE_CONFIG_CONTENT: '[' }, providerForTurn('opencode')!));
+  changeBindings([{ ...original, previousId: mimo.id, providerId: null, nativeOnly: true }]);
+  assert.equal(providerForTurn('opencode'), undefined);
+  assert.throws(() => changeBindings([{ ...original, providerId: mimo.id }]), /来源已变更/);
+  assert.equal(fallbackProvider('pi')?.id, mimo.id);
+  const piSource = { agent: 'pi', providerId: null, previousId: null, previousModel: '' };
+  changeBindings([{ ...piSource, nativeOnly: true }]);
+  assert.equal(fallbackProvider('pi'), undefined);
+  changeBindings([{ ...piSource, nativeOnly: false, previousNativeOnly: true }]);
+  assert.equal(fallbackProvider('pi')?.id, mimo.id);
+  saveProviderFallback(null);
+  removeProvider(mimo.id);
   const address = 'https://fixture.example/anthropic';
   saveCredential('claude', { name: 'source', baseUrl: address, key: secret, model: 'alpha', authType: 'bearer' });
   const [source] = providerSources('claude');
@@ -628,6 +670,94 @@ try {
   assert.equal(anthropicCall.authorization, 'Bearer fixture-test-key');
   assert.equal(anthropicCall.xApiKey, undefined);
   await new Promise<void>(resolve => server.close(() => resolve()));
+  // Cross-agent discovery must work without calling any provider or reading the user's real profiles.
+  const { discoverProviders } = await import('../server/shared-providers.js');
+  for (const key of Object.keys(process.env)) if (key.endsWith('_BASE_URL')) delete process.env[key];
+  Object.assign(process.env, {
+    CODEX_HOME: path.join(dir, '.codex'), XDG_CONFIG_HOME: path.join(dir, '.config'), XDG_DATA_HOME: path.join(dir, '.local/share'),
+    OPENCODE_CONFIG_DIR: path.join(dir, '.config/opencode'), OPENCODE_CONFIG: '', PI_CODING_AGENT_DIR: path.join(dir, '.pi/agent'),
+    QWEN_HOME: path.join(dir, '.qwen'), QODER_CONFIG_DIR: path.join(dir, '.qoder'), TEST_PROVIDER_API_KEY: secret,
+  });
+  function configFile(file: string, value: unknown) {
+    const target = path.join(dir, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, typeof value === 'string' ? value : JSON.stringify(value));
+  }
+  configFile('.codex/config.toml', [
+    'model_provider = "other"', 'model = "other-coder"', '[model_providers.other]',
+    'name = "DeepSeek"', 'base_url = "https://api.deepseek.com"', 'env_key = "TEST_PROVIDER_API_KEY"',
+    'wire_api = "responses"', '[model_providers.official]', 'requires_openai_auth = true',
+    'base_url = "https://subscription.invalid"', 'env_key = "TEST_PROVIDER_API_KEY"',
+  ].join('\n'));
+  const ocFile = '.config/opencode/opencode.jsonc';
+  const ocData = {
+    providers: {
+      mimo: { package: '@opencode/ai/providers/openai-compatible', settings: {baseURL:'https://api.xiaomimimo.com/v1'},
+        models: { alias: {modelID:'mimo-1'}, 'mimo-2': {} } },
+      signIn: { settings: {baseURL:'https://oauth.invalid'}, models: { premium: {} } },
+    },
+    provider: { other: { npm:'@ai-sdk/anthropic', options: {baseURL:'https://other.example/anthropic', apiKey:secret}, models:{'claude-a':{}} } },
+  };
+  configFile(ocFile, '// fixture\n' + JSON.stringify(ocData));
+  configFile('.local/share/opencode/auth.json', {mimo:{type:'api',key:secret},signIn:{type:'oauth',access:'private-login'}});
+  configFile('.pi/agent/models.json',{providers:{
+    backup:{baseUrl:'https://api.xiaomimimo.com/v1',api:'openai-completions',apiKey:secret,models:[{id:'mimo-3'}]},
+    second:{baseUrl:'https://api.xiaomimimo.com/v1',api:'openai-completions',apiKey:'separate-key',models:[{id:'mimo-4'}]},
+  }});
+  configFile('.kimi/config.toml','[providers.x]\ntype="openai_legacy"\nbase_url="https://kimi.example/v1"\napi_key="fixture-private-key"\n[models.f]\nprovider="x"\nmodel="model-f"');
+  configFile('.dsh/profiles/desktop/cordis.patch.yml','- id: llm-pi-ai\n  config:\n    providers:\n      mine:\n        api: openai-completions\n        baseURL: https://harness.example/v1\n        apiKeyEnv: TEST_PROVIDER_API_KEY\n        models: [{id: harness-test}]');
+  configFile('.qoder/settings.json', '{invalid');
+  configFile('.codebuddy/models.json', [{url:'https://buddy.example/v1/chat/completions',id:'custom-id',apiKey:secret}]);
+  configFile('.gemini/.env','GEMINI_API_KEY=fixture-private-key\nGOOGLE_GEMINI_BASE_URL=https://gemini.example');
+  const before = JSON.stringify(providerSettings());
+  const discovery = discoverProviders();
+  assert.equal(JSON.stringify(providerSettings()), before);
+  assert(discovery.unreadable.includes('Qoder'));
+  assert(!/private-login|fixture-private-key|separate-key|oauth.invalid|subscription.invalid/.test(JSON.stringify(discovery)));
+  const named = (name: string) => discovery.sources.find(p => p.origins?.includes(name))!;
+  assert.equal(named('Codex').protocol, 'openai-responses');
+  assert.equal(named('Codex').model, 'other-coder');
+  assert.equal(named('Kimi Code').model, 'model-f');
+  assert.equal(named('DeepSeek Harness').model, 'harness-test');
+  assert.equal(named('CodeBuddy').baseUrl, 'https://buddy.example/v1');
+  assert.equal(named('Gemini').protocol, 'gemini');
+  const found = discovery.sources.find(p => p.origins?.includes('OpenCode') && p.origins.includes('Pi'))!;
+  assert.deepEqual([found.model,...found.savedModels!], ['mimo-1','mimo-2','mimo-3']);
+  assert.equal(discovery.sources.filter(p => p.baseUrl === found.baseUrl).length, 2);
+  assert.throws(() => providerDraftConnection({ ...found, baseUrl:'https://elsewhere.invalid' }));
+  assert.equal(providerDraftConnection(found).key, secret);
+  const fromDiscovery = saveProvider({ ...found, model: undefined, addModels: [found.model, ...found.savedModels!] });
+  assert.equal(discoverProviders().sources.find(p=>p.sourceId===found.sourceId)?.existingId,fromDiscovery.id);
+  configFile('.local/share/opencode/auth.json', {mimo:{type:'api',key:'updated-key'}});
+  const changed = discoverProviders().sources.find(p => p.origins?.includes('OpenCode') && p.model === 'mimo-1')!;
+  configFile('.local/share/opencode/auth.json', {mimo:{type:'api',key:'rotated-key'}});
+  assert.throws(() => providerDraftConnection(changed), /不存在|变更/);
+  const fileSources = discoverProviders({ format:'json', content:JSON.stringify({providers:{
+    byok:{apiKey:secret,baseURL:'https://my.example/v1',models:['choose-me']},
+    ref:{env_key:'TEST_PROVIDER_API_KEY',baseURL:'https://ref.example/v1'},
+    cmd:{apiKey:'!never-run',baseUrl:'https://command.example/v1'},
+  }})});
+  assert.equal(fileSources.sources.length,3);
+  assert.equal(providerDraftConnection(fileSources.sources[0]).key,secret);
+  for(const ref of fileSources.sources.slice(1)) {
+    assert(ref.needsKey);
+    assert.throws(()=>providerDraftConnection(ref));
+    assert.equal(providerDraftConnection({...ref,key:'provided-key'}).key,'provided-key');
+  }
+  assert(!JSON.stringify(fileSources).includes(secret));
+  const aliases = discoverProviders({ format: 'json', content: JSON.stringify([
+    { baseUrl: 'https://api.deepseek.com', apiKey: secret, model: 'one' },
+    { baseUrl: 'https://api.deepseek.com/v1', apiKey: secret, model: 'two' },
+    { baseUrl: 'https://private.example', apiKey: secret, model: 'three' },
+    { baseUrl: 'https://private.example/v1', apiKey: secret, model: 'four' },
+  ]) }).sources;
+  assert.equal(aliases.length, 3);
+  assert.deepEqual(aliases[0].savedModels, ['two']);
+  const savedAlias = saveProvider({ ...aliases[0] });
+  const again = discoverProviders({ format: 'env', content: 'OTHER_BASE_URL=https://api.deepseek.com\nOTHER_API_KEY=' + secret });
+  assert.equal(again.sources[0].existingId, savedAlias.id);
+  assert.throws(()=>discoverProviders({format:'json',content:'{"apiKey":"fixture-private-key",'}),e=>!String(e).includes(secret));
+  console.log('通过：本机来源发现、跨 Agent 去重、密钥隔离、文件导入、原登录隔离、配置变更保护。');
   console.log('通过：双向来源导入、两个 Agent 共用、独立模型、轮换、掩码、协议限制、解除绑定、原账号恢复、临时文件清理和连接测试协议。');
 } finally {
   (await import('../server/db.js')).default.close();

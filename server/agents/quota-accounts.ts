@@ -92,13 +92,13 @@ function qoderPool(id: string, name: string, payload: any, quota: any) {
     ?? (used !== null && total !== null ? total - used : null);
   if (total === null || total <= 0 || left === null) return [];
   const window = quotaWindow(100 * left / total, null, payload?.nextResetAt ?? payload?.next_reset_at, name);
-  return window ? [{ id, name, windows: [window], credits: String(Math.max(0, Math.min(total, left))) }] : [];
+  return window ? [{ id, name, independent:true, windows: [window], credits: String(Math.max(0, Math.min(total, left))) }] : [];
 }
 
-export async function readQoderQuota(cn: boolean): Promise<QuotaReading> {
+export async function readQoderQuota(cn: boolean, passive = false): Promise<QuotaReading> {
   // Global and CN sessions are separate; never send a credential to the other realm.
   const cookie = cn ? process.env.QODER_CN_USAGE_COOKIE : process.env.QODER_USAGE_COOKIE;
-  if (!cookie?.trim()) return readQoderCliQuota(cn);
+  if (!cookie?.trim()) return passive ? {state:'no-data'} : readQoderCliQuota(cn);
   const origin = cn ? 'https://qoder.com.cn' : 'https://qoder.com';
   const headers = {
     Cookie: cookie.trim(), Accept: 'application/json', Origin: origin, Referer: origin + '/account/usage',

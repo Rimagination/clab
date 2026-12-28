@@ -120,7 +120,7 @@ async function readTranscript(filename: string, agent: string, fallbackId: strin
       : agent === 'pi' ? row.message
       : row.type === 'message' ? row : row.type === 'user' || row.type === 'assistant' ? row.message : null;
     if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue;
-    if (message.role === 'assistant' && agent !== 'codex' && agent !== 'workbuddy') receipts.assistant(agent, message);
+    if (message.role === 'assistant' && agent !== 'codex' && agent !== 'workbuddy') receipts.assistant(agent, message, row.requestId);
     const content = textPart(message.content);
     if (!content || /^(?:<environment_context>|<system-reminder>|<local-command-caveat>|# AGENTS\.md instructions|<user_instructions>)/.test(content)) continue;
     const time = typeof row.timestamp === 'number' ? row.timestamp : Date.parse(row.timestamp);
@@ -177,7 +177,7 @@ export async function importAgentHistories(usageOnly = false, initialize = false
           const version = `${file.size}:${file.mtimeMs}`;
           const bill = nativeBill(agent, id, os.homedir(), undefined,
             agent === 'workbuddy' ? path.dirname(relative) : undefined);
-          const receiptVersion = agent === 'pi' ? version : `v2:${version}:${bill.version ?? ''}`;
+          const receiptVersion = agent === 'pi' ? version : `${agent === 'codex' || agent === 'claude' ? 'v3' : 'v2'}:${version}:${bill.version ?? ''}`;
           const marker = `agent-transcript:${createHash('sha1').update(filename).digest('hex')}`;
           const current = known && (compressed || initialize || getMeta(marker) === version);
           if ((current || usageOnly) && receiptsCurrent(expected, receiptVersion)) {

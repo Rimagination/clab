@@ -26,12 +26,15 @@ export class QuotaHistory {
           (key.startsWith(prefix) && group.reading.state !== 'available')) this.history.delete(key);
     }
     if (group.reading.state !== 'available') return;
-    for (const pool of group.reading.pools) for (const [index, window] of pool.windows.entries()) {
+    const seen = new Set<string>();
+    for (const pool of group.reading.pools) for (const window of pool.windows) {
       const value = window.remainingPercent;
       const reset = Date.parse(window.resetsAt ?? '');
       if (window.boundary === 'expires' || !(reset > checked) || !Number.isFinite(value) || value < 0 || value > 100) continue;
-      const key = prefix + JSON.stringify([group.accountLabel, group.source, pool.id, window.durationMinutes,
-        window.label, index, reset]);
+      const key = prefix + JSON.stringify([group.accountId ?? group.accountLabel, group.source, pool.id,
+        window.id ?? window.label, window.durationMinutes, reset]);
+      if (seen.has(key)) continue;
+      seen.add(key);
       let samples = this.history.get(key) ?? [];
       const last = samples[samples.length - 1];
       if (last && checked < last.at) continue;

@@ -78,7 +78,7 @@ try {
     return String(url).endsWith('latest.json') ? Response.json(current) : new Response(null, { status: 404 });
   };
   assert.deepEqual(await fetchManifest(host + 'latest.json'), current);
-  assert.deepEqual(urls, ['latest-v3.json', 'latest-v2.json', 'latest.json'].map(name => host + name));
+  assert.deepEqual(urls, ['latest-v4.json', 'latest-v3.json', 'latest-v2.json', 'latest.json'].map(name => host + name));
   const split = Math.floor(bytes.length / 3);
   globalThis.fetch = async () => ok(bytes.subarray(0, split));
   await assert.rejects(run, failure('network'));

@@ -174,9 +174,28 @@ export function planHint(method: ServiceMethod, t: Translate) {
   }
 }
 
-export function brandForUrl(catalog: ServiceBrand[], url: string) {
+function serviceForUrl(catalog: ServiceBrand[], url: string) {
   const base = url.replace(/\/+$/, '');
-  return catalog.find(brand => brand.methods.some(method => method.routes.some(r =>
-    r.baseUrl === base || (r.protocol === 'anthropic-messages' && r.baseUrl + '/v1' === base) ||
-    (r.baseUrl === base + '/v1' && new URL(r.baseUrl).origin === base))));
+  for (const brand of catalog) {
+    const method = brand.methods.find(m => m.routes.some(r =>
+      r.baseUrl === base || (r.protocol === 'anthropic-messages' && r.baseUrl + '/v1' === base) ||
+      (r.baseUrl === base + '/v1' && new URL(r.baseUrl).origin === base)));
+    if (method) return { brand, method };
+  }
+}
+
+export function brandForUrl(catalog: ServiceBrand[], url: string) {
+  return serviceForUrl(catalog, url)?.brand;
+}
+
+/** Presentation only. Never infer a brand from a model name or change the selected endpoint. */
+export function discoveredService(catalog: ServiceBrand[], source: { name: string; baseUrl: string }) {
+  const matched = serviceForUrl(catalog, source.baseUrl);
+  if (!matched) return { name: source.name };
+  const { brand, method } = matched;
+  const name = method.plan ? brand.name + ' ' + method.plan : brand.name;
+  const normalize = (s: string) => s.toLowerCase().replace(/[\s_.-]+/g, '');
+  const generic = [new URL(source.baseUrl).hostname, brand.id, brand.name, method.key, name]
+    .some(label => normalize(label) === normalize(source.name));
+  return { brand, name, alias: generic ? undefined : source.name };
 }

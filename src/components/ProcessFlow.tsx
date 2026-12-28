@@ -20,6 +20,7 @@ import { buildTraceRows, commandPreview, stepRows } from '../trace/rows';
 import type { StepCompletion } from '../trace/fold';
 import { liveToolLabel } from '../trace/stepSummary';
 import { useTranslation, type MessageKey } from '../i18n';
+import { isQuietRun, type BackgroundTask } from '../hooks/useBackgroundTasks';
 import { AnswerMarkdown, TraceMarkdown } from './AnswerMarkdown';
 import '../trace/processFlow.css';
 import { flowIcon, isWaitingTool, SHELL_TOOL_NAMES } from '../trace/icons';
@@ -104,13 +105,22 @@ function detailOfEdit(hunks: DiffHunk[]): { kind: 'add' | 'del' | 'ctx'; text: s
   return lines;
 }
 
+/** Only the phase text changes key. The timer, disclosure and live region stay mounted. */
+export function StreamPhaseText({ text, moving = true }: { text: string; moving?: boolean }) {
+  return <span className="tc-phase-slot" aria-live="polite" aria-atomic="true">
+    <span key={text} className="tc-phase-text" data-phase-moving={moving || undefined}>{text}</span>
+  </span>;
+}
+
 export interface ProcessFlowProps {
   /** 一整轮的块（含思考 / 旁白 / 工具 / 答案文本）——参考页口径：一轮就是一条流 */
   blocks: readonly Block[];
+  pendingTools?: ReadonlySet<string>;
   isStreaming?: boolean;
   memberName?: string;
   renderSupplement: (block: Block, index: number) => React.ReactNode;
   reconnecting?: boolean;
+  activeRun?: BackgroundTask;
   startedAt?: number;
   /**
    * 服务端 run_end 盖章的整轮时长（S1-2 单口径）。回合结束后时钟优先用它——
@@ -133,7 +143,7 @@ type TimelineEntry = { kind: 'text'; id: string; text: string; answer: boolean }
 };
 
 /** Split on visible content so images and files keep their place outside the disclosure. */
-function timelineOf(blocks: readonly Block[], streaming: boolean) {
+function timelineOf(blocks: readonly Block[], streaming: boolean, pendingTools: boolean) {
   const progress: TimelineEntry[] = [];
   const answer: TimelineEntry[] = [];
   const steps: ReturnType<typeof stepRows> = [];
@@ -143,7 +153,7 @@ function timelineOf(blocks: readonly Block[], streaming: boolean) {
   let pending: Block[] = [];
   const flush = (index: number) => {
     if (!pending.length) return;
-    const group = stepRows(buildTraceRows(pending, { streaming, contentStarted: hasAnswer || index < lastStep }));
+    const group = stepRows(buildTraceRows(pending, { streaming, pendingTools, contentStarted: hasAnswer || index < lastStep }));
     pending = [];
     steps.push(...group);
     const items = group.flatMap(item => [item, ...item.nested]);
@@ -172,7 +182,7 @@ function timelineOf(blocks: readonly Block[], streaming: boolean) {
   return { progress, steps, hasAnswer, answer };
 }
 
-export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnecting, startedAt,
+export function ProcessFlow({ blocks, pendingTools, isStreaming = false, memberName, reconnecting, startedAt, activeRun,
   durationMs, cwd, at, sessionId, messageId, renderSupplement }: ProcessFlowProps) {
   const { t, locale } = useTranslation();
   const timelineId = useId();
@@ -182,7 +192,7 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
   const visibleBlocks = useMemo(() => mergeAdjacentDuplicateTextBlocks(blocks), [blocks]);
 
   const { progress, steps, hasAnswer, answer } = useMemo(
-    () => timelineOf(visibleBlocks, isStreaming), [visibleBlocks, isStreaming]);
+    () => timelineOf(visibleBlocks, isStreaming, !!activeRun?.pending), [visibleBlocks, isStreaming, activeRun?.pending]);
 
   /** 每秒刷新一次墙钟。 */
   const [tick, setTick] = useState(0);
@@ -219,28 +229,28 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
   const liveSteps = useMemo(() => isStreaming
     ? progress.flatMap(entry => entry.kind === 'activity' ? entry.items : []) : [], [progress, isStreaming]);
   const running = isStreaming ? [...liveSteps].reverse().find(item => item.status === 'running') : undefined;
-  const runningTool = running?.kind === 'tool' ? running : undefined;
+  const runningTool = isStreaming ? [...liveSteps].reverse().find(item => item.kind === 'tool' && item.status === 'running') : undefined;
+  const waitingCount = pendingTools?.size ? liveSteps.filter(step =>
+    step.block?.toolId && pendingTools.has(step.block.toolId)).length : 0;
   const summary = useMemo(() => summarizeTrace(steps), [steps]);
-  const unreturned = steps.length > 0 && (() => {
-    for (let i = steps.length - 1; i >= 0; i -= 1) {
-      const it = steps[i]!;
-      if (it.kind !== 'tool') continue;
-      return it.completion === 'missing' || it.status === 'interrupted';
-    }
-    return false;
-  })();
+  const missingTools = !isStreaming ? blocks.filter(block => block.type === 'tool' &&
+    (block.status === 'interrupted' || block.status === 'running' || block.status === 'pending')).length : 0;
+  const unreturned = missingTools > 0;
+  const unfinished = unreturned && !hasAnswer && !blocks.some(b => b.type === 'artifact' || b.type === 'image');
 
+  // A progress note can be the last text for minutes while the provider prepares its next call.
+  const quiet = isQuietRun(activeRun);
+  const waitingTool = runningTool && isWaitingTool('tool', runningTool.toolName);
   const state = isStreaming
-    ? reconnecting ? 'reconnecting' : runningTool ? 'tool' : hasAnswer ? 'answering' : running ? 'thinking' : 'waiting'
+    ? reconnecting ? 'reconnecting' : runningTool ? 'tool' : quiet ? 'waiting' : hasAnswer ? 'answering' : running ? 'thinking' : 'waiting'
     : unreturned ? 'unreturned' : summary.outcome === 'error' ? 'failed' : summary.retries ? 'retried' : 'done';
   const liveAction = (() => {
     if (state === 'reconnecting') return t('chat.status.silentWait', {
       n: formatHandledDurationText(clockMs ?? 0, locale) || t('chat.turnUsage.zeroTime'),
     });
-    if (runningTool?.block) {
-      if (isWaitingTool('tool', runningTool.toolName)) return t('chat.trace.awaiting');
-      return liveToolLabel(runningTool.block, t);
-    }
+    if (waitingCount) return t('chat.watch.approval', { n: waitingCount });
+    if (waitingTool) return t('chat.trace.awaiting');
+    if (runningTool?.block) return liveToolLabel(runningTool.block, t);
     if (state === 'answering') return memberName ? t('chat.status.groupReplying', { name: memberName }) : t('chat.trace.pill.answering');
     if (state === 'thinking') return t('chat.status.thinking');
     return t('chat.flow.waitingNext');
@@ -299,7 +309,6 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
               data-flow-answer={entry.answer || undefined} data-flow-narration={!entry.answer || undefined}>
               <AnswerMarkdown text={entry.text} streaming={writing} cwd={cwd} at={at} sessionId={sessionId}
                 messageId={messageId} live={isStreaming} />
-              {writing && <span className="pf-caret" aria-hidden="true" />}
             </div>
           );
         }
@@ -325,7 +334,9 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
           commands ? t('chat.flow.commandsRan', { n: commands }) : '',
         ].filter(Boolean).join(locale === 'zh' ? '，' : ', ') ||
           (count ? t('chat.flow.activity') : single ? t('chat.flow.thought') : t('chat.trace.stepsCount', { n: entry.items.length }));
-        const label = hidden ? t('chat.trace.redacted') : active ? liveAction : title;
+        const incomplete = unfinished && isLast;
+        const label = incomplete ? t('chat.watch.incomplete', { n: missingTools }) :
+          hidden ? t('chat.trace.redacted') : active ? liveAction : title;
         const stepTime = single && !hidden && !active ? formatStepDuration(single.durationMs) : null;
         const showClock = !active && isLast && clockText && (!stepTime || !!durationMs && durationMs !== single?.durationMs);
         const ActivityIcon = active || !tools.length ? SquareEqual :
@@ -346,13 +357,14 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
               onClick={!expandable ? undefined : single ? () => toggleRow(entry.id, single.id, openIds.has(single.id), true)
                 : () => setManualFold(previous => ({ ...previous, [entry.id]: !folded }))}>
               <ActivityIcon size={16} strokeWidth={1.75} className="pf-activity-icon" aria-hidden="true" />
-              <span className="pf-trace-summary pf-verb" aria-live={active ? 'polite' : undefined} aria-atomic="true">
-                {label}
+              <span className="pf-trace-summary pf-verb">
+                {active && !reconnecting ? <StreamPhaseText text={label}
+                  moving={!hidden && !waitingCount && !waitingTool && !quiet && state !== 'waiting'} /> : label}
               </span>
               {!hidden && single?.thinking?.format === 'summary' && <SummaryBadge />}
               {stepTime && <span className="pf-meta" data-flow-clock={isLast && !showClock ? single?.durationMs : undefined}>{stepTime}</span>}
               {expandable && <ChevronRight size={14} strokeWidth={1.75} className="pf-chev" aria-hidden="true" />}
-              {!active && outcome && <span className="pf-outcome">{outcome}</span>}
+              {!active && !incomplete && outcome && <span className="pf-outcome">{outcome}</span>}
               {!active && folded && !single && count > 0 && stepCount !== commands && <span className="pf-count">{t('chat.trace.stepsCount', { n: stepCount })}</span>}
               {!active && (diff.added > 0 || diff.removed > 0) && (
                 <span className="pf-diff" data-flow-diff-total={`+${diff.added} -${diff.removed}`}>
@@ -368,6 +380,7 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
             {!folded && (single ? <ThinkingNote id={stepsId} text={thought} /> : <div className="pf-steps" id={stepsId} data-flow-steps data-long-trace={stepCount > 60 || undefined}>
               {entry.items.map(item => (
                 <FlowRow key={item.id} item={item} cwd={cwd} open={openIds.has(item.id)} onToggle={toggleRow}
+                  approval={!!item.block?.toolId && pendingTools?.has(item.block.toolId)}
                   activityId={groupOfStep?.get(item.id) ?? entry.id}
                   liveTick={item.kind === 'thinking' && item.status === 'running' ? tick : undefined} />
               ))}
@@ -444,12 +457,14 @@ function ToolPath({ path, cwd }: { path: string; cwd?: string }) {
 
 const FlowRow = memo(function FlowRow({
   item,
+  approval,
   cwd,
   open,
   activityId,
   onToggle,
 }: {
   item: TraceItem & { completion?: StepCompletion };
+  approval?: boolean;
   cwd?: string;
   open: boolean;
   activityId: string;
@@ -460,7 +475,7 @@ const FlowRow = memo(function FlowRow({
   const isThink = item.kind === 'thinking';
   const redacted = isThink && !!item.thinking?.redacted;
   /** 等待确认：权限类工具 → 盾牌图标 + 琥珀色（参考页 is-wait） */
-  const waiting = !isThink && item.status === 'running' && isWaitingTool('tool', item.toolName);
+  const waiting = !isThink && (approval || (item.status === 'running' && isWaitingTool('tool', item.toolName)));
   const state: RowState = waiting
     ? 'wait'
     : item.status === 'running'
@@ -473,7 +488,8 @@ const FlowRow = memo(function FlowRow({
   const running = state === 'running';
   const Icon = flowIcon(item.kind, item.toolName);
 
-  const verbKey = item.verb === '调用' && SHELL_TOOL_NAMES.has(item.toolName) ? 'chat.trace.verb.run' : VERB_KEY[item.verb];
+  const verbKey = item.verb === '已读取' && item.block?.status !== 'completed' ? 'chat.trace.verb.read' :
+    item.verb === '调用' && SHELL_TOOL_NAMES.has(item.toolName) ? 'chat.trace.verb.run' : VERB_KEY[item.verb];
   const verb = isThink
     ? running
       ? t('chat.status.thinking')
@@ -514,6 +530,8 @@ const FlowRow = memo(function FlowRow({
     meta = t('chat.flow.cancelled');
   } else if (waiting) {
     meta = t('chat.trace.awaiting');
+  } else if (item.completion === 'next-event') {
+    meta = t('chat.watch.awaitResult');
   } else if (state === 'error') {
     const dur = formatStepDuration(item.durationMs);
     meta = dur ? `${t('chat.trace.failed')} ${dur}` : t('chat.trace.failed');

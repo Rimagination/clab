@@ -27,6 +27,9 @@ import './lib/temp-data-dir.js';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CliAdapter } from '../server/agents/adapters/cli.js';
+import { classifyFailure, appendFailureAdvice } from '../server/agents/recovery.js';
+import { classifyErrorMessage } from '../shared/diagnostics.js';
+import { permissionSupportFor } from '../server/agents/permissions.js';
 import { findDef } from '../server/agents/definitions.js';
 import { isOpenCodeQuotaQuestion, openCodeFreeLimitReader, readOpenCodeFreeLimit } from '../server/agents/opencode-free-limit.js';
 import type { AgentEvent } from '../server/agents/types.js';
@@ -116,17 +119,34 @@ ok(!limitReader(freeLimitLog.slice(0, 101)) && limitReader(freeLimitLog.slice(10
 ok(isOpenCodeQuotaQuestion('你的额度有多少') && !isOpenCodeQuotaQuestion('写一段关于你的额度有多少的文案'),
   '只匹配单独的额度查询');
 
+const oldError = appendFailureAdvice('opencode', 'OpenCode 退出码 1：CLI 未在 stderr 输出原因。');
+ok(classifyFailure(oldError) === 'unknown' && classifyErrorMessage(oldError) === 'unknown',
+  '恢复建议提到免费额度也不能判定额度不足');
+ok(classifyFailure(appendFailureAdvice('opencode', 'HTTP 429')) === 'quota' &&
+  classifyFailure(appendFailureAdvice('opencode', 'HTTP 401')) === 'auth', '保留真实的限流和登录错误');
+ok(!permissionSupportFor('opencode', '1.2.0', false).enforced.includes('bypassPermissions') &&
+  permissionSupportFor('opencode', '1.2.0', true).enforced.includes('bypassPermissions'), '按本机命令帮助判定旧版本的完全访问支持');
+const usage = 'opencode run [message..]\nOptions:\n--model model to use\n--format default or json\n--thinking show thinking blocks';
 const cli = new CliAdapter({
   ...def,
   backendHosts: undefined,
   cli: {
     ...def.cli,
     bin: process.execPath,
-    buildArgs: prompt => ['--eval', prompt === 'limit'
+    buildArgs: prompt => ['--eval', prompt === 'usage'
+      ? `console.log(${JSON.stringify(usage)}); process.exitCode = 1;`
+      : prompt === 'limit'
       ? `process.stderr.write(${JSON.stringify(freeLimitLog)}); setInterval(() => {}, 60_000);`
       : `process.stdout.write(${JSON.stringify(JSON.stringify({ type: 'text', part: { text: '正常回复' } }) + '\n')});`],
   },
 });
+const helpEvents: AgentEvent[] = [];
+for await (const event of cli.send({
+  sessionId: 'usage', prompt: 'usage', model: freeModel, signal: AbortSignal.timeout(10_000),
+})) helpEvents.push(event);
+ok(helpEvents.every(e => e.type !== 'text') &&
+  helpEvents.some(e => e.type === 'error' && e.message.includes(usage) && classifyFailure(e.message) === 'unknown'),
+  '命令帮助只留在错误详情，不作为回答输出');
 const started = Date.now();
 const events: AgentEvent[] = [];
 for await (const event of cli.send({

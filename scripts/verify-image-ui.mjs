@@ -190,7 +190,7 @@ await ctx.route('**/api/**', async route => {
     imagePrompt = route.request().postDataJSON().prompt;
     if (imageOutcome === 'missing-key') {
       return route.fulfill({ status: 400, contentType: 'application/json',
-        body: JSON.stringify({ error: '未配置智谱 API Key。请在 Clab「设置 → 账号与服务 → 智谱图像生成」中配置。' }) });
+        body: JSON.stringify({ error: '未配置智谱 API Key。请在 Clab「设置 → Agent 账号 → 智谱图像生成」中配置。' }) });
     }
     const events = [{ type: 'init', sessionId: 'img1', assistantMessageId: 'image-' + imageOutcome, model: imageSettings.model }];
     if (imageOutcome === 'failed') events.push({ type: 'error', message: '生图服务不可达' });

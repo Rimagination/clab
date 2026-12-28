@@ -9,7 +9,6 @@ import { useTranslation, type MessageKey } from '../i18n';
 import { describeProvenance, asProvenance } from '../../shared/provenance';
 import { emitCredentialsChanged, subscribeCredentialChanges } from '../lib/credentialEvents';
 import { InfoHint } from './InfoHint';
-import { AgentAvatar } from './AgentAvatar';
 import { ModelAvatar } from './ModelAvatar';
 import { api } from '../api';
 
@@ -37,6 +36,7 @@ import { api } from '../api';
 
 interface CredentialView {
   sharedProviderName?: string;
+  sharedProviderId?: string;
   agentId: string;
   name: string;
   keyEnv: string;
@@ -488,7 +488,11 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
     );
   }
 
-  if (item.sharedProviderName) return <p className="text-xs">当前使用共享配置「{item.sharedProviderName}」。可在设置 → 登录配置 → 共享模型配置中更换或解除绑定。</p>;
+  if (item.sharedProviderName) return (
+    <div className="flex flex-wrap items-center justify-between gap-2 py-2">
+      <p className="tc-hint">{t('settings.credential.usingShared', {name:item.sharedProviderName})}</p>
+    </div>
+  );
   const configured = item.configured;
   const canProbe = configured || item.fromEnv;
   const claude = agentId === 'claude';
@@ -528,11 +532,7 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
       className="space-y-2"
     >
       {/* 配置状态行：已配置则显示掩码，否则显示「未配置」 */}
-      {!claude && <div className="flex items-center gap-2">
-        <AgentAvatar id={agentId} name={item.name} tileSize={20} />
-        <span className="text-sm" style={{ color: 'var(--td-text-color-primary)' }}>
-          {item.name}
-        </span>
+      {!claude && (configured || item.fromEnv) && <div className="flex items-center gap-2">
         {configured ? (
           <Tag size="small" variant="light" theme="success" icon={<Check size={11} />}>
             {item.masked}
@@ -659,7 +659,9 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
           className="mb-1 block text-xs"
           style={{ color: 'var(--td-text-color-placeholder)' }}
         >
-          {claude ? 'API 密钥' : item.keyEnvs.join(' / ')}
+          <span className="text-body text-[var(--td-text-color-primary)]">{agentId === 'gemini' ? 'Google AI Studio API Key' : 'API Key'}</span>
+          {!claude && !configured && !item.fromEnv && item.hint && <InfoHint label={item.name + ' API Key'} text={item.hint} />}
+          <span className="ml-2 break-all">{item.keyEnvs.join(' / ')}</span>
         </label>
         <Input
           type="password"
@@ -679,7 +681,8 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
             className="mb-1 block text-xs"
             style={{ color: 'var(--td-text-color-placeholder)' }}
           >
-            {claude ? '网关地址' : item.baseUrlEnv}
+            <span className="text-body text-[var(--td-text-color-primary)]">{t('settings.credential.endpoint')}</span>
+            <span className="ml-2 break-all">{item.baseUrlEnv}</span>
           </label>
           <Input
             value={draftBaseUrl}
@@ -691,13 +694,13 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
       )}
 
       {/* 保存 / 清除 */}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button theme="primary" size={claude ? 'small' : undefined} loading={busy === 'save' || profileBusy === 'add'}
           onClick={() => void (adding ? addAccount() : save())}>
           {adding ? '添加并使用' : t('settings.credential.save')}
         </Button>
         {!adding && onStartChat && <CompactButton variant="outline"
-          disabled={busy !== null || profileBusy !== null} onClick={() => void save(true)} data-credential-save-and-chat>保存并发消息</CompactButton>}
+          disabled={busy !== null || profileBusy !== null} onClick={() => void save(true)} data-credential-save-and-chat>{t('settings.credential.openChat')}</CompactButton>}
         {claude && <CompactButton variant="text" onClick={() => chooseClaudePanel(null)}>{t('settings.common.cancel')}</CompactButton>}
         {configured && !adding && (
           <Button

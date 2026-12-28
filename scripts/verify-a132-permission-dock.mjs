@@ -350,6 +350,14 @@ console.log('\n[3] 两条待授权并存，后来的不顶掉前面的');
   eq(await page.locator('[data-permission-queue-count]').count(), 0, '只剩一条时不再画计数行');
   eq(posts[0]?.requestId, 'q1', '答复发的是队首那条的 requestId');
 
+  // Simulate late delivery of the same two frames after the first answer.
+  const replay = page.waitForResponse(res => res.url().endsWith('/api/chat') && res.request().method() === 'POST');
+  await sendMessage(page);
+  await replay;
+  eq(await page.locator('[data-permission-card="q2"]').count(), 1, '重放后保留尚未答复的审批');
+  eq(await page.locator('[data-permission-queue-count]').count(), 0, '已答复的审批不再排队');
+  eq(posts.length, 1, '重复帧不会重复答复');
+
   await ctx.close();
 }
 

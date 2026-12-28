@@ -2684,6 +2684,7 @@ function AppContent() {
               attentionReady={workInbox.ready}
               unreadCount={unreadCount}
               onNavigate={handleNavigate}
+              onOpenSharedModels={() => navigate('/settings?section=providers&sources=1')}
               onOpenSettings={handleOpenSettings}
               onOpenKnowledge={openKnowledgeSettings}
               compact={compact}

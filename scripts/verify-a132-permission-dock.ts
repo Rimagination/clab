@@ -137,6 +137,11 @@ eq(store.getSnapshot().items.length, 2, '同一 requestId 重复 push 幂等');
 eq(store.countFor('S2'), 1, '按 sessionId 记账');
 
 await store.answer('r2', OPT('allow_always', 'allow_always', '本会话始终允许'));
+store.push(req('r2', 'S2'), 'group', 4);
+store.rememberClosedPermissions(['remote-done']);
+store.push(req('remote-done', 'S2'), 'single', 5);
+store.push({ ...req('expired', 'S2'), expiresAt: Date.now() - 1 }, 'single', 6);
+eq(store.countFor('S2'), 0, '已在本地或其他设备答复的审批不因重放再次弹出');
 eq(calls[0].body, { requestId: 'r2', behavior: 'allow', optionId: 'allow_always' }, '带 optionId，适配器才能精确回选');
 eq(store.getSnapshot().items.map(i => i.request.requestId), ['r1'], '200 才摘除');
 eq(store.getSnapshot().recent.map(r => r.requestId), ['r2'], '进「最近决定」');

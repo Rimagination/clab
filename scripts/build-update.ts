@@ -7,10 +7,10 @@
  *   · `latest.json`                —— 供旧客户端使用的签名清单
  *   · `latest-v2.json`             —— 旧版代码包差分清单
  *   · `latest-v3.json` / `*.unpacked.br` —— 双包差分清单与独立包外快照
+ *   · `latest-v4.json` —— 双包差分 + 同版本 Windows 安装程序的地址、体积与摘要
  *   · `*.asar.br` / `*.delta.br`   —— 压缩代码包与通过回放校验的差分包
  *
- * 前置：先跑 `npm run electron:build`（或 CI 里 `node scripts/build-installer.mjs --dir`）
- * 让 `release/win-unpacked/` 存在。
+ * 前置：按发布工作流构建 NSIS 安装包，传入 --keep-unpacked 保留同次打包的应用目录。
  *
  * 用法：
  *   npx tsx scripts/build-update.ts \
@@ -46,6 +46,7 @@ import {
   UPDATE_SCHEMA_VERSION,
   DELTA_SCHEMA_VERSION,
   UNPACKED_SCHEMA_VERSION,
+  INSTALLER_SCHEMA_VERSION,
   type UpdateAsset,
   type UpdateManifest,
 } from '../shared/update.js';
@@ -80,7 +81,7 @@ const asarSource = path.resolve(arg('asar', path.join('release', 'win-unpacked',
 if (!fs.existsSync(asarSource)) {
   fail(
     `找不到 ${asarSource}。请先构建打包目录：\n` +
-      '  npm run build && npm run build:electron && node scripts/build-installer.mjs --dir'
+      '  npm run build && npm run build:electron && node scripts/build-installer.mjs --win nsis --x64 --keep-unpacked'
   );
 }
 
@@ -100,6 +101,15 @@ const notes = (() => {
 
 const asarName = `app-${version}.asar`;
 const fullName = `Clab-${version}-x64-full.zip`;
+const installerName = `Clab-${version}-x64-setup.exe`;
+const installer = path.resolve(arg('installer', path.join('release', installerName))!);
+if (path.basename(installer) !== installerName || !fs.existsSync(installer)) {
+  fail('缺少同版本的 Windows 安装程序：' + installerName);
+}
+const header = Buffer.alloc(2);
+const fd = fs.openSync(installer, 'r');
+try { fs.readSync(fd, header, 0, 2, 0); } finally { fs.closeSync(fd); }
+if (header.toString() !== 'MZ') fail('安装程序文件格式错误');
 const asarOut = path.join(outDir, asarName);
 const fullOut = path.join(outDir, fullName);
 
@@ -153,6 +163,7 @@ const repo =
   (pkg.repository?.url?.match(/github\.com[/:]([^/]+)\/([^./]+)/)?.slice(1).join('/') ?? UPDATE_REPO_SLUG);
 const repoUrl = `https://github.com/${repo}`;
 const assetUrl = (name: string): string => `${repoUrl}/releases/download/v${version}/${name}`;
+const setup: UpdateAsset = { name: installerName, url: assetUrl(installerName), ...await digest(installer) };
 
 const asarAsset: UpdateAsset = {
   name: asarName,
@@ -217,9 +228,10 @@ const manifestPath = path.join(outDir, 'latest.json');
 // descriptors to the signed v2 document.
 const { unpacked, ...legacyDelivery } = delivery;
 if (!unpacked) throw new Error('缺少包外文件快照');
-for (const schemaVersion of [DELTA_SCHEMA_VERSION, UNPACKED_SCHEMA_VERSION]) {
+for (const schemaVersion of [DELTA_SCHEMA_VERSION, UNPACKED_SCHEMA_VERSION, INSTALLER_SCHEMA_VERSION]) {
   const data = schemaVersion === DELTA_SCHEMA_VERSION ? legacyDelivery : delivery;
-  const signed = { ...manifest, schemaVersion, delivery: data, signature: '' };
+  const assets = schemaVersion === INSTALLER_SCHEMA_VERSION ? { asar: asarAsset, full: setup } : manifest.assets;
+  const signed = { ...manifest, assets, schemaVersion, delivery: data, signature: '' };
   signed.signature = sign(null, Buffer.from(canonicalManifestBody(signed), 'utf8'), privateKey).toString('base64');
   const parsed = parseManifest(signed);
   if (!parsed.manifest || !verifyManifestSignature(parsed.manifest, UPDATE_PUBLIC_KEY_BASE64).ok) {
@@ -239,7 +251,8 @@ console.log(`  版本           v${version}（runtime Electron ${runtimeVersion}
 console.log(`  代码层 asar    ${asarOut}（${mb(asarDigest.size)}）`);
 console.log(`  完整包 zip     ${fullOut}（${mb(fullDigest.size)}）`);
 console.log(`  清单           ${manifestPath}`);
-console.log('  差分清单       ' + path.join(outDir, 'latest-v3.json'));
+console.log('  安装程序       ' + installer + ' (' + mb(setup.size) + ')');
+console.log('  差分清单       ' + path.join(outDir, 'latest-v4.json'));
 console.log('  压缩代码包     ' + delivery.compressed.name);
 for (const delta of delivery.deltas) console.log('  差分包         ' + delta.name);
 console.log('\n本地验证更新流程可运行 npm run verify:a171-update 和 node --import tsx scripts/verify-delta-update.ts\n');

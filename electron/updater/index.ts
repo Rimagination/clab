@@ -11,8 +11,7 @@
  *
  * 1. **绝不写用户数据目录**。下载与标记落在系统 temp 下的
  *    `clab-update/`，`data/`（会话库、图片缓存）一个字节都不碰。
- * 2. 只有 resources 下的固定应用包和同名 .unpacked 目录可以替换。
- *    包外快照先校验再写入全新的目录，与应用包一起提交或回滚。
+ * 2. 差分仅替换固定应用包与 .unpacked 目录。全量升级只启动签名清单指定的安装程序。
  * 3. **fail closed**：网络、验签、摘要、写盘任一失败都停在 error 态，
  *    没有「跳过校验继续装」的分支。
  *
@@ -28,9 +27,10 @@ import { app, BrowserWindow } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { rename } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { digestFile as fileDigest, unpackedFingerprint } from '../../shared/update-codec.js';
-import { UpdateFailed, fetchManifest, planUpdate, downloadInfo, stageUpdate, stagedSnapshot, type UpdatePlan } from './transfer.js';
+import { UpdateFailed, fetchManifest, planUpdate, downloadInfo, stageRelease, stagedSnapshot, supportsInstaller, type UpdatePlan } from './transfer.js';
 import type { UpdateAsset, UpdateManifest, UpdateReleaseInfo, UpdateState } from '../../shared/update.js';
 import { evaluateManifest, isLegacyPubkeyFailure, parseManifest } from '../../shared/update-manifest.js';
 import {
@@ -86,7 +86,7 @@ function applyArtifactScope(): { stagingDir: string; backupPath: string } {
 
 interface PendingAsset {
   manifest: UpdateManifest;
-  plan: UpdatePlan;
+  plan?: UpdatePlan;
   version: string;
   asset: UpdateAsset;
 }
@@ -94,7 +94,7 @@ interface PendingAsset {
 interface ApplyMarker {
   build?: number;
   nonce?: string;
-  state?: 'pending' | 'unconfirmed' | 'confirmed' | 'rolled-back' | 'failed';
+  state?: 'pending' | 'unconfirmed' | 'confirmed' | 'rolled-back' | 'failed' | 'installer';
   version?: string;
   error?: string;
   at?: string;
@@ -136,18 +136,7 @@ function installedBuild(): number {
 
 /* ══════════════ 控制器 ══════════════ */
 
-/**
- * 最新 Release 里的完整包直链。
- *
- * 只有 `parseManifest` 通过（版本号已被校验为合法 SemVer）时才拼版本号；
- * 否则退回 Release 页面 —— 验签失败时清单正文不可信，不能拿它拼出一个
- * 可能 404 的地址当唯一出口。
- */
-function fullZipUrl(version?: string): string {
-  return version
-    ? `${releasesPageUrl()}/download/Clab-${version}-x64-full.zip`
-    : releasesPageUrl();
-}
+type CheckIdle = () => Promise<string | undefined>;
 
 class UpdateController {
   private state: UpdateState;
@@ -197,7 +186,7 @@ class UpdateController {
     });
   }
 
-  /** 启动后延迟检查一次，之后每 6 小时一次；只检查，不下载 */
+  /** 启动后延迟检查一次，之后每 6 小时一次。安装必须由用户确认重启。 */
   start(): void {
     if (this.started) return;
     this.started = true;
@@ -320,7 +309,6 @@ class UpdateController {
         // 0.1.0 使用旧公钥，识别不了 0.2.0 起的发布签名。
         // 这是唯一可以把它解释成「需要手动更新一次」的组合；其余 code 一律照实报错。
         if (isLegacyPubkeyFailure(decision.code, this.state.currentVersion)) {
-          const parsed = parseManifest(raw);
           this.set({
             phase: 'error',
             progress: undefined,
@@ -329,7 +317,7 @@ class UpdateController {
             error: {
               code: 'signature',
               message: '此版本需手动更新一次',
-              manualUrl: fullZipUrl(parsed.manifest?.version),
+              manualUrl: releasesPageUrl(),
             },
           });
         } else {
@@ -352,6 +340,10 @@ class UpdateController {
       const manifest = parseManifest(raw).manifest!;
       if (manifest.channel !== 'stable') throw new UpdateFailed('manifest-invalid', '更新渠道不匹配');
       const plan = await planUpdate(manifest, process.resourcesPath, process.versions.electron, process.platform, process.arch);
+      if (!plan && !supportsInstaller(manifest, process.platform, process.arch)) {
+        this.fail('unsupported', '这个版本没有适用的差分或可验证的安装程序，请使用官方 EXE 安装包。');
+        return this.getState();
+      }
       const info = manifest.delivery;
       const release: UpdateReleaseInfo = {
         version: windowsVersion(manifest.version),
@@ -362,12 +354,12 @@ class UpdateController {
         ...(plan ? downloadInfo(plan) : { method: 'full' as const, size: manifest.assets.full.size }),
         codeSize: manifest.assets.asar.size + (plan?.files ? info!.unpacked!.target.size : 0),
         fullSize: manifest.assets.full.size,
-        fullUrl: manifest.assets.full.url,
         requiresFull: !plan,
       };
-      this.pending = plan ? { manifest, plan, version: release.version, asset: manifest.assets.asar } : null;
+      this.pending = { manifest, plan, version: release.version, asset: plan ? manifest.assets.asar : manifest.assets.full };
       // 这里同样不清 error：上一次交接失败的提示要和新版本信息一起显示
       this.set({ phase: 'available', release, checkedAt: new Date().toISOString() });
+      if (!plan && !stickyApplyError) return this.download();
       return this.getState();
     } catch (e) {
       if (e instanceof UpdateFailed) this.fail(e.code, e.message);
@@ -379,10 +371,6 @@ class UpdateController {
   async download(): Promise<UpdateState> {
     const { phase, release } = this.state;
     if (phase !== 'available' || !release || !this.pending) return this.getState();
-    if (release.requiresFull) {
-      this.fail('unsupported', '本次更新需要完整安装包，不能只替换代码层');
-      return this.getState();
-    }
     if (!this.state.supported) return this.getState();
 
     this.set({
@@ -394,10 +382,14 @@ class UpdateController {
     try {
       const dir = ensureStagingDir();
       const pending = this.pending;
-      const staged = stagedFile(dir, pending.asset.name);
-      await stageUpdate(dir, staged, process.resourcesPath, pending.manifest, pending.plan, plan => {
+      const result = await stageRelease(dir, process.resourcesPath, pending.manifest, pending.plan,
+        name => stagedFile(dir, name), plan => {
         this.lastEmit = 0;
-        this.set({ release: { ...release, ...downloadInfo(plan) } });
+        const info = plan ? downloadInfo(plan) : { method: 'full' as const, size: release.fullSize };
+        this.set({
+          release: { ...release, ...info, requiresFull: !plan },
+          progress: { received: 0, total: info.size, percent: 0 },
+        });
       }, (received, total) => {
         const now = Date.now();
         if (now - this.lastEmit < 100) return;
@@ -410,7 +402,9 @@ class UpdateController {
           },
         });
       });
-      sweepStagedFiles(dir, staged, pending.plan.files ? stagedSnapshot(staged) : undefined);
+      pending.asset = result.asset;
+      pending.plan = result.plan;
+      sweepStagedFiles(dir, result.staged, result.plan?.files ? stagedSnapshot(result.staged) : undefined);
       this.set({
         phase: 'ready',
         progress: undefined,
@@ -433,11 +427,11 @@ class UpdateController {
    * 抛出去会被 Electron 包成 `Error invoking remote method ...`，用户只
    * 能看到一串英文。任何读不出来 / 对不上都得转成一句中文 + 可重试状态。
    */
-  quitAndInstall(): Promise<{ ok: boolean; error?: string }> {
+  quitAndInstall(checkIdle: CheckIdle): Promise<{ ok: boolean; error?: string }> {
     // Both windows can request installation while the two hashes are being
     // checked. Only one helper may own the backups, even before app.quit().
     if (!this.handoff) {
-      this.handoff = this.prepareInstall().catch(error =>
+      this.handoff = this.prepareInstall(checkIdle).catch(error =>
         this.abandonStaged('io', '准备更新失败，请重新下载。' + (error instanceof Error ? error.message : ''))
       ).then(result => {
         if (!result.ok) this.handoff = undefined;
@@ -447,7 +441,7 @@ class UpdateController {
     return this.handoff;
   }
 
-  private async prepareInstall(): Promise<{ ok: boolean; error?: string }> {
+  private async prepareInstall(checkIdle: CheckIdle): Promise<{ ok: boolean; error?: string }> {
     // 单调时钟：只用来量「交接前的准备工作花了多久」，墙钟只进 ISO 时间戳
     const elapsed = createElapsed();
     if (!this.state.supported) return { ok: false, error: '当前不是打包版，不能替换 app.asar' };
@@ -476,6 +470,26 @@ class UpdateController {
       return this.abandonStaged('digest', '暂存文件与清单不一致，已删除，请重新下载');
     }
 
+    if (!plan) {
+      if (!supportsInstaller(manifest, process.platform, process.arch) || asset !== manifest.assets.full) {
+        return this.abandonStaged('unsupported', '安装程序与本机或更新清单不匹配。');
+      }
+      const busy = await checkIdle();
+      if (busy) return { ok: false, error: busy };
+      const exe = join(dir, 'clab-setup-' + randomUUID() + '.exe');
+      await rename(stagedPath, exe);
+      // The installer resolves the registered location and waits for Clab to
+      // exit. Never pass a portable app's directory as an installation target.
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(exe, ['--clab-update', '--force-run'], { cwd: dir, detached: true, stdio: 'ignore' });
+        child.once('error', reject);
+        child.once('spawn', () => { child.unref(); resolve(); });
+      });
+      writeMarker({ state: 'installer', version, build: manifest.delivery!.build, error: '安装程序未完成覆盖升级' });
+      setTimeout(() => app.quit(), 120);
+      return { ok: true };
+    }
+
     const targetAsar = join(process.resourcesPath, 'app.asar');
     if (!existsSync(targetAsar)) {
       return { ok: false, error: '找不到 resources/app.asar（不是打包形态）' };
@@ -496,6 +510,8 @@ class UpdateController {
     } catch {
       return this.abandonStaged('io', '无法读取更新所需的包外文件，请重新检查更新');
     }
+    const busy = await checkIdle();
+    if (busy) return { ok: false, error: busy };
     const nonce = randomUUID();
     const build = delivery.build;
     const helperPath = join(dir, 'update-swap.cjs');

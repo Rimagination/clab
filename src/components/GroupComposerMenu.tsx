@@ -193,7 +193,7 @@ function GroupMentionModels({ sessionId, member, selection, onBack, onSelect, on
         manual={catalog.manual} readonly={readonly} note={hint} refreshing={pending} onRefresh={refreshModels}
         onClose={onDone} onSelectUnverified={id => probeAgentModel(member.id, id)}
         onChange={id => pick(models.get(id) ?? { modelId: id, name: modelName(id) })}
-        onAddModel={() => { onDone(); navigate('/settings?section=providers'); }} />
+        onAddModel={() => { onDone(); navigate('/settings?section=providers&sources=1'); }} />
     </>}
   </>;
 }

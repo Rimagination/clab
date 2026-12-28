@@ -16,7 +16,9 @@ let state: LocalUsageState | undefined;
 
 function hasHistory() {
   return existsSync(path.join(dataDirPath, 'library.db')) &&
-    !!libraryDb().prepare("SELECT 1 FROM conv WHERE source <> 'own' LIMIT 1").get();
+    (!!libraryDb().prepare("SELECT 1 FROM conv WHERE source <> 'own' LIMIT 1").get() ||
+      !!libraryDb().prepare("SELECT 1 FROM sqlite_master WHERE name='usage_files'").get() &&
+      !!libraryDb().prepare("SELECT 1 FROM usage_files WHERE data <> '[]' LIMIT 1").get());
 }
 
 export function usageState(): LocalUsageState {
@@ -28,11 +30,11 @@ export function usageState(): LocalUsageState {
 
 // In Electron keep large SQLite scans and transcript decompression off the
 // server thread. A source checkout can use the same importer without a build.
-function execute(initialize: boolean, review = false) {
-  if (typeof __CLAB_USAGE_WORKER__ === 'undefined') return runUsageImport(initialize, review);
+function execute(initialize: boolean, review = false, receipts = false) {
+  if (typeof __CLAB_USAGE_WORKER__ === 'undefined') return runUsageImport(initialize, review, receipts);
   return new Promise<boolean>((resolve, reject) => {
     const worker = new Worker(__CLAB_USAGE_WORKER__, {
-      eval: true, workerData: { initialize, review, dataDirPath, home: homedir() },
+      eval: true, workerData: { initialize, review, receipts, dataDirPath, home: homedir() },
     });
     let result: boolean | undefined;
     worker.once('message', (done: boolean) => { result = done; });
@@ -72,7 +74,7 @@ export function beginUsageImport(userInitiated = false): LocalUsageState {
   const initialize = resume || !known;
   if (initialize) setMeta(pending, '1');
   state = initialize ? 'initializing' : 'backfilling';
-  running = Promise.resolve().then(() => execute(initialize)).then(complete => {
+  running = Promise.resolve().then(() => execute(initialize, false, userInitiated || resume)).then(complete => {
     if (initialize) setMeta(pending, complete ? '0' : 'retry');
     state = complete ? (hasHistory() ? 'ready' : 'empty') : 'partial';
   }).catch(() => {

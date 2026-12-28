@@ -174,6 +174,134 @@ async function gotoContacts(page) {
 
 try {
   {
+    const {ctx,page,errors} = await newPage({viewport:{width:1280,height:746}});
+    page.setDefaultTimeout(8000);
+    const agents = [
+      {...AGENTS[0],vendor:'Tencent',logoUrl:undefined},
+      ...['codex','opencode','claude','deepseek-harness','qoder','zcode','pi','antigravity'].map((id,i)=>({
+        ...AGENTS[1],id,icon:id,name:['Codex','OpenCode','Claude Code','DeepSeek Harness','Qoder','ZCode','Pi','Antigravity'][i],
+        vendor:id==='deepseek-harness'?'DeepSeek':id,description:'',capabilities:['chat','code','writing','tools'],
+        status:{availability:'ready',installed:true},
+      })),
+      {...AGENTS[2],apiKeyOnly:true,vendor:'Google',status:{installed:true,availability:'needs-auth'}},
+    ];
+    await page.route(/\/api\/agents(?:\/probe)?(?:\?.*)?$/, r=>r.fulfill({json:{agents}}));
+    await page.route('**/api/agents/custom', r=>r.fulfill({json:{agents:[]}}));
+    await page.route('**/api/agent-credentials', r=>r.fulfill({json:{credentials:[
+      {agentId:'gemini',name:'Gemini',keyEnvs:['GEMINI_API_KEY','GOOGLE_API_KEY'],baseUrlEnv:'GOOGLE_GEMINI_BASE_URL',configured:false},
+      {agentId:'claude',name:'Claude Code',sharedProviderName:'示例服务',sharedProviderId:'demo',keyEnvs:['ANTHROPIC_API_KEY']},
+    ]}}));
+    await page.route('**/api/agents/deepseek-harness/models*', r=>r.fulfill({json:{
+      models:[{modelId:'deepseek-v4-flash',name:'DeepSeek V4 Flash'}],defaultModel:'deepseek-v4-flash',selectable:true,
+      sharedProvider:{id:'demo',name:'示例服务',automatic:false,available:true},
+    }}));
+    const settings = {providers:[{
+      name:'小米 MiMo',id:'mimo',protocol:'openai-chat-completions',baseUrl:'https://api.xiaomimimo.com/v1',
+      model:'', savedModels:['mimo-v2.5-pro','mimo-v2.5'], authType:'api-key',
+      endpoints:[{protocol:'anthropic-messages', baseUrl:'https://api.xiaomimimo.com/anthropic',authType:'bearer'}],
+    }, {
+      name:'DeepSeek',id:'demo',protocol:'openai-chat-completions',baseUrl:'https://api.deepseek.com/v1',model:'deepseek-v4-flash',authType:'api-key',
+    }], bindings:{claude:{providerId:'demo'}}, fallbackProviderId:null, nativeOnly:[]};
+    await page.route('**/api/shared-providers', r=>r.fulfill({json:settings}));
+    await page.route('**/api/shared-providers/bindings', r=>{
+      const { changes } = r.request().postDataJSON();
+      for(const {agent, providerId, nativeOnly, previousId} of changes) {
+        ok((settings.bindings[agent]?.providerId ?? null) === previousId, '按当前来源切换');
+        if(providerId) settings.bindings[agent]={providerId};
+        else delete settings.bindings[agent];
+        settings.nativeOnly=settings.nativeOnly.filter(id=>id!==agent);
+        if(nativeOnly) settings.nativeOnly.push(agent);
+      }
+      return r.fulfill({json:settings});
+    });
+    await gotoContacts(page);
+    await page.locator('[data-agent-row="deepseek-harness"]').click();
+    await page.locator('[data-profile-model-trigger]').filter({hasText:/Flash/i}).waitFor();
+    await page.screenshot({path:join(OUT,'profile-ready.png')});
+    const top = async selector => (await page.locator(selector).first().boundingBox())?.y;
+    ok(await top('[data-profile-actions]') < await top('[data-profile-stats]'), '就绪名片操作位于统计上方');
+    await page.locator('[data-profile-provider] button').click();
+    await page.locator('[data-save-bindings]').waitFor();
+    ok(new URL(page.url()).searchParams.get('provider')==='custom-shared-demo', '从名片直接打开绑定的 API 服务');
+    await gotoContacts(page);
+    await page.locator('[data-agent-row="gemini"]').click();
+    const key = page.locator('[data-credential-key=gemini] input');
+    await key.waitFor();
+    const keyBox = await key.boundingBox();
+    ok(keyBox.y > 0 && keyBox.y+keyBox.height < 746 && !await page.locator('[data-agent-connection-test]').isVisible(),
+      'Gemini 首屏可填密钥，检测信息默认收起');
+    await page.screenshot({path:join(OUT,'profile-key.png')});
+    await page.locator('[data-profile-checks] > summary').click();
+    await page.locator('[data-agent-connection-test]').waitFor();
+    await page.goto(base+'/settings?section=login');
+    const search = page.getByRole('searchbox',{name:'搜索 Agent 名称'});
+    await search.fill('gemini');
+    await page.locator('[data-credential-row=gemini]').waitFor();
+    ok(await page.locator('[data-credential-row]:visible').count()===1, '按名称筛选账号');
+    await search.fill('');
+    await page.screenshot({path:join(OUT,'settings-accounts.png')});
+    ok(!await page.getByRole('button',{name:'多位 Agent 共用密钥'}).count(), '账号页不再提示跳转共享密钥');
+    await page.locator('[data-settings-section=providers]').click();
+    await page.locator('[data-assign-service=mimo]').waitFor();
+    await page.screenshot({path:join(OUT,'settings-providers.png')});
+    await page.locator('[data-assign-service=mimo]').click();
+    const openCodeRow = page.locator('[data-shared-binding=opencode] label');
+    await openCodeRow.hover();
+    await page.waitForTimeout(220);
+    const hover = await openCodeRow.evaluate(row => {
+      const box = row.closest('[data-shared-bindings]').getBoundingClientRect();
+      const r = row.getBoundingClientRect();
+      return {radius:parseFloat(getComputedStyle(row).borderRadius), inset:Math.min(r.x-box.x, r.y-box.y, box.right-r.right),
+        fill:getComputedStyle(row).backgroundColor};
+    });
+    ok(hover.radius>=6 && hover.inset>=4 && hover.fill!=='rgba(0, 0, 0, 0)', '悬停沿用圆角且与边框留白');
+    await openCodeRow.locator('input').check();
+    ok(await page.locator('[data-incompatible-agent=codex]').filter({hasText:'Responses'}).count()===1, '显示 Codex 协议要求');
+    ok((await page.locator('[data-service-enabled-models]').innerText()).includes('mimo-v2.5-pro'), '已启用模型独立展示');
+    await page.waitForTimeout(220);
+    await page.screenshot({path:join(OUT,'settings-mimo.png')});
+    await page.mouse.move(2,2);
+    await page.waitForTimeout(220);
+    ok(await openCodeRow.locator('input').isChecked() &&
+      await openCodeRow.evaluate((row,fill)=>getComputedStyle(row).backgroundColor!==fill,hover.fill),'移开后悬停消失并保留勾选');
+    await page.locator('[data-save-bindings]').click();
+    await page.locator('[data-usage-summary]').filter({hasText:'OpenCode'}).waitFor();
+    await gotoContacts(page);
+    await page.locator('[data-nav-shared-models]').click();
+    const source = page.locator('[data-agent-source=opencode] [role=combobox]');
+    await source.filter({hasText:'小米 MiMo'}).waitFor();
+    await page.screenshot({path:join(OUT,'settings-sources.png')});
+    await source.click();
+    await page.locator('[role=option][data-value=native]:visible').click();
+    await source.filter({hasText:'原有配置'}).waitFor();
+    ok(settings.nativeOnly.includes('opencode') && !settings.bindings.opencode, '切回原有登录');
+    const codexSource=page.locator('[data-agent-source=codex] [role=combobox]');
+    await codexSource.click();
+    ok(await page.locator('[role=option][data-value=mimo]:visible').getAttribute('aria-disabled')==='true','未启用 Responses 的服务不可选');
+    await page.locator('[role=option][data-value=demo]:visible').click();
+    await codexSource.filter({hasText:'DeepSeek'}).waitFor();
+    await page.locator('[data-settings-section=login]').click();
+    await page.locator('[data-native-models-tab]').click();
+    await page.locator('[data-model-route-settings]').waitFor();
+    await page.screenshot({path:join(OUT,'settings-models.png')});
+    await page.keyboard.press('Control+f');
+    await page.keyboard.insertText('账号与服务');
+    await page.locator('#settings-results [role=option]').first().waitFor();
+    await page.keyboard.press('Enter');
+    await page.locator('[data-credential-toggle=claude]').click();
+    ok(!await page.locator('[data-credential-row=claude] a, [data-credential-key=claude]').count(), '旧名称可搜索，账号不重复编辑共享密钥');
+    await page.setViewportSize({width:390,height:760});
+    const chooser = page.getByRole('combobox',{name:'设置分区'});
+    await chooser.click();
+    const menu = page.locator('[role=listbox]:visible').last();
+    await menu.waitFor();
+    const bounds = await menu.boundingBox();
+    ok(bounds && bounds.x>=0 && bounds.x+bounds.width<=391, '窄窗分区选择器在可视范围内');
+    await page.keyboard.press('Escape');
+    ok(!errors.length,'账号、服务商和模型列表切换没有页面异常',errors.join(' '));
+    await ctx.close();
+  }
+  {
     const { ctx, page, errors } = await newPage();
     const tests = [], components = [];
     await page.route('**/api/agent-runtimes**', route => {
@@ -286,7 +414,7 @@ try {
     const foldKeys = await page.$$eval('[data-profile-fold]', els => els.map(e => e.getAttribute('data-profile-fold')));
     ok(foldKeys.join(',') === 'conn,ident,cap,tech', '折叠行顺序为 conn/ident/cap/tech', foldKeys.join(','));
     const foldTitles = await page.$$eval('[data-profile-fold] > summary > span:first-child', els => els.map(e => e.textContent.trim()));
-    ok(foldTitles.join(',') === '连接与凭据,身份与账号,能力与技能,技术与管理', '折叠行标题文案正确', foldTitles.join(','));
+    ok(foldTitles.join(',') === '登录与连接,账号信息,能力与技能,高级设置', '折叠行标题文案正确', foldTitles.join(','));
 
     const groupOpen = key => page.locator(`[data-profile-fold="${key}"]`).evaluate(el => el.open);
     ok(!(await groupOpen('conn')) && !(await groupOpen('ident')) && !(await groupOpen('cap')) && !(await groupOpen('tech')) &&

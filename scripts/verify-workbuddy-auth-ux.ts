@@ -206,9 +206,9 @@ function blocksContract(src: string): boolean {
  */
 function uiContract(src: string): boolean {
   const s = stripComments(src);
-  const idxAuth = s.indexOf("const auth = failure?.kind === 'auth';");
+  const idxAuth = s.indexOf("const auth = failure?.kind === 'auth'");
   const idxActions = s.indexOf('<AuthErrorActions');
-  if (!(idxAuth >= 0 && idxActions > idxAuth && s.slice(idxActions - 30, idxActions).includes('{auth &&'))) return false;
+  if (!(idxAuth >= 0 && idxActions > idxAuth && /\bauth &&\s*$/.test(s.slice(idxActions - 40, idxActions)))) return false;
   const idxLogin = s.indexOf('data-auth-login-btn');
   if (idxLogin < 0 || /data-auth-reprobe/.test(s)) return false;
   if (!/canStartLogin \|\| authUrl/.test(s) || !/agentId && hasLogin && \(/.test(s.slice(Math.max(0, idxLogin - 480), idxLogin))) return false;
@@ -275,7 +275,7 @@ function reverseProbes() {
   );
 
   // R3：删掉前端按钮的条件渲染
-  const r3a = chatMsgSrc.replace('{auth && <AuthErrorActions', '{true && <AuthErrorActions');
+  const r3a = chatMsgSrc.replace(/\bauth &&\s*<AuthErrorActions/, 'true && <AuthErrorActions');
   const r3b = chatMsgSrc.replace('agentId && hasLogin && (', 'agentId && (');
   ok(
     r3a !== chatMsgSrc && !uiContract(r3a),
@@ -664,12 +664,12 @@ async function uiLayer(base: string) {
     const errCardText = await errorCard.innerText();
     ok(errCardText.includes('需要检查凭据') && !errCardText.includes('怎么恢复'),
       '[U1] 默认只显示简短原因与处理入口');
-    await errorCard.getByText('错误详情', { exact: true }).click();
+    await errorCard.getByTitle('错误详情', { exact: true }).click();
     ok((await errorCard.locator('pre').innerText()).includes('怎么恢复'), '[U1] 展开后仍显示服务方返回的诊断');
     ok((await page.locator('[data-auth-login-btn]').count()) === 0,
       '[U1] 无浏览器登录入口的自定义厂商展示登录配置');
-    await errorCard.getByRole('button', { name: '打开登录配置' }).click();
-    await page.waitForURL('**/settings?section=login');
+    await errorCard.getByRole('button', { name: '打开 Agent 账号' }).click();
+    await page.waitForURL('**/settings?section=providers&provider=' + CUSTOM_ID);
     ok(true, '[U2] 从错误卡能打开登录配置');
     await page.goBack();
 
@@ -719,7 +719,7 @@ async function uiLayer(base: string) {
     await clickSenderButton(page4);
     const networkCard = page4.locator('[data-chat-failure="network"]');
     await networkCard.waitFor({ timeout: 30000 });
-    ok((await networkCard.innerText()).includes('检查网络连接'), '[U4] 网络错误有明确的下一步');
+    ok((await networkCard.innerText()).includes('网络连接中断'), '[U4] 网络错误显示连接状态');
     ok(true, '[U4] 非 auth 错误照常显示错误卡');
     ok((await page4.locator('[data-auth-error-actions]').count()) === 0,
       '[U4] 反向断言：非 auth 错误不显示登录动作行');

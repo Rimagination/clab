@@ -175,6 +175,8 @@ export function permissionSupportFor(agentId: string, version?: string, nativeAu
   };
   if (agentId === 'deveco' && nativeAutoApproval)
     return { ...MATRIX.deveco, enforced:['default','bypassPermissions'], limitation:'此版本 DevEco 只支持默认模式和完全访问' };
+  if (agentId === 'opencode' && nativeAutoApproval === false)
+    return { ...MATRIX.opencode, enforced:['default'], limitation:'未检测到 OpenCode 的 --auto 选项，请更新 OpenCode 或选择默认模式' };
   if (nativeRestrictions(agentId,version)) {
     return { enforced: FULL, toolWhitelist: MATRIX[agentId].toolWhitelist };
   }

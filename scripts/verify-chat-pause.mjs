@@ -17,11 +17,17 @@ const { startServer } = await import('../server/index.ts');
 const id = 'pause-fixture';
 const acpId = 'pause-acp-fixture';
 const queueId = 'followups-fixture';
+const watchId = 'watch-fixture';
+const renderId = 'render-progress-fixture';
+const renderFinished = Promise.withResolvers();
+const renderChecked = Promise.withResolvers();
+const releaseWatch = Promise.withResolvers();
+let watchCalls = 0;
 const groupId = 'group-followups-fixture';
 const cwd = join(process.env.CLAB_DATA_DIR, 'project');
 await mkdir(cwd);
 const date = new Date().toISOString();
-for (const sessionId of [id, acpId, queueId]) {
+for (const sessionId of [id, acpId, queueId, watchId, renderId]) {
   db.createSession({ id: sessionId, title: `暂停联测 ${sessionId}`, agent_id: 'antigravity', model: 'gemini-4-neon',
     sdk_session_id: null, kind: 'direct', agent_ids: null, orchestration: null, cwd,
     reasoning_effort: null, scenario_id: null, system_prompt: null, created_at: date, updated_at: date });
@@ -40,7 +46,7 @@ let releaseQueue;
 const partials = ['已保存动画脚本的第一段。', '已在原目录里完成分镜。'];
 const guidance = '结尾增加可编辑的字幕轨。';
 const task = '完成动画并保留可编辑源文件。';
-const models = { antigravity: ['gemini-4-neon'], codex: ['gpt-5.4', 'gpt-5.3-codex'] };
+const models = { antigravity: ['gemini-4-neon'], codex: ['gpt-5.4', 'gpt-5.3-codex'], opencode: ['opencode/example'] };
 const agents = registry.list().filter(agent => agent.id in models)
   .map(agent => ({ ...agent, status: { ...agent.status, availability: 'ready' } }));
 registry.list = () => agents;
@@ -50,6 +56,28 @@ registry.prewarm = () => {};
 registry.probeAll = async () => agents;
 registry.needsProbe = () => false;
 registry.stream = async function* (agentId, context) {
+  if (context.sessionId === renderId) {
+    yield { type: 'init', resumeToken: 'render-token' };
+    yield { type: 'tool', id: 'render', name: 'Bash', input: { command: 'python render.py' } };
+    yield { type: 'text', content: '已提交预览任务。' };
+    await renderFinished.promise;
+    yield { type: 'tool_result', toolId: 'render', content: '28 frames' };
+    await renderChecked.promise;
+    yield { type: 'text', content: '预览检查通过。' };
+    yield { type: 'done' };
+    return;
+  }
+  if (context.sessionId === watchId) {
+    watchCalls++;
+    yield { type: 'init', resumeToken: 'watch-token' };
+    for (const toolId of ['one', 'two', 'three']) {
+      yield { type: 'tool', id: toolId, name: 'Read', input: { file_path: toolId + '.md' } };
+      yield { type: 'permission_request', toolUseId: toolId, requestId: 'watch-' + toolId, toolName: 'Read', input: {} };
+    }
+    await releaseWatch.promise;
+    yield { type: 'done' };
+    return;
+  }
   if (context.chatKind === 'group') {
     // Automatic routing may consult a planner before a visible reply.
     if (context.prompt.includes('仅判断本轮请求的语义')) {
@@ -164,7 +192,7 @@ try {
     await textarea.press('Enter');
   };
 
-  const composer = page.locator('.tc-chat-composer .tc-chat-column');
+  const composer = page.locator('.tc-chat-composer .tc-chat-column').filter({ has: textarea });
   const capture = async name => {
     if (!process.env.CLAB_COMPOSER_SHOTS) return;
     await mkdir(process.env.CLAB_COMPOSER_SHOTS, { recursive: true });
@@ -287,6 +315,7 @@ try {
   await replies.getByText('可以开始准备动画。', { exact: true }).waitFor();
   await enter(task);
   await replies.getByText(partials[0], { exact: true }).waitFor();
+  assert.equal(await page.locator('.animate-cursor-blink, [data-stream-placeholder]').count(), 0);
   await enter('这条补充说明稍后移除。');
   await queued.getByText('这条补充说明稍后移除。').waitFor();
   await guide.click();
@@ -337,7 +366,7 @@ try {
   await replies.getByText(partials[1], { exact: true }).waitFor();
   assert.deepEqual([calls[1].agentId, calls[1].model, calls[1].permission, calls[1].token, calls[1].cwd],
     ['codex', 'gpt-5.3-codex', 'plan', null, cwd]);
-  for (const value of [task, partials[0], 'progress.txt']) assert.ok(calls[1].prompt.includes(value));
+  for (const value of [task, partials[0], 'progress.txt']) assert.ok(calls[1].prompt.includes(value), 'Missing resume context: ' + value);
   console.log('Same-chat resume received the new Agent, model, permission, and original workspace');
 
   await textarea.fill(guidance);
@@ -353,7 +382,9 @@ try {
   assert.equal(calls.length, 2);
   await pause.click();
   await resume.click();
-  await page.getByText('联测：Agent 暂时不可用', { exact: true }).first().waitFor({ state: 'attached' });
+  const resumeFailure = page.locator('[data-chat-failure]').last();
+  await resumeFailure.getByTitle('错误详情', {exact:true}).click();
+  await resumeFailure.getByText('联测：Agent 暂时不可用', { exact: true }).waitFor();
   await queued.waitFor({ state: 'hidden' });
   await resume.waitFor();
   assert.equal(calls[1].aborted, true);
@@ -546,6 +577,13 @@ try {
   assert.equal(await textarea.inputValue(), '');
   assert.equal(queueCalls.length, 7);
   await page.locator('[data-chat-failure-edit]').click();
+  await textarea.fill('保留我的新草稿');
+  await page.locator('[data-skip-failure]').click();
+  await editing.waitFor({ state: 'hidden' });
+  assert.equal(await textarea.inputValue(), '保留我的新草稿');
+  await page.locator('[data-skipped-failure] button').click();
+  await textarea.fill('');
+  await page.locator('[data-chat-failure-edit]').click();
   await editing.waitFor();
   await enter('只执行更正后的指令');
   await replies.getByText('更正后的结果。', { exact: true }).waitFor();
@@ -562,6 +600,144 @@ try {
   assert.ok(!queueCalls.at(-1).includes('需要改正的指令'));
   assert.equal(queueCalls.length, 8);
   console.log('Failed turn restored, cancelled, edited and replaced without duplicate dispatch or stale prompt');
+  await page.goto(base + '/chat/' + watchId);
+  await enter('长任务进度联测');
+  const status = page.locator('[data-session-status]');
+  const approvals = status.locator('[data-run-watch=approval]').getByText('3 项操作等待授权');
+  await approvals.waitFor();
+  await page.reload();
+  await approvals.waitFor();
+  await page.locator('[data-flow-state=running]').waitFor();
+  await page.locator('[data-run-watch] button').click();
+  await page.locator('[data-permission-card]').waitFor();
+  const duplicate = await fetch(base + '/api/chat', { method: 'POST', headers: { origin: base, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: watchId, agentId: 'antigravity', message: '查询进度' }) });
+  assert.equal(duplicate.status, 409);
+  assert.equal(watchCalls, 1);
+  releaseWatch.resolve();
+  await page.locator('[data-chat-failure] strong').filter({ hasText: '本轮已中断，3 项操作未回传结果' }).waitFor();
+  await page.locator('[data-run-watch]').waitFor({ state: 'hidden' });
+  assert.equal(db.getLatestSessionRun(watchId).status, 'failed');
+  assert.equal(watchCalls, 1);
+  await page.locator('[data-skip-failure]').click();
+  await page.locator('[data-skipped-failure]').waitFor();
+  assert.equal(await textarea.inputValue(), '');
+  assert.equal(watchCalls, 1);
+  console.log('PASS reload without a queue, pending approvals, overlapping send and missing results');
+  // An interim message must not hide an active render or imply an answer is still streaming indefinitely.
+  await page.route('**/api/runs/active*', async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const run of json.runs) {
+      if (run.sessionId !== renderId) continue;
+      if (run.completed) run.lastProgressAt = Date.now() - 65_000;
+      else run.liveTps = 42;
+    }
+    await route.fulfill({ response, json });
+  });
+  await page.route('**/api/metrics/quotas*', route => route.fulfill({ json: { groups: [{
+    id: 'fixture', accountLabel: 'Gemini', agentIds: ['antigravity'], checkedAt: new Date().toISOString(),
+    reading: { state: 'available', pools: [{ id: 'regular', windows: [{ remainingPercent: 80, durationMinutes: 300,
+      resetsAt: new Date(Date.now() + 7200000).toISOString() }] }] },
+  }] } }));
+  await page.goto(base + '/chat/' + renderId);
+  await enter('渲染进度联测');
+  const live = page.locator('[data-stream-status] [data-flow-summary]');
+  await page.locator('[data-run-watch=active]').getByText(/等待 1 项结果/).waitFor();
+  await live.filter({ hasText: 'python render.py' }).waitFor();
+  await page.getByText('已提交预览任务。', { exact: true }).first().waitFor();
+  assert.equal(await page.locator('.pf-caret, .clab-caret, .animate-cursor-blink').count(), 0);
+  await enter('保留可编辑的动画源文件');
+  await guide.waitFor();
+  await status.locator('[data-live-tps]').waitFor();
+  await status.locator('[data-quota-hint]').waitFor();
+  assert.equal(await page.locator('[data-chat-composer] :is([data-run-watch],[data-live-tps],[data-quota-hint])').count(), 0);
+  for (const width of [1280, 820, 460]) {
+    await page.setViewportSize({ width, height: 720 });
+    await guide.click({ trial: true });
+    const header = await status.boundingBox();
+    const scroll = await page.locator('[data-chat-scroll]').boundingBox();
+    assert.ok(header.height <= 36 && header.y + header.height <= scroll.y + 1);
+    assert.ok(await status.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    assert.equal(await status.locator('[data-quota-hint]').isVisible(), header.width > 560);
+    assert.equal(await status.locator('[data-live-tps]').isVisible(), header.width > 400);
+    await status.getByRole('button', { name: '查看过程' }).click({ trial: true });
+    if (process.env.CLAB_COMPOSER_SHOTS) {
+      await page.mouse.move(0, 0);
+      await page.screenshot({ path: join(process.env.CLAB_COMPOSER_SHOTS, 'guidance-' + width + '.png') });
+    }
+  }
+  await queued.getByRole('button', { name: '移除待发送的补充说明' }).click();
+  await queued.waitFor({ state: 'hidden' });
+  renderFinished.resolve();
+  await page.locator('[data-run-watch=quiet]').waitFor();
+  await live.filter({ hasText: '等待下一步' }).waitFor();
+  assert.equal(await live.locator('[data-phase-moving]').count(), 0);
+  renderChecked.resolve();
+  await page.getByText(/预览检查通过/).first().waitFor();
+  await page.locator('[data-run-watch]').waitFor({ state: 'hidden' });
+  console.log('PASS render progress note, quiet summary and final result');
+
+  // Legacy transcripts contain the CLI help as prose and a misclassified recovery hint.
+  await page.setViewportSize({ width: 1180, height: 680 });
+  const legacyId = 'opencode-usage';
+  db.createSession({ id: legacyId, title: '检查项目设置', agent_id: 'opencode', model: 'opencode/example',
+    kind: 'direct', cwd, created_at: date, updated_at: date });
+  const usage = 'opencode run [message..]\nOptions:\n--model model to use\n--format default or json\n--thinking show thinking blocks';
+  const error = 'OpenCode 退出码 1：\nCLI 未在 stderr 输出原因。\n怎么恢复：免费模型额度用尽时等待重置或换模型';
+  db.createMessage({ id: 'legacy-user', session_id: legacyId, role: 'user', content: '帮我检查项目设置。', created_at: date });
+  db.createMessage({ id: 'legacy-usage', session_id: legacyId, role: 'assistant', content: usage,
+    author_agent_id:'opencode', created_at: new Date(Date.now() + 10).toISOString(), blocks: JSON.stringify([
+      { type: 'text', id: 'help', text: usage, state: 'done' },
+      { type: 'error', id: 'exit', message: error, errorKind: 'quota' },
+    ]) });
+  const count = calls.length;
+  await page.goto(base + '/chat/' + legacyId);
+  const legacyRow = page.locator('#msg-legacy-usage');
+  const failure = legacyRow.locator('[data-chat-failure="cli-usage"]');
+  await failure.waitFor();
+  assert.doesNotMatch(await legacyRow.innerText(), /--thinking|额度|仍在处理|切换模型/);
+  assert.equal(await failure.locator('[data-chat-failure-switch]').count(), 0);
+  const reason = failure.locator('[aria-expanded]');
+  const shots = process.env.CLAB_COMPOSER_SHOTS;
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => document.fonts.ready);
+  assert.equal(await failure.innerText(), 'OpenCode 只返回了命令帮助');
+  assert.equal(await legacyRow.locator('.tc-actions-assistant .tc-act-btn').count(), 0);
+  assert.equal(await failure.locator('.tc-chat-failure-tools').evaluate(el => getComputedStyle(el).opacity), '0');
+  if (shots) await page.screenshot({path:join(shots, 'status.png'), animations:'disabled'});
+  for (const width of [1180, 390]) {
+    await page.setViewportSize({width, height: 680});
+    await reason.hover();
+    const layout = await failure.evaluate(el => {
+      const centers = [...el.querySelectorAll('strong, svg')].map(node => {
+        const box = node.getBoundingClientRect();
+        return box.top + box.height / 2;
+      });
+      return { delta: Math.max(...centers) - Math.min(...centers), overflow: el.scrollWidth - el.clientWidth,
+        opacity: getComputedStyle(el.querySelector('.tc-chat-failure-tools')).opacity };
+    });
+    assert(layout.delta <= 1 && layout.overflow <= 1 && layout.opacity === '1', JSON.stringify({width, layout}));
+    if (shots) await page.locator('[data-chat-scroll]').screenshot({path:join(shots, 'hover-' + width + '.png'), animations:'disabled'});
+  }
+  await page.setViewportSize({width:1180, height:680});
+  await reason.focus();
+  await reason.press('Enter');
+  assert.match(await legacyRow.innerText(), /--thinking/);
+  await reason.press('Enter');
+  await failure.locator('[data-chat-failure-retry]').click();
+  await failure.getByRole('alert').waitFor();
+  await failure.getByRole('button', {name:'取消',exact:true}).click();
+  await failure.locator('[data-skip-failure]').click();
+  await legacyRow.locator('[data-skipped-failure]').waitFor();
+  await page.reload();
+  await legacyRow.locator('[data-skipped-failure]').waitFor();
+  assert.doesNotMatch(await legacyRow.innerText(), /重试|额度|--thinking/);
+  await page.locator('[data-conversation-item="opencode-usage"]').getByText('已跳过这轮').waitFor();
+  if (shots) await page.screenshot({path:join(shots, 'skipped.png'), animations:'disabled'});
+  assert.equal(db.getMessagesBySession(legacyId).at(-1).content, usage);
+  assert.equal(calls.length, count);
+  console.log('PASS OpenCode usage, skip, drafts, reload and history');
 } catch (error) {
   failed = true;
   console.error(error);

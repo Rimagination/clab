@@ -11,6 +11,7 @@ import { AgentAvatar } from '../AgentAvatar';
 import { UsagePerformancePanel } from './UsagePerformancePanel';
 import './quota.css';
 import { QuotaPace, UntilReset, recordQuota } from '../QuotaPace';
+import { subscribeCredentialChanges } from '../../lib/credentialEvents';
 
 const unavailableText: Record<QuotaUnavailable, string> = {
   'needs-login': '需要登录',
@@ -96,7 +97,7 @@ function isConnected(row: Row): boolean {
 
 function primaryWindow(group?: AgentQuotaGroup): QuotaWindow | undefined {
   if (group?.reading.state !== 'available') return;
-  return group.reading.pools.flatMap(pool => pool.windows)
+  return group.reading.pools.flatMap(pool => pool.windows).filter(w=>!w.resetsAt || Date.parse(w.resetsAt)>Date.now())
     .sort((a, b) => a.remainingPercent - b.remainingPercent)[0];
 }
 
@@ -111,8 +112,11 @@ function QuotaRow({ row, tab, loading, failed, actions }: {
   const reading = group?.reading;
   const available = reading?.state === 'available';
   const modelApi = tab === 'api';
-  const mainWindow = modelApi ? undefined : primaryWindow(group);
-  const first = members[0];
+  const mainWindow = primaryWindow(group);
+  const mainPool = mainWindow && available && reading.pools.length > 1
+    ? reading.pools.find(pool=>pool.windows.includes(mainWindow)) : undefined;
+  const first = members[0] ?? { id: group?.id ?? '', name: group?.accountLabel ?? '', icon:undefined,
+    logoUrl:undefined, vendor:group?.source, sdkProvider:undefined };
   const supported = first.sdkProvider === 'codex' || supportedAgents.has(first.id);
   const credits = available && reading.pools.length === 1 ? reading.pools[0].credits : null;
   const balances = available ? reading.pools.flatMap(pool => pool.balance ? [balanceText(pool.balance)] : []) : [];
@@ -126,13 +130,14 @@ function QuotaRow({ row, tab, loading, failed, actions }: {
       <span className="quota-agent">
         <AgentAvatar id={first.id} name={first.name} icon={first.icon} src={first.logoUrl} tileSize={26} />
         <span className="quota-agent-text">
-          <span className="quota-agent-name">{members.length > 1 ? group?.accountLabel : first.name}</span>
+          <span className="quota-agent-name">{group?.providerId || members.length > 1 ? group?.accountLabel : first.name}</span>
           <span className="quota-muted">
-            {members.length > 1 && !modelApi ? members.length + ' 个 Agent 共用额度' : (group?.accountLabel ?? first.vendor)}
+            {members.length > 1 ? members.length + ' 个 Agent 共用额度' : (group?.providerId ? group.source : group?.accountLabel ?? first.vendor)}
           </span>
         </span>
       </span>
       <span className="quota-value">
+        {mainPool && <span className="quota-muted">{mainPool.name ?? mainPool.id}（余量最低）</span>}
         {mainWindow ? <Remaining window={mainWindow} /> : balances.length ? <span>{balances.join('，')}</span>
           : credits !== null ? <span>{creditFormat.format(Number(credits))} 积分</span>
             : <span className="quota-muted">{label}</span>}
@@ -157,8 +162,9 @@ function QuotaRow({ row, tab, loading, failed, actions }: {
           <div className="quota-pool" key={pool.id}>
             {reading.pools.length > 1 && <div className="quota-pool-name">{pool.name ?? (pool.id === 'codex' ? 'Codex' : pool.id)}</div>}
             {pool.windows.map((window, index) => (
-              <div className="quota-window" key={index}>
+              <div className="quota-window" key={window.id ?? index}>
                 <Remaining window={window} />
+                {window.remainingCount != null && <span className="quota-muted">剩余 {window.remainingCount}{window.limitCount != null && ' / '+window.limitCount}</span>}
                 <span className="quota-muted">{window.boundary !== 'expires' && '重置 '}<ResetTime window={window} /></span>
                 <QuotaPace item={window} />
               </div>
@@ -295,6 +301,7 @@ function Balances({ agents, tab }: { agents: RegisteredAgent[]; tab: Exclude<Quo
       } else {
         // Older backend processes return a single JSON response.
         const data: { groups: AgentQuotaGroup[] } = await response.json();
+        if (controller.signal.aborted) return;
         for (const group of data.groups) { recordQuota(group); received.set(group.id, group); }
         complete = true;
       }
@@ -315,11 +322,18 @@ function Balances({ agents, tab }: { agents: RegisteredAgent[]; tab: Exclude<Quo
 
   useEffect(() => {
     void refresh();
+    const unsubscribe = subscribeCredentialChanges(() => {
+      pending.current?.abort();
+      pending.current = null;
+      setGroups([]);
+      void refresh(true);
+    });
     const update = () => { if (document.visibilityState === 'visible') void refresh(); };
     const timer = window.setInterval(update, 60_000);
     document.addEventListener('visibilitychange', update);
     window.addEventListener('focus', update);
     return () => {
+      unsubscribe();
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', update);
       window.removeEventListener('focus', update);
@@ -336,10 +350,12 @@ function Balances({ agents, tab }: { agents: RegisteredAgent[]; tab: Exclude<Quo
   const members = agents.filter(agent => (agent.kind === 'http') === modelApi);
   const grouped = new Set(displayedGroups.flatMap(group => group.agentIds));
   const rows: Row[] = [
-    ...displayedGroups.map(group => ({ id: group.agentIds.includes('workbuddy') ? 'workbuddy' : group.id, group,
-      members: members.filter(agent => group.agentIds.includes(agent.id)) })),
+    ...displayedGroups.filter(group=>group.kind === 'api' ? modelApi || group.agentIds.some(id=>members.some(a=>a.id===id))
+      : !modelApi || group.agentIds.some(id=>members.some(a=>a.id===id))).map(group => ({
+      id: group.agentIds.includes('workbuddy') ? 'workbuddy' : group.id, group,
+      members: (modelApi ? agents : members).filter(agent => group.agentIds.includes(agent.id)) })),
     ...members.filter(agent => !grouped.has(agent.id)).map(agent => ({ id: agent.id, members: [agent] })),
-  ].filter(row => row.members.length > 0);
+  ].filter((row: Row) => row.members.length > 0 || !!(modelApi && row.group?.providerId));
   const query = queries[tab];
   const filter = query.trim().toLocaleLowerCase();
   const visible = rows.filter(row => [
@@ -349,11 +365,11 @@ function Balances({ agents, tab }: { agents: RegisteredAgent[]; tab: Exclude<Quo
   visible.sort((a, b) => {
     const remaining = (row: Row) => (modelApi ? undefined : primaryWindow(row.group)?.remainingPercent)
       ?? (row.group?.reading.state === 'available' ? 101 : row.group ? 102 : 103);
-    return remaining(a) - remaining(b) || a.members[0].name.localeCompare(b.members[0].name);
+    return remaining(a) - remaining(b) || (a.members[0]?.name ?? a.group?.accountLabel ?? '').localeCompare(b.members[0]?.name ?? b.group?.accountLabel ?? '');
   });
   const connected = visible.filter(isConnected);
   const more = visible.filter(row => !isConnected(row));
-  const connectedCount = connected.reduce((sum, row) => sum + row.members.length, 0);
+  const connectedCount = connected.length;
   const canRefresh = !modelApi || rows.some(row => row.group);
   const searchLabel = modelApi ? '搜索模型服务或账号' : '搜索 Agent 或账号';
   const websiteConnected = websiteQuota?.reading.state === 'available';
@@ -412,7 +428,7 @@ function Balances({ agents, tab }: { agents: RegisteredAgent[]; tab: Exclude<Quo
               <details className="quota-more" key={tab + (filter ? '-search' : '')} open={Boolean(filter) || undefined}>
                 <summary>
                   <ChevronRight size={15} aria-hidden="true" />
-                  更多 <span className="quota-muted">{more.reduce((sum, row) => sum + row.members.length, 0)} 项</span>
+                  更多 <span className="quota-muted">{more.length} 项</span>
                 </summary>
                 {renderRows(more)}
               </details>

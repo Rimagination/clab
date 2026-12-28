@@ -1,3 +1,6 @@
+import './agent-profile.css';
+import { contactAgentId } from '../../shared/shared-providers';
+import { subscribeCredentialChanges } from '../lib/credentialEvents';
 import { AssistantHandoffButton } from './AssistantHandoff';
 import { findListedModel, modelName, uniqueCatalogModels } from '../modelPresentation';
 import {
@@ -81,6 +84,7 @@ interface CardStats {
 }
 
 interface CardModels {
+  provider?: { id: string; name: string };
   models: Model[];
   configured: CliConfiguredModel[];
   defaultModel: string;
@@ -100,10 +104,7 @@ function defaultOpenFolds(agent: RegisteredAgent, setupFocus?: { section: AgentS
 /**
  * Agent 详细资料页 —— 通讯录点开某个 Agent 后的二级页面。
  *
- * v3 一体化名片：一张主卡从上到下依次是
- *   头像与名称/状态/简介 → 三个真实运行指标 → 默认模型 / 接入方式 / 擅长任务 / 最近协作平铺行
- *   → 四个内嵌折叠行（连接与凭据 / 身份与账号 / 能力与技能 / 技术与管理）→ 底部动作行。
- * 不叠外置折叠卡；未登录 / 未就绪时默认展开「连接与凭据」方便排障。
+ * 就绪时优先展示对话操作与默认模型，未接入时将设置放在资料前。
  */
 export function AgentDetailPanel({
   agent,
@@ -132,6 +133,7 @@ export function AgentDetailPanel({
   const [editingName, setEditingName] = useState(false);
   const remark = useAgentRemarks()[agent.id];
   const canChat = entry === 'chat';
+  const setupFirst = !canChat && entry !== 'install';
   const personalEntry = personalAccountAgent && agentEntryAction(personalAccountAgent);
   const statusLabel = t(contactStatusKey(agent) as never);
 
@@ -177,8 +179,13 @@ export function AgentDetailPanel({
     return refreshStats();
   }, [agent.id, refreshStats]);
 
+  useEffect(() => subscribeCredentialChanges(change => {
+    if (!change.agentId || change.agentId === agent.id) setModelEpoch(epoch => epoch + 1);
+  }), [agent.id]);
+
   useEffect(() => {
     let alive = true;
+    setModelInfo(null);
     setModelsLoading(true);
     api.get(`/api/agents/${encodeURIComponent(agent.id)}/models${modelEpoch > 0 ? '?refresh=1' : ''}`)
       .then(res => (res.ok ? res.json() : null))
@@ -187,7 +194,9 @@ export function AgentDetailPanel({
         const kind = data.source === 'agent-config' || data.source === 'manual' || data.source === 'catalog'
           ? data.source
           : 'unknown';
+        const shared = data.sharedProvider as {id?: string; name?: string; automatic?: boolean} | undefined;
         setModelInfo({
+          provider: shared?.id && shared.name && !shared.automatic ? {id:shared.id, name:shared.name} : undefined,
           models: Array.isArray(data.models) ? uniqueCatalogModels(data.models) : [],
           configured: Array.isArray(data.configured) ? (data.configured as CliConfiguredModel[]) : [],
           defaultModel: typeof data.defaultModel === 'string' ? data.defaultModel : '',
@@ -205,6 +214,7 @@ export function AgentDetailPanel({
   }, [agent.id, catalogKey, modelEpoch]);
 
   useEffect(() => {
+    if (detailColRef.current?.parentElement && !setupFocus) detailColRef.current.parentElement.scrollTop = 0;
     setOpenFolds(defaultOpenFolds(agent, setupFocus));
     setConfirmDelete(false);
     setConfirmHide(false);
@@ -298,7 +308,10 @@ export function AgentDetailPanel({
     .map(key => CAPABILITY_META[key])
     .filter((m): m is NonNullable<typeof m> => !!m);
 
-  const effectiveModelId = savedDefault || modelInfo?.defaultModel || '';
+  // Switching the source must not show the previous catalog's saved model as active.
+  const savedAvailable = !modelInfo || modelInfo.manual ||
+    findListedModel(modelInfo.models, savedDefault) || modelInfo.configured.some(m => m.id === savedDefault);
+  const effectiveModelId = (savedAvailable && savedDefault) || modelInfo?.defaultModel || '';
   const manualModel = modelInfo?.manual ?? false;
   const readonlyModel = modelInfo ? !manualModel && !(modelInfo.selectable && (modelInfo.models.length > 0 || modelInfo.configured.length > 0)) : false;
   const matchedModel = findListedModel(modelInfo?.models, effectiveModelId);
@@ -330,8 +343,8 @@ export function AgentDetailPanel({
   }> = [
     {
       key: 'conn',
-      title: t('contacts.foldConn'),
-      summary: (
+      title: t(entry === 'key' ? 'contacts.keySetup' : entry === 'login' ? 'contacts.accountSetup' : 'contacts.foldConn'),
+      summary: setupFirst ? '' : (
         <span className="flex items-center gap-1.5">
           <StatusDot color={meta.dot} shape={meta.dotShape} size={6} statusLabel={statusLabel} />
           <span className="truncate">{statusLabel}</span>
@@ -361,10 +374,10 @@ export function AgentDetailPanel({
 
   const renderFoldBody = (key: FoldKey, sections: string[]) => (
     <div
-      className="py-3"
+      className="profile-fold-body py-3"
       style={{
         borderTop: '1px solid var(--tc-edge)',
-        backgroundColor: 'var(--td-bg-color-secondarycontainer)',
+        backgroundColor: 'var(--tc-surface-content)',
       }}
     >
       <AgentDetailSections
@@ -514,6 +527,33 @@ export function AgentDetailPanel({
     </div>
   );
 
+  const renderFold = (f: typeof foldDefs[number]) => (
+    <details
+      key={f.key}
+      open={openFolds[f.key]}
+      onToggle={e => {
+        const isOpen = e.currentTarget.open;
+        setOpenFolds(prev => (prev[f.key] === isOpen ? prev : { ...prev, [f.key]: isOpen }));
+      }}
+      className="tc-profile-group tc-profile-inline"
+      data-profile-fold={f.key}
+      data-profile-group={f.key}
+    >
+      <summary
+        className="tc-profile-summary flex min-h-11 cursor-pointer items-center justify-between gap-3 px-4 py-2.5 select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--td-brand-color)]"
+      >
+        <span className="shrink-0 text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>{f.title}</span>
+        <span className="flex min-w-0 items-center gap-2 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
+          {typeof f.summary === 'string' ? (
+            f.summary ? <span className="truncate">{f.summary}</span> : null
+          ) : f.summary}
+          <ChevronDown size={16} className="tc-profile-chevron shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} aria-hidden="true" />
+        </span>
+      </summary>
+      {renderFoldBody(f.key, f.sections)}
+    </details>
+  );
+
   return (
     <div
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
@@ -546,8 +586,8 @@ export function AgentDetailPanel({
         <button
           type="button"
           onClick={onBack}
-          title="返回通讯录"
-          aria-label="返回通讯录"
+          title={t('contacts.detailBack')}
+          aria-label={t('contacts.detailBack')}
           data-detail-back
           className="tc-icon-btn h-8 w-8"
           style={{ color: 'var(--td-text-color-secondary)' }}
@@ -557,17 +597,10 @@ export function AgentDetailPanel({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div ref={detailColRef} className="mx-auto w-full max-w-[760px] px-4 pb-8 pt-3 sm:px-6" data-agent-detail-col>
-          <div
-            className="overflow-hidden rounded-xl"
-            style={{
-              backgroundColor: 'var(--td-bg-color-container)',
-              border: '1px solid var(--tc-edge)',
-            }}
-            data-profile-hero
-          >
+        <div ref={detailColRef} className="profile-column mx-auto w-full max-w-[800px] px-4 pb-8 sm:px-6" data-agent-detail-col>
+          <div data-profile-hero data-setup-first={setupFirst || undefined}>
             {/* Hero：大头像（点击换 Logo）+ 名称/厂商 + 状态行 + 简介 */}
-            <div className="flex items-start gap-4 p-4">
+            <div className="profile-heading">
               <div className="relative shrink-0">
                 <button
                   type="button"
@@ -608,10 +641,10 @@ export function AgentDetailPanel({
                   <h2 className="m-0 min-w-0 text-title-lg font-semibold [overflow-wrap:anywhere]" style={{ color: 'var(--td-text-color-primary)' }}>
                     {remark || contactName(agent)}
                   </h2>
-                  <button type="button" className="tc-icon-btn size-6 self-center" title="修改备注" aria-label="修改备注"
+                  <button type="button" className="tc-icon-btn size-8 self-center" title="修改备注" aria-label="修改备注"
                     onClick={() => setEditingName(true)}><PencilLine size={14} /></button>
                   {remark && <span className="text-secondary">{contactName(agent)}</span>}
-                  {agent.vendor && (
+                  {agent.vendor && !contactName(agent).toLowerCase().includes(agent.vendor.toLowerCase()) && (
                     <span className="text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
                       {agent.vendor}
                     </span>
@@ -633,6 +666,71 @@ export function AgentDetailPanel({
                   </p>
                 )}
               </div>
+            <div
+              className="profile-actions"
+              data-profile-actions
+            >
+              {canChat && (
+                <button
+                  type="button"
+                  onClick={() => onStartChat(agent.id)}
+                  className="tc-btn-brand"
+                  data-start-chat
+                >
+                  <MessageSquarePlus size={16} />
+                  {t('contacts.newChatFull')}
+                </button>
+              )}
+              {entry !== 'install' && agent.login && (
+                <button
+                  type="button"
+                  className={entry === 'login' ? 'tc-btn-brand' : 'tc-btn-secondary'}
+                  data-agent-open-login
+                  onClick={() => setLoginAgent(agent)}
+                >
+                  {t(agent.id === 'qoder' ? qoderLoginLabel : 'contacts.login')}
+                </button>
+              )}
+              {agent.id !== 'mimo-desktop' && entry !== 'install' && !canChat && entry !== 'key' && !(entry === 'login' && agent.login) && (
+                <button
+                  type="button"
+                  className="tc-btn-brand"
+                  data-profile-setup-cta
+                  onClick={() => focusConnection('login')}
+                >
+                  {t('contacts.connectSetup')}
+                </button>
+              )}
+
+              <div className="contents">
+                {entry !== 'install' && entry !== 'key' && <button
+                  type="button"
+                  className="tc-btn-secondary"
+                  disabled={!canChat}
+                  title={canChat ? t('contacts.dispatchTaskHint') : t('contacts.dispatchNeedSetup')}
+                  data-profile-dispatch
+                  onClick={() => {
+                    if (canChat) fleet.showDialog({ kind: 'dispatch', agentId: agent.id });
+                  }}
+                >
+                  <Send size={16} />
+                  {t('contacts.dispatchTask')}
+                </button>}
+                {onReprobe && (
+                  <button
+                    type="button"
+                    className="tc-icon-btn size-8"
+                    aria-label={t(probing ? 'contacts.rechecking' : 'contacts.recheckConnection')}
+                    disabled={probing}
+                    title={t('contacts.recheckConnection')}
+                    data-profile-reprobe
+                    onClick={() => void handleReprobe()}
+                  >
+                    {probing ? <LoaderCircle size={16} className="motion-safe:animate-spin" /> : <RotateCw size={16} />}
+                  </button>
+                )}
+              </div>
+            </div>
             </div>
 
             {agent.id === 'gemini' && !agent.custom && (
@@ -658,44 +756,26 @@ export function AgentDetailPanel({
                     onClick={() => window.open('https://gemini.google.com/app', '_blank', 'noopener,noreferrer')}>
                     {t('agentDetail.openGeminiWeb')}
                   </button>
-                  {entry === 'key' && <button type="button" className="tc-btn-secondary" onClick={() => focusConnection('key')}>
+                  {entry === 'key' && !openFolds.conn && <button type="button" className="tc-btn-secondary" onClick={() => focusConnection('key')}>
                     {t('contacts.fillKey')}
                   </button>}
                 </div>
               </section>
             )}
             <AgentRuntimeSetup agent={agent} />
+            {setupFirst && <div className="tc-profile-folds profile-setup">{renderFold(foldDefs[0])}</div>}
             {entry !== 'install' && <>
-            <div className="grid grid-cols-3 gap-2 px-4 pb-4 sm:gap-2.5" data-profile-stats>
-              <div className="rounded-lg px-2.5 py-2.5 sm:px-3" style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}>
-                <div className="text-secondary leading-snug" style={{ color: 'var(--td-text-color-secondary)' }}>{t('contacts.statTurns')}</div>
-                <div className="mt-1 text-page font-semibold tabular-nums" style={{ color: 'var(--td-text-color-primary)' }} data-stat-turns>
-                  {stats ? stats.turns : '—'}
-                </div>
-              </div>
-              <div className="rounded-lg px-2.5 py-2.5 sm:px-3" style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}>
-                <div className="text-secondary leading-snug" style={{ color: 'var(--td-text-color-secondary)' }}>{t('contacts.statAvg20')}</div>
-                <div className="mt-1 text-page font-semibold tabular-nums" style={{ color: 'var(--td-text-color-primary)' }} data-stat-avg>
-                  {stats ? formatDuration(stats.sampleN > 0 ? stats.avgMs : null) : '—'}
-                </div>
-              </div>
-              <div className="rounded-lg px-2.5 py-2.5 sm:px-3" style={{ backgroundColor: 'var(--td-bg-color-secondarycontainer)' }}>
-                <div className="text-secondary leading-snug" style={{ color: 'var(--td-text-color-secondary)' }}>{t('contacts.statWeek')}</div>
-                <div className="mt-1 text-page font-semibold tabular-nums" style={{ color: 'var(--td-text-color-primary)' }} data-stat-week>
-                  {stats ? stats.week : '—'}
-                </div>
-              </div>
-            </div>
-
             {/* 平铺信息行：左标签右值 */}
             <div className="tc-profile-flat-rows" style={{ borderTop: '1px solid var(--tc-edge)' }}>
+              <div className="profile-preferences">
               {agent.id === 'mimo-desktop' ? <MiMoDesktopSessions revision={modelEpoch} /> : (
               <div
-                className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3"
+                className="profile-model"
                 data-profile-default-model
               >
-                <span className="shrink-0 text-body" style={{ color: 'var(--td-text-color-secondary)' }}>
+                <span className="shrink-0 text-body">
                   {t('contacts.defaultModel')}
+                  <small className="profile-model-scope">{t('contacts.modelScope')}</small>
                 </span>
                 <button
                   ref={modelTriggerRef}
@@ -724,7 +804,17 @@ export function AgentDetailPanel({
                   <ChevronDown size={14} className="shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} aria-hidden="true" />
                 </button>
               </div>)}
-
+              {modelInfo?.provider && (
+                <div className="profile-provider" data-profile-provider>
+                  <span className="text-body text-[var(--td-text-color-secondary)]">{t('service.providers')}</span>
+                  <button type="button" className="tc-btn-secondary min-w-0 max-w-full"
+                    title={t('settings.goProvider')}
+                    onClick={() => navigate('/settings?section=providers&provider=' + encodeURIComponent(contactAgentId(modelInfo.provider!.id)))}>
+                    <span className="truncate">{modelInfo.provider.name}</span>
+                    <ChevronDown size={14} className="-rotate-90 shrink-0" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3" data-profile-transport>
                 <span className="shrink-0 text-body" style={{ color: 'var(--td-text-color-secondary)' }}>
                   {t('contacts.accessMethod')}
@@ -732,6 +822,8 @@ export function AgentDetailPanel({
                 <span className="min-w-0 break-words text-right text-body" style={{ color: 'var(--td-text-color-primary)' }}>
                   {agent.kind === 'http' || agent.kind === 'mcp' || agent.custom ? kindLabel(agent.status.transport ?? agent.kind, t('agentDetail.apiConnection')) : t('contacts.runtimeLocal')}
                 </span>
+              </div>
+
               </div>
 
               {capabilities.length > 0 && (
@@ -782,104 +874,32 @@ export function AgentDetailPanel({
               )}
             </div>
 
+            {(canChat || !!stats?.turns) && (
+            <div className="profile-metrics" data-profile-stats>
+              <div className="profile-metric">
+                <div className="text-secondary leading-snug" style={{ color: 'var(--td-text-color-secondary)' }}>{t('contacts.statTurns')}</div>
+                <div className="mt-1 text-page font-semibold tabular-nums" style={{ color: 'var(--td-text-color-primary)' }} data-stat-turns>
+                  {stats ? stats.turns : '—'}
+                </div>
+              </div>
+              <div className="profile-metric">
+                <div className="text-secondary leading-snug" style={{ color: 'var(--td-text-color-secondary)' }}>{t('contacts.statAvg20')}</div>
+                <div className="mt-1 text-page font-semibold tabular-nums" style={{ color: 'var(--td-text-color-primary)' }} data-stat-avg>
+                  {stats ? formatDuration(stats.sampleN > 0 ? stats.avgMs : null) : '—'}
+                </div>
+              </div>
+              <div className="profile-metric">
+                <div className="text-secondary leading-snug" style={{ color: 'var(--td-text-color-secondary)' }}>{t('contacts.statWeek')}</div>
+                <div className="mt-1 text-page font-semibold tabular-nums" style={{ color: 'var(--td-text-color-primary)' }} data-stat-week>
+                  {stats ? stats.week : '—'}
+                </div>
+              </div>
+            </div>
+            )}
             </>}
 
-            {/* 四个内嵌折叠行：与上方平铺行共用同一张卡与发丝分隔线 */}
-            <div className="tc-profile-folds" style={{ borderTop: '1px solid var(--tc-edge)' }}>
-              {foldDefs.filter(f => entry !== 'install' || f.key !== 'conn').map(f => (
-                <details
-                  key={f.key}
-                  open={openFolds[f.key]}
-                  onToggle={e => {
-                    const isOpen = e.currentTarget.open;
-                    setOpenFolds(prev => (prev[f.key] === isOpen ? prev : { ...prev, [f.key]: isOpen }));
-                  }}
-                  className="tc-profile-group tc-profile-inline"
-                  data-profile-fold={f.key}
-                  data-profile-group={f.key}
-                >
-                  <summary
-                    className="tc-profile-summary flex min-h-11 cursor-pointer items-center justify-between gap-3 px-4 py-2.5 select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--td-brand-color)]"
-                  >
-                    <span className="shrink-0 text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>{f.title}</span>
-                    <span className="flex min-w-0 items-center gap-2 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
-                      {typeof f.summary === 'string' ? (
-                        f.summary ? <span className="truncate">{f.summary}</span> : null
-                      ) : f.summary}
-                      <ChevronDown size={16} className="tc-profile-chevron shrink-0" style={{ color: 'var(--td-text-color-secondary)' }} aria-hidden="true" />
-                    </span>
-                  </summary>
-                  {renderFoldBody(f.key, f.sections)}
-                </details>
-              ))}
-            </div>
-
-            {/* 底部动作行 */}
-            <div
-              className="flex flex-wrap items-center gap-2.5 px-4 py-3"
-              style={{ borderTop: '1px solid var(--tc-edge)' }}
-              data-profile-actions
-            >
-              {canChat && (
-                <button
-                  type="button"
-                  onClick={() => onStartChat(agent.id)}
-                  className="tc-btn-brand"
-                  data-start-chat
-                >
-                  <MessageSquarePlus size={16} />
-                  {t('contacts.newChatFull')}
-                </button>
-              )}
-              {entry !== 'install' && agent.login && (
-                <button
-                  type="button"
-                  className={entry === 'login' ? 'tc-btn-brand' : 'tc-btn-secondary'}
-                  data-agent-open-login
-                  onClick={() => setLoginAgent(agent)}
-                >
-                  {t(agent.id === 'qoder' ? qoderLoginLabel : 'contacts.login')}
-                </button>
-              )}
-              {agent.id !== 'mimo-desktop' && entry !== 'install' && !canChat && !(entry === 'login' && agent.login) && !(agent.id === 'gemini' && !agent.custom && entry === 'key') && (
-                <button
-                  type="button"
-                  className="tc-btn-brand"
-                  data-profile-setup-cta
-                  onClick={() => focusConnection(entry === 'key' ? 'key' : 'login')}
-                >
-                  {t(entry === 'key' ? 'contacts.connectOrKey' : 'contacts.connectSetup')}
-                </button>
-              )}
-
-              <div className="ml-auto flex flex-wrap items-center gap-2">
-                {entry !== 'install' && <button
-                  type="button"
-                  className="tc-btn-secondary"
-                  disabled={!canChat}
-                  title={canChat ? t('contacts.dispatchTaskHint') : t('contacts.dispatchNeedSetup')}
-                  data-profile-dispatch
-                  onClick={() => {
-                    if (canChat) fleet.showDialog({ kind: 'dispatch', agentId: agent.id });
-                  }}
-                >
-                  <Send size={16} />
-                  {t('contacts.dispatchTask')}
-                </button>}
-                {onReprobe && (
-                  <button
-                    type="button"
-                    className="tc-btn-secondary"
-                    disabled={probing}
-                    title={t('contacts.recheckConnection')}
-                    data-profile-reprobe
-                    onClick={() => void handleReprobe()}
-                  >
-                    {probing ? <LoaderCircle size={16} className="motion-safe:animate-spin" /> : <RotateCw size={16} />}
-                    {t(probing ? 'contacts.rechecking' : 'contacts.recheckConnection')}
-                  </button>
-                )}
-              </div>
+            <div className="tc-profile-folds">
+              {foldDefs.filter(f => f.key !== 'conn' || canChat).map(renderFold)}
             </div>
           </div>
         </div>
@@ -926,7 +946,7 @@ export function AgentDetailPanel({
           onClose={() => setModelAnchor(null)}
           onAddModel={() => {
             setModelAnchor(null);
-            navigate('/settings?section=providers');
+            navigate('/settings?section=providers&sources=1');
           }}
           onRefresh={() => setModelEpoch(v => v + 1)}
           refreshing={modelsLoading}

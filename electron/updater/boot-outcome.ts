@@ -77,7 +77,9 @@ export function decideBootOutcome(marker: BootMarker | null, currentVersion: str
   if (!state) return { kind: 'resolved', version: marker.version };
   if (state === 'pending' || state === 'unconfirmed') return { kind: 'in-progress' };
   if (state === 'confirmed') return { kind: 'resolved', version: marker.version };
-  if (state !== 'failed' && state !== 'rolled-back') {
+  // An EXE handoff has no swap helper. On the next launch compare with the
+  // requested version/build, including cancellation of Windows elevation.
+  if (state !== 'failed' && state !== 'rolled-back' && state !== 'installer') {
     return { kind: 'resolved', version: marker.version };
   }
 

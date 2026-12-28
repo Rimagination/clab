@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, open, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CodeDigest, DeltaAsset, PayloadSet, UpdateAsset, UpdateManifest } from '../../shared/update.js';
+import { INSTALLER_SCHEMA_VERSION } from '../../shared/update.js';
 import { checkAssetUrl } from '../../shared/update-manifest.js';
 import { digestFile, reconstructCode, scanUnpacked, selectPayload } from '../../shared/update-codec.js';
 
@@ -53,7 +54,7 @@ async function* chunks(res: Response, ms: number) {
 export async function fetchManifest(legacyUrl: string): Promise<unknown> {
   // Never downgrade on a network, parsing or authentication failure.
   let res: Response | undefined;
-  for (const name of ['latest-v3.json', 'latest-v2.json', 'latest.json']) {
+  for (const name of ['latest-v4.json', 'latest-v3.json', 'latest-v2.json', 'latest.json']) {
     const url = legacyUrl.replace(/\/latest\.json$/, '/' + name);
     try { res = await fetchChecked(url, 0, 20_000); break; }
     catch (error) {
@@ -180,11 +181,13 @@ export async function planUpdate(manifest: UpdateManifest, resources: string, ru
   const changed = local.fingerprint !== info.unpackedSha512;
   if (changed && !info.unpacked) return;
   const base = info.deltas.length ? await digestFile(join(resources, 'app.asar')).catch(() => undefined) : undefined;
-  return {
+  const plan = {
     code: selectPayload(info, base),
     files: changed && info.unpacked ? selectPayload(info.unpacked, local.digest) : undefined,
     installedFingerprint: local.fingerprint,
   };
+  if (manifest.schemaVersion === INSTALLER_SCHEMA_VERSION && downloadInfo(plan).method !== 'delta') return;
+  return plan;
 }
 
 export function downloadInfo(plan: UpdatePlan) {
@@ -193,6 +196,39 @@ export function downloadInfo(plan: UpdatePlan) {
 }
 
 export function stagedSnapshot(staged: string) { return staged + '.unpacked.download'; }
+
+// Only a verified v4 manifest authorizes the installer. Never derive an EXE
+// from an older ZIP URL or continue after a network or integrity error.
+export function supportsInstaller(manifest: UpdateManifest, platform: string, arch: string): boolean {
+  return manifest.schemaVersion === INSTALLER_SCHEMA_VERSION && platform === 'win32' && arch === 'x64' &&
+    manifest.delivery?.platform === platform && manifest.delivery.arch === arch;
+}
+
+export async function stageRelease(dir: string, resources: string, manifest: UpdateManifest, plan: UpdatePlan | undefined,
+  pathFor: (name: string) => string, onChoice: (plan?: UpdatePlan) => void, progress: Progress) {
+  const installer = supportsInstaller(manifest, process.platform, process.arch);
+  if (plan) {
+    const staged = pathFor(manifest.assets.asar.name);
+    try {
+      await stageUpdate(dir, staged, resources, manifest, plan, next => {
+        if (installer && downloadInfo(next).method !== 'delta') {
+          throw new UpdateFailed('unsupported', '没有匹配的差分包');
+        }
+        onChoice(next);
+      }, progress);
+      return { asset: manifest.assets.asar, staged, plan };
+    } catch (error) {
+      if (!installer || !(error instanceof UpdateFailed) ||
+          !(error.code === 'unsupported' || (error.code === 'network' && [404, 410].includes(error.status ?? 0)))) throw error;
+    }
+  }
+  if (!installer) throw new UpdateFailed('unsupported', '这个版本没有可验证的 Windows 安装程序');
+  onChoice();
+  const asset = manifest.assets.full;
+  const staged = pathFor(asset.name);
+  await rename(await downloadAsset(dir, asset, progress), staged);
+  return { asset, staged, plan: undefined };
+}
 
 export async function stageUpdate(dir: string, staged: string, resources: string, manifest: UpdateManifest,
   plan: UpdatePlan, onChoice: (plan: UpdatePlan) => void, progress: Progress) {

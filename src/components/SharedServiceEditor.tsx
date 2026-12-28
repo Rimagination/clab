@@ -26,7 +26,7 @@ export async function serviceRequest<T>(path: string, method: 'get' | 'put' | 'p
   return data;
 }
 
-type Draft = Omit<ProviderView, 'id'> & { id?: string; source?: string; sourceId?: string };
+type Draft = Omit<ProviderView, 'id'> & { id?: string; source?: string; sourceId?: string; needsKey?: boolean };
 const initial: Draft = { name: '', baseUrl: '', protocol: 'openai-chat-completions', model: '', authType: 'api-key' };
 
 export function SharedServiceEditor({ item, brand, method, onBusy, affected, onCancel, onSaved }: {
@@ -45,6 +45,7 @@ export function SharedServiceEditor({ item, brand, method, onBusy, affected, onC
     return { ...initial, name, ...(method.routes[0] ?? { baseUrl: method.template ?? '' }) };
   });
   const [key, setKey] = useState('');
+  const balance = draft.balanceQuery ?? { path: '', field: '', currency: 'CNY' as const };
   const [models, setModels] = useState<string[]>([]);
   const [added, setAdded] = useState<string[]>(item && !('id' in item) ? item.savedModels ?? [] : []);
   const choices = [...new Set([draft.model.trim(), ...added].filter(Boolean))];
@@ -59,7 +60,7 @@ export function SharedServiceEditor({ item, brand, method, onBusy, affected, onC
   const routes = draft.endpoints ? providerEndpoints(draft) : automatic;
   const allowed = [...automatic, ...(item?.endpoints ?? [])];
   const newAddress = draft.endpoints?.some(r => !allowed.some(a => a.protocol === r.protocol && a.baseUrl === r.baseUrl.trim().replace(/\/+$/, '')));
-  const needsKey = !draft.source && (!draft.id || item?.baseUrl !== draft.baseUrl.trim() || newAddress);
+  const needsKey = draft.source ? !!draft.needsKey : !draft.id || item?.baseUrl !== draft.baseUrl.trim() || newAddress;
 
   function updateRoute(protocol: ProviderEndpoint['protocol'], value?: ProviderEndpoint) {
     const endpoints = routes.slice(1).filter(r => r.protocol !== protocol);
@@ -102,22 +103,23 @@ export function SharedServiceEditor({ item, brand, method, onBusy, affected, onC
     finally { setBusy(undefined); onBusy?.(false); }
   }
 
-  const credential = draft.source ? <p className="tc-hint">{t('service.importKey')}</p> : !local &&
+  const credential = draft.source && !needsKey ? <p className="tc-hint">{t('service.importKey')}</p> : !local &&
     <label className="ms-field">{preset && method?.plan ? t('service.planKey', { plan: method.plan }) : 'API Key'}
       <input className="tc-input" type="password" autoComplete="new-password" value={key}
         placeholder={t(needsKey ? 'sharedProvider.keyPlaceholder' : 'sharedProvider.keepKey')}
-        onChange={e => { resetList(); setKey(e.target.value); }} />
+        onChange={e => { if (draft.source) setModels([]); else resetList(); setKey(e.target.value); }} />
     </label>;
   return <form data-shared-editor onSubmit={event => { event.preventDefault(); void submit(false); }}>
     <fieldset className="ms-editor" disabled={!!busy}>
-      {item && <h3 className="tc-section-title">{t(draft.id ? 'sharedProvider.editTitle' : 'service.add')}</h3>}
+      {item && <h3 className="tc-section-title">{t(draft.id ? 'sharedProvider.editTitle' : draft.source ? 'service.importReview' : 'service.add')}</h3>}
       {method && (preset || method.template) ? <div className="ms-between ms-connection">
         <span className="tc-hint ms-grow">{method.template ? t('service.templateHint') : local ? t('service.localHint') : method.plan
           ? planHint(method, t) : t('service.keyHint', { name: brand?.name ?? '' })}</span>
         {method.docs && <a className="ms-inline" target="_blank" rel="noopener noreferrer" href={method.docs}>
           {t('service.instructions')}<ArrowUpRight size={14} aria-hidden="true" />
         </a>}
-      </div> : !draft.id && <p className="tc-hint">{t('service.sharedHint')}</p>}
+      </div> : draft.source ? <p className="tc-hint" data-import-summary>{draft.baseUrl} · {protocols[draft.protocol]}</p>
+        : !draft.id && <p className="tc-hint">{t('service.sharedHint')}</p>}
       {affected && <p className="tc-hint">{t('service.bindingNotice', { names: affected })}</p>}
       <label className="ms-field">{t('sharedProvider.name')}
         <input className="tc-input" name="serviceName" maxLength={80} value={draft.name} placeholder={t('sharedProvider.namePlaceholder')}
@@ -131,7 +133,7 @@ export function SharedServiceEditor({ item, brand, method, onBusy, affected, onC
           <label className="ms-field">{t('sharedProvider.baseUrl')}
             <input className="tc-input" name="baseUrl" readOnly={!!draft.source} value={draft.baseUrl}
               placeholder={t('sharedProvider.baseUrlPlaceholder')}
-              onChange={e => { resetList(); setKey(''); setDraft({ ...draft, baseUrl: e.target.value,
+              onChange={e => { resetList(); setKey(''); setDraft({ ...draft, baseUrl: e.target.value, balanceQuery: undefined,
                 endpoints: method ? undefined : draft.endpoints }); }} />
           </label>
           <div className="ms-field">
@@ -145,6 +147,23 @@ export function SharedServiceEditor({ item, brand, method, onBusy, affected, onC
               }}
               options={sharedProviderProtocols.map(value => ({ value, label: protocols[value] }))} />
           </div>
+          {!local && /^https:\/\//i.test(draft.baseUrl) && <SettingDisclosure label={t('service.balanceQuery')}
+              hint={balance.path || t('service.balanceHint')} className="clab-setting-surface">
+            <div className="ms-editor">
+              <label className="ms-field">{t('service.balancePath')}
+                <input className="tc-input" value={balance.path} placeholder="/api/balance" maxLength={180}
+                  onChange={e => setDraft({ ...draft, balanceQuery: { ...balance, path:e.target.value.trim() } })} />
+              </label>
+              <label className="ms-field">{t('service.balanceField')}
+                <input className="tc-input" value={balance.field} placeholder="data.balance" maxLength={160}
+                  onChange={e => setDraft({ ...draft, balanceQuery: { ...balance, field:e.target.value.trim() } })} />
+              </label>
+              <EnumSelect<'CNY' | 'USD'> label={t('service.currency')} size="field" value={balance.currency}
+                onChange={currency => setDraft({...draft, balanceQuery: {...balance,currency}})}
+                options={[{value:'CNY',label:'CNY'},{value:'USD',label:'USD'}]} />
+              <p className="tc-hint">{t('service.balanceHint')}</p>
+            </div>
+          </SettingDisclosure>}
           {draft.protocol === 'anthropic-messages' && <div className="ms-field">
             <span>{t('service.auth')}</span>
             <EnumSelect<Draft['authType']> label={t('service.auth')} size="field" disabled={!!busy || !!draft.source}

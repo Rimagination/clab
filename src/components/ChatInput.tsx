@@ -65,14 +65,18 @@ import {
 } from '../../shared/pasted-image';
 import { groupMentionName, groupReplyTargets, type GroupReplyTarget } from '../../shared/group-addressing';
 import { QuotaHint } from './QuotaPace';
+import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 import { GroupComposerMenu, type GroupModelSelection } from './GroupComposerMenu';
 import { GroupComposerControls, type GroupControls } from './GroupComposerControls';
 import './group-composer.css';
 
 interface ChatInputProps {
+  /** The chat header hosts quota information. Standalone composers keep it inline. */
+  statusHost?: HTMLDivElement | null;
   session?: Session;
   modelAgentId?: string;
   groupSuggestionRunId?: string;
+  skipSuggestion?: boolean;
   inputValue: string;
   selectedModel: string;
   models: Model[];
@@ -262,6 +266,7 @@ export function ChatInput({
   session,
   modelAgentId = session?.agentId,
   groupSuggestionRunId,
+  skipSuggestion,
   inputValue,
   selectedModel,
   models,
@@ -286,6 +291,7 @@ export function ChatInput({
   onModelChange,
   onPermissionModeChange,
   compactResearch = false,
+  statusHost,
   placeholder,
   mentionMembers,
   groupControls,
@@ -798,12 +804,15 @@ export function ChatInput({
     attachments, maxAttachments: MAX_ATTACHMENTS, busy: !!pendingPastes || guiding || sendBlocked,
     clearAttachments, mergeAttachments, replace: replaceComposerText, openModels: toggleModelPopup,
   });
-  const suggestionRunId = isGroup ? groupSuggestionRunId : session?.messages.at(-1)?.suggestionRunId;
+  const suggestionRunId = skipSuggestion ? undefined : isGroup ? groupSuggestionRunId : session?.messages.at(-1)?.suggestionRunId;
   const [composing, setComposing] = useState(false);
   const composerEmpty = !inputValue && !composing && !quick.visible && !attachments.length && !pendingPastes;
-  const suggestion = usePromptSuggestion(session?.id, isLoading || pausing ? undefined : suggestionRunId,
-    selectedModel, !sendBlocked && !agentSwitching && !modelSwitching && !pausing && !guiding &&
-      (isGroup || !modelUnavailable) && !followups?.queue.items.length && !followups?.queue.active, composerEmpty);
+  // The stream may finish before the queue reports that the same run ended.
+  // Wait for the snapshot instead of discarding the one-use offer on pause.
+  const settling = isLoading || pausing || !!followups?.queue.active;
+  const suggestion = usePromptSuggestion(session?.id, settling ? undefined : suggestionRunId,
+    selectedModel, !sendBlocked && !agentSwitching && !modelSwitching && !guiding &&
+      (isGroup || !modelUnavailable) && !followups?.queue.items.length && !followups?.queue.dispatching, composerEmpty);
   function acceptSuggestion() {
     const input = findSenderTextarea();
     if (!suggestion.text || !input || input.disabled || input.value || inputValue) return;
@@ -908,16 +917,21 @@ export function ChatInput({
     : models.length || canPickConfigured || manualModel ? modelSource?.note
     : modelSource?.note || t(modelSource?.loading ? 'chat.input.discoveringModels' : 'chat.input.noDiscoveredModels');
 
+  const quota = !materialOnly && <QuotaHint warningOnly={!!isGroup} agentId={!isGroup ? modelAgentId
+          : !mentionedMembers.length && groupControls?.owner === ASSISTANT_SESSION_ID ? groupControls.assistant?.agentId : undefined}
+        model={isGroup ? groupControls?.assistant?.model : displayModelId}
+        memberModel={id => replySelections.get(id)?.modelId || groupControls?.models.defaults?.[id]
+          || replySelections.get(id)?.displayModel?.modelId}
+        targets={!isGroup ? undefined : mentionedMembers.length ? mentionedMembers
+          : mentionMembers?.filter(agent => agent.id === groupControls?.owner)}
+        members={mentionMembers} />;
   return (
     <div
       className={`tc-chat-composer pb-3 pt-2 ${compactResearch ? 'px-6' : 'px-4'}`}
       data-send-ready={sendReady ? '' : undefined}
     >
       {quick.dialog}
-      {!materialOnly && !!inputValue.trim() && <QuotaHint warningOnly agentId={isGroup ? undefined : session?.agentId}
-        targets={!isGroup ? undefined : mentionedMembers.length ? mentionedMembers
-          : mentionMembers?.filter(agent => agent.id === groupControls?.owner)}
-        members={mentionMembers} />}
+      {statusHost === undefined ? quota : statusHost && createPortal(quota, statusHost)}
       {/* A215：内容列宽度与居中规则的唯一来源（.tc-chat-column，见 index.css）。
           流内的「上一轮指令未完成」状态条用的是同一个类，改宽度只改一处。 */}
       <div className="tc-chat-column relative" ref={groupComposer}

@@ -6,6 +6,7 @@ import { conversationAgent } from '../../shared/conversation-agent.js';
 import { dataDirPath } from '../paths.js';
 import { openChatmemDatabase } from './chatmem-source.js';
 import type { LocalUsage } from './local-usage.js';
+import { usageFileRecords } from './usage-files.js';
 
 interface ImportedTurn extends LocalUsage {
   id: string;
@@ -19,8 +20,9 @@ interface History {
   sessions: Set<string>;
   users: Array<{ session: string; at: number | null }>;
   turns: ImportedTurn[];
+  receipts: ReturnType<typeof usageFileRecords>;
 }
-const empty = (): History => ({ sessions: new Set(), users: [], turns: [] });
+const empty = (): History => ({ sessions: new Set(), users: [], turns: [], receipts: [] });
 const library = path.join(dataDirPath, 'library.db');
 const exists = (db: DatabaseSync, table: string) =>
   !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
@@ -110,6 +112,7 @@ function read(db: DatabaseSync, linked: Map<string, Link>) {
       }
     }
   }
+  history.receipts = usageFileRecords(db, [...linked.keys(), ...seen]);
   return history;
 }
 

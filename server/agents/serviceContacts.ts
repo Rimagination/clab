@@ -17,7 +17,7 @@ export function serviceContact(provider: ProviderView): AgentDefinition | undefi
   def.authEnvs = [];
   def.defaultModel = provider.model || soleModel(provider) || undefined;
   def.http = { ...def.http!, defaultModel: def.defaultModel, sharedProviderId: provider.id, authType: route.authType };
-  def.descriptor.installHint = '在「设置 → 模型服务」里管理此联系人。';
+  def.descriptor.installHint = '在「设置 → API 服务商」里管理此联系人。';
   return def;
 }
 

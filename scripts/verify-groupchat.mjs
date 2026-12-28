@@ -781,7 +781,7 @@ await page.locator('t-chat-sender button, [class*="chat-input__actions"] button'
 
 check('群聊权限仍在保存时不抢先派发', chatCalls === 0);
 permissionPatch.resolve();
-// 等流跑完：opencode 的执行正文出现且流式光标已消失
+// 等本轮正文出现且状态行收起。
 await page.waitForFunction(() => {
   const walk = (n, out) => {
     if (!n) return out;
@@ -792,8 +792,8 @@ await page.waitForFunction(() => {
   };
   const text = walk(document.body, []).join(' ');
   return text.includes('SSE 流式正文渲染成功。') &&
-    document.querySelectorAll('.animate-cursor-blink').length === 0;
-}, { timeout: 10000 }).catch(() => {});
+    document.querySelector('#msg-sse-o1') && !document.querySelector('#msg-sse-o1 [data-stream-status]');
+}, undefined, { timeout: 10000 });
 
 const full = await page.evaluate(DEEP_TEXT);
 check('群聊点名按已保存的完全访问权限发出', savedPermission === 'bypassPermissions' && sentPermission === savedPermission);
@@ -829,8 +829,8 @@ check('叙述行无装饰圆点', !!note && !/^\s*·/.test(note.text), note?.tex
 check('group_note 不是气泡',
   (await page.locator('.tc-msg-assistant:has-text("路由判断")').count()) === 0);
 check('opencode turn 气泡正文正确', /SSE 流式正文渲染成功。/.test(full));
-check('流式状态已收尾（无残留光标）',
-  (await page.locator('.animate-cursor-blink').count()) === 0);
+check('流式结束后状态行收起',
+  (await page.locator('#msg-sse-o1 [data-stream-status]').count()) === 0);
 const sentUsage = page.locator('#msg-sse-o1 .tc-actions-assistant [data-usage]');
 await sentUsage.waitFor();
 check('流式结束后仅显示本条消息用量', await sentUsage.textContent() === '1.0k tokens');

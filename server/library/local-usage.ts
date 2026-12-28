@@ -40,6 +40,7 @@ export class LocalReceipts {
   private codexModel?: string;
   private codexStart?: number;
   private lastTotal = 0;
+  private lastSnapshot?: { turn: string; total: number; data: Record<string, unknown> };
   private snapshot = false;
 
   user(seq: number, at?: number | null, request?: string) {
@@ -140,6 +141,7 @@ export class LocalReceipts {
     if (!p) return;
     if (row.type === 'turn_context' && (!this.codexTurn || !p.turn_id || p.turn_id === this.codexTurn)) this.codexModel = label(p.model);
     if (row.type === 'event_msg' && p.type === 'task_started') {
+      this.lastSnapshot = undefined;
       this.codexTurn = p.turn_id;
       this.seq = this.codexSlots.get(p.turn_id) ?? -1;
       this.snapshot = this.turns.get(this.seq)?.tokens != null;
@@ -162,20 +164,34 @@ export class LocalReceipts {
     const legacy = row.type === 'event_msg' && p.type === 'token_count' && p.info;
     if (!full && !legacy) return;
     const total = count(legacy?.total_token_usage?.total_tokens);
+    const previous = this.lastSnapshot;
+    this.lastSnapshot = this.codexTurn && total != null
+      ? { turn: this.codexTurn, total, data: legacy.total_token_usage } : undefined;
     const advanced = total != null && total > this.lastTotal;
     if (total != null) this.lastTotal = total;
     if (!full && (!advanced || this.snapshot)) return;
-    const usage = full || legacy?.last_token_usage;
+    let usage = full || legacy?.last_token_usage;
+    if (!usage && previous && previous.turn === this.codexTurn && total != null && total > previous.total) {
+      const delta: Record<string, number> = {};
+      for (const field of ['input_tokens', 'output_tokens', 'cached_input_tokens', 'total_tokens']) {
+        const old = count(previous.data[field]), next = count(legacy.total_token_usage[field]);
+        if (old == null || next == null) continue;
+        if (next < old) return;
+        delta[field] = next - old;
+      }
+      usage = delta;
+    }
     if (!usage || !count(usage.total_tokens)) return;
     if (full) this.snapshot = true;
     this.add({ model: label(p.model) ?? this.codexModel, tokens: count(usage.total_tokens),
       input: count(usage.input_tokens), output: count(usage.output_tokens), cached: count(usage.cached_input_tokens) }, !!full);
   }
 
-  assistant(agent: string, message: any) {
+  assistant(agent: string, message: any, requestId?: string) {
     if (this.seq < 0 || !message) return;
     const model = label(message.model ?? message.modelId ?? message.source?.model);
-    const id = (agent === 'qoder' && message.usage?.request_id) || message.id;
+    const id = (agent === 'qoder' && message.usage?.request_id) || message.id ||
+      (agent === 'claude' && typeof requestId === 'string' && requestId ? 'request:'+requestId : undefined);
     const stable = typeof id === 'string' && !!id;
     if (stable && agent !== 'claude') {
       if (this.ids.has(id)) return;

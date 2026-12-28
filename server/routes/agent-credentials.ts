@@ -57,9 +57,10 @@ export function registerAgentCredentialRoutes(app: Express): void {
    */
   app.get("/api/agent-credentials", (req, res) => {
     try {
-      const shared = boundProvider('claude');
-      res.json({ credentials: listCredentials().map(item => item.agentId === 'claude' && shared
-        ? { ...item, sharedProviderName: shared.name } : item) });
+      res.json({ credentials: listCredentials().map(item => {
+        const shared = boundProvider(item.agentId);
+        return shared ? { ...item, sharedProviderName: shared.name, sharedProviderId: shared.id } : item;
+      }) });
     } catch (error: any) {
       console.error("[Credentials] list error:", error);
       res.status(500).json({ error: error?.message || "读取凭据失败" });

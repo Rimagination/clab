@@ -25,6 +25,7 @@ import {
 } from './store.js';
 import { openChatmemDatabase } from './chatmem-source.js';
 import { LocalReceipts, receiptsCurrent } from './local-usage.js';
+import { refreshUsageFiles } from './usage-files.js';
 import { importAgentHistories } from './agent-history.js';
 
 
@@ -597,13 +598,14 @@ export const syncInProgress = () => !!activeSync;
 
 // This path deliberately excludes Clab chats, memory migration, pruning
 // and paper imports. Missing optional providers are normal on a new device.
-export async function runUsageImport(initialize: boolean, review = false): Promise<boolean> {
+export async function runUsageImport(initialize: boolean, review = false, receipts = false): Promise<boolean> {
   const results: ImportResult[] = [];
   if (fs.existsSync(path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite'))) {
     results.push(importZcode(!initialize && !review, initialize, !review));
   }
   if (initialize || review) results.push(importChatmem(initialize));
   results.push(...await importAgentHistories(!initialize && !review, initialize, review));
+  if (receipts && !await refreshUsageFiles()) return false;
   return !results.some(row => row.error);
 }
 

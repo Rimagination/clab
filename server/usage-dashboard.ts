@@ -88,12 +88,34 @@ function breakdownKey(dimension: UsageDimension, row: UsageRequest): Omit<UsageB
   return { id: JSON.stringify([model, provider, agentId]), agentId, model, provider, host: null, modelReported: Boolean(model && row.modelReported) };
 }
 
+function periodStart(time: number, period: string) {
+  const d = new Date(time);
+  d.setHours(0,0,0,0);
+  if (period === 'month') d.setDate(1);
+  if (period === 'week') d.setDate(d.getDate() - (d.getDay()+6)%7);
+  return d.getTime();
+}
+
 export function readUsageDashboard(days: UsageWindow, model: string | undefined, channel: string | undefined,
-  now = Date.now(), dimension: UsageDimension = 'model', selectedGroup?: string, scope: UsageScope = 'all'): UsageDashboard {
+  now = Date.now(), dimension: UsageDimension = 'model', selectedGroup?: string, scope: UsageScope = 'all',
+  period: import('../shared/usage-dashboard.js').UsagePeriod = 'auto'): UsageDashboard {
   const start = now - days * 86_400_000;
-  const stepMs = (days === 1 ? 1 : days === 7 ? 12 : 24) * 3_600_000;
+  if (period === 'auto' && days > 30) period = days === 90 ? 'week' : 'month';
+  const stepMs = (period !== 'auto' ? 24 : days === 1 ? 1 : days === 7 ? 12 : 24) * 3_600_000;
   const first = Math.floor(start / stepMs) * stepMs;
-  const starts = Array.from({ length: Math.floor((now - first) / stepMs) + 1 }, (_, index) => first + index * stepMs);
+  const starts: number[] = [];
+  if (period === 'auto') {
+    for (let at=first; at<=now; at+=stepMs) starts.push(at);
+  } else {
+    // Use calendar boundaries even on DST changes and variable-length months.
+    const d = new Date(periodStart(start,period));
+    while (d.getTime()<=now) {
+      starts.push(d.getTime());
+      if (period === 'month') d.setMonth(d.getMonth()+1);
+      else d.setDate(d.getDate()+(period === 'week' ? 7 : 1));
+    }
+  }
+  const indices = new Map(starts.map((at,i)=>[at,i]));
   const rows: Row[] = scope === 'local' ? [] : db.prepare(`SELECT u.id, u.agent_id, u.model, u.status, u.started, u.ended, u.duration_ms, u.tokens,
     u.provider_receipt, u.first_text_ms, u.text_span_ms, u.output_tokens, u.input_tokens, u.generated_tokens, u.cached_input_tokens,
     m.model AS message_model, CASE WHEN s.kind='direct' AND s.agent_id=u.agent_id THEN s.sdk_session_id END AS native_id,
@@ -103,10 +125,12 @@ export function readUsageDashboard(days: UsageWindow, model: string | undefined,
     WHERE u.started BETWEEN ? AND ? AND u.status <> 'skipped' ORDER BY u.started DESC, u.id DESC`)
     .all(start, now) as unknown as Row[];
   if (scope !== 'clab') {
-    for (const t of localHistory(db).turns) {
+    const local = localHistory(db);
+    for (const t of [...local.turns, ...local.receipts]) {
       if (t.at == null || t.at < start || t.at > now) continue;
       rows.push({
-        imported: true, id: t.id, agent_id: t.agent, status: 'replied', session_kind: 'direct', started: t.at, ended: null,
+        imported: true, id: t.id, agent_id: t.agent, status: 'aggregate' in t && t.aggregate ? 'session-total'
+          : t.id.startsWith('native-') ? 'native-call' : 'replied', session_kind: 'direct', started: t.at, ended: null,
         model: t.model ?? null, duration_ms: t.durationMs ?? null, tokens: t.tokens ?? null, cost_usd: t.costUsd ?? null,
         input_tokens: t.input ?? null, generated_tokens: t.output ?? null, cached_input_tokens: t.cached ?? null,
         traffic_bytes: null, provider_receipt: null, first_text_ms: null, text_span_ms: null, output_tokens: null,
@@ -145,7 +169,7 @@ export function readUsageDashboard(days: UsageWindow, model: string | undefined,
         firstTextMs: null, firstTextSamples: 0, tokensPerSecond: null, speedSamples: 0 }, first: [], speed: [] };
       groups.set(id, group);
     }
-    group.route.calls++;
+    if (row.status !== 'session-total') group.route.calls++;
     group.route.modelReported ||= modelReported;
     const failure = receipt?.failure?.kind ?? null;
     if (failure === 'rate-limit') group.route.rateLimited++;
@@ -177,7 +201,7 @@ export function readUsageDashboard(days: UsageWindow, model: string | undefined,
     if (row.imported) imported++;
     if (requests.length < RECENT_LIMIT) requests.push(request);
 
-    const values = { tokens: request.tokens, cost: request.costUsd, requests: 1, speed: request.tokensPerSecond,
+    const values = { tokens: request.tokens, cost: request.costUsd, requests: row.status === 'session-total' ? null : 1, speed: request.tokensPerSecond,
       firstText: row.status === 'ok' ? firstTextMs : null, traffic: request.trafficBytes };
     addTotals(overview, request, cached, values);
     let segment = breakdown.get(key.id);
@@ -187,7 +211,8 @@ export function readUsageDashboard(days: UsageWindow, model: string | undefined,
     }
     segment.key.modelReported ||= key.modelReported;
     addTotals(segment.total, request, cached, values);
-    const index = Math.floor((row.started - first) / stepMs);
+    const index = period === 'auto' ? Math.floor((row.started - first) / stepMs)
+      : indices.get(periodStart(row.started,period))!;
     let bucket = segment.buckets.get(index);
     if (!bucket) {
       bucket = samples();

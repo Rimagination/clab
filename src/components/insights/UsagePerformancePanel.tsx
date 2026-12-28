@@ -13,6 +13,8 @@ const USAGE_REFRESH_MS = 3000;
 
 function statusText(row: UsageRequest, t: Translate) {
   if (row.status === 'replied') return t('insights.usage.replied');
+  if (row.status === 'session-total') return t('insights.usage.sessionTotal');
+  if (row.status === 'native-call') return t('insights.usage.nativeCall');
   if (row.status === 'aborted' || row.status === 'stopped') return t('insights.usage.stopped');
   if (row.status === 'interrupted') return t('insights.usage.interrupted');
   switch (row.failure) {
@@ -61,6 +63,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
   const { t, locale } = useTranslation();
   const [scope, setScope] = useState<UsageScope>('all');
   const [days, setDays] = useState<UsageWindow>(7);
+  const [period, setPeriod] = useState<import('../../../shared/usage-dashboard').UsagePeriod>('auto');
   const [model, setModel] = useState('');
   const [channel, setChannel] = useState('');
   const [dimension, setDimension] = useState<UsageDimension>('model');
@@ -90,6 +93,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
   useEffect(() => {
     const controller = new AbortController();
     const query = new URLSearchParams({ days: String(days), scope });
+    if (period !== 'auto') query.set('period', period);
     if (model) query.set('model', model);
     if (channel) query.set('channel', channel);
     query.set('dimension', dimension);
@@ -131,7 +135,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
       document.removeEventListener('visibilitychange', refreshVisible);
       window.removeEventListener('focus', refreshVisible);
     };
-  }, [days, model, channel, dimension, group, scope, refresh]);
+  }, [days, model, channel, dimension, group, scope, refresh, period]);
 
   const agentsById = new Map(agents.map(agent => [agent.id, agent]));
   const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
@@ -181,6 +185,9 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
             setChannel('');
             setGroup('');
           }} />
+        <EnumSelect size="compact" label={locale === 'en' ? 'Group dates' : '统计周期'} value={period} onChange={setPeriod}
+          options={(['auto','day','week','month'] as const).map((value,i) => ({value,
+            label:(locale === 'en' ? ['Auto','Daily','Weekly','Monthly'] : ['自动分组','按日','按周','按月'])[i]}))} />
         <div className="usage-model-filter">
           <EnumSelect size="compact" label={t('insights.usage.model')} value={model}
             options={[
@@ -198,6 +205,12 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
           <RefreshCw size={16} className={loading ? 'animate-spin' : undefined} aria-hidden="true" />
         </button>
       </div>
+      {scope !== 'clab' && history === 'ready' && <div className="usage-initialize">
+        <p className="quota-muted">{t('insights.usage.extraHint')}</p>
+        <button type="button" className="tc-btn-secondary" disabled={busy} onClick={() => void initialize()}>
+          {t('insights.usage.syncUsage')}
+        </button>
+      </div>}
       {scope !== 'clab' && history && history !== 'ready' && (
         <div className="usage-initialize">
           <p role="status" className="quota-muted">
@@ -205,13 +218,17 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
               : initError || history === 'failed' ? t('insights.usage.initFailed')
               : history === 'partial' ? t('insights.usage.partial')
               : history === 'empty' ? t('insights.usage.noHistory')
-              : t('insights.usage.initHint')}
+              : t('insights.usage.initHint') + ' ' + t('insights.usage.extraHint')}
           </p>
           {!busy && <button type="button" className="tc-btn-secondary" onClick={() => void initialize()}>
             {t(history === 'available' && !initError ? 'insights.usage.initialize' : 'insights.usage.tryAgain')}
           </button>}
         </div>
       )}
+      {data?.analysis && data.total > 0 && !failed && !loading && <p data-usage-coverage className="quota-muted usage-history-hint">
+        {t('insights.usage.coverage', { count: number.format(data.total), tokens: number.format(data.analysis.summary.metrics.tokens.samples),
+          cost: number.format(data.analysis.summary.metrics.cost.samples) })}
+      </p>}
       {data && data.imported > 0 && !failed && !loading &&
         <p className="quota-muted usage-history-hint">{t('insights.usage.includesHistory', { count: number.format(data.imported) })}</p>}
       {data?.analysis && data.total > 0 && !failed && (

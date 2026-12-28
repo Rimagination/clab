@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Tag } from 'tdesign-react';
-import { Check, ChevronDown } from 'lucide-react';
+import { Check, ChevronDown, Search } from 'lucide-react';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
 import { agentEntryAction, agentStatusViewOf, type RegisteredAgent } from '../types';
 import { AgentAvatar } from './AgentAvatar';
@@ -48,6 +48,7 @@ export function AgentCredentialSettings({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
+  const [filter, setFilter] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -84,13 +85,23 @@ export function AgentCredentialSettings({
     roster.set('workbuddy', { id: 'workbuddy', name: 'WorkBuddy', agent: undefined });
   }
 
+  const query = filter.trim().toLowerCase();
+  const rows = [...roster.values()];
+  const matches = ({id,name}: typeof rows[number]) => !query || (name+' '+id).toLowerCase().includes(query);
   return (
     <div className="space-y-2" data-agent-credentials>
-      {children}
-      <h2 className="tc-section-title pb-1 pt-4" data-agent-credentials-title>{t('settings.login.agentCredentials')}</h2>
+      <div className="settings-accounts-tools pb-1" data-agent-credentials-title>
+        <h3 className="tc-section-title">{t('settings.login.agentCredentials')}</h3>
+        <label className="settings-find">
+          <Search size={16} aria-hidden="true" />
+          <input type="search" placeholder={t('settings.findAgent')} aria-label={t('settings.findAgent')}
+            value={filter} onChange={event=>setFilter(event.target.value)} />
+        </label>
+      </div>
       {loading && <p className="text-xs text-[var(--td-text-color-placeholder)]">{t('settings.credential.loading')}</p>}
       {error && <p className="text-xs text-[var(--td-error-color)]">{t('settings.credential.loadFailed', { error })}</p>}
-      {[...roster.values()].map(({ id, name, agent }) => {
+      {!loading && !error && !rows.some(matches) && <p className="tc-hint" role="status">{t('settings.noResults')}</p>}
+      {rows.map(({ id, name, agent }) => {
         const item = credentials.get(id);
         const isEditing = editing === id;
         const workbuddy = id === 'workbuddy';
@@ -99,6 +110,7 @@ export function AgentCredentialSettings({
         return (
           <div
             key={id}
+            hidden={!matches({id,name})}
             className="rounded-lg"
             style={{
               backgroundColor: 'var(--tc-surface-raised)',
@@ -125,7 +137,7 @@ export function AgentCredentialSettings({
               >
                 {name}
               </span>
-              {item?.sharedProviderName ? <span className="text-caption">{t('settings.credential.sharedProvider', { name: item.sharedProviderName })}</span> : workbuddy || !item ? (
+              {item?.sharedProviderName ? <span className="max-w-[46%] truncate text-secondary">{t('settings.credential.sharedProvider', { name: item.sharedProviderName })}</span> : workbuddy || !item ? (
                 <span className="max-w-40 truncate text-caption text-[var(--td-text-color-secondary)]">
                   {workbuddy && isEditing ? workbuddyStatus : statusLabel}
                 </span>
@@ -177,6 +189,7 @@ export function AgentCredentialSettings({
           </div>
         );
       })}
+      {children}
     </div>
   );
 }

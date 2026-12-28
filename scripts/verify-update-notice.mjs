@@ -40,7 +40,7 @@ try {
   const nav = page.locator('[data-nav-update]');
   const banner = page.locator('[data-update-notice]');
   const release = { version: '0.2.0', notes: '测试更新说明', channel: 'stable', size: 21500000,
-    fullSize: 140000000, fullUrl: 'https://github.com/Rimagination/clab/releases/download/v0.2.0/test.zip', requiresFull: false };
+    fullSize: 140000000, requiresFull: false };
   await page.goto(local);
   await page.locator('[data-nav-rail]').waitFor();
   assert.equal(await nav.count(), 0);
@@ -74,8 +74,14 @@ try {
   await page.keyboard.press('Escape');
   await push({ phase: 'available', release: { ...release, requiresFull: true } });
   await banner.click();
-  await page.locator('[data-update-phase="available"] a').first().waitFor();
-  assert.equal(await download.count(), 0);
+  await download.waitFor();
+  assert.equal(await page.locator('[data-update-phase="available"] a').count(), 0);
+  await download.click();
+  await page.locator('[data-update-progress]').waitFor();
+  assert.match(await page.locator('[data-update-progress]').innerText(), /EXE/);
+  await push({ phase: 'ready', stagedVersion: release.version });
+  await page.locator('.tc-update-ready').waitFor();
+  assert.match(await page.locator('.tc-update-ready').innerText(), /覆盖安装|install over/);
   await page.keyboard.press('Escape');
   for (const patch of [{ phase: 'latest' }, { phase: 'error', error: { code: 'network' } },
     { phase: 'available', supported: false }]) {
@@ -83,7 +89,7 @@ try {
     await nav.waitFor({ state: 'detached' });
     assert.equal(await banner.count(), 0);
   }
-  assert.deepEqual(await calls(), ['download', 'install']);
+  assert.deepEqual(await calls(), ['download', 'install', 'download']);
   assert.deepEqual(errors, []);
   console.log('PASS sidebar, tooltip, title bar, opt-in download and restart, narrow keyboard, full package and hidden states');
 } finally {

@@ -752,8 +752,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   if (memberTurn && !memberTask && managedMode && sessionMode!==managedMode) {
     return res.status(403).json({error:'目标会话的权限与当前委派不一致。'});
   }
-  if ((assistant || backgroundTurn === true || boundSession?.handoff_context) && typeof sessionId === 'string' && isSessionWorkActive(sessionId, true)) {
-    return res.status(409).json({ error: '该会话已有任务在执行' });
+  // A detached view may have lost its stream. Never reset the active native
+  // session (including pending approvals) just because another prompt arrived.
+  if (typeof sessionId === 'string' && isSessionWorkActive(sessionId, true)) {
+    return res.status(409).json({ error: '该会话已有任务在执行，请先查看进度、排队或停止当前任务。' });
   }
   const clabTools = Boolean(
     !alternate && policy?.delegate !== false && (assistant || (typeof sessionId === 'string' && isDelegationMember(sessionId))) && assistantClabToolsAvailable(agentId)
@@ -1435,7 +1437,11 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     // 中间那一级是这轮补上的：以前这一档只活在请求体里，而前端读的是会话对象，
     // 于是「芯片显示全放行、发出去的是 default」—— 会话里存了也没人看。
     permissionMode: effectivePermissionMode,
-    liveApproval: memberTurn || backgroundTurn || projectTaskRun ? undefined : liveApproval,
+    // A controller can also be running after a handoff or a remote message.
+    // Only its own live tool calls follow the composer. Keep independent
+    // jobs and their delegation permissions scoped to the original turn.
+    liveApproval: memberTurn || (backgroundTurn && !assistant) || scheduledRequest || projectTaskRun
+      ? undefined : liveApproval,
     allowedTools: allowedToolsFor(scenarioId, session.scenario_id),
     signal: ac.signal,
   } satisfies Parameters<typeof registry.stream>[1];
@@ -1460,7 +1466,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
         if (ac.signal.aborted) return;
         if (JSON.stringify(currentPolicy()) !== JSON.stringify(policy)) throw new Error('助理授权已变更，请重新发送。');
         if (route && !route.choice) throw new Error('本轮未发送。' + (route.denied || '没有同时满足任务、权限和额度的成员') + '。请在「用量与授权」中检查设置。');
-        const reason = permitMember(agentId, effectivePermissionMode, !!memberTurn);
+        const reason = permitMember(agentId, effectivePermissionMode, !!memberTurn, selectedModel);
         if (reason) throw new Error('本轮未发送。' + reason + '。请在「用量与授权」中检查设置。');
         if (alternate && route?.choice && managedMode) {
           providerReceipt = {notCalled:true};
@@ -1590,11 +1596,18 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   checkpoint?.close();
   // A successful transport can still end without an answer. Do not assume
   // the task was never dispatched, or treat an intentional pause as failure.
-  if (!ac.signal.aborted && !pauseRequested && !hadError && !backgroundTurn && !projectTaskRun &&
-      projector.blockList.every(block => block.type === 'raw' || block.type === 'thinking' ||
+  if (!ac.signal.aborted && !pauseRequested && !hadError && !backgroundTurn && !projectTaskRun) {
+    const blocks = projector.blockList;
+    const pending = blocks.filter(b => b.type === 'tool' && (b.status === 'running' || b.status === 'pending')).length;
+    const missing = pending && !blocks.some(b => b.type === 'image' || b.type === 'artifact' ||
+      (b.type === 'text' && b.text.trim()));
+    if (missing || blocks.every(block => block.type === 'raw' || block.type === 'thinking' ||
         (block.type === 'text' && !block.text.trim()))) {
-    hadError = true;
-    writeEvents(projector.push({ type: 'error', message: '本轮没有收到可用回复，执行结果未确认。' }));
+      hadError = true;
+      writeEvents(projector.push({ type: 'error', message: missing
+        ? `本轮已中断，${pending} 项操作未回传结果。请检查已有产物，再决定是否继续。`
+        : '本轮没有收到可用回复，执行结果未确认。' }));
+    }
   }
   // 收尾：关闭所有打开的块（文本/思考/工具），先于落库
   acceptingPause = false;
@@ -2616,9 +2629,14 @@ app.get("/api/runs/active", (req, res) => {
   }
   const exclude = typeof req.query.exclude === "string" ? req.query.exclude : "";
   const approvals = listPendingPermissionMeta();
-  const runs = runHub.activeRuns().filter(r => r.sessionId !== exclude)
-    .map(run => ({ ...run, activity: approvals.some(a => a.sessionId === run.sessionId && a.agentId === run.agentId)
-      ? 'approval' : runHub.activity(run.runId) }));
+  const runs = runHub.activeRuns().filter(r => r.sessionId !== exclude).map(run => {
+    const waiting = approvals.filter(a => a.runId ? a.runId === run.runId :
+      a.sessionId === run.sessionId && a.agentId === run.agentId);
+    const progress = runHub.progress(run.runId);
+    return { ...run, ...progress,
+      approvals: waiting.length, approvalSince: waiting.length ? Math.min(...waiting.map(a => a.at)) : undefined,
+      activity: waiting.length ? 'approval' : progress?.pending ? 'tool' : runHub.activity(run.runId) };
+  });
   if (req.query.sidebar === '1') return res.set('Cache-Control', 'no-store').json({ runs, unread: db.unreadReplies() });
   if (req.query.research !== '1') return res.json({ runs });
   res.json({ runs, researchSessionIds: activeResearchSessionIds().filter(id => id !== exclude) });

@@ -722,11 +722,11 @@ function registerIpc() {
   });
   ipcMain.handle('clab:update-quit-install', async (_e) => {
     if (rejectUntrustedIpc(_e, 'clab:update-quit-install')) return null;
-    if (USE_HARNESS && !(await idleForUpdate())) {
-      return { ok: false, error: isEnglishInterface() ? 'Wait until background tasks finish before installing the update.'
-        : '请等后台任务结束后再安装更新。' };
-    }
-    const result = await updater.quitAndInstall();
+    const result = await updater.quitAndInstall(async () => {
+      if (!USE_HARNESS || await idleForUpdate()) return;
+      return isEnglishInterface() ? 'Wait until background tasks finish before installing the update.'
+        : '请等后台任务结束后再安装更新。';
+    });
     if (result.ok) stopServiceOnQuit = true;
     return result;
   });

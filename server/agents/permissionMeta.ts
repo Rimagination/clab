@@ -61,6 +61,12 @@ let version = 0;
 export function permissionVersion() { return version; }
 export function closedPermissionIds() { return [...closed]; }
 
+/** A stream reconnect must never present a resolved or expired prompt again. */
+export function isPendingPermission(requestId: string, runId: string, now = Date.now()): boolean {
+  const request = pending.get(requestId);
+  return !!request && request.runId === runId && !expired(request, now);
+}
+
 function expired(meta: PendingPermissionMeta, now: number) {
   if (meta.expiresAt !== undefined) return now >= meta.expiresAt;
   // Only unscoped legacy requests need a fallback timeout. ACP keeps waiting for the host reply.
@@ -104,10 +110,10 @@ export function setPendingPermissionObserver(fn: ((meta: PendingPermissionMeta) 
 }
 
 /**
- * 记入一条待授权元数据。同一 requestId 重复到达（理论不该发生）以最新为准。
+ * 同一 requestId 重放时保留最初的审批和期限，不再发送通知。
  */
 export function recordPendingPermissionMeta(meta: PendingPermissionMeta): void {
-  if (!meta.requestId || !meta.agentId || !meta.toolName || closed.has(meta.requestId)) return;
+  if (!meta.requestId || !meta.agentId || !meta.toolName || pending.has(meta.requestId) || closed.has(meta.requestId)) return;
   // Map 保持插入序：超限时淘汰最旧的一条（最先插入且仍存在的那个键）
   while (pending.size >= MAX_ENTRIES) {
     const oldest = pending.keys().next().value;

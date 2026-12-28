@@ -22,11 +22,46 @@
 
 import type { ScenarioTool } from '../../shared/scenarios.js';
 import { describeTools, SCENARIO_TOOL_LABEL } from '../../shared/scenarios.js';
-import type { SendContext } from './types.js';
+import type { AgentEvent, PermissionDecision, PermissionOption, SendContext } from './types.js';
+import { evaluateToolCall, type PermissionRule } from './permission-gate.js';
+import { isClabMcpToolTitle } from '../../shared/assistant-control.js';
 
 /** Read once per tool call. Do not change the native sandbox or the resume-token scope. */
 export function toolApprovalMode(ctx: Pick<SendContext, 'liveApproval' | 'permissionMode'>) {
   return ctx.liveApproval?.mode ?? ctx.permissionMode ?? 'default';
+}
+
+/** Automatic decisions may never select a persistent or ambiguous option. */
+export function singleUseOption(options: readonly PermissionOption[], kind: 'allow_once' | 'reject_once') {
+  const matching = options.filter(option => option.kind === kind);
+  if (matching.length !== 1) return;
+  const [option] = matching;
+  if (!option.id?.trim() || options.filter(o => o.id === option.id).length !== 1) return;
+  return option;
+}
+
+/** Extra check for adapters that forward structured requests instead of
+ * deciding them in their native callback. Only a new, scoped, single-use
+ * approval can be handled here. Never promote a pending manual decision. */
+export function fullAccessReply(
+  ctx: SendContext,
+  event: Extract<AgentEvent, { type: 'permission_request' }>,
+  rules: readonly PermissionRule[],
+): PermissionDecision | undefined {
+  if (ctx.conversationOnly || ctx.isolatedReview || toolApprovalMode(ctx) !== 'bypassPermissions' ||
+      (event.permissionMode && event.permissionMode !== 'bypassPermissions')) return;
+  const { toolName, input, options = [] } = event;
+  const allow = singleUseOption(options, 'allow_once');
+  const expired = event.expiresAt !== undefined && !(event.expiresAt > Date.now());
+  // The host's own control and knowledge tools require their separate turn grants.
+  if (allow && toolName.trim() && !expired && !ctx.signal?.aborted && event.risk !== 'dangerous' &&
+      !isClabMcpToolTitle(toolName) && !/^mcp__kb__/i.test(toolName) &&
+      decideToolAccess(ctx.allowedTools, toolName).allowed &&
+      evaluateToolCall({ toolName, input, cwd: ctx.cwd, rules }).decision === 'allow') {
+    return { behavior: 'allow', optionId: allow.id };
+  }
+  return { behavior: 'deny', reasonCode: expired ? 'timeout' : 'rule_blocked',
+    optionId: singleUseOption(options, 'reject_once')?.id };
 }
 
 /**

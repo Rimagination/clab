@@ -106,11 +106,11 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
     const sent = sql.prepare("SELECT id FROM chat_followups WHERE session_id = ? AND state = 'sent'").get(sessionId);
     const lastSent = sent && String(sent.id);
     const group = groups.get(sessionId);
+    const live = direct.get(sessionId);
     // An individual member's run ID cannot reconnect or stop the full group round.
     const running = group ? { runId: group.controlId }
-      : (rows.length || dispatching.has(sessionId)) && getSession(sessionId)?.kind === 'direct'
-        ? runHub.activeRuns().find(run => run.sessionId === sessionId) : undefined;
-    const live = direct.get(sessionId);
+      : live || ((rows.length || dispatching.has(sessionId)) && getSession(sessionId)?.kind === 'direct')
+        ? runHub.activeRuns().find(run => run.sessionId === sessionId && (!live || run.runId === live.runId)) : undefined;
     const userId = group?.userId ?? live?.userId ?? dispatching.get(sessionId) ?? (running && rows.length ? getLatestUserMessageId(sessionId) : undefined);
     const user = userId && running ? getMessage(userId) : undefined;
     return {
@@ -120,7 +120,9 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
       paused: rows[0]?.pause ?? undefined,
       dispatching: dispatching.get(sessionId),
       lastSent,
-      active: running && user ? { runId: running.runId, userId: user.id, message: user.content } : undefined,
+      active: running && user ? { runId: running.runId, userId: user.id, message: user.content,
+        ...(!group && { startedAt: 'startedAt' in running ? running.startedAt : undefined,
+          messageId: runHub.progress(running.runId)?.messageId }) } : undefined,
     };
   }
 

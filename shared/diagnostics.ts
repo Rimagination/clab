@@ -1,4 +1,4 @@
-import { modelRejected } from './failed-turn.js';
+import { failureEvidence, modelRejected } from './failed-turn.js';
 
 /**
  * 诊断分类学契约（接入架构收敛方案 P0，2026-11-14）。
@@ -176,7 +176,7 @@ export function isNativeSessionMissingError(message: string): boolean {
 }
 
 export function classifyErrorMessage(message: string): DiagnosticClass {
-  const text = message ?? '';
+  const text = failureEvidence(message ?? '');
   // 原生会话不存在不是登录/安装故障；先于上游正则，避免 "Session not found"
   // 被 MISSING_RE 误归成 not_installed（会话 ID 里的数字也不该触发 quota/auth）。
   if (isNativeSessionMissingError(text) || modelRejected(text)) return 'unknown';

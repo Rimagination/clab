@@ -74,6 +74,16 @@ function emit(event: CredentialChange): void {
   queueMicrotask(flush);
 }
 
+// Share only an invalidation signal across same-origin Clab windows.
+const providerUpdates = typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined'
+  ? new BroadcastChannel('clab:shared-models') : null;
+if (providerUpdates) providerUpdates.onmessage = () => emit({ kind: 'credentials' });
+
+export function emitSharedModelsChanged() {
+  emitCredentialsChanged();
+  providerUpdates?.postMessage('refresh');
+}
+
 /** 订阅，返回取消订阅函数（组件卸载时一定要调）。 */
 export function subscribeCredentialChanges(listener: Listener): () => void {
   listeners.add(listener);

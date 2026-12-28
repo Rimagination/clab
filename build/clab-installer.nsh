@@ -1,8 +1,72 @@
 ; Included only by the assisted Windows installer. Keep electron-builder's
 ; app ID, previous uninstaller, elevation and user-data handling intact.
+!include LogicLib.nsh
+
+  ; Do not let the stock silent installer terminate an active agent or
+  ; another copy of Clab. Wait for the normal shutdown, including the
+  ; background service. nsProcess returns 603 only when no match exists.
+  !macro customCheckAppRunning
+    StrCpy $R8 0
+    clabWaitForExit:
+      nsProcess::_FindProcess "${APP_EXECUTABLE_FILENAME}"
+      Pop $R9
+      StrCmp $R9 603 clabExited
+      ${If} ${Silent}
+        IntOp $R8 $R8 + 1
+        IntCmp $R8 240 clabBusy 0 clabBusy
+        Sleep 250
+        Goto clabWaitForExit
+      ${Else}
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请等待任务结束，从托盘退出 Clab 后重试。$\r$\nWait for tasks to finish, quit Clab from the tray, then retry." IDRETRY clabWaitForExit
+      ${EndIf}
+    clabBusy:
+      SetErrorLevel 32
+      Quit
+    clabExited:
+    !ifndef BUILD_UNINSTALLER
+      ${If} ${FileExists} "$INSTDIR\${UNINSTALL_FILENAME}"
+        Call ClabSaveWork
+      ${EndIf}
+    !endif
+  !macroend
+
 !ifndef BUILD_UNINSTALLER
   !include "${BUILD_RESOURCES_DIR}\clab-shortcuts.nsh"
   Var clabUpgradeMode
+  Var clabSavedWork
+
+  ; Some older agents wrote work to .tmp relative to the installed EXE.
+  ; The old uninstaller removes its entire tree. Move this directory intact
+  ; on the same volume, and never overwrite a previous backup.
+  Function ClabSaveWork
+    ${If} ${FileExists} "$INSTDIR\.tmp\*.*"
+      ClearErrors
+      Rename "$INSTDIR\.tmp" "$INSTDIR.clab-work"
+      ${If} ${Errors}
+        MessageBox MB_OK|MB_ICONSTOP "无法保留 $INSTDIR\.tmp，已停止安装。$\r$\nCannot preserve .tmp. Installation stopped." /SD IDOK
+        SetErrorLevel 33
+        Quit
+      ${EndIf}
+      StrCpy $clabSavedWork "$INSTDIR.clab-work"
+    ${EndIf}
+  FunctionEnd
+
+  Function ClabRestoreWork
+    ${If} $clabSavedWork != ""
+      CreateDirectory "$INSTDIR"
+      ClearErrors
+      Rename "$clabSavedWork" "$INSTDIR\.tmp"
+      ${If} ${Errors}
+        MessageBox MB_OK|MB_ICONEXCLAMATION "工作文件已保留在 $clabSavedWork。$\r$\nWork files saved in $clabSavedWork." /SD IDOK
+      ${Else}
+        StrCpy $clabSavedWork ""
+      ${EndIf}
+    ${EndIf}
+  FunctionEnd
+
+  Function .onInstFailed
+    Call ClabRestoreWork
+  FunctionEnd
 
   ; initMultiUser has already resolved HKCU/HKLM and any explicit /D override.
   ; Never choose between two existing installs or trust a stale registry entry.
@@ -20,6 +84,23 @@
         StrCpy $clabUpgradeMode "all"
       ${EndIf}
     ${EndIf}
+    ; In-app upgrades may skip the wizard only for a unique, registered
+    ; installation. Never infer an install directory from a portable copy.
+    ${If} $clabUpgradeMode != ""
+      ${GetParameters} $R8
+      ClearErrors
+      ${GetOptions} $R8 "--clab-update" $R9
+      ${IfNot} ${Errors}
+        SetSilent silent
+      ${EndIf}
+      ClearErrors
+    ${EndIf}
+    ; The stock install section skips CHECK_APP_RUNNING in the elevated child.
+    !ifdef UAC_IsInnerInstance
+      ${If} ${UAC_IsInnerInstance}
+        !insertmacro customCheckAppRunning
+      ${EndIf}
+    !endif
   !macroend
 
   !macro customInstallMode
@@ -68,6 +149,7 @@
 
   ; Runs after installApplicationFiles, registryAddInstallInfo and addDesktopLink.
   !macro customInstall
+    Call ClabRestoreWork
     ${IfNot} ${isNoDesktopShortcut}
       StrCpy $R0 "$newDesktopLink"
       StrCpy $R1 "$appExe"

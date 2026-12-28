@@ -247,7 +247,7 @@ export function UpdateCard() {
                 <RotateCcw size={14} />
                 {t('settings.update.restart')}
               </button>
-            ) : phase === 'available' && release && !release.requiresFull ? (
+            ) : phase === 'available' && release ? (
               <button type="button" className="tc-btn-brand" onClick={download} disabled={busy} data-update-download>
                 <Download size={14} />
                 {t('settings.update.download')}
@@ -319,16 +319,6 @@ export function UpdateCard() {
                     <p className="tc-update-note">
                       {t('settings.update.incompatibleNote')}
                     </p>
-                    <a
-                      href={release.fullUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="tc-btn-secondary"
-                      data-update-full-link
-                    >
-                      <Download size={14} />
-                      {t('settings.update.downloadFull')}
-                    </a>
                   </div>
                 ) : null}
               </div>
@@ -338,7 +328,7 @@ export function UpdateCard() {
               <div className="tc-update-progress" data-update-progress>
                 <div className="tc-update-text">
                   <Download size={14} />
-                  {t('settings.update.downloading', { percent: progress?.percent ?? 0 })}
+                  {t(release?.requiresFull ? 'settings.update.downloadingInstaller' : 'settings.update.downloading', { percent: progress?.percent ?? 0 })}
                   <span className="tc-update-dim">
                     {formatSize(progress?.received ?? 0)} / {formatSize(progress?.total ?? 0)}
                   </span>
@@ -356,7 +346,7 @@ export function UpdateCard() {
                   {t('settings.update.ready', { version: state.stagedVersion ?? release?.version ?? '' })}
                 </span>
                 <p className="tc-update-note">
-                  {t('settings.update.readyNote')}
+                  {t(release?.requiresFull ? 'settings.update.installerReady' : 'settings.update.readyNote')}
                 </p>
               </div>
             )}
@@ -417,9 +407,7 @@ export function UpdateCard() {
 
           {/* 风险常驻：这些后果不该藏在浮层里 */}
           <p className="tc-update-note tc-update-risk">
-            {t('settings.update.riskPrefix')}
-            <code>app.asar</code>
-            {t('settings.update.riskSuffix')}
+            {t('settings.update.verification')}
           </p>
         </>
       )}

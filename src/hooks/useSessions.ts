@@ -218,9 +218,19 @@ export function useSessions(discussionReady = false) {
           if (starter) setSessions(previous => previous.some(s => s.id === starter.id) ? previous : [starter, ...previous]);
           return true;
         }
-        setSessions(restoreDraftSessions(loadedSessions));
-        // 列表重建后所有会话的 messages 都被清空，之前的「已尝试拉取」
-        // 记录必须一并作废，否则消息会再也加载不出来。
+        const restored = restoreDraftSessions(loadedSessions);
+        // An active reply isn't in the database yet. Keep its stream target
+        // when a background list refresh replaces the session metadata.
+        setSessions(previous => {
+          const live = new Map(previous.filter(s => s.messages.some(m => m.isStreaming)).map(s => [s.id, s]));
+          if (!live.size) return restored;
+          const next = restored.map(s => {
+            const current = live.get(s.id);
+            live.delete(s.id);
+            return current ? { ...s, messages: current.messages, switches: current.switches } : s;
+          });
+          return [...live.values(), ...next];
+        });
         attemptedLoads.current.clear();
         for (const controller of messageRequests.current.values()) controller.abort();
         messageRequests.current.clear();
@@ -310,7 +320,7 @@ export function useSessions(discussionReady = false) {
                 ...s,
                 ...(assistant && { agentId: assistant.agent_id ?? undefined, model: assistant.model,
                   permissionMode: assistant.permission_mode ?? undefined, cwd: assistant.cwd ?? undefined }),
-                messages,
+                messages: s.messages.some(m => m.isStreaming) ? s.messages : messages,
                 switches,
                 messageCount: messages.length,
                 preview: undefined,

@@ -77,7 +77,7 @@ for (const kind of ['direct', 'group']) {
   responses['/api/sessions/' + room.id] = { session: room, messages: rows };
 }
 
-let startReview, startCommand, showImage, finishRun;
+let startReview, requestApproval, startCommand, showImage, finishRun;
 const server = createServer(async (req, res) => {
   const { pathname } = new URL(req.url, 'http://127.0.0.1');
   if (pathname === '/api/chat' && req.method === 'POST') {
@@ -95,8 +95,12 @@ const server = createServer(async (req, res) => {
         input: { description: 'Reviewing UI auth endpoint', command: 'git diff -- src/auth.ts' },
       }) });
     };
-    startCommand = () => {
+    requestApproval = () => {
       send({ type: 'block_close', blockId: 'review', state: 'done' });
+      send({ type: 'block_open', block: tool('approval', 'running', { name: 'RequestPermission' }) });
+    };
+    startCommand = () => {
+      send({ type: 'block_close', blockId: 'approval', state: 'done' });
       send({ type: 'block_open', block: tool('running-step', 'running') });
     };
     showImage = () => send({ type: 'block_open', block: {
@@ -282,6 +286,11 @@ try {
   const liveSummary = live.locator('[data-flow-summary]');
   const liveStep = live.locator('[data-flow-row="running-step"]');
   await liveSummary.getByText('正在思考').waitFor();
+  const phaseText = liveSummary.locator('.tc-phase-text');
+  assert.match(await phaseText.evaluate(el => getComputedStyle(el).animationName), /tc-phase-enter/);
+  const initialPhase = await phaseText.elementHandle();
+  await page.waitForTimeout(1100);
+  assert.ok(await initialPhase.evaluate(el => el.isConnected), 'Timer updates must not restart the phase animation');
   assert.equal(await liveSummary.getAttribute('aria-expanded'), 'false');
   assert.equal(await page.locator('[data-stream-status]').count(), 1);
   assert.equal(await live.locator('[data-flow-steps]').count(), 0);
@@ -292,17 +301,22 @@ try {
   assert.equal(await live.locator('[data-flow-think-badge]').innerText(), '摘要');
   startReview();
   await liveSummary.getByText('Reviewing UI auth endpoint').waitFor();
+  assert.ok(await initialPhase.evaluate(el => !el.isConnected), 'A different stage rolls in fresh text');
   assert.equal(await liveSummary.getAttribute('aria-expanded'), 'true');
   assert.equal(await thought.isVisible(), true);
   assert.equal(await live.locator('[data-flow-row="review"] [data-flow-detail]').count(), 0);
   await liveSummary.click();
   assert.equal(await liveSummary.getAttribute('aria-expanded'), 'false');
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  assert.equal(await liveSummary.locator('.pf-trace-summary').evaluate(el => getComputedStyle(el).animationName), 'none');
+  assert.equal(await phaseText.evaluate(el => getComputedStyle(el).animationName), 'none');
   await page.emulateMedia({ reducedMotion: 'no-preference' });
+  requestApproval();
+  await liveSummary.getByText('等待确认').waitFor();
+  assert.equal(await phaseText.evaluate(el => getComputedStyle(el).animationName), 'none');
   await liveSummary.press('Enter');
   startCommand();
   await liveSummary.getByText('正在执行 npm test').waitFor();
+  assert.match(await phaseText.evaluate(el => getComputedStyle(el).animationName), /tc-phase-enter/);
   assert.equal(await liveSummary.getAttribute('aria-expanded'), 'true');
   await liveStep.waitFor();
   assert.match(await liveStep.innerText(), /执行中/);
@@ -326,6 +340,7 @@ try {
   finishRun();
   const reply = page.locator('[data-flow]').filter({ hasText: '示例测试通过。' });
   await reply.locator('[data-flow-output]').waitFor();
+  assert.equal(await reply.locator('[data-phase-moving]').count(), 0);
   assert.equal(await reply.locator('[data-flow-output]').innerText(), 'All checks passed');
   assert.equal(await reply.locator('[data-flow-result]').innerText(), '成功');
   assert.equal(await reply.locator('[data-flow-result] svg').count(), 1);

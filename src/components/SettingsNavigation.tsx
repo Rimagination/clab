@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Archive, Server, Cable, ChevronLeft, Database, FlaskConical, Info, KeyRound, Layers, Lightbulb, MessageSquare,
+import { Archive, Network, Cable, ChevronLeft, Database, FlaskConical, Info, KeyRound, Lightbulb, MessageSquare,
   MonitorSmartphone, Palette, PanelsTopLeft, Search, Settings2, Shield, X, type LucideIcon } from 'lucide-react';
 import { useTranslation, type MessageKey } from '../i18n';
 import { EnumSelect } from './EnumSelect';
@@ -57,19 +57,19 @@ const groups = [
   ] },
   { key: 'models', items: [
     section('login', KeyRound, [
+      target('settings.section.models', '[data-model-catalog]', '模型列表 模型 刷新 缓存 refresh catalog'),
+      target('settings.modelRoute.title', '[data-model-route-settings]', '模型与路由 自定义模型路由 route model routing'),
       target('settings.section.image', '[data-image-service]', '智谱 生图 图像 图片 画图 生成 绘图 尺寸 cogview zhipu image /image'),
-      target('settings.login.agentCredentials', '[data-agent-credentials-title]', '登录 密钥 凭据 api key token cli login credentials'),
+      target('settings.login.agentCredentials', '[data-agent-credentials-title]', '账号与服务 登录 密钥 凭据 api key token cli login credentials accounts services'),
       target('settings.wbProfile.title', '[data-credential-row="workbuddy"]', 'workbuddy 版本 国内 国际 codebuddy'),
     ]),
-    section('providers', Server, [
-      target('sharedProvider.title', '[data-shared-provider-settings]', '共享 服务商 provider openai anthropic deepseek API 套餐 第三方'),
-      target('service.manage', '[data-service-list]', '助手绑定 使用助手 直接对话 Claude Code Codex Pi ZCode agent bindings'),
+    section('providers', Network, [
+      target('service.sources', '[data-agent-sources]', '模型来源 共享模型 共享模型设置 订阅 OpenCode 切换 原有配置 原有登录 shared models shared model settings'),
+      target('service.providers', '[data-shared-provider-settings]', 'API 服务商 模型服务商 模型服务 共享 密钥 服务商 provider openai anthropic deepseek API 套餐 第三方 model services'),
+      target('service.manage', '[data-service-list]', '助手绑定 使用助手 模型来源 订阅 OpenCode 直接对话 Claude Code Codex Pi ZCode agent bindings'),
       target('service.fallback', '[data-service-fallback]', '自动 备用 fallback'),
+      target('service.import', '[data-service-import]', '导入 已有配置 扫描 发现 服务商 配置文件 import discover'),
       target('service.add', '[data-provider-add]', '添加服务 预设 自定义 厂商 直接对话 百炼 火山方舟 智谱 小米 套餐 provider base url token plan coding plan'),
-    ]),
-    section('models', Layers, [
-      target('settings.models.title', '[data-model-catalog]', '模型 刷新 缓存 refresh catalog'),
-      target('settings.modelRoute.title', '[data-model-route-settings]', '模型 路由 自定义 route model'),
     ]),
   ] },
   { key: 'data', items: [

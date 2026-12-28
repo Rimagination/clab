@@ -188,7 +188,7 @@ export function MemberModel({ member, model, effort, onChange, disabled, compact
       onChange(id, effort && next?.levels.some(level => level.value === effort) ? effort : '');
     }} onRefresh={() => setGeneration(n => Math.max(n + 1, 2))} refreshing={pending}
     onSelectUnverified={id => probeAgentModel(member.id, id)}
-    onAddModel={() => { close(); ref.current?.closest('dialog')?.close(); onOpenSettings?.(); navigate('/settings?section=providers'); }} />;
+    onAddModel={() => { close(); ref.current?.closest('dialog')?.close(); onOpenSettings?.(); navigate('/settings?section=providers&sources=1'); }} />;
   if (composer) return <>{trigger}{popup}</>;
   return <div data-group-default-model={member.id} className="min-w-0 flex-1 py-1">
     <div className={compact ? 'grid min-w-0 grid-cols-1 gap-0.5'

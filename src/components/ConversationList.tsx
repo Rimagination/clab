@@ -22,13 +22,15 @@ import { useConversationMotion } from '../hooks/useConversationMotion';
 import { AgentAvatar } from './AgentAvatar';
 import { ClabAvatar } from './ClabAvatar';
 import { AgentHoverCard } from './AgentHoverCard';
-import { useFinishedTurns, type BackgroundTask, type UnreadReply } from '../hooks/useBackgroundTasks';
+import { oldestProgress, QUIET_MS, useFinishedTurns, type BackgroundTask, type UnreadReply } from '../hooks/useBackgroundTasks';
+import { formatHandledDurationText } from '../../shared/trace';
 import { GroupAvatar, groupAvatarMembersOf } from './UserAvatar';
 import type { ConversationMenuTrigger, LocalConversation, LocalConversationPatch } from './ConversationActions';
 import { ConversationRowActions } from './ConversationRowActions';
 import { ConversationHoverRow } from './ConversationHoverRow';
 import { ChildBranches, ChildMatches, PinnedChildren, type ChildHub } from './ChildChats';
 import { chatFailureOf } from '../utils/chatFailure';
+import { useSkippedFailures } from '../hooks/useSkippedFailures';
 import { MENU_ITEM_CLASS } from './menuItem';
 import {
   SEARCH_PILL_CLASS,
@@ -59,6 +61,7 @@ import { AssistantIdea, AssistantPreview, type AssistantPresence } from './Assis
 import type { AssistantInbox } from './WorkInbox';
 import { conversationAgent, conversationAgentLabel, matchesConversationProject } from '../../shared/conversation-agent';
 import { ConversationFilterChips, ConversationFilters, type ConversationScope } from './ConversationFilters';
+import { SidebarQuota } from './QuotaPace';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
 
 const ARCHIVE_LIST_PAGE_SIZE = 30;
@@ -92,17 +95,26 @@ const ACTIVITY_COPY = {
 } as const;
 
 // 只轮换当前阶段的文案。独立更新这一行，不影响整份会话列表和搜索摘要。
-function RunningPreview({ phase }: { phase: keyof typeof ACTIVITY_COPY }) {
-  const { t } = useTranslation();
+function RunningPreview({ phase, run }: { phase: keyof typeof ACTIVITY_COPY; run?: BackgroundTask }) {
+  const { t, locale } = useTranslation();
   const [label, ...phrases] = ACTIVITY_COPY[phase];
   const [index, setIndex] = useState(0);
+  const [, tick] = useState(0);
   useEffect(() => {
     const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
     const timer = window.setInterval(() => {
-      if (!document.hidden && !reduce.matches) setIndex(i => (i + 1) % phrases.length);
+      if (document.hidden) return;
+      if (!reduce.matches) setIndex(i => (i + 1) % phrases.length);
+      else tick(n => n + 1);
     }, 7000);
     return () => window.clearInterval(timer);
   }, [phrases.length]);
+  const quietFor = run ? Date.now() - (run.lastProgressAt ?? run.startedAt) : 0;
+  if (quietFor >= QUIET_MS) {
+    const hint = t('chat.watch.quiet', { time: formatHandledDurationText(quietFor, locale) ?? '' });
+    return <span className="min-w-0 truncate text-caption text-[var(--td-warning-color-active)]"
+      data-quiet-preview title={hint}>{hint}</span>;
+  }
   return <span className="min-w-0 truncate text-caption" data-running-preview={phase}
     style={{ color: 'var(--tc-activity-color)' }} title={t(label)}>
     <span className="sr-only">{t(label)}</span>
@@ -183,6 +195,7 @@ export function ConversationList({
   onStartGroup,
 }: ConversationListProps) {
   const [keyword, setKeyword] = useState(initialQuery);
+  const selectedSession = sessions.find(item=>item.id === currentSessionId);
   const [scope, setScope] = useState(initialScope);
   useEffect(() => {
     setScope(prev => (prev.agent === initialScope.agent && prev.project === initialScope.project)
@@ -348,6 +361,7 @@ export function ConversationList({
       (!scope.agent || conversationAgent(n.agentId)===scope.agent) &&
       [n.title,n.memberName,n.agentId].some(text=>text?.toLocaleLowerCase().includes(term)));
   },[childHub.nodes,query,scope,sessions,showArchived,showLocalHistory,fleet.local]);
+  const skipped = useSkippedFailures();
   const items = useMemo(() => {
     if (showLocalHistory || !fleet.local) return [];
     const keywordText = keyword.trim().toLocaleLowerCase();
@@ -392,17 +406,19 @@ export function ConversationList({
         const section = showArchived ? 5 : waiting ? 0 : isRunning ? 1 : stage === 'later' ? 6 : stage === 'done' ? 7
           : session.pinned ? 2 : session.sidebarSection ? 3 : 4;
         const sectionName = section === 3 ? session.sidebarSection : undefined;
-        const failure = !newer && lastMessage && chatFailureOf(lastMessage);
+        const dismissed = !newer && !!lastMessage && skipped[session.id] === lastMessage.id && !!chatFailureOf(lastMessage);
+        const failure = !dismissed && !newer && lastMessage && chatFailureOf(lastMessage);
         const lastContent = newer ? conversationExcerpt(reply.preview || t('chat.image.generated'))
           : lastMessage ? conversationExcerpt(lastMessage.content) || (lastMessage.images?.length ? t('chat.image.generated') : '')
           : session.preview ?? '';
         const preview = waiting
           ? t('permission.list.waiting', { detail: permissionWaitingDetail(waiting.request) })
+          : dismissed ? t('chat.error.skipped')
           : failure
             ? t(failure.kind === 'auth' ? (agent?.kind === 'http' || agent?.apiKeyOnly ? 'status.needs-key' : 'status.needs-auth') : 'chat.error.callFailed')
             : lastContent;
 
-        return { session, agent, displayName, title, preview, lastAt, unread, waiting, isRunning, failure, section, sectionName };
+        return { session, agent, displayName, title, preview, lastAt, unread, waiting, isRunning, failure, dismissed, section, sectionName };
       })
       .filter(({ title, displayName, preview, agent, session }) => {
         const ids = session.agentIds?.length ? session.agentIds : [session.agentId];
@@ -413,7 +429,7 @@ export function ConversationList({
       .sort((a, b) => showArchived
         ? (b.session.archivedAt ?? '').localeCompare(a.session.archivedAt ?? '')
         : a.section - b.section || (a.sectionName ?? '').localeCompare(b.sectionName ?? '') || b.lastAt.getTime() - a.lastAt.getTime());
-  }, [sessions, getAgent, unreadReplies, currentSessionId, keyword, flags, remarks, permissionItems, runningIds, t, scope, showArchived, showLocalHistory, fleet.local, stages, nestChildren, childRows]);
+  }, [sessions, getAgent, unreadReplies, currentSessionId, keyword, flags, remarks, permissionItems, runningIds, t, scope, showArchived, showLocalHistory, fleet.local, stages, nestChildren, childRows, skipped]);
 
   const grouped = useMemo(() => {
     type Block = { key: string; section: number; name?: string; local: typeof items; peers: typeof fleet.groups };
@@ -679,7 +695,7 @@ export function ConversationList({
                   <Ellipsis size={14} aria-hidden="true" /></button>}
               </h2>
               {!collapsed && peers.length > 0 && <FleetSessions list={{ ...fleet, groups: peers }} />}
-              {local.map(({ session, agent, displayName, title, preview, lastAt, unread, waiting, isRunning, failure }) => {
+              {local.map(({ session, agent, displayName, title, preview, lastAt, unread, waiting, isRunning, failure, dismissed }) => {
                 const isActive = session.id === currentSessionId;
                 if (collapsed && !isActive) return null;
                 const sessionRuns = isRunning ? activeRuns?.filter(run => run.sessionId === session.id) : undefined;
@@ -693,7 +709,7 @@ export function ConversationList({
                   assistant.delivered && !activity ? 'finished' : undefined;
                 const phase = waiting || activity === 'approval' ? 'approval' : needsReply ?? assistant?.phase ?? progress ??
                   (reconnecting ? 'reconnecting' : activity ?? (failure ? 'failed' :
-                    finished.has(session.id) ? 'finished' : notice));
+                    finished.has(session.id) ? 'finished' : dismissed && notice === 'failed' ? undefined : notice));
                 const meta = stages.get(session.id);
                 return <Fragment key={session.id}>
                 {deferred && <div className="flex items-center justify-between gap-1 pl-2.5 text-caption text-[var(--td-text-color-secondary)]">
@@ -819,7 +835,7 @@ export function ConversationList({
                           <AssistantPreview state={assistant} />
                         ) : activity ? (
                           <>
-                            <RunningPreview key={activity} phase={activity} />
+                            <RunningPreview key={activity} phase={activity} run={oldestProgress(sessionRuns ?? [])} />
                             <span className="ml-auto shrink-0 text-secondary tabular-nums empty:hidden" title={t('chat.speed.estimate')} data-live-tps>
                               {formatTps(totalTps(sessionRuns ?? []))}
                             </span>
@@ -915,7 +931,7 @@ export function ConversationList({
           </button>
         )}
       </div>
-
+      {!hidden && !showArchived && <SidebarQuota currentAgent={selectedSession?.agentId} model={selectedSession?.model} />}
     </div>
   );
 }

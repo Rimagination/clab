@@ -1,22 +1,23 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleAlert, Download, MessageCircle, Plus, Unplug } from 'lucide-react';
+import { ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleAlert, FileUp, MessageCircle, Plus, RefreshCw, ScanSearch, Unplug } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
 import { AssistantHandoffButton, connectionFailure } from './AssistantHandoff';
-import { sharedProviderAgents as names, type ProviderSettings as SharedState, type ProviderSource, type ProviderView } from '../../shared/shared-providers';
+import { sharedProviderAgents as names, type ProviderSettings as SharedState, type ProviderDiscovery, type ProviderSource, type ProviderView } from '../../shared/shared-providers';
 import { dialectLabel } from '../../shared/providerUrl';
 import { endpointForAgent, providerEndpoints } from '../../shared/provider-endpoints';
 import { contactAgentId, type ContactChange, type ProviderProtocol } from '../../shared/shared-providers';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
-import { emitCredentialsChanged } from '../lib/credentialEvents';
+import { emitSharedModelsChanged, subscribeCredentialChanges } from '../lib/credentialEvents';
 import { AgentAvatar } from './AgentAvatar';
 import { ModelAvatar } from './ModelAvatar';
-import { brandForUrl, serviceCatalog } from '../serviceCatalog';
+import { brandForUrl, discoveredService, serviceCatalog } from '../serviceCatalog';
+import { SettingDisclosure } from './SettingDisclosure';
 import { ServiceLogo, ServicePicker } from './ServicePicker';
 import { EnumSelect } from './EnumSelect';
 import { ProviderSettings, type ProviderSpec } from './ProviderSettings';
 import { SharedServiceEditor, protocols, serviceRequest } from './SharedServiceEditor';
-import { ServiceBindings, agentIds, agentNames, compatible, linked, type BindingEdit } from './ServiceBindings';
+import { AgentSources, ServiceBindings, agentIds, agentNames, compatible, linked, type BindingEdit } from './ServiceBindings';
 import './model-services.css';
 import { ServiceModels } from './ServiceModels';
 import { activeModels, modelSelection, soleModel } from '../../shared/shared-providers';
@@ -26,16 +27,37 @@ type Test = { ok: boolean; detail?: string; model?: string };
 type TestResult = { ok: boolean; steps?: { step?: string; ok: boolean; detail?: string; latencyMs?: number }[]; error?: string };
 type Page =
   | { kind: 'list' }
-  | { kind: 'import'; sources?: ProviderSource[] }
+  | { kind: 'import' }
   | { kind: 'detail' | 'remove'; item: Item }
   | { kind: 'shared'; item?: ProviderView | ProviderSource }
   | { kind: 'direct'; item: ProviderSpec }
-  | { kind: 'manage'; item: ProviderView };
+  | { kind: 'manage'; item: ProviderView; fromList?: boolean };
 
 const list: Page = { kind: 'list' };
 const direct = (item: Item): item is ProviderSpec => 'models' in item;
 const modelName = (item: Item) => (direct(item) ? item.models : activeModels(item)).join(', ');
 const arrow = <ChevronRight size={16} className="ms-arrow" aria-hidden="true" />;
+
+function DiscoveredModels({ models, query }: { models: string[]; query: string }) {
+  const { t } = useTranslation();
+  if (!models.length) return null;
+  const preview = models.slice(0, 2).join(', ');
+  if (models.length <= 2) return <div className="ms-source-preview">{preview}</div>;
+  const hiddenMatch = !!query && !preview.toLowerCase().includes(query)
+    && models.slice(2).some(m => m.toLowerCase().includes(query));
+  return <SettingDisclosure className="ms-source-models" open={hiddenMatch} label={<>
+    <span className="ms-source-preview">{preview}</span>
+    <span className="ms-source-expand">{t('service.showAllModels', { n: models.length })}</span>
+    <span className="ms-source-collapse">{t('service.collapseModels')}</span>
+  </>}>
+    <ul className="ms-discovered-models list-none">
+      {models.map(model => <li key={model}>
+        <ModelAvatar size={16} id={model} />
+        <span>{model}</span>
+      </li>)}
+    </ul>
+  </SettingDisclosure>;
+}
 
 function TestStatus({ result }: { result?: Test }) {
   const { t } = useTranslation();
@@ -47,11 +69,12 @@ function TestStatus({ result }: { result?: Test }) {
 
 function isFallback(state: SharedState, p: ProviderView) {
   if (state.fallbackProviderId !== undefined) return state.fallbackProviderId === p.id;
-  return !!(p.model || soleModel(p)) && agentIds.some(a => !state.bindings[a] && compatible(a, p) &&
+  return !!(p.model || soleModel(p)) && agentIds.some(a => a !== 'opencode' && !state.nativeOnly?.includes(a) && !state.bindings[a] && compatible(a, p) &&
     !state.providers.some(other => other !== p && compatible(a, other)));
 }
 
-export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
+export function SharedProviderSettings({ targetId, onSaved, onLogin, initialSources = false }: {
+  initialSources?: boolean;
   targetId: string | null; onSaved?: () => void; onLogin: (id: string) => void;
 }) {
   const { t, locale } = useTranslation();
@@ -61,9 +84,17 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
     return brand ? <ServiceLogo brand={brand} /> : <ModelAvatar size={24} id={item.name} />;
   };
   const [state, setState] = useState<SharedState>();
+  const [sources, setSources] = useState(initialSources);
   const [contacts, setContacts] = useState<ProviderSpec[]>([]);
   const [contactError, setContactError] = useState(false);
   const [page, setPage] = useState<Page>(targetId === 'add' ? { kind: 'shared' } : list);
+  const [discovery, setDiscovery] = useState<ProviderDiscovery>();
+  const discovered = useMemo(() => discovery?.sources.map(source => ({
+    source, ...discoveredService(catalog, source), models: activeModels(source),
+    origin: source.origins?.map(s => s === 'File' ? t('service.uploaded') : s).join(locale === 'zh' ? '、' : ', '),
+  })) ?? [], [discovery, catalog, locale, t]);
+  const [search, setSearch] = useState('');
+  const filePicker = useRef<HTMLInputElement>(null);
   const pendingTarget = useRef(targetId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -100,6 +131,13 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
     return () => { active = false; };
   }, [reload, t]);
 
+  useEffect(() => {
+    if (page.kind !== 'list' || busy) return;
+    return subscribeCredentialChanges(event => {
+      if (event.kind === 'credentials' && !event.agentId) setReload(n => n + 1);
+    });
+  }, [page.kind, busy]);
+
   useLayoutEffect(() => {
     const scroll = root.current?.closest('.settings-scroll');
     if (scroll) scroll.scrollTop = 0;
@@ -110,8 +148,22 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
     setError('');
     setPage(next);
   }
+  function discover(file?: File) {
+    void run(async () => {
+      if (file && file.size > 1024 * 1024) throw new Error(t('service.fileOversize'));
+      const result = file ? await serviceRequest<ProviderDiscovery>('/sources/file', 'post', {
+        content: await file.text(), format: file.name.split('.').pop()?.toLowerCase(),
+      }) : await serviceRequest<ProviderDiscovery>('/sources');
+      if (!Array.isArray(result?.sources) || !Array.isArray(result.unreadable)) throw new Error(t('service.loadError'));
+      setDiscovery(result);
+      setSearch('');
+      go({ kind: 'import' });
+    });
+  }
   function back() {
-    if (page.kind === 'manage' || page.kind === 'remove') go({ kind: 'detail', item: page.item });
+    if (page.kind === 'shared' && page.item && 'source' in page.item && discovery) return go({ kind: 'import' });
+    if (page.kind === 'manage' && page.fromList) go(list);
+    else if (page.kind === 'manage' || page.kind === 'remove') go({ kind: 'detail', item: page.item });
     else if ((page.kind === 'shared' || page.kind === 'direct') && page.item && 'id' in page.item)
       go({ kind: 'detail', item: page.item });
     else go(list);
@@ -124,7 +176,7 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
     finally { setBusy(false); }
   }
   function changed(message?: string) {
-    emitCredentialsChanged();
+    emitSharedModelsChanged();
     onSaved?.();
     if (message) MessagePlugin.success(message);
   }
@@ -148,10 +200,11 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
     if (!state) return;
     const changes = edits.map(edit => {
       const old = state.bindings[edit.agent];
-      return { ...edit, previousId: old?.providerId ?? null, previousModel: old?.model ?? '' };
+      return { ...edit, previousNativeOnly: !!state.nativeOnly?.includes(edit.agent), previousId: old?.providerId ?? null, previousModel: old?.model ?? '' };
     });
     void run(async () => {
-      const catalog = page.kind === 'manage' ? { id: page.item.id, previous: modelSelection(page.item) } : undefined;
+      const provider = page.kind === 'manage' ? page.item : state.providers.find(p => p.id === edits[0]?.providerId);
+      const catalog = provider ? { id: provider.id, previous: modelSelection(provider) } : undefined;
       const next = await serviceRequest<SharedState>('/bindings', 'put', { changes, contact, catalog });
       setState(next);
       const updated = page.kind === 'manage' && next.providers.find(p => p.id === page.item.id);
@@ -223,6 +276,9 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
     : state.fallbackProviderId === undefined ? 'auto' : 'off';
   const item = page.kind === 'detail' || page.kind === 'remove' ? page.item : undefined;
   const used = item && !direct(item) ? linked(state, item.id) : [];
+  const query = search.trim().toLowerCase();
+  const matches = discovered.filter(({ source, name, origin, models }) =>
+    !query || [name, source.name, source.baseUrl, origin, ...models].join(' ').toLowerCase().includes(query));
   function summary(p: Item) {
     if (direct(p)) return tests[p.id];
     const rows = providerEndpoints(p).map(route => tests[p.id + '/' + route.protocol]);
@@ -231,17 +287,23 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
 
   return <div ref={root} className="ms-root" data-shared-provider-settings>
     <fieldset disabled={busy} aria-busy={busy} className="ms-editor">
-      {!home && page.kind !== 'direct' && (page.kind !== 'shared' || page.item) && <button type="button" className="ms-back" data-service-back onClick={back}>
+      {!home && page.kind !== 'manage' && page.kind !== 'direct' && (page.kind !== 'shared' || page.item) && <button type="button" className="ms-back" data-service-back onClick={back}>
         <ChevronLeft size={16} />{t('service.back')}
       </button>}
       {home && <>
         <div className="ms-bar">
-          <h3 className="tc-section-title">{t('service.providers')}</h3>
+          <div className="ms-inline ms-tabs" role="group" aria-label={t('settings.section.providers')}>
+            <button type="button" data-sources-tab aria-pressed={sources} onClick={() => setSources(true)}>{t('service.sources')}</button>
+            <button type="button" data-providers-tab aria-pressed={!sources} onClick={() => setSources(false)}>{t('service.providers')}</button>
+          </div>
           <div className="ms-actions">
-            <button className="tc-btn-secondary" data-service-import onClick={() => go({ kind: 'import' })}><Download size={14} />{t('service.import')}</button>
+            <button className="tc-btn-secondary" data-service-import onClick={() => discover()}><ScanSearch size={14} />{t('service.import')}</button>
             <button className="tc-btn-brand" data-provider-add onClick={() => go({ kind: 'shared' })}><Plus size={16} />{t('service.add')}</button>
           </div>
         </div>
+      </>}
+      {home && sources && <AgentSources state={state} save={saveBindings} />}
+      {home && !sources && <>
         <div data-service-list>
           {contactError && <div className="ms-between ms-danger">{t('service.directError')} {retry}</div>}
           {!services.length && !contactError && <div className="ms-empty">
@@ -249,7 +311,8 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
           </div>}
           {services.map(p => {
             const agents = direct(p) ? [] : linked(state, p.id);
-            return <button key={p.id} className="ms-row ms-service" onClick={() => go({ kind: 'detail', item: p })}
+            return <div key={p.id} className="ms-inline ms-service-line">
+            <button type="button" className="ms-row ms-service tc-list-item" onClick={() => go({ kind: 'detail', item: p })}
               data-shared-provider={direct(p) ? undefined : p.id} data-direct-provider={direct(p) ? p.id : undefined}>
               {icon(p)}
               <span className="ms-grow"><strong className="ms-clip" title={p.name}>{p.name}</strong>
@@ -264,7 +327,10 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
               {!direct(p) && providerEndpoints(p).length > 1 && !summary(p)
                 ? <span className="ms-status">{t('service.routeCount', { n: providerEndpoints(p).length })}</span>
                 : <TestStatus result={summary(p)} />}{arrow}
-            </button>;
+            </button>
+            {!direct(p) && <button type="button" className="tc-btn-secondary" data-assign-service={p.id}
+              onClick={() => go({ kind: 'manage', item: p, fromList: true })}>{t('service.manage')}</button>}
+            </div>;
           })}
         </div>
         <div data-service-fallback className="clab-setting-surface ms-box">
@@ -277,22 +343,45 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin }: {
         </div>
         <p className="tc-hint">{t(fallback === 'auto' ? 'service.autoHint' : fallback === 'off' ? 'service.offHint' : 'service.selectedHint')}</p>
       </>}
-      {page.kind === 'import' && <>
-        <h3 className="tc-section-title">{t('service.from')}</h3>
-        <div className="clab-setting-surface ms-box">
-          {(['claude', 'zcode'] as const).map(source => <button className="ms-choice" data-import-from={source} key={source}
-            onClick={() => void run(async () => go({ kind: 'import', sources: await serviceRequest<ProviderSource[]>('/sources/' + source) }))}>
-            <AgentAvatar id={source} name={names[source]} tileSize={22} />
-            <span className="ms-grow">{t(source === 'claude' ? 'sharedProvider.importClaude' : 'sharedProvider.importZCode')}</span>{arrow}
-          </button>)}
+      {page.kind === 'import' && discovery && <>
+        <div className="ms-bar">
+          <h3 className="tc-section-title">{t('service.from')}</h3>
+          <div className="ms-actions">
+            <button type="button" className="tc-btn-secondary" data-rescan-sources onClick={() => discover()}><RefreshCw size={14} />{t('service.scanAgain')}</button>
+            <button type="button" className="tc-btn-secondary" onClick={() => filePicker.current?.click()}><FileUp size={14} />{t('service.pickFile')}</button>
+            <input ref={filePicker} hidden type="file" accept=".json,.jsonc,.json5,.toml,.yaml,.yml,.env" data-provider-file
+              onChange={e => {
+                const file = e.currentTarget.files?.[0];
+                e.currentTarget.value = '';
+                if (file) discover(file);
+              }} />
+          </div>
         </div>
-        {page.sources && (page.sources.length ? <div className="clab-setting-surface ms-box">
-          {page.sources.map(source => <button className="ms-choice" key={source.source + source.sourceId} data-service-source
-            onClick={() => go({ kind: 'shared', item: source })}>
-            <span className="ms-grow">{source.name}<span className="ms-sub">{source.source === 'claude' ? 'Clab' : source.source === 'claude-local' ? 'Claude Code' : 'ZCode'} / {source.baseUrl}</span></span>
-            {t('sharedProvider.importPick')}{arrow}
-          </button>)}
-        </div> : <p className="tc-hint">{t('sharedProvider.noImport')}</p>)}
+        <p className="tc-hint">{t('service.discoverHint')}</p>
+        {discovery.unreadable.length > 0 && <p className="tc-hint" role="status">{t('service.scanFailed', { names: discovery.unreadable.join(', ') })}</p>}
+        {discovery.sources.length > 4 && <input className="tc-input" type="search" aria-label={t('service.importSearch')}
+          placeholder={t('service.importSearch')} value={search} onChange={e => setSearch(e.target.value)} />}
+        {matches.length ? <div className="clab-setting-surface ms-discovery">
+          {matches.map(({ source, name, alias, brand, origin, models }) => {
+            const existing = state.providers.find(p => p.id === source.existingId);
+            return <div className="ms-discovery-item" key={source.sourceId}>
+              <button type="button" className="ms-choice tc-list-item" data-service-source
+                onClick={() => go(existing ? { kind: 'detail', item: existing } : { kind: 'shared', item: { ...source, name: alias ?? name } })}>
+                {brand ? <ServiceLogo brand={brand} /> : <ModelAvatar size={24} id={name} />}
+                <span className="ms-grow">
+                  <strong>{name}</strong>{alias && <span className="ms-source-alias">{alias}</span>}
+                  <span className="ms-sub ms-source-meta"><span>{origin}</span><span>{protocols[source.protocol]}</span></span>
+                  <span className="ms-sub">{source.baseUrl}</span>
+                </span>
+                <span className="ms-sub">{t(existing ? 'service.foundExisting' : source.needsKey ? 'service.fillKey' : 'sharedProvider.importPick')}</span>{arrow}
+              </button>
+              <DiscoveredModels models={models} query={query} />
+            </div>;
+          })}
+        </div> : <p className="tc-hint">{t(discovery.sources.length ? 'service.filterEmpty' : 'service.noSources')}</p>}
+        <p className="tc-hint">{t('service.fileHint')}</p>
+        <div className="ms-actions"><button type="button" className="tc-btn-secondary" onClick={() => go({ kind: 'shared' })}>
+          <Plus size={14} />{t('service.importManual')}</button></div>
       </>}
       {page.kind === 'shared' && (page.item
         ? <SharedServiceEditor item={page.item} onCancel={back} onSaved={saveShared}

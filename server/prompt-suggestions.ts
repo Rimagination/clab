@@ -9,7 +9,7 @@ import { loadPrefs } from './preferences.js';
 import { sharedProviderById, type SharedProviderWithSecret } from './shared-providers.js';
 import { startTurnUsage, finishTurnUsage } from './turn-records.js';
 import { cleanSuggestion, cleanRecoverySuggestion, groundedSuggestion, localSuggestion, sampleHttp, sharedEndpoint, type Discussion, type Speech, type TurnIssue, type PredictionHttp, type SampleResult } from './agents/prompt-sample.js';
-import { modelRejected } from '../shared/failed-turn.js';
+import { failureEvidence, modelRejected } from '../shared/failed-turn.js';
 import { textOfBlocks, errorTextOfBlocks, type Block } from '../shared/blocks.js';
 import type { TurnPhase } from './orchestrator.js';
 import type { TurnProviderReceipt } from '../shared/turn-provider-receipt.js';
@@ -54,8 +54,9 @@ export class SuggestionSource {
   // Never relay exception strings, tool input/output, chain of thought or credentials.
   observe(agentId: string, status: 'ok' | 'error' | 'aborted', blocks: readonly Block[], receipt: TurnProviderReceipt) {
     if (status === 'ok' && !receipt.notCalled && textOfBlocks(blocks).trim()) return;
-    const error = errorTextOfBlocks(blocks);
-    const reason = modelRejected(error) ? 'model-unavailable'
+    const error = failureEvidence(errorTextOfBlocks(blocks));
+    const reason = /OpenCode 返回了命令帮助|未检测到 OpenCode 的 --auto/.test(error) ? 'cli-arguments-unsupported'
+      : modelRejected(error) ? 'model-unavailable'
       : /超时|timeout|timed out/i.test(error) ? 'timeout'
       : /网络|disconnect|ECONN|ENOTFOUND|fetch failed/i.test(error) ? 'network'
       : receipt.failure?.kind;

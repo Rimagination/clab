@@ -1,6 +1,7 @@
 import type { ProviderFailure } from './turn-provider-receipt';
 
-export const USAGE_WINDOWS = [1, 7, 30] as const;
+export const USAGE_WINDOWS = [1, 7, 30, 90, 365] as const;
+export type UsagePeriod = 'auto' | 'day' | 'week' | 'month';
 export type UsageScope = 'all' | 'clab' | 'local';
 export type UsageWindow = (typeof USAGE_WINDOWS)[number];
 export const USAGE_DIMENSIONS = ['model', 'modelProvider', 'provider', 'agent'] as const;

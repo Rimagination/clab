@@ -133,19 +133,37 @@
   .pf-step-head .pf-diff { display: none; }
 }
 
+.tc-phase-slot,
+.tc-phase-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   .pf-chev {
     transition: transform 0.15s var(--ease-tencent);
   }
 
+  .tc-phase-text[data-phase-moving] {
+    animation: tc-phase-enter 220ms var(--ease-tencent);
+  }
+
   @supports (background-clip: text) {
-    .pf-activity[data-stream-status]:not([data-reconnecting]) .pf-trace-summary {
-      background: linear-gradient(105deg, currentColor 35%, var(--td-text-color-placeholder) 50%, currentColor 65%) 100% 0 / 250% 100% no-repeat;
+    .tc-phase-text[data-phase-moving] {
+      background: linear-gradient(105deg, currentColor 35%, var(--td-text-color-primary) 50%, currentColor 65%) 100% 0 / 250% 100% no-repeat;
       background-clip: text;
       -webkit-text-fill-color: transparent;
-      animation: pf-live-step 2.4s linear infinite;
+      animation: tc-phase-enter 220ms var(--ease-tencent), pf-live-step 2.4s linear infinite;
     }
   }
+}
+
+@keyframes tc-phase-enter {
+  from { opacity: 0; transform: translateY(0.65em); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 @keyframes pf-live-step {
@@ -309,22 +327,3 @@
 }
 
 .pf-prose { padding-block: 3px; }
-
-.pf-caret {
-  display: inline-block;
-  width: 2px;
-  height: 1em;
-  margin-left: 2px;
-  vertical-align: -2px;
-  background-color: var(--td-text-color-secondary);
-  animation: pf-caret-blink 1s steps(1) infinite;
-}
-
-@keyframes pf-caret-blink {
-  0%, 49% { opacity: 1; }
-  50%, 100% { opacity: 0; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .pf-caret { animation: none; }
-}

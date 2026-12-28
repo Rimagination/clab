@@ -236,6 +236,15 @@ try {
     await page.getByRole('cell', { name: '余额不足', exact: true }).waitFor();
     await page.locator('[data-usage-kpi="cache"]').getByText('75%', { exact: true }).waitFor();
     await page.locator('[data-usage-plot="bar"] canvas').waitFor();
+    await page.locator('[data-usage-coverage]').filter({hasText:/共 8 条记录.*Token.*已报费用/}).waitFor();
+    for (const [label, period] of [['按周','week'], ['按月','month'], ['按日','day'], ['自动分组',null]]) {
+      await page.getByRole('combobox', {name:'统计周期'}).click();
+      const response = page.waitForResponse(r => r.url().includes('/api/metrics/usage?')
+        && new URL(r.url()).searchParams.get('period') === period);
+      await page.getByRole('option',{name:label,exact:true}).click();
+      assert.ok((await response).ok());
+      await page.locator('[data-usage-coverage]').waitFor();
+    }
     await page.getByRole('button', { name: '折线图', exact: true }).click();
     await page.locator('[data-usage-plot="line"]').waitFor();
     await page.locator('[data-usage-metric="traffic"]').click();
@@ -300,16 +309,31 @@ try {
     await setup.waitFor();
     assert.equal((await read('scope=local')).total, 0);
     await setup.click();
-    await page.locator('.usage-initialize').waitFor({ state: 'detached', timeout: 12000 });
+    await page.getByRole('button',{name:'更新本机统计'}).waitFor({timeout:12000});
+    assert.equal(await setup.count(), 0);
     const initialized = await read('scope=local');
     assert.equal(initialized.localState, 'ready');
     assert.equal(initialized.total, 1);
     assert.equal(initialized.analysis.summary.metrics.tokens.value, 4567);
     assert.equal(sessions(), beforeSetup);
     assert(!JSON.stringify(initialized).includes('private'));
+    const extra = join(home,'.qwen','projects','sample','chats');
+    mkdirSync(extra,{recursive:true});
+    writeFileSync(join(extra,'usage.jsonl'), JSON.stringify({type:'assistant',timestamp:at,content:'private',
+      model:'qwen-fixture',usageMetadata:{totalTokenCount:123}}));
+    assert.equal((await read('scope=local')).total,1);
+    await Promise.all([
+      page.waitForResponse(res => res.url().endsWith('/api/metrics/usage/initialize') && res.status() === 202),
+      page.getByRole('button',{name:'更新本机统计'}).click(),
+    ]);
+    await page.getByRole('button',{name:'更新本机统计'}).waitFor({timeout:12000});
+    const updated = await read('scope=local');
+    assert.equal(updated.total,2);
+    assert.equal(updated.analysis.summary.metrics.tokens.value,4690);
+    assert(!JSON.stringify(updated).includes('private'));
     const scope = page.getByRole('combobox', { name: '记录来源', exact: true });
     await pickEnum(scope, 'local');
-    await page.getByText('显示 1 / 1 条', { exact: true }).waitFor();
+    await page.getByText('显示 2 / 2 条', { exact: true }).waitFor();
     await page.getByRole('cell', { name: '已回复', exact: true }).waitFor();
     assert.equal(await details.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
     await pickEnum(scope, 'clab');

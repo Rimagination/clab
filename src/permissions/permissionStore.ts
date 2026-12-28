@@ -72,6 +72,13 @@ const RECENT_MAX = 5;
 const STALE_LINGER_MS = 1500;
 
 const items = new Map<string, PendingPermission>();
+// SSE replay and the inbox can both be in flight when a decision arrives.
+// Keep only terminal IDs, independently of the last five visible decisions.
+const settled = new Set<string>();
+function rememberSettled(id: string) {
+  settled.add(id);
+  if (settled.size > 512) settled.delete(settled.values().next().value!);
+}
 const recent: RecentDecision[] = [];
 const listeners = new Set<() => void>();
 let snapshot: PermissionSnapshot = { items: [], recent: [] };
@@ -110,7 +117,8 @@ export function getSnapshot(): PermissionSnapshot {
 
 /** 幂等：同一个 requestId 只记一次（SSE 重放或重复帧不该翻倍计数） */
 export function push(request: PermissionRequest, source: PermissionSource, receivedAt: number): void {
-  if (items.has(request.requestId)) return;
+  if (items.has(request.requestId) || settled.has(request.requestId)) return;
+  if (request.expiresAt !== undefined && request.expiresAt <= Date.now()) return;
   items.set(request.requestId, {
     request,
     sessionId: request.sessionId,
@@ -124,6 +132,7 @@ export function push(request: PermissionRequest, source: PermissionSource, recei
   // 而 `desktopNotify` 是浏览器侧的东西。
   void import('./desktopNotify')
     .then(({ notifyDesktop }) => {
+      if (items.get(request.requestId)?.state !== 'pending') return;
       notifyDesktop(request, titleResolver?.(request.sessionId) ?? '会话');
     })
     .catch(() => { /* 提醒失败不能影响入队 —— 卡片已经在屏幕上了 */ });
@@ -159,6 +168,16 @@ export function markSessionEnded(sessionId: string): void {
 
 export function remove(requestId: string): void {
   if (items.delete(requestId)) emit();
+}
+
+/** Positive host receipts include approvals answered on another device. */
+export function rememberClosedPermissions(ids: Iterable<string>): void {
+  let changed = false;
+  for (const id of ids) {
+    rememberSettled(id);
+    if (items.delete(id)) changed = true;
+  }
+  if (changed) emit();
 }
 
 /**
@@ -209,6 +228,7 @@ export async function answer(
 
   const ack = classifyPermissionAck(status, body);
   if (ack.kind === 'settled') {
+    rememberSettled(requestId);
     items.delete(requestId);
     recent.unshift({ requestId, sessionId: item.sessionId, label: option.label, kind: option.kind, at: Date.now() });
     if (recent.length > RECENT_MAX) recent.length = RECENT_MAX;
@@ -216,6 +236,7 @@ export async function answer(
     return;
   }
   if (ack.kind === 'stale') {
+    rememberSettled(requestId);
     item.state = 'stale';
     emit();
     setTimeout(() => {
@@ -246,6 +267,7 @@ export function useVisiblePermissions(currentSessionId: string | null): PendingP
 /** 测试钩子（照 `registry.resetCacheForTests()` 的先例） */
 export function __resetForTests(): void {
   items.clear();
+  settled.clear();
   recent.length = 0;
   emit();
 }

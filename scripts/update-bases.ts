@@ -28,7 +28,7 @@ let count = 0;
 const snapshots = new Set<string>();
 for (const release of recent) {
   const asset = (name: string) => release.assets.find(a => a.name === name && Number.isSafeInteger(a.id));
-  const meta = asset('latest-v3.json') ?? asset('latest-v2.json') ?? asset('latest.json');
+  const meta = asset('latest-v4.json') ?? asset('latest-v3.json') ?? asset('latest-v2.json') ?? asset('latest.json');
   if (!meta) continue;
   const { manifest } = parseManifest(JSON.parse(get('/assets/' + meta.id, 512 * 1024, true).toString('utf8')));
   if (!manifest || !verifyManifestSignature(manifest, UPDATE_PUBLIC_KEY_BASE64).ok ||

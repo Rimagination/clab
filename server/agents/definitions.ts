@@ -2483,7 +2483,7 @@ cli: {
       color: '#534AB7',
       command: 'zcode',
       installHint:
-        '安装 ZCode 桌面版后可使用它的本机配置，或到 Clab 设置 → 登录配置绑定第三方共享配置。',
+        '安装 ZCode 桌面版后可使用它的本机配置，或到 Clab 设置 → API 服务商绑定共享服务。',
     },
     login: {
       command: 'zcode', args: ['login'],

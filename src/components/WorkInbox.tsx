@@ -11,7 +11,7 @@ import { openWorkspace, fleetRequest, refreshFleet, useFleet, type WorkspaceHost
 import type { PermissionRequest } from '../types';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
-import { type PendingPermission, answer, getSnapshot, push, remove, usePermissionSnapshot } from '../permissions/permissionStore';
+import { type PendingPermission, answer, getSnapshot, push, remove, rememberClosedPermissions, usePermissionSnapshot } from '../permissions/permissionStore';
 import { PermissionCard } from './PermissionCard';
 import { changeLabels, markWatchRead, useWatches } from './PullRequestWatch';
 import { ScheduleAttentionDetail, useRemoteScheduleAttention } from './ScheduleAttention';
@@ -98,10 +98,8 @@ export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[],
         const data = await response.json();
         if (abort.signal.aborted || !Array.isArray(data.closed)) return;
         closed.current = new Set(data.closed);
-        for (const item of getSnapshot().items) {
-          const id = item.request.requestId;
-          if (closed.current.has(id)) { recovered.current.delete(id); remove(id); }
-        }
+        rememberClosedPermissions(closed.current);
+        for (const id of closed.current) recovered.current.delete(id);
         if (version !== -1 && open) void refresh();
         version = data.version;
       } catch { /* Retain current approvals when the host cannot confirm. */ }

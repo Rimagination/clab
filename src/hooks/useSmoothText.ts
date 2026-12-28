@@ -44,7 +44,7 @@ const JUMP_TAIL = 120;
  *   · 典型收尾积压只有几十字，160ms 下每帧推进量与流式稳态同量级，
  *     不会出现「最后一段突然窜出来」；
  *   · 再短就接近瞬补，再长会和「状态行收起 / 操作行出现」抢注意力。
- * 这段时间里高度仍由消息区的贴底逻辑兜住，追完才撤光标占位。
+ * 这段时间里高度仍由消息区的贴底逻辑兜住。
  */
 export const SMOOTH_SETTLE_MS = 160;
 
@@ -210,7 +210,7 @@ export function syntaxSafeLength(text: string, candidate: number): number {
  * 初始值取传入文本 —— 中途切进一个正在流的会话时，不该把已有内容重打一遍。
  *
  * 一轮结束时不再瞬补：把剩下的字在 {@link SMOOTH_SETTLE_MS} 内线性追完，
- * 期间 `settling` 为真（调用方据此保留光标占位，追完再撤）。
+ * 期间 `settling` 为真。
  */
 export function useSmoothText(
   text: string,

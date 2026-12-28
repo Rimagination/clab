@@ -135,13 +135,42 @@ try {
   await page.route(local+'/api/**', route => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/metrics/quotas') {
+      if (new URL(route.request().url()).searchParams.has('passive')) {
+        const scoped = {...quota(0,75),id:'claude-active-account',accountLabel:'Anthropic',
+          accountId:'claude-example',agentIds:['claude']};
+        scoped.reading.pools[0].windows.push({remainingPercent:0,models:['sonnet'],durationMinutes:10080,resetsAt:iso(7200)});
+        return route.fulfill({json:{groups:[{...quota(0,0),accountId:'exhausted'},scoped]}});
+      }
       const n = Math.min(sample++,2);
       return route.fulfill({json:{groups:[quota(-240+n*120, 35 - n * 2.5)]}});
     }
+    if (path === '/api/agents/claude/models') return route.fulfill({json:{selectable:true,models:[
+      {modelId:'claude-fixture-sonnet',name:'Fixture Sonnet'},{modelId:'claude-fixture-opus',name:'Fixture Opus'}]}});
     if (path.endsWith('/models')) return route.fulfill({json:{models:[]}});
     return route.continue({headers:{ ...route.request().headers(), ...headers }});
   });
+  await page.goto(local+'/chat/assignment');
+  await page.locator('[data-quota-sidebar]').getByText('0%', {exact:true}).waitFor();
+  await page.locator('[data-quota-hint]').filter({hasText:/已用尽.*距重置/}).first().waitFor();
+  await page.locator('[data-quota-sidebar]').click();
+  await page.locator('[data-quota-kind=agent] .quota-pace').first().waitFor();
+  sample = 0;
+  console.log('PASS depleted allowance in chat, reset timer and sidebar navigation');
   await page.goto(local+'/chat/team');
+  const input = page.locator('t-chat-sender textarea').first();
+  const picker = page.locator('[data-composer-mentions]');
+  for (const variant of ['sonnet','opus']) {
+    await input.fill('@');
+    await picker.getByRole('button',{name:/选择 Claude.*的模型/}).click();
+    await picker.locator('[data-model-id="claude-fixture-'+variant+'"]').first().click();
+    await picker.waitFor({state:'hidden'});
+    await page.locator('[data-group-this-turn]').filter({hasText:/Fixture/i}).waitFor();
+    await page.locator('[data-quota-hint]').filter({hasText:/Claude.*已用尽/}).waitFor({
+      state:variant === 'sonnet' ? 'visible' : 'hidden',
+    });
+    await input.fill('');
+  }
+  console.log('PASS model-specific group mention warnings for Sonnet and Opus');
   const panel = page.locator('[data-group-settings]');
   if (!await panel.isVisible()) await page.locator('[data-group-settings-entry="settings"]').click();
   await page.getByRole('tab',{name:'通信时间线'}).click();
@@ -201,7 +230,7 @@ try {
     const runId = 'running-' + index, requestId = 'edit-' + index, toolName = 'Edit';
     runHub.create(runId);
     runHub.publish({type:'run_start',runId,seq:1,sessionId,agentId:'codex'});
-    recordPendingPermissionMeta({sessionId,requestId,agentId:'codex',toolName,at:Date.now()-90000-index*1000});
+    recordPendingPermissionMeta({runId,sessionId,requestId,agentId:'codex',toolName,at:Date.now()-90000-index*1000});
     runHub.publish({type:'permission_request',runId,seq:2,toolName,requestId,toolUseId:'edit',
       input:{file_path:'report.md',old_string:'记录数 40',new_string:'记录数 42'}});
   }

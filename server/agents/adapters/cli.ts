@@ -19,6 +19,7 @@ import { spawn, type ChildProcess, type ChildProcessByStdio } from 'child_proces
 import type { Readable, Writable } from 'stream';
 import { randomUUID } from 'crypto';
 import { advertisesAutoApproval, isQoderCli, nativeRestrictions, openCodeMode } from '../native-modes.js';
+import { isOpenCodeUsage, openCodeUsageStart } from '../../../shared/failed-turn.js';
 import { modeUnavailable } from '../permissions.js';
 import os from 'os';
 import path from 'path';
@@ -51,7 +52,7 @@ import { resolveCliCredentialSources } from '../credentialSources.js';
 import { prepareGeminiKeyEnvironment, supportsGeminiAuthOverride } from '../geminiKeyEnvironment.js';
 import { claudeProfileEnv } from '../claudeCredentials.js';
 import { claudeMessageReceipt, openCodeRouteReceipt, zcodeSelectionReceipt, zcodeTurnReceipt } from '../provider-receipt.js';
-import { boundProvider, piProviderFile, providerForTurn, zcodePersonalProviderFile, zcodeProviderFile } from '../../shared-providers.js';
+import { boundProvider, openCodeProviderModel, piProviderFile, providerForTurn, zcodePersonalProviderFile, zcodeProviderFile } from '../../shared-providers.js';
 import { parseZcodeModelId } from '../../../shared/zcode-model.js';
 import { withAnswerLanguagePrefix } from '../../answer-language.js';
 import type { AgentDefinition, CliSpec } from '../definitions.js';
@@ -713,7 +714,7 @@ export class CliAdapter implements AgentProvider {
         : `命令可用，但该 Agent 未声明可检测的凭据入口（登录态未校验）${versionText}`;
     }
 
-    const nativeAutoApproval = id === 'deveco' && this.target
+    const nativeAutoApproval = (id === 'deveco' || (id === 'opencode' && !nativeRestrictions(id, version))) && this.target
       ? await this.checkAutoApproval(this.target) : undefined;
     this.status = {
       ...desktop,
@@ -857,7 +858,7 @@ export class CliAdapter implements AgentProvider {
     // 之前这里只重复 installHint（「设置 GEMINI_API_KEY」），而打包版用户
     // 根本没有「设置环境变量」这个动作可用，等于告诉他一条走不通的路。
     const hint = d.credential
-      ? `未配置凭据：请在「设置 → 登录配置 → Agent API Key」填入 ${d.credential.keyEnv.join(
+      ? `未配置凭据：请在「设置 → Agent 账号」填入 ${d.credential.keyEnv.join(
           ' 或 '
         )}（也支持环境变量）。怎么恢复：${recoveryHintFor(d.descriptor.id)}`
       : `${d.descriptor.installHint || '未检测到登录凭据，首次调用可能需要先登录'}。怎么恢复：${recoveryHintFor(
@@ -983,7 +984,8 @@ export class CliAdapter implements AgentProvider {
     // for interactive turns. Keep older Pi and internal calls in print mode.
     const piRpc = agentId === 'pi' && !!ctx.steering && (major > 1 || major === 1 && minor >= 11);
     const needsStdin = bidi || stdinPrompt || piRpc;
-    const nativeAutoApproval = agentId === 'deveco' && ctx.permissionMode === 'bypassPermissions'
+    const nativeAutoApproval = (agentId === 'deveco' || (agentId === 'opencode' && !nativeRestrictions(agentId, version))) &&
+      ctx.permissionMode === 'bypassPermissions' && !ctx.conversationOnly && !ctx.isolatedReview
       ? this.status?.nativeAutoApproval ?? await this.checkAutoApproval(this.target) : undefined;
     const unavailable=modeUnavailable(this.descriptor,ctx,version,nativeAutoApproval);
     if (unavailable) {
@@ -1014,11 +1016,9 @@ export class CliAdapter implements AgentProvider {
       type: 'init',
       sessionId: ctx.sessionId,
       model: ctx.model,
-      receipt: this.descriptor.id === 'opencode'
-        ? openCodeRouteReceipt(ctx.model)
-        : this.descriptor.id === 'pi' && shared
-          ? { source: 'shared', providerName: shared.name, providerHost: new URL(shared.baseUrl).host, requestedModel: shared.model }
-          : undefined,
+      receipt: shared && (agentId === 'opencode' || agentId === 'pi')
+        ? { source: 'shared', providerName: shared.name, providerHost: new URL(shared.baseUrl).host, requestedModel: shared.model }
+        : agentId === 'opencode' ? openCodeRouteReceipt(ctx.model) : undefined,
       source: output.parse === 'text' ? 'parsed_text' : 'structured_cli',
     };
 
@@ -1058,6 +1058,10 @@ export class CliAdapter implements AgentProvider {
         env = { ...env, ...native.env };
         cleanupProvider = native.cleanup;
         ctx = { ...ctx, piProviderRuntime: { providerId: native.providerId, extensionPath: native.filename } };
+      }
+      if (agentId === 'opencode' && shared) {
+        if (!(major >= 2)) throw new Error('共享模型需要 OpenCode 2.x 或更新版本，请更新组件或使用原有登录。');
+        ctx = { ...ctx, model: openCodeProviderModel(env, shared) };
       }
       const args = output.buildArgs(
         promptForCli,
@@ -1306,6 +1310,10 @@ export class CliAdapter implements AgentProvider {
     /** 'json-object' 模式的 stdout 累积区（进程结束时整体解析） */
     let jsonBuf = '';
     let sawText = false;
+    // Some OpenCode versions print run --help to stdout on a flag error,
+    // even in JSON mode. Never stream the usage page as an assistant reply.
+    let usagePage = '';
+    let receivedFrame = false;
     /** 是否已经由行映射给出过 error 事件（避免再补一条「没有任何输出」的废话） */
     let sawError = false;
     /**
@@ -1499,8 +1507,18 @@ export class CliAdapter implements AgentProvider {
         // 不是 JSON：先看是不是该 CLI 的启动噪音（opencode 会往 stdout 打
         // `bun install` 进度），是噪音就丢；其余仍按纯文本处理。
         if (this.spec.ignoreLine?.(trimmed)) return;
+        if (agentId === 'opencode' && !receivedFrame && !sawText &&
+            (usagePage || openCodeUsageStart(stripAnsi(trimmed)))) {
+          if (usagePage.length < 16000) usagePage += stripAnsi(trimmed).slice(0, 16000 - usagePage.length) + '\n';
+          return;
+        }
         handleText(trimmed + '\n');
         return;
+      }
+      receivedFrame = true;
+      if (usagePage) {
+        if (!isOpenCodeUsage(usagePage)) handleText(usagePage);
+        usagePage = '';
       }
       const frame = obj as { type?: string; suggestion?: unknown; is_error?: boolean } | null;
       if (frame?.type === 'prompt_suggestion') {
@@ -1726,6 +1744,7 @@ export class CliAdapter implements AgentProvider {
 
       // 冲刷 jsonl 残留
       if (output.parse === 'jsonl' && lineBuf.trim()) handleJsonLine(lineBuf);
+      if (usagePage && !isOpenCodeUsage(usagePage)) handleText(usagePage);
       // json-object：把整个累积区当一个 JSON 走同一条管线（续接令牌 / 映射 / 用量）
       if (output.parse === 'json-object' && jsonBuf.trim()) handleJsonLine(jsonBuf);
       suggestions?.publish(null);
@@ -1784,7 +1803,12 @@ export class CliAdapter implements AgentProvider {
         return;
       }
 
-      if (code !== 0) {
+      if (usagePage && isOpenCodeUsage(usagePage) && !sawError && !sawText) {
+        const detail = stderrBuf.trim().split(/\r?\n/).slice(-6).join('\n');
+        queue.push({ type: 'error', message: [
+          'OpenCode 返回了命令帮助，未收到模型回复。', detail, usagePage.trim(),
+        ].filter(Boolean).join('\n') });
+      } else if (code !== 0) {
         const tail = stderrBuf.trim().split(/\r?\n/).slice(-6).join('\n');
         const isAuth = AUTH_HINT_RE.test(stderrBuf);
         const message = isAuth

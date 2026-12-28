@@ -110,7 +110,7 @@ interface NewChatOptions {
   resumePausedMessageId?: string;
   queueItemId?: string;
   continueQueue?: boolean;
-  queueRun?: { runId: string; userId: string };
+  queueRun?: { runId: string; userId: string; messageId?: string; startedAt?: number };
   onAccepted?: () => void;
   knowledgePicks?: string[];
 }
@@ -594,7 +594,7 @@ export function useChat(options: UseChatOptions) {
 
     const imageMode = imagePrompt !== undefined || newChatOptions?.generateImage === true;
     const tempUserMessageId = editTurn?.userId ?? watching?.userId ?? newChatOptions?.queueItemId ?? uuidv4();
-    const tempAssistantMessageId = uuidv4();
+    const tempAssistantMessageId = watching?.messageId || uuidv4();
     const draftOwner = currentSessionId;
     const sentDraft = readDraft(draftOwner);
     const clearComposer = !newChatOptions?.keepComposerDraft && !regen && (!resumeChoice || sentDraft === messageContent);
@@ -635,7 +635,7 @@ export function useChat(options: UseChatOptions) {
       content: '',
       model: imageMode ? newChatOptions?.imageModel : selectedModel,
       agentId: currentAgentId,
-      timestamp: new Date(),
+      timestamp: new Date(watching?.startedAt ?? Date.now()),
       isStreaming: true,
       imageGeneration: imageMode || undefined,
       contentBlocks: []
@@ -648,6 +648,10 @@ export function useChat(options: UseChatOptions) {
 
     const showMessages = (sentAt = Date.now()) => setSessions(prev => prev.map(s => {
       if (s.id !== sessionId) return s;
+      if (watching?.messageId && s.messages.some(m => m.id === watching.messageId)) {
+        return { ...s, messages: s.messages.map(m => m.id === watching.messageId
+          ? { ...m, isStreaming: true, error: undefined, timestamp: assistantMessage.timestamp } : m) };
+      }
       if (editTurn || regen?.retryFailed) {
         const last = lastTurn(s.messages);
         if (!last || last.tailId !== (editTurn?.tailId ?? regen?.replaceMessageId)) return s;
@@ -715,6 +719,7 @@ export function useChat(options: UseChatOptions) {
     let realAssistantMessageId = tempAssistantMessageId;
     let pausedMessageId: string | null = null;
     let reportedAcceptance = false;
+    let canOfferNextPrompt = false;
     let usedModel = selectedModel;
     /** P1：一局只回显一次。断线重连会重放 run_start，不能每条都弹提示 */
     let modelResolvedDone = false;
@@ -922,7 +927,12 @@ export function useChat(options: UseChatOptions) {
         }
 
         errorText = `${imageMode ? '生图失败' : '请求失败'}：${detail}`;
-        if (deliveryPending) reportDelivery(response.status >= 500 || response.status === 408 ? 'unknown' : 'rejected');
+        if (watching) {
+          // Reattaching never owns the user's saved prompt. Leave it intact
+          // even if the host dropped the stream between discovery and GET.
+          patchAssistant({ isStreaming: false, error: errorText });
+        }
+        else if (deliveryPending) reportDelivery(response.status >= 500 || response.status === 408 ? 'unknown' : 'rejected');
         else if (awaitingReplacement) MessagePlugin.error(detail);
         else if (newChatOptions?.resumePausedMessageId || newChatOptions?.queueItemId || (!regen && !imageMode)) {
           setSessions(prev => prev.map(s => s.id === sessionId ? {
@@ -1149,6 +1159,8 @@ export function useChat(options: UseChatOptions) {
             break;
 
           case 'run_end':
+            canOfferNextPrompt = !!data.canSuggestPrompt && !turn.stopped &&
+              (currentSessionIdRef.current === realSessionId || currentSessionIdRef.current === sessionId);
             if (data.status === 'ok' && !turn.stopped && !turn.pause && !errorText && !blocks.some(b => b.type === 'error')) {
               deliveredAt ??= Date.now();
             }
@@ -1188,8 +1200,7 @@ export function useChat(options: UseChatOptions) {
             patchAssistant({
               isStreaming: false,
               deliveredAt,
-              ...(data.canSuggestPrompt && !turn.stopped &&
-                (currentSessionIdRef.current === realSessionId || currentSessionIdRef.current === sessionId)
+              ...(canOfferNextPrompt
                 ? { suggestionRunId: data.runId } : {}),
               durationMs: typeof data.durationMs === 'number' ? data.durationMs : undefined,
               cost: typeof data.cost === 'number' ? data.cost : undefined,
@@ -1299,7 +1310,11 @@ export function useChat(options: UseChatOptions) {
         if (!imageMode && !newChatOptions?.keepComposerDraft && !watching && !turn.stopped &&
             (errorText || blocks.some(block => block.type === 'error')) && !textOfBlocks(blocks).trim()) {
           const owner = reportedAcceptance ? realSessionId : draftOwner;
-          if (reportedAcceptance && owner && (composerCleared || regen?.retryFailed || !sentDraft) &&
+          // Keep the composer open for the user's next thought or the optional
+          // contextual suggestion. Re-sending a CLI usage error cannot fix the flags.
+          const commandHelp = blocks.some(b => b.type === 'error' &&
+            /OpenCode 返回了命令帮助|未检测到 OpenCode 的 --auto/.test(b.message));
+          if (reportedAcceptance && !canOfferNextPrompt && !commandHelp && owner && (composerCleared || regen?.retryFailed || !sentDraft) &&
               !readDraft(owner) && !hasFiles(owner) && !readTurnDraft(owner)) {
             const userId = regen ? lastTurn(currentSession?.messages ?? [])?.prompt.id : tempUserMessageId;
             if (userId) {

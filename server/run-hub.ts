@@ -21,6 +21,7 @@
  */
 
 import { LiveOutputRate } from '../shared/output-speed.js';
+import { isPendingPermission } from './agents/permissionMeta.js';
 import type { AgentEvent } from './agents/types.js';
 import { applyRunEvent, runActivity } from '../shared/blocks.js';
 import type { Block, RunEvent } from '../shared/blocks.js';
@@ -43,6 +44,8 @@ interface RunRecord {
   subscribers: Set<(event: RunEvent) => void>;
   createdAt: number;
   lastEventAt: number;
+  lastProgressAt?: number;
+  start?: Extract<RunEvent, { type: 'run_start' }>;
   finishedAt: number | null;
   /** 这个 run 属于哪个会话。`run_start` 事件里带，收到时补上 */
   sessionId?: string;
@@ -124,9 +127,16 @@ class RunHub {
     if (run.events.length > MAX_EVENTS) {
       run.events.splice(0, run.events.length - MAX_EVENTS);
     }
-    applyRunEvent(run.blocks, event);
+    const changed = applyRunEvent(run.blocks, event);
+    // Transport heartbeats, raw protocol traffic and usage do not prove work.
+    if (changed && (
+      (event.type === 'block_open' && !['raw', 'note', 'error'].includes(event.block.type)) ||
+      (event.type === 'block_delta' && event.delta.length > 0) ||
+      (event.type === 'block_patch' && ('status' in event.patch || 'output' in event.patch))
+    )) run.lastProgressAt = run.lastEventAt;
 
     if (event.type === 'run_start') {
+      run.start = event;
       run.sessionId = event.sessionId;
       run.messageId = event.messageId;
       run.agentId = event.agentId;
@@ -167,22 +177,28 @@ class RunHub {
     // 快照里的 blocks 已经应用了缓冲中的全部事件，快照 seq 取最新一条；
     // 再回放缓冲会把已经算进快照的正文重复加一遍（实测 5000 字变 9096 字）。
     // 之后的实时增量由 subscribe() 继续推，seq 都大于快照 seq。
-    if (after > 0 && after < oldest - 1) {
+    if (after < oldest - 1) {
       const snapshotSeq = run.events[run.events.length - 1]?.seq ?? after;
+      // A newly attached view needs the original message id even when the
+      // start frame has rolled out. Never append orphan deltas to a blank view.
+      if (!after && run.start) out.push(run.start);
+      const last = run.events.at(-1);
+      const ended = last?.type === 'run_end';
       out.push({
-        seq: snapshotSeq,
+        seq: ended ? snapshotSeq - 1 : snapshotSeq,
         runId,
         type: 'snapshot',
         blocks: run.blocks.map(b => ({ ...b })),
       });
-      for (const ev of run.events) {
-        if (ev.seq > snapshotSeq) out.push(ev);
-      }
+      if (ended) out.push(last);
       return out;
     }
 
     for (const ev of run.events) {
-      if (ev.seq > after) out.push(ev);
+      if (ev.seq <= after) continue;
+      if (ev.type === 'permission_request' &&
+          (run.finishedAt !== null || !isPendingPermission(ev.requestId, runId))) continue;
+      out.push(ev);
     }
     return out;
   }
@@ -200,6 +216,20 @@ class RunHub {
 
   activity(runId: string) {
     return runActivity(this.runs.get(runId)?.blocks ?? []);
+  }
+
+  /** Safe for the sidebar poll. Keep tool inputs and output in the original stream. */
+  progress(runId: string) {
+    const run = this.runs.get(runId);
+    if (!run) return;
+    let completed = 0, pending = 0, failed = 0;
+    for (const block of run.blocks) {
+      if (block.type !== 'tool') continue;
+      if (block.status === 'completed') completed++;
+      else if (block.status === 'running' || block.status === 'pending') pending++;
+      else if (block.status === 'failed') failed++;
+    }
+    return { lastProgressAt: run.lastProgressAt, completed, pending, failed, messageId: run.messageId };
   }
 
   sessionOf(runId: string) {

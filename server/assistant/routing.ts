@@ -6,6 +6,8 @@ import { getSession } from '../db.js';
 import type { Express } from 'express';
 import type { AssistantPolicy, AssistantRouteMember as Member, AssistantRoutingView } from '../../shared/assistant-routing.js';
 import type { AgentQuotaGroup } from '../../shared/agent-quota.js';
+import { applicableWindows } from '../../shared/agent-quota.js';
+import { getCachedDefaultModelForAgent } from '../agents/modelCatalog.js';
 import { ASSISTANT_SESSION_ID as owner } from '../../shared/assistant-session.js';
 import { registry } from '../agents/registry.js';
 import { loadHiddenAgentIds } from '../agents/hiddenAgents.js';
@@ -18,6 +20,7 @@ import { assistantUsage, currentPolicy, fixedAgent, initialPolicy, recentCalls, 
 import { parentOf } from './session-links.js';
 
 const snapshots = new Map<string,AgentQuotaGroup>();
+const quotaAccounts = new Map<string,string>();
 export const quotaSource = { read: readAgentQuotaGroups };
 
 function* delegationChain(session: string) {
@@ -47,11 +50,9 @@ export function delegationMode(caller: string): PermissionMode | undefined {
   }
 }
 
-export function quotaLeft(group?: AgentQuotaGroup, now = Date.now()): number | null {
+export function quotaLeft(group?: AgentQuotaGroup, now = Date.now(), model?: string): number | null {
   if (!group || !(Date.parse(group.checkedAt) > now - 180000) || group.reading.state !== 'available') return null;
-  const values = group.reading.pools.flatMap(pool => pool.windows
-    .filter(w => !w.resetsAt || Date.parse(w.resetsAt)>now)
-    .map(w=>w.remainingPercent)).filter(n=>Number.isFinite(n) && n>=0 && n<=100);
+  const values = applicableWindows(group, model, now).map(w => w.remainingPercent);
   return values.length ? Math.min(...values) : null;
 }
 
@@ -65,8 +66,14 @@ async function refresh(ids: string[], force = false) {
     a.kind!=='http' && !boundProvider(a.id));
   if (!selected.length) return;
   const reads = quotaSource.read(selected,force,group=>{
-    for (const id of group.agentIds) snapshots.set(id,group);
-  }).catch(()=>{});
+    for (const id of group.agentIds) {
+      if (group.accountId && quotaAccounts.get(id) !== group.accountId) continue;
+      snapshots.set(id,group);
+    }
+  },{onAccount:(id,accountId)=>{
+    if (snapshots.get(id)?.accountId !== accountId) snapshots.delete(id);
+    quotaAccounts.set(id,accountId);
+  }}).catch(()=>{});
   // The readers share the usage dashboard cache and continue filling it if a
   // CLI is slow. A missing reading never counts as a full allowance.
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -77,18 +84,21 @@ async function refresh(ids: string[], force = false) {
 export async function refreshAllowance(agent: string) {
   const p=currentPolicy();
   if (!p || (agent!==fixedAgent() && !p.agents.includes(agent))) return;
-  const checked=snapshots.get(agent)?.checkedAt;
-  if (!checked || Date.parse(checked) < Date.now()-90000) await refresh([agent]);
+  // Re-check the account before admitting a task. Quota readers cache the network result.
+  await refresh([agent]);
 }
 
-function members(usage?: Map<string,number>): Member[] {
+function members(usage?: Map<string,number>, route?: {agent: string; model?: string}): Member[] {
+  const controller = getSession(owner);
   return available().map(a=>{
+    const model = !snapshots.has(a.id) ? undefined : route?.agent === a.id && route.model ? route.model :
+      (controller?.agent_id === a.id ? controller.model : undefined) || getCachedDefaultModelForAgent(a.id);
     const provider = boundProvider(a.id);
     const apiRoute = provider ? 'shared:' + provider.id : a.kind === 'http' ? 'direct' : undefined;
     return {id:a.id,name:a.name,ready:a.status.availability==='ready',api:!!apiRoute,apiRoute,providerName:provider?.name,
       capabilities:a.capabilities,modes:permissionSupportFor(a.id,a.status.version,a.status.nativeAutoApproval,a.kind).enforced,
       control:assistantClabToolsAvailable(a.id),
-      isolated:registry.supportsIsolatedReview(a.id),remaining:apiRoute?null:quotaLeft(snapshots.get(a.id)),
+      isolated:registry.supportsIsolatedReview(a.id),remaining:apiRoute?null:quotaLeft(snapshots.get(a.id), Date.now(), model),
       used:usage?.get(a.id) ?? 0};
   });
 }
@@ -179,14 +189,14 @@ export async function routeAssistant(text:string, sessionMode:string, required?:
   return { policy,permission,choice,fixed,denied:undefined };
 }
 
-export function permitMember(agent:string, permission:PermissionMode, delegated=false) {
+export function permitMember(agent:string, permission:PermissionMode, delegated=false, model?: string) {
   const p = currentPolicy();
   if (!p) {
     if (!members().find(a=>a.id===agent)?.modes.includes(permission)) return delegated ? '成员不支持当前权限' : '主控不支持当前权限';
     return;
   }
   if (delegated && !p.delegate) return '已关闭助理委派';
-  const row=members().find(a=>a.id===agent);
+  const row=members(undefined, model ? {agent, model} : undefined).find(a=>a.id===agent);
   return row ? rejection(p,row,permission,p.auto || delegated) : '未授权该成员';
 }
 

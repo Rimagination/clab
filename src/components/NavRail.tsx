@@ -6,6 +6,7 @@ import {
   RotateCcw,
   CircleAlert,
   Database,
+  Network,
   Lightbulb,
   BarChart3,
   Inbox,
@@ -46,6 +47,7 @@ function UpdateShortcut({ className }: { className: string }) {
 interface NavRailProps {
   active: NavKey | 'settings';
   onNavigate: (key: NavKey) => void;
+  onOpenSharedModels: () => void;
   onOpenSettings: () => void;
   onOpenKnowledge: () => void;
   knowledgeDisabled?: boolean;
@@ -90,6 +92,7 @@ function RailCount({ count, ready, messages }: { count: number; ready: boolean; 
 export function NavRail({
   active,
   onNavigate,
+  onOpenSharedModels,
   onOpenSettings,
   onOpenKnowledge,
   knowledgeDisabled = false,
@@ -141,6 +144,12 @@ export function NavRail({
       ))}
 
       <div className="mt-auto flex flex-col items-center gap-1.5 pt-3.5">
+        <NavHint label={t('chat.input.configureSharedModels')}>
+          <button type="button" data-nav-shared-models className={buttonClass}
+            onClick={onOpenSharedModels} aria-label={t('chat.input.configureSharedModels')}>
+            <Network aria-hidden="true" />
+          </button>
+        </NavHint>
         <NavHint label={t(knowledgeDisabled ? 'nav.knowledgeDisabled' : 'nav.knowledge')}>
           <span className={knowledgeDisabled ? 'inline-flex cursor-not-allowed' : 'inline-flex'}>
             <button

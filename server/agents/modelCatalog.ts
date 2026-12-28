@@ -850,9 +850,9 @@ const MODALITY_LABEL: Record<string, string> = {
 
 /** 是否「不按量计费」。价格字段缺失时返回 null（不猜） */
 export function isFreeModel(raw: RawProviderModel | undefined): boolean | null {
-  if (!raw?.cost) return null;
-  const input = Number(raw.cost.input ?? 0);
-  const output = Number(raw.cost.output ?? 0);
+  if (raw?.cost?.input == null || raw.cost.output == null) return null;
+  const input = Number(raw.cost.input);
+  const output = Number(raw.cost.output);
   if (!Number.isFinite(input) || !Number.isFinite(output)) return null;
   return input === 0 && output === 0;
 }

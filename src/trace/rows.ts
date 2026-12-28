@@ -87,10 +87,15 @@ export function stepRows(rows: readonly TraceRow[]): ResolvedTraceItem[] {
 /** Antigravity CLI 的读取事件用「File 路径」作标题，Windows 入参保留反斜杠。仅转换展示副本。 */
 function displayTool(block: ToolBlock): ToolBlock {
   const { input } = block;
-  if (!input || typeof input.Path !== 'string' || !input.Path.trim() || Object.keys(input).length !== 1) return block;
+  if (!input) return block;
+  if (typeof input.CommandLine === 'string' && input.CommandLine.trim() && block.name === input.CommandLine) {
+    return { ...block, name: 'Shell', input: { ...input, command: input.CommandLine } };
+  }
+  if (typeof input.Path !== 'string' || !input.Path.trim() ||
+      !Object.keys(input).every(key => ['Path', 'StartLine', 'EndLine'].includes(key))) return block;
   const path = input.Path;
   if (block.name?.replace(/\\/g, '/') !== 'File ' + path.replace(/\\/g, '/')) return block;
-  return { ...block, name: 'Read', input: { file_path: path } };
+  return { ...block, name: 'Read', input: { ...input, file_path: path } };
 }
 
 /**

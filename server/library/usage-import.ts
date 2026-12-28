@@ -10,4 +10,4 @@ if (!parentPort || workerData?.home !== homedir() || workerData.dataDirPath !== 
   throw new Error('Invalid local usage worker context');
 }
 const port = parentPort;
-void runUsageImport(workerData.initialize, workerData.review === true).then(complete => port.postMessage(complete));
+void runUsageImport(workerData.initialize, workerData.review === true, workerData.receipts === true).then(complete => port.postMessage(complete));

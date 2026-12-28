@@ -733,7 +733,7 @@ function ContactRow({
             />
           </AgentHoverCard>
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
+            <span className="line-clamp-2 text-body-lg font-medium [overflow-wrap:anywhere]" title={displayName} style={{ color: 'var(--td-text-color-primary)' }}>
               {displayName}
             </span>
             <span id={statusId} className="block text-caption [overflow-wrap:anywhere]" style={{ color: view.color }} data-agent-status={view.key}>

@@ -1770,38 +1770,46 @@ svg.t-icon {
   .t-button.tc-btn-compact { --tc-compact-control-height: 44px; }
 }
 
-.tc-chat-failure {
-  display: grid;
-  grid-template-columns: 32px minmax(0, 1fr);
-  align-items: start;
-  gap: 12px;
-  width: min(100%, 34rem);
-  padding: 13px 14px;
-  border: 1px solid var(--tc-edge-strong);
-  border-radius: 10px;
-  background: var(--tc-surface-chrome, var(--tc-surface-content));
-}
-
-.tc-chat-failure-icon {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 7px;
-  background: var(--tc-fill-hover);
+.tc-chat-failure, .tc-chat-skipped {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--text-body);
+  line-height: 1.5;
   color: var(--td-text-color-secondary);
 }
-
-.tc-chat-failure-content { min-width: 0; }
-.tc-chat-failure-copy strong { color: var(--td-text-color-primary); font-size: 14px; font-weight: 650; }
-.tc-chat-failure-copy p { margin: 2px 0 0; color: var(--td-text-color-secondary); font-size: 13px; line-height: 1.5; }
-.tc-chat-failure-actions { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
-.tc-chat-failure-actions :is(.tc-btn-brand, .tc-btn-secondary) { min-height: 32px; }
-.tc-chat-failure-details { margin-top: 6px; color: var(--td-text-color-secondary); font-size: 12px; }
-.tc-chat-failure-details summary { display: flex; align-items: center; gap: 3px; width: fit-content; min-height: 32px; cursor: pointer; list-style: none; font-size: var(--text-secondary); }
-.tc-chat-failure-details summary::-webkit-details-marker { display: none; }
-.tc-chat-failure-details[open] summary svg { transform: rotate(90deg); }
-.tc-chat-failure-details pre { max-height: 10rem; margin: 4px 0 0; padding: 8px; overflow: auto; border-radius: 5px; background: var(--tc-fill-hover); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tc-chat-failure-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  min-height: 32px;
+}
+.tc-chat-failure-line strong { font-weight: 400; }
+.tc-chat-failure-reason {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.tc-chat-failure-reason svg { flex-shrink: 0; }
+.tc-chat-failure-reason[aria-expanded="true"] svg { transform: rotate(90deg); }
+.tc-chat-failure-reason:hover, .tc-chat-failure-reason:focus-visible { color: var(--td-text-color-primary); }
+.tc-chat-failure-tools { display: inline-flex; align-items: center; gap: 2px; }
+@media (hover: hover) and (pointer: fine) {
+  .tc-chat-failure:not(:hover, :focus-within, :has([aria-expanded="true"])) .tc-chat-failure-tools,
+  .tc-chat-skipped:not(:hover, :focus-within) .tc-chat-failure-reason svg { opacity: 0; }
+}
+.tc-chat-failure-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.tc-chat-failure-details { min-width: 0; margin-block: 4px; }
+.tc-chat-failure-details summary, .tc-chat-failure-details button { cursor: pointer; }
+.tc-chat-failure-details button { padding: 0; font: inherit; color: var(--td-text-color-primary); text-decoration: underline; text-underline-offset: 3px; }
+.tc-chat-failure-details pre { max-height: 10rem; margin: 6px 0 0; padding: 8px; overflow: auto; border-radius: 5px; background: var(--tc-fill-hover); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* 有底色的图标按钮：初始就有一层浅底，hover 时加深而不是变淡。
    「详情」这类次要入口需要一点存在感，纯透明按钮会被忽略。
@@ -5965,6 +5973,36 @@ t-chat-sender .tc-chat-task-action {
   width: 100%;
   max-width: var(--tc-chat-column-max);
   margin-inline: auto;
+}
+
+/* Keep the space above the sender for queued messages and their guidance controls. */
+.tc-session-status {
+  container-type: inline-size;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  white-space: nowrap;
+  color: var(--td-text-color-secondary);
+}
+.tc-session-status:empty { display: none; }
+.tc-session-status [data-run-watch] { margin-inline-end: auto; }
+.tc-session-status [data-live-tps] { order: 1; flex: none; margin-inline-start: auto; }
+.tc-session-status [data-quota-hint] {
+  order: 2;
+  margin: 0;
+  padding: 0;
+  width: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tc-session-status:has([data-run-watch]) [data-quota-hint] { max-width: 36%; }
+@container (max-width: 560px) {
+  .tc-session-status:has([data-run-watch]) [data-quota-hint] { display: none; }
+}
+@container (max-width: 400px) {
+  .tc-session-status:has([data-run-watch]) [data-live-tps] { display: none; }
 }
 
 .tc-research-summary {

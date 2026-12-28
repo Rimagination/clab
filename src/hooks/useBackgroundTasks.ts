@@ -34,12 +34,31 @@ export interface UnreadReply {
 }
 
 export interface BackgroundTask {
+  messageId?: string;
+  lastProgressAt?: number;
+  completed?: number;
+  pending?: number;
+  failed?: number;
+  approvals?: number;
+  approvalSince?: number;
   liveTps?: number;
   runId: string;
   sessionId?: string;
   agentId?: string;
   activity?: 'approval' | 'thinking' | 'writing' | 'tool' | 'idle';
   startedAt: number;
+}
+
+// Informational only. A silent tool can still be running normally.
+export const QUIET_MS = 60_000;
+export function isQuietRun(run?: BackgroundTask): boolean {
+  return !!run && Date.now() - (run.lastProgressAt ?? run.startedAt) >= QUIET_MS;
+}
+
+export function oldestProgress(runs: BackgroundTask[]) {
+  return runs.reduce<BackgroundTask | undefined>((previous, run) =>
+    !previous || (run.lastProgressAt ?? run.startedAt) < (previous.lastProgressAt ?? previous.startedAt)
+      ? run : previous, undefined);
 }
 
 interface BackgroundActivity {
@@ -114,6 +133,9 @@ export function useBackgroundActivity(includeResearch = false, sidebar = false) 
           const sameRuns = previous.runs.length === runs.length && previous.runs.every((run, index) => {
             const next = runs[index];
             return run.runId === next.runId && run.sessionId === next.sessionId &&
+              run.messageId === next.messageId && run.lastProgressAt === next.lastProgressAt &&
+              run.pending === next.pending && run.completed === next.completed && run.failed === next.failed &&
+              run.approvals === next.approvals && run.approvalSince === next.approvalSince &&
               run.activity === next.activity && run.liveTps === next.liveTps && run.agentId === next.agentId && run.startedAt === next.startedAt;
           });
           const sameResearch = previous.researchSessionIds.length === researchSessionIds.length &&

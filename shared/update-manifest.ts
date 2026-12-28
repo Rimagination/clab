@@ -17,7 +17,8 @@
 
 import { createHash, timingSafeEqual, verify as cryptoVerify } from 'node:crypto';
 import type { UpdateAsset, UpdateDelivery, UpdateManifest, PayloadSet, CodeDigest } from './update.js';
-import { UPDATE_SCHEMA_VERSION, DELTA_SCHEMA_VERSION, UNPACKED_SCHEMA_VERSION, MAX_CODE_BYTES, MAX_UPDATE_BASES } from './update.js';
+import { UPDATE_SCHEMA_VERSION, DELTA_SCHEMA_VERSION, UNPACKED_SCHEMA_VERSION, INSTALLER_SCHEMA_VERSION, MAX_CODE_BYTES, MAX_UPDATE_BASES } from './update.js';
+import { windowsVersion } from './windows-version.mjs';
 
 /** 允许的发布资产域名（GitHub release 下载会 302 到 objects.githubusercontent.com） */
 export const UPDATE_URL_HOSTS = [
@@ -215,7 +216,7 @@ function fail(code: string, error: string): ParseManifestResult {
  * 允许：字母数字开头，后续只许字母数字、点、下划线、连字符。
  * 客户端落盘时用这个名字拼路径 —— 这里放行一个 `../x` 就等于允许写任意位置。
  */
-type AssetKind = 'asar' | 'full' | 'delta' | 'compressed' | 'unpacked';
+type AssetKind = 'asar' | 'full' | 'installer' | 'delta' | 'compressed' | 'unpacked';
 export function checkAssetName(name: unknown, kind: AssetKind): string | null {
   if (typeof name !== 'string' || !name) return '资产名缺失';
   if (name.length > 200) return '资产名过长';
@@ -223,7 +224,7 @@ export function checkAssetName(name: unknown, kind: AssetKind): string | null {
   if (name.includes('..')) return `资产名不允许包含 ".."：${name}`;
   if (/^[A-Za-z]:/.test(name)) return `资产名不允许包含盘符：${name}`;
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) return `资产名含非法字符：${name}`;
-  const ext = { asar: '.asar', full: '.zip', compressed: '.asar.br', unpacked: '.unpacked.br', delta: '.delta.br' }[kind];
+  const ext = { asar: '.asar', full: '.zip', installer: '-x64-setup.exe', compressed: '.asar.br', unpacked: '.unpacked.br', delta: '.delta.br' }[kind];
   if (!name.toLowerCase().endsWith(ext)) return `${kind} 资产必须以 ${ext} 结尾：${name}`;
   return null;
 }
@@ -259,7 +260,7 @@ function parseAsset(raw: unknown, kind: AssetKind, hosts: UrlHosts): UpdateAsset
     return `assets.${kind}.sha512 必须是 base64`;
   }
   if (typeof a.size !== 'number' || !Number.isSafeInteger(a.size) || a.size <= 0 ||
-      (kind !== 'full' && a.size > MAX_CODE_BYTES)) {
+      (kind === 'installer' ? a.size > 1024 ** 3 : kind !== 'full' && a.size > MAX_CODE_BYTES)) {
     return `assets.${kind}.size 必须是正整数`;
   }
   return { name: a.name as string, url: a.url as string, sha512: a.sha512, size: a.size };
@@ -313,7 +314,7 @@ export function parseManifest(
   const m = raw as Partial<UpdateManifest>;
 
   if (m.schemaVersion !== UPDATE_SCHEMA_VERSION && m.schemaVersion !== DELTA_SCHEMA_VERSION &&
-      m.schemaVersion !== UNPACKED_SCHEMA_VERSION) {
+      m.schemaVersion !== UNPACKED_SCHEMA_VERSION && m.schemaVersion !== INSTALLER_SCHEMA_VERSION) {
     return fail('manifest-invalid', `清单格式版本不支持：${String(m.schemaVersion)}`);
   }
   if (!isValidVersion(m.version ?? '')) {
@@ -338,10 +339,18 @@ export function parseManifest(
 
   const asar = parseAsset((m.assets as Record<string, unknown>).asar, 'asar', allowedHosts);
   if (typeof asar === 'string') return fail('manifest-invalid', asar);
-  const full = parseAsset((m.assets as Record<string, unknown>).full, 'full', allowedHosts);
+  const installer = m.schemaVersion === INSTALLER_SCHEMA_VERSION;
+  const full = parseAsset((m.assets as Record<string, unknown>).full, installer ? 'installer' : 'full', allowedHosts);
   if (typeof full === 'string') return fail('manifest-invalid', full);
+  if (installer) {
+    const version = windowsVersion(m.version!);
+    if (full.name !== 'Clab-' + version + '-x64-setup.exe' ||
+        !new URL(full.url).pathname.endsWith('/releases/download/v' + version + '/' + full.name)) {
+      return fail('manifest-invalid', '安装程序与发布版本不匹配');
+    }
+  }
   const delivery = m.schemaVersion === UPDATE_SCHEMA_VERSION ? undefined :
-    parseDelivery(m.delivery, allowedHosts, m.schemaVersion === UNPACKED_SCHEMA_VERSION);
+    parseDelivery(m.delivery, allowedHosts, installer || m.schemaVersion === UNPACKED_SCHEMA_VERSION);
   if (typeof delivery === 'string') return fail('manifest-invalid', delivery);
   if (!delivery && m.delivery !== undefined) return fail('manifest-invalid', '旧清单不能携带差分指令');
 

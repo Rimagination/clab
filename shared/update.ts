@@ -4,11 +4,7 @@
  * 这里刻意不 import 任何 Node 模块（渲染进程会引这个文件取类型），
  * 验签、哈希、路径校验等纯逻辑放在 `shared/update-manifest.ts`。
  *
- * ## 为什么不做安装包更新
- *
- * 项目没有代码签名证书。NSIS 安装包每次启动/更新都会触发 UAC 与
- * SmartScreen 警告。应用内只更新 resources 下的 app.asar 和
- * app.asar.unpacked，运行环境变化时提供完整包。
+ * 优先更新 app.asar 和 app.asar.unpacked。只有 v4 的签名清单能授权启动安装程序。
  */
 
 /** 仓库 slug —— 与 package.json 的 repository 保持一致 */
@@ -25,6 +21,7 @@ export const UPDATE_RELEASES_PAGE = `https://github.com/${UPDATE_REPO_SLUG}/rele
 export const UPDATE_SCHEMA_VERSION = 1;
 export const DELTA_SCHEMA_VERSION = 2;
 export const UNPACKED_SCHEMA_VERSION = 3;
+export const INSTALLER_SCHEMA_VERSION = 4;
 export const MAX_CODE_BYTES = 256 * 1024 * 1024;
 export const MAX_UPDATE_BASES = 6;
 
@@ -84,7 +81,7 @@ export interface UpdateManifest {
   assets: {
     /** 只替换 resources/app.asar 的代码层包 */
     asar: UpdateAsset;
-    /** 完整安装包（zip，解压即用） */
+    /** v4 为 Windows NSIS 安装程序。v1–v3 为旧版 ZIP，绝不能执行。 */
     full: UpdateAsset;
   };
   /** ed25519 签名，base64（对 canonicalManifestBody 的结果签名） */
@@ -113,9 +110,7 @@ export interface UpdateReleaseInfo {
   size: number;
   /** 完整包体积（字节） */
   fullSize: number;
-  /** 完整包直链 */
-  fullUrl: string;
-  /** true = 运行时版本不一致，只能走全量包 */
+  /** true = 本次使用 Windows 安装程序 */
   requiresFull: boolean;
 }
 

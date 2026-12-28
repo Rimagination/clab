@@ -2,6 +2,7 @@ import { useState, useRef, useLayoutEffect, useCallback, useMemo, useEffect, typ
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { MessagePlugin } from 'tdesign-react';
 import { readDraftFiles, readTurnDraft, writeTurnDraft } from '../draftStorage';
+import { setFailureSkipped, useSkippedFailures } from '../hooks/useSkippedFailures';
 import { lastTurn, retryNeedsReview, type TurnEdit } from '../../shared/failed-turn';
 /*
  * 注意：chat 组件库的样式**不在这里引**，统一放在 main.tsx。
@@ -26,6 +27,7 @@ import { ContextMenu } from '../components/ContextMenu';
 import { groupReplyOwnerOf, usesGroupReplyOwner } from '../../shared/group-reply-owner';
 import { formatTps, totalTps } from '../../shared/output-speed';
 import { ChatMessages, GroupStartupStatus } from '../components/ChatMessages';
+import { RunWatch } from '../components/RunWatch';
 import { ConversationTurnRail, JumpToLatest } from '../components/ConversationTurnRail';
 import { ConversationNavigator } from '../components/ConversationNavigator';
 import { SCROLL_RESTICK_GAP, SCROLL_UNSTICK_GAP, useChatBottomPin } from '../hooks/useChatBottomPin';
@@ -281,7 +283,7 @@ interface NewChatOptions {
   resumePausedMessageId?: string;
   queueItemId?: string;
   continueQueue?: boolean;
-  queueRun?: { runId: string; userId: string };
+  queueRun?: { runId: string; userId: string; messageId?: string; startedAt?: number };
   onAccepted?: () => void;
 }
 
@@ -371,6 +373,7 @@ export function ChatPage({
   const stickToBottomRef = useRef(true);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const inputWrapRef = useRef<HTMLDivElement>(null);
+  const [statusHost, setStatusHost] = useState<HTMLDivElement | null>(null);
   const openModelsRef = useRef<() => void>(null);
 
   /** 硬贴底：不走 smooth。流式期间每帧都在移动目标，平滑动画永远追不上。 */
@@ -477,6 +480,7 @@ export function ChatPage({
   }, [composerDrafts, composerKey]);
   const queuesResearch = isResearch && (researchActive || research.queue?.paused || research.queue?.items.length || research.queue?.task?.decision);
   const editing = composerKey ? readTurnDraft(composerKey) : undefined;
+  const skippedReply = useSkippedFailures()[composerKey];
   const [reviewEdit, setReviewEdit] = useState<{
     session: string; tailId: string; message: string; draft: string; onAccepted?: () => void;
     replyTargets?: GroupReplyTarget[];
@@ -506,11 +510,19 @@ export function ChatPage({
       // Reconcile once at the end, never overwrite a generation still in progress.
       const watched = lastQueueRun.current?.owner === queueOwner;
       if (watched) lastQueueRun.current = undefined;
-      if (snapshot.lastSent && (watched || !currentSession.messages.some(item => item.id === snapshot.lastSent))) {
+      if (watched || (snapshot.lastSent && !currentSession.messages.some(item => item.id === snapshot.lastSent))) {
         void refreshMessages(queueOwner, true);
       }
     }
   }, groupQueue);
+  // The host can outlive the tab. The first followup fetch may have arrived
+  // during startup, before the direct stream was ready to be watched.
+  const hostRun = queueOwner && !groupQueue ? activeRuns?.find(run => run.sessionId === queueOwner) : undefined;
+  useEffect(() => {
+    if (loading || !hostRun?.runId || lastQueueRun.current?.run === hostRun.runId) return;
+    const timer = window.setTimeout(() => void followups.refresh(), 600);
+    return () => window.clearTimeout(timer);
+  }, [loading, hostRun?.runId, followups.refresh]);
   const handoffAttemptedRef = useRef<string | null>(null);
   const queuedHandoff = useSyncExternalStore(subscribeHandoffs, handoffSequence);
   useEffect(() => {
@@ -693,6 +705,13 @@ export function ChatPage({
 
   const handleSend = (message: string, replyTargets?: GroupReplyTarget[], onAccepted?: () => void) => {
     if (!currentSession || agentSwitching || pausing || !messagesLoaded || messagesFailed) return false;
+    if (hostRun && !loading && !editing) {
+      // The original stream is being reattached. Preserve the draft until it
+      // can be submitted through the ordinary queue.
+      void followups.refresh();
+      MessagePlugin.info(t('chat.watch.reattach'));
+      return false;
+    }
     if (editing) {
       sendEdited(message, onAccepted, replyTargets);
       return false;
@@ -846,6 +865,19 @@ export function ChatPage({
     fillComposer(message.content ?? '');
   }, [currentSession, loading, pausing, composerKey, draftExtras, fillComposer]);
 
+  const skipFailure = (replyId: string, skip: boolean) => {
+    if (loading || !composerKey || currentSession?.messages.at(-1)?.id !== replyId) return;
+    const draft = readTurnDraft(composerKey);
+    if (skip && draft?.tailId === replyId) {
+      const prompt = currentSession.messages.find(row => row.id === draft.userId);
+      writeTurnDraft(composerKey);
+      setReviewEdit(undefined);
+      // Detach edits from the failed round. Only undo an unchanged auto-fill.
+      if (prompt && inputRef.current === prompt.content) clearInputIfUnchanged(prompt.content, draft.previous);
+    }
+    setFailureSkipped(composerKey, replyId, skip);
+  };
+
   /**
    * 停止按钮的落点（A122）。
    *
@@ -918,6 +950,7 @@ export function ChatPage({
   // 2026-11-12：自定义图片头像，渲染链 image > 预设 > 拼贴。
   const groupAvatarImage = useGroupAvatarImage(currentSession?.id);
   const jumpRunning = loading || currentSession?.messages.at(-1)?.isStreaming;
+  const sessionRuns = currentSession ? activeRuns?.filter(run => run.sessionId === currentSession.id) ?? [] : [];
 
   // A team's assignments belong after the question, before the replies they explain.
   const assignments = !isResearch && (orchestration === 'leader' || orchestration === 'supervisor' ||
@@ -1036,6 +1069,20 @@ export function ChatPage({
             },
           }]} />}
         <div className="relative flex min-w-0 flex-1 flex-col">
+          <div className="shrink-0 px-4">
+            <div ref={setStatusHost} className="tc-chat-column tc-session-status" data-session-status>
+              {currentSession && !isResearch && <RunWatch
+                runs={sessionRuns} session={currentSession} loading={loading} container={scrollContainerRef}
+                onLocate={leaveLatest} onReconnect={hostRun && !loading ? () => {
+                  lastQueueRun.current = undefined;
+                  void followups.refresh();
+                } : undefined} />}
+              {sessionRuns.some(run => run.liveTps) &&
+                <span className="text-secondary tabular-nums" data-live-tps title={t('chat.speed.estimate')}>
+                  {formatTps(totalTps(sessionRuns))}
+                </span>}
+            </div>
+          </div>
           {messagesFailed && currentSession && <SessionHistoryError key={currentSession.id}
             onRetry={() => refreshMessages(currentSession.id, true)} />}
           {/* A1：滚动区外面再包一层 `relative`，只为给「回到最新」提供定位
@@ -1108,6 +1155,7 @@ export function ChatPage({
                 <ChatMessages
                 historyOrigin="latest"
                 messages={currentSession!.messages}
+                activeRuns={sessionRuns}
                 switches={isGroup ? undefined : currentSession?.switches}
                 models={models}
                 messagesEndRef={messagesEndRef}
@@ -1127,6 +1175,8 @@ export function ChatPage({
                 onChooseRetryModel={() => openModelsRef.current?.()}
                 retryModel={selectedModel}
                 retryBusy={loading || agentSwitchBusy || agentSwitching || modelSwitching}
+                skippedReply={skippedReply}
+                onSkipFailure={currentSession?.isLocal ? undefined : skipFailure}
                 onRegenerate={onRegenerate}
                 onBranch={onBranch}
                 onForward={onForward}
@@ -1214,16 +1264,13 @@ export function ChatPage({
               )}
             </div>
           )}
-          {currentSession && activeRuns?.some(run => run.sessionId === currentSession.id && run.liveTps) &&
-            <div className="tc-chat-column px-3 pb-1 text-right text-secondary tabular-nums" data-live-tps
-              title={t('chat.speed.estimate')}>
-              {formatTps(totalTps(activeRuns.filter(run => run.sessionId === currentSession.id)))}
-            </div>}
           <ChatInput
             key={composerKey}
+            statusHost={statusHost}
             session={currentSession}
             modelAgentId={currentAgent?.id ?? currentSession?.agentId}
             groupSuggestionRunId={queuesResearch ? undefined : group.suggestionRunId}
+            skipSuggestion={!!skippedReply && skippedReply === currentSession?.messages.at(-1)?.id}
             draftExtras={draftExtras}
             inputValue={inputValue}
             selectedModel={selectedModel}
@@ -1284,7 +1331,7 @@ export function ChatPage({
             permissionGap={livePermissionGap}
             permissionSupport={isGroup ? undefined : currentAgent?.permissionSupport}
             // A73：模型浮层底部的「添加模型」—— 去设置页刷新模型清单
-            onAddModel={() => navigate('/settings?section=providers')}
+            onAddModel={() => navigate('/settings?section=providers&sources=1')}
             onRefreshModelList={onRefreshModelList}
           />
           </div>

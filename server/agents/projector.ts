@@ -397,8 +397,13 @@ export class RunProjector {
 
       case 'tool_output': {
         const block = this.findTool(ev.toolId);
-        if (!block) return [];
+        if (!block || block.status !== 'running' || !ev.content) return [];
         this.observed.add('tool_output');
+        if (ev.snapshot) {
+          if (block.output === ev.content) return [];
+          block.output = ev.content;
+          return [this.make({ type: 'block_patch', blockId: block.id, patch: { output: ev.content } })];
+        }
         block.output = (block.output ?? '') + ev.content;
         return [
           this.make({
@@ -415,7 +420,7 @@ export class RunProjector {
         if (!block) return [];
         const status = ev.isError ? 'failed' : 'completed';
         // A205：bash 引号类报错在轨迹里补一行可复制提示（不改执行链、不改命令）
-        const output = withCliShellQuoteHint(ev.content);
+        const output = withCliShellQuoteHint(ev.keepOutput && block.output ? block.output : ev.content);
         const patch: Record<string, unknown> = {
           status,
           isError: !!ev.isError,

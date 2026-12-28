@@ -82,7 +82,7 @@ function removeFile(path: string, result: ApplyArtifactResult): void {
 export function sweepStagedFiles(dir: string, keep?: string, keepSnapshot?: string): ApplyArtifactResult {
   const result: ApplyArtifactResult = { removed: [], failed: [] };
   for (const name of readdirSafe(dir)) {
-    if (!STAGED_SUFFIXES.some(suffix => name.endsWith(suffix))) continue;
+    if (!STAGED_SUFFIXES.some(suffix => name.endsWith(suffix)) && !/^clab-setup-[a-f0-9-]{36}\.exe$/.test(name)) continue;
     const full = join(dir, name);
     if (full === keep || full === keepSnapshot) continue;
     removeFile(full, result);

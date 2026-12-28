@@ -271,7 +271,7 @@ export function customSpecToDefinition(spec: CustomAgentSpec): AgentDefinition {
           : `自建厂商：${spec.models.length} 个模型（${dialectLabel(spec.dialect)}）`,
       color: '#6C8CFF',
       command: 'HTTP API',
-      installHint: '在「设置 → 登录配置 → 自定义模型厂商」里添加或修改',
+      installHint: '在「设置 → API 服务商」里添加或修改',
     },
     http: {
       dialect: spec.dialect,
@@ -286,7 +286,7 @@ export function customSpecToDefinition(spec: CustomAgentSpec): AgentDefinition {
     defaultModel: first,
     credential: {
       keyEnv: [keyEnv],
-      hint: '创建时填写的 API Key，也可在「登录配置」分区随时更换',
+      hint: '创建时填写的 API Key，可在「设置 → API 服务商」中更换',
     },
   };
 }

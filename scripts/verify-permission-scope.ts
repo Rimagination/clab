@@ -28,6 +28,7 @@ import { readFileSync } from 'node:fs';
 import { AsyncQueue, PendingReplies } from '../server/agents/channel.js';
 import { createCanUseToolBridge, SessionApprovals, type ApprovalMemory } from '../server/agents/adapters/sdkApproval.js';
 import { savePermissionRules } from '../server/permission-rules.js';
+import { fullAccessReply } from '../server/agents/toolPolicy.js';
 import { AcpAdapter } from '../server/agents/adapters/acp.js';
 import { RunProjector } from '../server/agents/projector.js';
 import {
@@ -38,6 +39,7 @@ import {
   resolvePermissionOnce,
   takePendingPermissionMeta,
 } from '../server/agents/permissionMeta.js';
+import { runHub } from '../server/run-hub.js';
 import {
   addGrant,
   hasAgentGrant,
@@ -425,6 +427,26 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   eq(countOf(events, 'permission_request'), prior + 2, 'ACP 同一轮仅切换前和恢复默认后的请求弹卡');
   eq(responses.slice(n).map(r => [r.id, (r.result as any).outcome.optionId]),
     [[12, 'o1'], [13, 'o1'], [14, 'o3']], 'ACP 不追认旧请求，连续单次批准新请求并拒绝高危命令');
+  liveApproval.mode = 'bypassPermissions';
+  ask(16, '不明确的工具请求', [...ACP_OPTIONS, { ...ACP_OPTIONS[0], optionId: 'other' }]);
+  eq((responses.at(-1)?.result as any).outcome.optionId, 'o3', 'ACP 不猜测多个单次授权选项的含义');
+}
+
+{
+  const { ctx } = makeBridge(undefined, undefined, 'bypassPermissions');
+  const request = {
+    type: 'permission_request', requestId: 'fresh', toolName: 'Bash', input: { command: 'echo fixture' },
+    options: [{ id: 'yes', kind: 'allow_once', label: '允许' }],
+  } satisfies Extract<AgentEvent, { type: 'permission_request' }>;
+  eq(fullAccessReply(ctx, request, [])?.optionId, 'yes', '主控仅使用明确的单次选项');
+  eq(fullAccessReply(ctx, { ...request, permissionMode: 'default' }, []), undefined, '保留此前已经发出的手动审批');
+  eq(fullAccessReply({ ...ctx, allowedTools: ['file'] }, request, [])?.behavior, 'deny', '主控受场景工具范围限制');
+  eq(fullAccessReply(ctx, request, [{ tool: 'Bash', decision: 'deny' }])?.behavior, 'deny', '用户禁止的命令不能自动批准');
+  eq(fullAccessReply(ctx, { ...request, expiresAt: Date.now() - 1 }, [])?.reasonCode, 'timeout', '过期请求不放行');
+  eq(fullAccessReply(ctx, { ...request, toolName: 'mcp__clab__sessions_create' }, [])?.behavior, 'deny', '受控工具保留独立授权');
+  eq(fullAccessReply(ctx, { ...request, options: [...request.options, {
+    id: 'yes', kind: 'allow_always', label: '始终允许',
+  }] }, [])?.behavior, 'deny', '重复选项 ID 不能转为永久许可');
 }
 
 // ============= [E] 投影器：note 块 + 落库元数据 =============
@@ -461,9 +483,14 @@ section('[E] 投影器：note 落成 NoteBlock，permission_request 登记落库
     '审批卡收到发起请求时的权限模式');
   const meta = peekPendingPermissionMeta('pr-1');
   ok(!!meta, '落库元数据已登记');
+  runHub.create('run-1');
+  runHub.publish(reqEvents[0]);
+  eq(runHub.replay('run-1', 0)?.length, 1, '重连保留尚未答复的审批');
+  recordPendingPermissionMeta({ ...meta!, toolName: 'Other' });
   eq(meta?.agentId, 'agent-x', 'agentId 来自投影器 meta（事件流本身，不是前端回传）');
   eq(meta?.toolName, 'Bash', 'toolName 来自事件');
   eq(takePendingPermissionMeta('pr-1')?.toolName, 'Bash', 'take 取走（至多消费一次）');
+  eq(runHub.replay('run-1', 0), [], '重连不再弹出已答复的审批');
   eq(takePendingPermissionMeta('pr-1'), undefined, '再取为空（防重复落库）');
   let deliveries = 0;
   const deliver = () => { deliveries++; return 'agent-x'; };

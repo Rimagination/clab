@@ -13,7 +13,7 @@ export const providerPresets = [
   { key: 'openrouter', label: 'OpenRouter', origin: 'https://openrouter.ai', paths: ['/api/v1', '/api', '/api/v1'] },
   { key: 'qwen', label: 'Alibaba Cloud', origin: 'https://dashscope.aliyuncs.com', paths: ['/compatible-mode/v1', '/apps/anthropic', '/compatible-mode/v1'] },
   { key: 'bailian-plan', label: 'Alibaba Cloud Coding Plan', origin: 'https://coding.dashscope.aliyuncs.com', paths: ['/v1', '/apps/anthropic'] },
-  { key: 'deepseek', label: 'DeepSeek', origin: 'https://api.deepseek.com', paths: ['/v1', '/anthropic'] },
+  { key: 'deepseek', label: 'DeepSeek', origin: 'https://api.deepseek.com', paths: ['/v1', '/anthropic', ''] },
   { key: 'siliconflow', label: 'SiliconFlow', origin: 'https://api.siliconflow.cn', paths: ['/v1', ''] },
   { key: 'kimi', label: 'Kimi', origin: 'https://api.moonshot.cn', paths: ['/v1', '/anthropic'] },
   { key: 'minimax', label: 'MiniMax', origin: 'https://api.minimax.cn', paths: ['/v1', '/anthropic'] },
@@ -24,7 +24,7 @@ export const providerPresets = [
   { key: 'ollama', label: 'Ollama', origin: 'http://localhost:11434', paths: ['/v1', '', '/v1'] },
 ].map(({key, label, origin, paths}) => ({
   key, label, origin,
-  routes: [chat(origin + paths[0]), messages(origin + paths[1]), ...(paths[2] ? [responses(origin + paths[2])] : [])],
+  routes: [chat(origin + paths[0]), messages(origin + paths[1]), ...(paths[2] !== undefined ? [responses(origin + paths[2])] : [])],
 })).concat([
   { key: 'openai', label: 'OpenAI', origin: 'https://api.openai.com', routes: [responses('https://api.openai.com/v1'), chat('https://api.openai.com/v1')] },
   { key: 'anthropic', label: 'Anthropic', origin: 'https://api.anthropic.com', routes: [messages('https://api.anthropic.com', 'api-key')] },

@@ -17,7 +17,7 @@
  *      步骤合并为组头「图标 + 类型 + N 次 + 累计耗时」，点组头开合；
  *      进行中的组自动展开跟随（组头扫光）。思考/旁白插队即断组。
  *   5. **运行中三件套**：行背景光晕自左而右循环 + 动词/实时内容文字扫光 +
- *      左缘光晕条；内容 = 实时尾部逐帧刷新 + 光标。
+ *      左缘光晕条。实时尾部逐帧刷新。
  *   6. **详情面板**：命令区（$ 提示符 + mono，pre-wrap + break-words）、
  *      输出区（**上限 5 行区内滚动 + 吸底跟随 + 上滚冻结**，用户拍板）、
  *      思考详情（全文 + 字数）。字数 chip 从行上退役，归入详情。
@@ -458,7 +458,6 @@ function StepRow({
         {tail ? (
           <span className={`tcv2-line${mono ? ' mono' : ''}`} data-trace-tail>
             {tail}
-            <span className="clab-caret" aria-hidden="true" />
           </span>
         ) : redacted ? (
           <span className="tcv2-line">{t('chat.trace.redactedReason')}</span>

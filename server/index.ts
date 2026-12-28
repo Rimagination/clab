@@ -409,6 +409,7 @@ app.use("/api/avatars", express.json({ limit: "4mb" }));
 app.use(["/api/schedules", "/api/ssh-schedules"], express.json({ limit: "192kb" }));
 app.use('/api/tasks/:taskId/workspace-file', express.json({ limit: '7mb' }));
 app.use('/api/session-transfer/peer/import', express.json({ limit: '20mb' }));
+app.use('/api/shared-providers/sources/file', express.json({ limit: '2mb' }));
 app.use(express.json());
 
 if (localToken && process.env.CLAB_SSH_WORKSPACE === '1') {

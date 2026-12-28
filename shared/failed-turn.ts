@@ -27,6 +27,20 @@ export function modelRejected(message: string): boolean {
   return /\b(?:model_not_found|unsupported_model|invalid_model|unknown model)\b|\bmodel\b.{0,100}(?:not found|not supported|does not exist|not available (?:for|to))|模型.{0,50}(?:不支持|不可用|不存在)|(?:未找到|找不到|无权访问|不支持).{0,20}模型/i.test(message);
 }
 
+// Advice may mention unrelated causes (login, quota, model selection).
+// It must never become evidence when an error passes through another layer.
+export function failureEvidence(message: string) {
+  return message.split(/\s*。?怎么恢复\s*[：:]/u, 1)[0].trim();
+}
+
+export function openCodeUsageStart(line: string) {
+  return /^(?:usage:\s*)?opencode\s+run\s+\[/i.test(line.trim());
+}
+
+export function isOpenCodeUsage(text: string) {
+  return openCodeUsageStart(text) && /--format\b/i.test(text) && /--model\b/i.test(text);
+}
+
 /** Local assistant policy checks happen before dispatch. Include legacy reserve errors. */
 export function assistantPolicyRejection(message: string) {
   return /^(?:本轮未发送。[^\r\n]{1,180}。|(?:[^\r\n]{1,60} )?额度已达保留线[。，])请在「用量与授权」中检查设置。$/.test(message);

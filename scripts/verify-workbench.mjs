@@ -175,7 +175,7 @@ try {
   const toolName = 'Read';
   const decisionLog = [];
   registry.resolvePermissionAnywhere = (id, decision) => { decisionLog.push({ id, decision }); return 'codex'; };
-  recordPendingPermissionMeta({ sessionId: 'child', requestId, agentId: 'codex', toolName, at: Date.now() });
+  recordPendingPermissionMeta({ sessionId: 'child', runId, requestId, agentId: 'codex', toolName, at: Date.now() });
   runHub.publish({ type: 'permission_request', runId, seq: 2, toolName, requestId, toolUseId: 'read-1',
     input: { path: 'app/proof-marker.txt' } });
   assert.equal((await get('inbox')).approvals.length, 1);
@@ -206,7 +206,7 @@ try {
   assert.equal(decisionLog[0].decision.behavior, 'deny');
   assert.equal((await get('inbox')).approvals.length, 0);
   const otherId = randomUUID();
-  recordPendingPermissionMeta({ sessionId: 'child', requestId: otherId, agentId: 'codex', toolName, at: Date.now() });
+  recordPendingPermissionMeta({ sessionId: 'child', runId, requestId: otherId, agentId: 'codex', toolName, at: Date.now() });
   runHub.publish({ type: 'permission_request', runId, seq: 3, toolName, requestId: otherId, toolUseId: 'read-2',
     input: { path: 'app/remote-marker.txt' } });
   await permission.waitFor({ timeout: 5000 });
@@ -438,8 +438,7 @@ try {
   ]));
   await page.reload({ waitUntil: 'networkidle' });
   const reserveCard = page.locator('#msg-reserve [data-chat-failure]');
-  await reserveCard.getByText('这条消息没有发给模型').waitFor();
-  assert.match(await reserveCard.innerText(), /额度已达保留线/);
+  await reserveCard.getByText('未发送，额度已达保留线', {exact:true}).waitFor();
   assert.doesNotMatch(await reserveCard.innerText(), /仍在处理|核对后重试|切换模型/);
   assert.equal(await page.locator('.assistant-inbox, [data-assistant-pending]').count(), 0);
   await reserveCard.getByRole('button', { name: '用量与授权' }).click();

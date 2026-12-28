@@ -5,10 +5,12 @@ import { FeatureDialog } from './FeatureDialog';
 import { ContextMenu } from './ContextMenu';
 import { createPortal } from 'react-dom';
 import { Loading, MessagePlugin } from 'tdesign-react';
-import { ArrowLeftRight, ArrowRight, ChevronRight, CircleAlert, ClipboardCheck, Copy, FileText, LogIn, Quote, RefreshCw, TextSelect } from 'lucide-react';
+import { ArrowLeftRight, ArrowRight, ChevronRight, ClipboardCheck, Copy, FileText, Pencil, Quote, RefreshCw, TextSelect, Undo2, X } from 'lucide-react';
+import { CompactButton } from './CompactButton';
 import { Message, Model, RegisteredAgent, Block, SessionSwitch } from '../types';
 import { legacyToBlocks, runActivity, textOfBlocks } from '../../shared/blocks';
-import { ProcessFlow } from './ProcessFlow';
+import { ProcessFlow, StreamPhaseText } from './ProcessFlow';
+import { isQuietRun, type BackgroundTask } from '../hooks/useBackgroundTasks';
 import { formatHandledDurationText, hasFileEdits } from '../../shared/trace';
 import { RoundAudit } from './RoundAudit';
 import { TurnReviewButton } from './TurnReview';
@@ -35,9 +37,7 @@ import { hostOf, readAnswerDocument, sanitizeHttpUrl } from '../answer/renderPla
 import { chatFileTarget } from '../../shared/chat-files';
 import { ChatMedia } from './ChatFileCard';
 import { AnswerLinkCards } from './AnswerResources';
-import { SMOOTH_SETTLE_MS } from '../hooks/useSmoothText';
 import { historyHeight, useMessageWindow, type HistoryListeners } from '../hooks/useMessageWindow';
-import { TypingText } from './TypingText';
 import { formatUsage } from '../utils/formatUsage';
 import { stripEmoji } from '../utils/plainText';
 import { useTranslation } from '../i18n';
@@ -45,6 +45,7 @@ import { KbAnswerCitations } from './kb/KbAnswerCitations';
 import { useAgentLogin } from '../agentLogin';
 import { LoginTerminalDialog } from './LoginTerminalDialog';
 import { PermissionDock } from './PermissionDock';
+import { usePermissionSnapshot } from '../permissions/permissionStore';
 import { ParticleStatusOrb } from './ParticleStatusOrb';
 import { assistantPolicyRejection, lastTurn, modelRejected, retryNeedsReview } from '../../shared/failed-turn';
 import { AssistantRouting } from './AssistantRouting';
@@ -130,6 +131,7 @@ function hasInlineProcess(blocks: readonly Block[] = []) {
  */
 function StreamStatus({
   startedAt,
+  activeRun,
   blocks,
   imageMode,
   reconnecting,
@@ -139,6 +141,7 @@ function StreamStatus({
   groupAgentName,
 }: {
   startedAt?: number;
+  activeRun?: BackgroundTask;
   blocks?: readonly Block[];
   imageMode?: boolean;
   /** C8：SSE 静默超时后的重连中（看门狗信号）→ 粒子转橙 + 已等待文案 */
@@ -196,38 +199,20 @@ function StreamStatus({
           {t('chat.msg.handled', { duration: formatHandledDurationText(settleMs, locale) ?? '' })}
         </span>
       ) : reconnecting ? (
-        /* 静默 >60s（看门狗）：已等待 N（未收到内容）。每秒递增，
-           不包 TypingText —— 与「用时 N」同一理由，避免整行每秒重打。
-           2026-11-20：耗时统一走 formatHandledDurationText（<1 分按秒、
-           ≥1 分分+秒），状态行不再独走「N 秒」裸口径。 */
         <span>{t('chat.status.silentWait', { n: elapsedText })}</span>
-      ) : groupAgentName ? (
-        <span className="flex flex-wrap items-baseline gap-x-2">
-          <span>{stage ? groupAgentName + ' ' + stage : t('chat.status.groupReplying', { name: groupAgentName })}</span>
-          <span className="tabular-nums">{elapsedText}</span>
-        </span>
       ) : (
-        <span>
-          {/* A83：阶段文案走打字机（模糊渐显 + 逐字错开）。
-              只包 label、不包后面的「用时 N」—— 那个数字每秒都变，
-              一起包进去会让整行每秒重打一遍（startsWith 断在数字上）。
-              阶段切换（思考 → 调用工具 → 生成）时才重播，正好对应
-              「换了一件事在做」这个语义。
-
-              ⚠️ 外层必须再套一个 span：这一行是 `flex items-center gap-1.5`，
-              两个 span 直接并排会被 gap 撑出 6px，渲染成「正在思考 ，用时 0 秒」
-              （逗号前多一个空格）。套一层之后 gap 只作用在「指示灯 ↔ 文字」之间，
-              文字内部是普通行内流，标点紧贴。 */}
-          <TypingText text={label} />
-          <span>{t('chat.status.elapsed', { n: formatHandledDurationText((elapsed ?? 0) * 1000, locale) ?? '' })}</span>
+        <span className="flex min-w-0 items-baseline gap-x-1.5">
+          <StreamPhaseText moving={!isQuietRun(activeRun)} text={groupAgentName
+            ? stage ? groupAgentName + ' ' + stage : t('chat.status.groupReplying', { name: groupAgentName })
+            : label} />
+          <span className="shrink-0 tabular-nums">{elapsedText}</span>
         </span>
       )}
     </span>
   );
 }
 
-/** 粒子散开定格的驻留时长（ms）。与光标行收尾（CURSOR_RETIRE_MS = 160）、
-    占位收拢（PLACEHOLDER_RETIRE_MS = 220）同一量级 —— 读起来是一次动作。 */
+/** 回合结束后短暂保留已用时间，再换成操作行。 */
 const ORB_SETTLE_MS = 800;
 
 /**
@@ -239,16 +224,17 @@ const ORB_SETTLE_MS = 800;
  * 返回 null 不占 DOM。粒子只在回合进行中（+ 收尾 800ms）出现，S1-2 的
  * 「已处理 X 秒」口径不新增计时器。
  *
- * 挂载时回合就已结束（历史消息 / 刷新恢复）不播散开动画 —— 与
- * StreamCursorLine 的「挂载即 settle」同一规则：没有「从有到无」可延续。
+ * 历史消息挂载时不播散开动画。
  */
 function TurnStatusSlot({
   message,
+  activeRun,
   imageMode,
   groupAgentName,
   onSettleChange,
 }: {
   message: Message;
+  activeRun?: BackgroundTask;
   imageMode: boolean;
   groupAgentName?: string;
   /**
@@ -289,6 +275,7 @@ function TurnStatusSlot({
   if (!active && !settle) return null;
   return (
     <StreamStatus
+      activeRun={activeRun}
       startedAt={message.timestamp?.getTime()}
       blocks={message.blocks}
       imageMode={imageMode}
@@ -300,155 +287,6 @@ function TurnStatusSlot({
     />
   );
 }
-
-/**
- * 正文末尾的流式光标行。
- *
- * 三个阶段：
- *   · `live`   —— 正在流式，显示闪烁光标；
- *   · `settle` —— 刚流完、正文还在收尾追赶（见 `SMOOTH_SETTLE_MS`），
- *                光标留到追完，随后把这一行的高度收到 0 再卸载；
- *   · `none`   —— 不占行。
- *
- * 这一行是紧跟块级 markdown 宿主之后的行盒，实测正好 1lh = 24.5px。以前
- * 收尾时只把字形藏起来、行盒永远留着 —— 于是每条「最后一轮」的回答底下，
- * 正文最后一行到操作行之间都多出这一整行空白（与末段 margin、列间距叠加
- * 就是用户看到的约 30px）。现在流式收尾仍保留 160ms 等正文追完，然后做
- * 160ms 高度收拢；历史消息挂载时就不在流式中，直接不渲染，不占一行。
- */
-/** 光标行高度收拢时长（ms）。与占位收拢（StreamPlaceholder）同一档，读起来是一次动作。 */
-const CURSOR_RETIRE_MS = 160;
-
-const StreamCursorLine = memo(function StreamCursorLine({
-  phase,
-}: {
-  phase: 'live' | 'settle' | 'none';
-}) {
-  // 挂载时就在流式中才显示；历史消息挂载即 settle，不占行
-  const [visible, setVisible] = useState(phase === 'live');
-  /**
-   * 是否已经收完高度、整行卸载。
-   *
-   * 2026-11-15：这里从「永远留一个不可见行盒」改成「收完就卸载」。那个行盒
-   * 实测正好 1lh = 24.5px —— 它才是最后一行正文与操作行之间 30px 空白里
-   * 最大的一块（末段 margin 归零、列间距收到 4px、操作行 mt 2px 之后仍在）。
-   * 历史消息挂载时就已经不在流式中，没有「从有到无」可延续，直接不渲染；
-   * 真正的流式收尾仍先留 160ms（等正文追完）再收拢高度，不是硬跳。
-   */
-  const [retired, setRetired] = useState(phase !== 'live');
-  const prevPhase = useRef(phase);
-  useEffect(() => {
-    const prev = prevPhase.current;
-    prevPhase.current = phase;
-    if (phase === 'live') {
-      setRetired(false);
-      setVisible(true);
-      return;
-    }
-    if (phase === 'settle' && prev === 'live') {
-      const hide = setTimeout(() => setVisible(false), SMOOTH_SETTLE_MS);
-      const drop = setTimeout(() => setRetired(true), SMOOTH_SETTLE_MS + CURSOR_RETIRE_MS);
-      return () => {
-        clearTimeout(hide);
-        clearTimeout(drop);
-      };
-    }
-    setVisible(false);
-    setRetired(true);
-  }, [phase]);
-  if (phase === 'none' || retired) return null;
-  return (
-    <div
-      aria-hidden={visible ? undefined : true}
-      style={{
-        height: visible ? '1lh' : 0,
-        overflow: 'hidden',
-        transition: `height ${CURSOR_RETIRE_MS}ms var(--ease-tencent)`,
-      }}
-    >
-      <span className="animate-cursor-blink ml-0.5" style={{ color: 'var(--td-brand-color)' }}>
-        |
-      </span>
-    </div>
-  );
-});
-
-/**
- * A4 首字占位，带「回合结束时的收拢」。
- *
- * 为什么要有收拢：纯工具回合（本轮没有正文）结束那一帧原本同时发生三件事 ——
- * 轨迹收起（约 220ms 动画）、状态行换成操作行（+9.5px）、这个 57.4px 的占位
- * 瞬间消失。位移彼此方向相反、且有一个是瞬时的，读起来就是「抖一下」。
- *
- * 现在占位不再瞬删：回合因「没产出正文」而结束时，把它和轨迹同向、同时长地
- * 高度收拢到 0（字形立即隐藏），三件事里最大的一件（轨迹折叠）成为唯一的主导
- * 位移，占位的 57.4px 融进同一次收拢里，不再单独跳一帧。
- *
- * 因「首字到达」而退出时不走收拢：真实正文会接管这个槽位，高度本来就连续，
- * 再收拢反而会在正文下方挤出一段空白。
- */
-const PLACEHOLDER_RETIRE_MS = 220; // 与 AgentTrace 的 FOLD_MS 对齐
-
-const StreamPlaceholder = memo(function StreamPlaceholder({
-  active,
-  retire,
-}: {
-  active: boolean;
-  retire: boolean;
-}) {
-  const [mode, setMode] = useState<'hidden' | 'shown' | 'out'>(active ? 'shown' : 'hidden');
-  const wasActiveRef = useRef(active);
-  useEffect(() => {
-    const wasActive = wasActiveRef.current;
-    wasActiveRef.current = active;
-    if (active) {
-      setMode('shown');
-      return;
-    }
-    // 只有「流式中 → 结束且仍无正文」才收拢；历史消息挂载、出错、生图都直接隐身
-    if (wasActive && retire) {
-      setMode('out');
-      const timer = setTimeout(() => setMode('hidden'), PLACEHOLDER_RETIRE_MS);
-      return () => clearTimeout(timer);
-    }
-    setMode('hidden');
-  }, [active, retire]);
-  /* 首字到达时 `active` 当场转 false，但 `mode` 要等 effect 才翻 —— 中间那一个
-     渲染帧里占位与真实正文同时在场（实测多出一行 57.4px；重渲染慢时这一帧
-     能停留 200ms+，就是肉眼看到的一次上跳再回落）。收拢态（retire）除外：
-     它本来就要先按原高度起步做高度动画。 */
-  if (mode === 'hidden' || (!active && !retire)) return null;
-  const retiring = mode === 'out';
-  return (
-    <div
-      className="tc-bubble-assistant tc-answer min-w-0 max-w-full break-words"
-      data-stream-placeholder
-      data-stream-placeholder-retiring={retiring ? '1' : undefined}
-      aria-hidden="true"
-      style={
-        retiring
-          ? {
-              height: 0,
-              minHeight: 0,
-              overflow: 'hidden',
-              opacity: 0,
-              transition: `height ${PLACEHOLDER_RETIRE_MS}ms var(--ease-tencent), opacity 80ms linear`,
-            }
-          : {
-              // 2lh + 0.6em = 正文一行 + 光标行 + markdown 段落下边距（实测 57.4px）
-              height: 'calc(2lh + 0.6em)',
-              minHeight: 'calc(2lh + 0.6em)',
-            }
-      }
-    >
-      {!retiring && (
-        <span className="animate-cursor-blink" style={{ color: 'var(--td-brand-color)' }}>
-          |
-        </span>
-      )}
-    </div>
-  );
-});
 
 /* ── 选区工具条（A34；A49 重做定位 + 右键菜单加「全选」）──────────────
  *
@@ -1085,49 +923,78 @@ function AuthErrorActions({ agentId, agent, onOpenCredential, onAuthRecovered }:
   );
 }
 
-function RetryFailedTurn({ message, model, busy, sessionMissing, retry, chooseModel, edit, earlierRisk, accessBlocked }: {
-  accessBlocked?: boolean;
-  edit?: () => void;
-  earlierRisk?: boolean;
-  chooseModel?: () => void;
+function FailedTurn({ message, kind, title, detail, action, inspect, model, busy, sessionMissing, retry,
+  chooseModel, edit, earlierRisk, skip }: {
   message: Message;
+  kind: string;
+  title: string;
+  detail?: string;
+  action?: React.ReactNode;
+  inspect?: () => void;
   model?: string;
   busy?: boolean;
   sessionMissing: boolean;
-  retry: NonNullable<ChatMessagesProps['onRegenerate']>;
+  retry?: ChatMessagesProps['onRegenerate'];
+  chooseModel?: () => void;
+  edit?: () => void;
+  earlierRisk?: boolean;
+  skip?: () => void;
 }) {
   const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const risk = earlierRisk || retryNeedsReview(message.blocks, message.toolCalls);
-  const changed = model && message.model && model !== message.model;
+  const changed = retry && model && message.model && model !== message.model;
+  const retryLabel = sessionMissing ? t('chat.error.sessionMissingAction') : risk ? t('chat.error.retryReview')
+    : model ? t('chat.error.retryWith', { model }) : t('chat.error.retry');
+  const resend = () => {
+    if (risk && !reviewing) return setReviewing(true);
+    setReviewing(false);
+    retry?.(message, { freshNative: true, retryConfirmed: reviewing });
+  };
   return (
-    <div className="tc-chat-failure-actions">
-      {changed && <p>{t('chat.error.retryChanged', { model })}</p>}
-      {risk && <p>{t(reviewing ? 'chat.error.retryRisk' : 'chat.error.retryInterrupted')}</p>}
-      <div className="flex flex-wrap items-center gap-2">
-        {accessBlocked && <AssistantRouting recovery />}
-        {!accessBlocked && chooseModel && !changed && !reviewing && (
-          <button type="button" className="tc-btn-secondary" disabled={busy} data-chat-failure-switch
-            onClick={chooseModel}>{t('chat.switch.model')}</button>
+    <section className="tc-chat-failure" data-chat-failure={kind}>
+      <div className="tc-chat-failure-line">
+        {detail ? (
+          <button type="button" className="tc-chat-failure-reason" aria-expanded={expanded}
+            title={t('chat.error.details')} onClick={() => setExpanded(!expanded)}>
+            <strong>{title}</strong><ChevronRight size={14} aria-hidden="true" />
+          </button>
+        ) : <strong>{title}</strong>}
+        {action}
+        {chooseModel && !changed && !reviewing && (
+          <CompactButton variant="text" disabled={busy} data-chat-failure-switch
+            onClick={chooseModel}>{t('chat.switch.model')}</CompactButton>
         )}
-        <button type="button" className="tc-btn-secondary" disabled={busy}
-          data-chat-failure-retry data-chat-failure-new-session={sessionMissing || undefined}
-          onClick={() => {
-            if (risk && !reviewing) return setReviewing(true);
-            setReviewing(false);
-            retry(message, { freshNative: true, retryConfirmed: reviewing });
-          }}>
-          <RefreshCw size={14} aria-hidden="true" />
-          {reviewing ? t('chat.error.retryConfirm') : risk ? t('chat.error.retryReview')
-            : sessionMissing ? t('chat.error.sessionMissingAction')
-            : model && !accessBlocked ? t('chat.error.retryWith', { model }) : t('chat.error.retry')}
-        </button>
-        {edit && !reviewing && <button type="button" className="tc-btn-secondary" disabled={busy}
-          data-chat-failure-edit onClick={edit}>{t('chat.edit.action')}</button>}
-        {reviewing && <button type="button" className="tc-btn-secondary"
-          onClick={() => setReviewing(false)}>{t('settings.common.cancel')}</button>}
+        {!reviewing && (retry || edit || skip) && (
+          <div className="tc-chat-failure-tools">
+            {retry && <button type="button" className="tc-act-btn" disabled={busy}
+              data-chat-failure-retry data-chat-failure-new-session={sessionMissing || undefined}
+              aria-label={retryLabel} title={retryLabel} onClick={resend}>
+              <RefreshCw size={15} aria-hidden="true" />
+            </button>}
+            {edit && <button type="button" className="tc-act-btn" disabled={busy} data-chat-failure-edit
+              title={t('chat.edit.action')} aria-label={t('chat.edit.action')} onClick={edit}>
+              <Pencil size={15} aria-hidden="true" />
+            </button>}
+            {skip && <button type="button" className="tc-act-btn" disabled={busy} data-skip-failure
+              title={t('chat.error.skip')} aria-label={t('chat.error.skip')} onClick={skip}>
+              <X size={16} aria-hidden="true" />
+            </button>}
+          </div>
+        )}
       </div>
-    </div>
+      {changed && <p>{t('chat.error.retryChanged', { model })}</p>}
+      {reviewing && <div className="tc-chat-failure-line">
+        <span role="alert">{t('chat.error.retryRisk')}</span>
+        <CompactButton variant="text" disabled={busy} onClick={resend}>{t('chat.error.retryConfirm')}</CompactButton>
+        <CompactButton variant="text" onClick={() => setReviewing(false)}>{t('settings.common.cancel')}</CompactButton>
+      </div>}
+      {expanded && detail && <div className="tc-chat-failure-details">
+        {inspect && <button type="button" onClick={inspect}>{t('chat.error.inspectOpenCode')}</button>}
+        <pre>{detail}</pre>
+      </div>}
+    </section>
   );
 }
 
@@ -1157,7 +1024,8 @@ interface MessageRowProps {
    * 保持「我是最后一条」的渲染结果。
    */
   groupMode?: boolean;
-  renderContent: (message: Message, isLastAssistant: boolean) => React.ReactNode;
+  activeRun?: BackgroundTask;
+  renderContent: (message: Message, isLastAssistant: boolean, activeRun?: BackgroundTask) => React.ReactNode;
   onShowAgentDetail?: (agentId: string) => void;
   onEditMessage?: (message: Message) => void;
   onRegenerate?: (message: Message, action?: { freshNative?: boolean; retryConfirmed?: boolean }) => void;
@@ -1194,6 +1062,7 @@ const MessageRow = memo(function MessageRow({
   messageToMarkdown,
   formatModelName,
   renderContent,
+  activeRun,
   groupMode = false,
   onShowAgentDetail,
   onEditMessage,
@@ -1343,7 +1212,7 @@ const MessageRow = memo(function MessageRow({
       modelName={!groupMode && !msgIsImage && message.model && !message.providerReceipt ? formatModelName(message.model) : undefined}
       report={researchReport && <div className="research-report-label"><FileText size={15} aria-hidden="true" />{t('chat.research.reportLabel')}</div>}
       receipt={!groupMode && message.providerReceipt && <ProviderReceipt receipt={message.providerReceipt} />}>
-      {renderContent(message, isLastAssistant)}
+      {renderContent(message, isLastAssistant, activeRun)}
       {reportedPaths.length > 0 && <ReportedTurnEdits messageId={message.id} paths={reportedPaths} />}
 
       {/* 回合状态行（A34 → 2026-11-19 星轨粒子环）：进行中 = 灰色亮弧流转 +
@@ -1353,6 +1222,7 @@ const MessageRow = memo(function MessageRow({
       {!failure && !hasInlineProcess(blocks) && (
         <TurnStatusSlot
           message={message}
+          activeRun={activeRun}
           imageMode={imageMode}
           groupAgentName={groupMode && !imageMode ? assistantName || msgAgent?.name || message.agentId || 'Agent' : undefined}
           onSettleChange={setStatusSettling}
@@ -1378,9 +1248,9 @@ const MessageRow = memo(function MessageRow({
           />
         )}
 
-      {showFooter && (!message.error || footerUsage) && (
-        <AssistantMessageActions timestamp={message.error ? undefined : message.timestamp}
-          actions={message.error ? undefined : {
+      {showFooter && ((!failureOnly && !message.error) || footerUsage) && (
+        <AssistantMessageActions timestamp={failureOnly || message.error ? undefined : message.timestamp}
+          actions={failureOnly || message.error ? undefined : {
             text: stripEmoji(readAnswerDocument(hideFormulaEvidence(textOfBlocks(blocks))).text),
             shareText: messageToMarkdown(message),
             onRegenerate: onRegenerate ? () => onRegenerate(message) : undefined,
@@ -1439,12 +1309,15 @@ const HistoryChunk = memo(function HistoryChunk({ rows, start, firstPinned, list
   a.rows.length === b.rows.length && a.rows.every((row, i) => row === b.rows[i]));
 
 interface ChatMessagesProps {
+  activeRuns?: readonly BackgroundTask[];
   historyOrigin?: 'latest' | 'start';
   messages: Message[];
   switches?: SessionSwitch[];
   models: Model[];
   retryModel?: string;
   retryBusy?: boolean;
+  skippedReply?: string;
+  onSkipFailure?: (replyId: string, skip: boolean) => void;
   onChooseRetryModel?: () => void;
   messagesEndRef: React.RefObject<HTMLDivElement>;
   /**
@@ -1514,6 +1387,8 @@ export function ChatMessages({
   models,
   retryModel,
   retryBusy,
+  skippedReply,
+  onSkipFailure,
   onChooseRetryModel,
   messagesEndRef,
   getAgent,
@@ -1523,6 +1398,7 @@ export function ChatMessages({
   researchReportId,
   renderResearchActivity,
   groupActivity,
+  activeRuns,
   /** 点 Agent 头像 → 弹该 Agent 的详情（P7） */
   onShowAgentDetail,
   onRegenerate,
@@ -1539,6 +1415,10 @@ export function ChatMessages({
   sessionCwd,
 }: ChatMessagesProps) {
   const { t, locale } = useTranslation();
+  const { items: approvals } = usePermissionSnapshot();
+  const pendingTools = useMemo(() => new Set(approvals
+    .filter(item => item.sessionId === currentSessionId && item.state !== 'stale')
+    .map(item => item.request.toolUseId).filter(Boolean)), [approvals, currentSessionId]);
   const canHandoff = useContext(AssistantHandoffContext) && onForward && currentSessionId && currentSessionId !== ASSISTANT_SESSION_ID;
   const [menu, setMenu] = useState<{ x: number; y: number; message: Message; text: string }>();
   const [preview, setPreview] = useState<string>();
@@ -1675,30 +1555,10 @@ export function ChatMessages({
     index: number,
     isStreaming?: boolean,
     isLast?: boolean,
-    defaultOpen?: boolean,
     at?: string,
-    /**
-     * 这段话是不是「本轮最后一段非空正文」。
-     *
-     * 光标行（`StreamCursorLine`）占着 1lh = 24.5px 的行盒。以前只有
-     * `isLast`（= 最后一个**块**）才保留行盒，于是正文后面又来一个工具时，
-     * 这段正文立刻从 live 掉到 none，整条消息瞬矮 24.5px。而 `isLast` 这个
-     * 位置判据本身与「光标该不该在」无关 —— 工具插到正文下面并不代表正文
-     * 写完了。改用「最后一段正文」判据：它后面就算挂上了轨迹，行盒也留着
-     * （settle 态，字形不可见），下一段正文接管时才把行盒平移过去。
-     */
-    tailText?: boolean,
     messageId?: string,
   ): React.ReactNode => {
     if (block.type === 'text') {
-      /**
-       * A4：空文本块不渲染。
-       *
-       * `block_open` 先到、第一个 delta 还没到的那几十毫秒里，块已经在
-       * `blocks` 里但 `text` 是空的。以前这里会画出一个空容器（外加一个
-       * 光标），与首字占位同时在场 —— 屏幕上是两个光标，正文到达时还要
-       * 少掉一个 flex gap 的高度。空块交给占位表达即可。
-       */
       const text = hideFormulaEvidence(block.text);
       if (text.trim().length === 0) return null;
       return (
@@ -1715,15 +1575,6 @@ export function ChatMessages({
             sessionId={currentSessionId}
             messageId={messageId}
             live={isStreaming}
-          />
-          <StreamCursorLine
-            phase={
-              isStreaming && isLast
-                ? 'live'
-                : (isStreaming || defaultOpen) && tailText
-                  ? 'settle'
-                  : 'none'
-            }
           />
         </div>
       );
@@ -1854,8 +1705,8 @@ export function ChatMessages({
     );
   };
 
-  // 有思考或工具时，整轮交给 ProcessFlow。其他回复保留原有的首字占位和正文光标。
-  const renderAssistantContent = (message: Message, defaultOpen = false) => {
+  // 有思考或工具时由 ProcessFlow 显示阶段，普通回复使用 TurnStatusSlot。
+  const renderAssistantContent = (message: Message, defaultOpen = false, activeRun?: BackgroundTask) => {
     const imageMode = !!message.imageGeneration || !!message.images?.some(image => image.provider);
     /** A174：证据块摘要里的时间（消息时间，取到分钟；没有就不显示） */
     const messageClock = (() => {
@@ -1871,51 +1722,56 @@ export function ChatMessages({
     const failedAgent = failure ? resolveAgent(message.agentId) : undefined;
     const upstreamFailure = message.providerReceipt?.failure;
     const accessBlocked = currentSessionId === ASSISTANT_SESSION_ID && !!failure && assistantPolicyRejection(failure.reason);
+    const missing = failure?.reason.match(/^本轮已中断，(\d+) 项操作未回传结果/);
     const auth = failure?.kind === 'auth' && (!upstreamFailure || upstreamFailure.kind === 'unknown') && !message.providerReceipt?.notCalled;
     const sessionMissing = failure?.kind === 'session-missing';
     const invalidModel = failure && !auth && !sessionMissing && modelRejected(failure.reason);
     const usesKey = failedAgent?.kind === 'http' || failedAgent?.apiKeyOnly;
-    const networkHint = (failedAgent?.id ?? message.agentId) === 'antigravity'
-      ? 'agentDetail.environmentNetwork' : 'chat.error.networkHint';
-    const FailureIcon = auth ? LogIn : sessionMissing ? RefreshCw : CircleAlert;
-    const promptIndex = failure && defaultOpen ? lastTurn(messages)?.index ?? -1 : -1;
-    const errorBlock = failure ? (
-      <section className="tc-chat-failure" data-chat-failure={failure.kind}>
-        <span className="tc-chat-failure-icon"><FailureIcon size={17} aria-hidden="true" /></span>
-        <div className="tc-chat-failure-content">
-          <div className="tc-chat-failure-copy" role="status">
-            <strong>{accessBlocked ? t('chat.error.assistantNotSent')
-              : auth ? t(usesKey ? 'chat.error.credentialTitle' : 'chat.error.loginTitle', { name: failedAgent?.name ?? 'Agent' })
-              : invalidModel ? t('chat.error.modelRejected')
-              : sessionMissing ? t('chat.error.sessionMissingTitle')
-              : t(failure.kind === 'balance' ? 'chat.error.balanceTitle' : 'chat.error.replyUnavailable')}</strong>
-            {accessBlocked ? <p>{failure.reason.replace(/^本轮未发送。/, '')
-              .replace(/未授权该成员或 API。请在「用量与授权」中检查设置。$/, '尚未获得调用授权，请在「用量与授权」中勾选该成员并保存。')
-              .replace(/。请在「用量与授权」中检查设置。$/, '。')}</p>
-              : invalidModel ? null : failure.kind === 'balance' ? <p>{t('chat.error.balanceHint')}</p>
-              : sessionMissing ? <p>{t('chat.error.sessionMissingHint')}</p>
-              : (!upstreamFailure || upstreamFailure.kind === 'unknown') && <p>{message.providerReceipt?.notCalled ? failure.reason
-              : auth ? t(usesKey ? 'chat.error.credentialHint' : 'chat.error.loginHint')
-              : t(failure.kind === 'quota' ? 'chat.error.quotaHint' : failure.kind === 'network' ? networkHint : 'chat.error.retryUnknown')}</p>}
-          </div>
-          {auth && <AuthErrorActions agentId={message.agentId ?? failedAgent?.id} agent={failedAgent}
-            onOpenCredential={onOpenCredential} onAuthRecovered={onAuthRecovered} />}
-          {defaultOpen && onRegenerate && !imageMode && !message.isStreaming &&
-            message.blocks?.some(block => block.type === 'error') &&
-            messages.at(-1)?.id === message.id && (
-              <RetryFailedTurn key={retryModel} message={message} busy={retryBusy} accessBlocked={accessBlocked}
-                edit={promptIndex >= 0 && onEditMessage ? () => onEditMessage(messages[promptIndex]) : undefined}
-                earlierRisk={promptIndex >= 0 && messages.slice(promptIndex + 1, -1).some(row => retryNeedsReview(row.blocks, row.toolCalls))}
-                chooseModel={invalidModel || failure.kind === 'balance' || failure.kind === 'quota' ? onChooseRetryModel : undefined}
-                model={retryModel} sessionMissing={sessionMissing} retry={onRegenerate} />
-            )}
-          {!accessBlocked && <details className="tc-chat-failure-details">
-            <summary><ChevronRight size={14} aria-hidden="true" />{t('chat.error.details')}</summary>
-            <pre>{failure.message}</pre>
-          </details>}
-        </div>
-      </section>
-    ) : null;
+    const usage = failure?.kind === 'cli-usage';
+    const unsupported = failure?.reason.includes('未检测到 OpenCode 的 --auto 选项');
+    const latest = messages.at(-1)?.id === message.id && !message.isStreaming;
+    const canSkip = latest && onSkipFailure && !imageMode;
+    const canRetry = latest && defaultOpen && !imageMode && !unsupported &&
+      message.blocks?.some(block => block.type === 'error') && !!onRegenerate;
+    const promptIndex = failure && canRetry ? lastTurn(messages)?.index ?? -1 : -1;
+    const errorBlock = !failure ? null : skippedReply === message.id ? (
+      <div className="tc-chat-skipped" data-skipped-failure>
+        {canSkip ? <button className="tc-chat-failure-reason" type="button" disabled={retryBusy}
+          title={t('chat.error.showAgain')} aria-label={t('chat.error.showAgain')}
+          onClick={() => onSkipFailure(message.id, false)}>
+          {t('chat.error.skipped')}<Undo2 size={14} aria-hidden="true" />
+        </button> : <details className="tc-chat-failure-details">
+          <summary>{t('chat.error.skipped')}</summary><pre>{failure.message}</pre>
+        </details>}
+      </div>
+    ) : (
+      <FailedTurn key={retryModel} message={message} kind={failure.kind} busy={retryBusy}
+        title={usage ? t('chat.error.cliUsage')
+          : unsupported ? t('chat.error.noAuto')
+          : missing ? t('chat.watch.incomplete', { n: Number(missing[1]) })
+          : accessBlocked ? '未发送，' + failure.reason.replace(/^本轮未发送。/, '')
+            .replace(/未授权该成员或 API。请在「用量与授权」中检查设置。$/, '尚未获得调用授权')
+            .replace(/[。，]请在「用量与授权」中检查设置。$/, '')
+          : auth ? t(usesKey ? 'chat.error.credentialTitle' : 'chat.error.loginTitle', { name: failedAgent?.name ?? 'Agent' })
+          : invalidModel ? t('chat.error.modelRejected')
+          : sessionMissing ? t('chat.error.sessionMissingTitle')
+          : failure.kind === 'balance' ? t('chat.error.balanceTitle')
+          : failure.kind === 'network' ? t('chat.error.networkHint')
+          : failure.kind === 'quota' ? t('chat.error.quotaHint')
+          : message.providerReceipt?.notCalled ? t('chat.error.assistantNotSent')
+          : t('chat.error.noReply', { name: failedAgent?.name ?? message.assistantName ?? 'Agent' })}
+        detail={accessBlocked ? undefined : failure.message}
+        action={latest && (accessBlocked ? <AssistantRouting recovery /> : auth &&
+          <AuthErrorActions agentId={message.agentId ?? failedAgent?.id} agent={failedAgent}
+            onOpenCredential={onOpenCredential} onAuthRecovered={onAuthRecovered} />)}
+        inspect={latest && (usage || unsupported) && onShowAgentDetail ? () => onShowAgentDetail('opencode') : undefined}
+        model={retryModel} sessionMissing={sessionMissing} retry={canRetry ? onRegenerate : undefined}
+        edit={!usage && promptIndex >= 0 && onEditMessage ? () => onEditMessage(messages[promptIndex]) : undefined}
+        earlierRisk={promptIndex >= 0 && messages.slice(promptIndex + 1, -1).some(row => retryNeedsReview(row.blocks, row.toolCalls))}
+        chooseModel={canRetry && !accessBlocked && (invalidModel || failure.kind === 'balance' || failure.kind === 'quota')
+          ? onChooseRetryModel : undefined}
+        skip={canSkip ? () => onSkipFailure(message.id, true) : undefined} />
+    );
 
     if (failure && !hasContentOutsideFailure(blocks)) return errorBlock;
 
@@ -1925,12 +1781,14 @@ export function ChatMessages({
         <>
           <ProcessFlow
             blocks={blocks}
+            pendingTools={message.isStreaming ? pendingTools : undefined}
+            activeRun={activeRun}
             isStreaming={!!message.isStreaming}
             memberName={groupMode ? message.assistantName || resolveAgent(message.agentId)?.name || message.agentId || 'Agent' : undefined}
             startedAt={message.timestamp?.getTime()}
             reconnecting={message.reconnecting}
             renderSupplement={(block, index) => renderBlock(block, index, message.isStreaming,
-              index === blocks.length - 1, defaultOpen, messageClock, false, message.id)}
+              index === blocks.length - 1, messageClock, message.id)}
             durationMs={message.durationMs}
             cwd={sessionCwd}
             at={messageClock}
@@ -1942,30 +1800,11 @@ export function ChatMessages({
       );
     }
 
-    const lastTextIdx = blocks.reduce(
-      (acc, b, idx) => (b.type === 'text' && b.text.trim().length > 0 ? idx : acc),
-      -1
-    );
-    const answerStartIdx = blocks.findIndex(block => block.type === 'text' && block.text.trim().length > 0);
-    const hasAnswer = answerStartIdx >= 0;
-    const nodes = blocks.map((block, index) => renderBlock(
-      block, index, message.isStreaming, index === blocks.length - 1, defaultOpen,
-      messageClock, index === lastTextIdx, message.id,
-    ));
-    const showAnswerPlaceholder =
-      !!message.isStreaming && !hasAnswer && !message.error && !imageMode && blocks.length > 0;
-
     return (
       <>
-        {hasAnswer ? nodes.slice(0, answerStartIdx) : nodes}
-        {/* A4：与正文块同一个槽位、同一套排版类（字体/行高/断行），
-            所以正文第一行落进来时高度与位置都不变；回合无正文地结束时
-            由组件自己收拢，避免和轨迹折叠抢同一帧。 */}
-        <StreamPlaceholder
-          active={showAnswerPlaceholder}
-          retire={!message.isStreaming && !hasAnswer && !message.error && !imageMode}
-        />
-        {hasAnswer && nodes.slice(answerStartIdx)}
+        {blocks.map((block, index) => renderBlock(
+          block, index, message.isStreaming, index === blocks.length - 1, messageClock, message.id,
+        ))}
         {errorBlock}
       </>
     );
@@ -1980,18 +1819,18 @@ export function ChatMessages({
    * 未变化的行被 memo 跳过（根本不会调用），变化的行调用时读到的仍是最新
    * 闭包。渲染期给 ref 赋值不产生副作用，废弃的并发渲染下一帧会被覆盖。
    */
-  const renderContentRef = useRef<(message: Message, isLastAssistant: boolean) => React.ReactNode>(
+  const renderContentRef = useRef<MessageRowProps['renderContent']>(
     () => null
   );
-  renderContentRef.current = (message, isLastAssistant) => {
-    const content = renderAssistantContent(message, isLastAssistant);
+  renderContentRef.current = (message, isLastAssistant, activeRun) => {
+    const content = renderAssistantContent(message, isLastAssistant, activeRun);
     return message.kbRefs ? (
       <KbAnswerCitations message={message} sessionId={currentSessionId}>{content}</KbAnswerCitations>
     ) : content;
   };
   const renderContent = useCallback(
-    (message: Message, isLastAssistant: boolean) =>
-      renderContentRef.current(message, isLastAssistant),
+    (message: Message, isLastAssistant: boolean, activeRun?: BackgroundTask) =>
+      renderContentRef.current(message, isLastAssistant, activeRun),
     []
   );
 
@@ -2092,7 +1931,7 @@ export function ChatMessages({
       message={message}
       researchReport={message.id === researchReportId && message.role === 'assistant'}
       isLastAssistant={message.id === lastAssistantId}
-      retryKey={message.id === lastAssistantId ? JSON.stringify([retryModel, retryBusy]) : undefined}
+      retryKey={message.id === lastAssistantId ? JSON.stringify([retryModel, retryBusy, skippedReply, messages.at(-1)?.id]) : undefined}
       userProfile={userProfile}
       verifications={verifications}
       hasReviewSnapshot={reviewIds.has(message.id)}
@@ -2109,6 +1948,8 @@ export function ChatMessages({
       formatModelName={formatModelName}
       groupMode={groupMode}
       renderContent={renderContent}
+      activeRun={message.isStreaming ? activeRuns?.find(run =>
+        run.sessionId === currentSessionId && run.messageId === message.id) : undefined}
       onShowAgentDetail={onShowAgentDetail}
       onEditMessage={message === editablePrompt ? onEditMessage : undefined}
       onRegenerate={message.id === messages.at(-1)?.id && !chatFailureOf(message) ? onRegenerate : undefined}

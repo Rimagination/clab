@@ -98,8 +98,8 @@ export type AgentEvent =
    * 有它才能做「bash 命令逐行滚」「长输出边跑边看」。没有的适配器不发，
    * 前端只在收到时把内容追加到工具卡的 tail 区，不做任何假设。
    */
-  | { type: 'tool_output'; toolId: string; content: string }
-  | { type: 'tool_result'; toolId: string; content: string; isError?: boolean }
+  | { type: 'tool_output'; toolId: string; content: string; snapshot?: boolean }
+  | { type: 'tool_result'; toolId: string; content: string; isError?: boolean; keepOutput?: boolean }
   /** 任务产物元数据；文件内容由 uri 提供，避免把大文件塞进事件流。 */
   | {
       type: 'artifact';

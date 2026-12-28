@@ -274,7 +274,7 @@ export class HttpAdapter implements AgentProvider {
     }
     if (this.def.credential?.injectEnv === false) {
       const saved = getRawCredentialKey(this.descriptor.id);
-      if (saved) return { key: saved, source: 'Clab 登录配置' };
+      if (saved) return { key: saved, source: 'Clab 保存的密钥' };
     }
     for (const name of this.def.authEnvs ?? []) {
       const key = process.env[name]?.trim();
@@ -306,7 +306,7 @@ export class HttpAdapter implements AgentProvider {
     const credential = this.credential();
     if (!credential) {
       const how = this.def.credential
-        ? `请在「设置 → 登录配置 → Agent API Key」填入 ${this.def.credential.keyEnv.join(' 或 ')}（也支持环境变量）`
+        ? `请在「设置 → Agent 账号」填入 ${this.def.credential.keyEnv.join(' 或 ')}（也支持环境变量）`
         : `请设置环境变量 ${this.def.authEnvs?.join(' 或 ') ?? '(未声明)'}，然后重启应用`;
       this.status = {
         availability: 'needs-auth',

@@ -299,6 +299,15 @@ export function getRawCredential(agentId: string): Required<Pick<ProfileEntry, '
   return { ...profileEntry(entry), key: (entry.key ?? '').trim(), baseUrl: (entry.baseUrl ?? '').trim() };
 }
 
+/** Server-only. Include inactive BYOK profiles without switching accounts or consulting OAuth. */
+export function savedProviderProfiles() {
+  const store = readStore();
+  return Object.keys(store).flatMap(agentId =>
+    Object.entries(entryOf(store, agentId).profiles).flatMap(([name, entry]) =>
+      entry.key && (entry.baseUrl || agentId.startsWith('custom-'))
+        ? [{ agentId, name, ...profileEntry(entry), key: entry.key }] : []));
+}
+
 /** Server-only copy of an explicitly selected saved profile. */
 export function readSavedClaudeProfile(name: string) {
   const entry = entryOf(readStore(), 'claude').profiles[name];

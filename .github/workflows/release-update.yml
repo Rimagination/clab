@@ -3,8 +3,8 @@ name: 发布更新资产
 # 打 tag `vX.Y.Z` 时构建安装包和更新资产并挂到同一个 Release：
 #   · Clab-<version>-x64-setup.exe —— 首装和 0.1.0 手动升级
 #   · app-<version>.asar               —— 代码层替换用
-#   · Clab-<version>-x64-full.zip —— 运行时版本不一致时的完整包
-#   · latest.json / latest-v2.json / latest-v3.json —— 各代客户端的独立签名清单
+#   · Clab-<version>-x64-full.zip —— 仅用于兼容旧更新器
+#   · latest.json / latest-v2.json / latest-v3.json / latest-v4.json —— 各代客户端的独立签名清单
 #   · *.asar.br / *.unpacked.br / *.delta.br —— 两类压缩包及直达差分
 #
 # 客户端固定读 `/releases/latest/download/` 下的清单，因此这个 Release
@@ -279,9 +279,15 @@ jobs:
             "release/update/app-$env:VERSION.asar",
             "release/update/Clab-$env:VERSION-x64-full.zip",
             'release/update/latest-v2.json',
-            'release/update/latest-v3.json'
+            'release/update/latest-v3.json',
+            'release/update/latest-v4.json'
           )
-          $delivery = (Get-Content 'release/update/latest-v3.json' -Raw | ConvertFrom-Json).delivery
+          $manifest = Get-Content 'release/update/latest-v4.json' -Raw | ConvertFrom-Json
+          $setup = Get-Item -LiteralPath $assets[0]
+          $digest = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA512).Hash))
+          if ($setup.Name -cne $manifest.assets.full.name -or $setup.Length -ne $manifest.assets.full.size -or
+              $digest -cne $manifest.assets.full.sha512) { throw '安装程序与签名清单不一致' }
+          $delivery = $manifest.delivery
           foreach ($set in @($delivery, $delivery.unpacked)) {
             $assets += "release/update/$($set.compressed.name)"
             foreach ($delta in $set.deltas) { $assets += "release/update/$($delta.name)" }

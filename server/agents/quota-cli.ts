@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { QuotaPool, QuotaReading, QuotaWindow } from '../../shared/agent-quota.js';
+import { quotaModels } from '../../shared/agent-quota.js';
 import { bundledBinary as claudeSdkBinary } from './adapters/claude-sdk.js';
 import { claudeProfileEnv } from './claudeCredentials.js';
 import { expandPath, findAgentExecutable, findExecutable, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
@@ -22,7 +23,7 @@ export function parseClaudeQuota(output: string): QuotaReading {
   for (const index of lines.keys()) {
     const line = lines[index];
     const label = /^(?:current session|当前会话)/i.test(line) ? '本次额度'
-      : /^(?:current week|本周)/i.test(line) ? (/\bsonnet\b/i.test(line) ? 'Sonnet 周额度' : '每周额度')
+      : /^(?:current week|本周)/i.test(line) ? (/\bsonnet\b/i.test(line) ? 'Sonnet 周额度' : /\bopus\b/i.test(line) ? 'Opus 周额度' : '每周额度')
       : null;
     if (!label) continue;
     const section = [line, ...lines.slice(index + 1, index + 4).filter(Boolean)].join(' ');
@@ -32,24 +33,28 @@ export function parseClaudeQuota(output: string): QuotaReading {
     // unknown unless the response itself carries an absolute, zoned date.
     const reset = /\b\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)\b/.exec(section)?.[0];
     const window = quotaWindow(100 - Number(pct), label === '本次额度' ? 300 : 10080, reset, label);
-    if (window) windows.push(window);
+    if (window) windows.push({ ...window, models: quotaModels(label) });
   }
   return quotaResult('claude', windows);
 }
 
-export async function readClaudeQuota() {
+export function claudeQuotaEnv() {
   const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
   const settings = quotaJson(join(configDir, 'settings.json'));
-  const env = claudeProfileEnv({ ...settings?.env, ...process.env });
+  return {configDir,env:claudeProfileEnv({ ...settings?.env, ...process.env })};
+}
+
+export async function readClaudeQuota(passive = false) {
+  const {configDir,env} = claudeQuotaEnv();
   const base = env.ANTHROPIC_BASE_URL;
   if (URL.parse(base ?? '')?.origin === 'https://api.deepseek.com') {
     const token = env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim();
     return { accountLabel: 'DeepSeek API', source: 'DeepSeek API 余额', reading: await readDeepSeekBalance(token) };
   }
-  return readClaudeSubscriptionQuota(configDir, base);
+  return readClaudeSubscriptionQuota(configDir, base, passive);
 }
 
-async function readDeepSeekBalance(token: string | undefined): Promise<QuotaReading> {
+export async function readDeepSeekBalance(token: string | undefined): Promise<QuotaReading> {
   if (!token) return { state: 'needs-login', detail: 'Claude Code 未配置 DeepSeek API 密钥。' };
   try {
     const response = await quotaRequest('https://api.deepseek.com/user/balance', {
@@ -73,7 +78,7 @@ async function readDeepSeekBalance(token: string | undefined): Promise<QuotaRead
   }
 }
 
-async function readClaudeSubscriptionQuota(configDir: string, base?: string): Promise<QuotaReading> {
+async function readClaudeSubscriptionQuota(configDir: string, base?: string, passive = false): Promise<QuotaReading> {
   if (typeof base === 'string' && base.trim() && !/^https:\/\/api\.anthropic\.com\/?$/i.test(base.trim())) {
     return { state: 'external-provider', detail: '本机 Claude Code 连接的是自定义服务，此账号的额度由该服务管理。' };
   }
@@ -83,6 +88,7 @@ async function readClaudeSubscriptionQuota(configDir: string, base?: string): Pr
     if (reading?.state === 'available') return reading;
     if (reading?.state === 'read-failed') return reading;
   }
+  if (passive) return {state:'no-data'};
   const binary = claudeSdkBinary() ?? findExecutable('claude', [expandPath('~/.local/bin'), ...userAgentBinDirs()]);
   if (!binary) return { state: 'missing-cli' };
   const target = resolveAnyLaunchTarget(binary);
@@ -108,7 +114,7 @@ async function readClaudeSubscription(token: string): Promise<QuotaReading> {
   return quotaResult('claude', periods.flatMap(([id, label, minutes]) => {
     const used = quotaNumber(usage?.[id]?.utilization);
     const window = quotaWindow(used === null ? null : 100 - used, minutes, usage?.[id]?.resets_at, label);
-    return window ? [window] : [];
+    return window ? [{ ...window, id, models: quotaModels(label) }] : [];
   }));
 }
 
@@ -211,8 +217,38 @@ export async function readQoderCliQuota(cn: boolean): Promise<QuotaReading> {
   return parseQoderTerminal(output);
 }
 
+function agyModels(name: string) {
+  return [...new Set(quotaModels(name).filter(token => ['gemini', 'claude', 'gpt'].includes(token)))];
+}
+
 export function parseAntigravityQuota(output: string): QuotaReading {
-  const pools = new Map<string, { id: string; name: string; windows: QuotaWindow[]; credits: null }>();
+  const pools = new Map<string, QuotaPool>();
+  if (output.trimStart().startsWith('{')) {
+    let raw;
+    try { raw = JSON.parse(output); } catch { return {state:'no-data'}; }
+    const groups = raw?.command?.name === 'usage' ? raw.command.data?.groups : raw?.groups;
+    for (const group of Array.isArray(groups) ? groups : []) {
+      if (!group?.name || !Array.isArray(group.buckets)) continue;
+      const name = String(group.name).slice(0, 160);
+      const models = agyModels(String(group.description ?? '').split(/Models within this group:/i)[1] || name);
+      const windows: QuotaWindow[] = [];
+      for (const b of group.buckets) {
+        if (!b?.id || windows.some(w => w.id === b.id)) continue;
+        const left = quotaNumber(b.remaining_fraction ?? b.remainingFraction);
+        const count = quotaNumber(b.remaining_count ?? b.remainingCount);
+        const limit = quotaNumber(b.limit_count ?? b.limitCount ?? b.total_count);
+        const fraction = left ?? (count != null && limit && limit > 0 ? count / limit : null);
+        if (fraction == null || fraction < 0 || fraction > 1) continue;
+        const reset = quotaTime(b.reset_time ?? b.resetTime);
+        const minutes = b.window === 'weekly' ? 10080 : b.window === '5h' ? 300 : null;
+        const w = quotaWindow(100 * fraction, minutes, reset && Date.parse(reset) > 0 ? reset : null);
+        if (w) windows.push({...w, id:String(b.id), remainingCount:count ?? undefined, limitCount:limit ?? undefined});
+      }
+      const id = 'agy:' + String(group.id ?? name);
+      if (windows.length) pools.set(id, { id, name, windows, credits:null, models, independent:true });
+    }
+    if (!pools.size && typeof raw?.response === 'string' && !raw.response.trimStart().startsWith('{')) output = raw.response;
+  }
   for (const line of stripVTControlCharacters(output).split(/\r?\n/)) {
     const [group, period, percent, reset] = line.split('\t').map(field => field.trim());
     if (!group || !percent?.endsWith('%')) continue;
@@ -225,7 +261,7 @@ export function parseAntigravityQuota(output: string): QuotaReading {
     if (!window) continue;
     let pool = pools.get(group);
     if (!pool) {
-      pool = { id: 'antigravity-' + pools.size, name: group, windows: [], credits: null };
+      pool = { id: 'agy:' + group, name: group, models: agyModels(group), independent:true, windows: [], credits: null };
       pools.set(group, pool);
     }
     pool.windows.push(window);
@@ -234,14 +270,17 @@ export function parseAntigravityQuota(output: string): QuotaReading {
     : { state: 'no-data', detail: 'Antigravity CLI 的 /usage 未返回可读额度。' };
 }
 
-export async function readAntigravityQuota(binaryPath?: string): Promise<QuotaReading> {
+export async function readAntigravityQuota(binaryPath?: string, passive = false): Promise<QuotaReading> {
   const binary = resolveVendorComponentBinary('antigravity') ?? binaryPath
     ?? findExecutable('agy', [expandPath('%LOCALAPPDATA%\\agy\\bin'), expandPath('~/.local/bin'), ...userAgentBinDirs()]);
   if (!binary) return { state: 'missing-cli', detail: '需要能运行的 Antigravity CLI 或已下载的 Clab 运行组件。' };
   const target = resolveAnyLaunchTarget(binary);
   const env = await antigravityNetworkEnv({ ...process.env, ...target.env });
-  // /usage is handled locally by the CLI and returns a report in print mode.
-  const result = await runCapture(target, ['--print-timeout', '10s', '--print', '/usage'], { cwd: tmpdir(), env, timeoutMs: 14_000 });
+  const help = await runCapture(target, ['usage', '--help'], { cwd: tmpdir(), env, timeoutMs: 3000 });
+  const json = /\busage \[flags\]/i.test(help.stdout + help.stderr) && /--json\b/.test(help.stdout + help.stderr);
+  if (!json && passive) return {state:'no-data'};
+  const args = json ? ['usage', '--json'] : ['--print-timeout', '10s', '--print', '/usage'];
+  const result = await runCapture(target, args, { cwd: tmpdir(), env, timeoutMs: 14_000 });
   const reading = parseAntigravityQuota(result.stdout);
   if (reading.state === 'available') return reading;
   if (!result.timedOut && /not signed in|not logged in|sign in to antigravity|authentication required/i.test(result.stdout + '\n' + result.stderr)) {
