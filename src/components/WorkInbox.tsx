@@ -30,6 +30,7 @@ export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[],
   const { items: watches } = useWatches();
   const { items: permissions } = usePermissionSnapshot();
   const recovered = useRef(new Set<string>());
+  const closed = useRef(new Set<string>());
   const current = useRef<AbortController>();
   const refresh = useCallback(async () => {
     current.current?.abort();
@@ -46,6 +47,7 @@ export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[],
       setRecords(data.history ?? []);
       const incoming = new Set<string>();
       for (const approval of data.approvals as PermissionRequest[]) {
+        if (closed.current.has(approval.requestId)) continue;
         incoming.add(approval.requestId);
         if (getSnapshot().recent.some(item => item.requestId === approval.requestId)) continue;
         if (!getSnapshot().items.some(item => item.request.requestId === approval.requestId)) {
@@ -79,6 +81,35 @@ export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[],
       window.removeEventListener('clab:attention-changed', update);
     };
   }, [open, refresh]);
+  // A different device can finish a request still displayed by a live SSE
+  // stream. Only a positive host receipt may remove that card.
+  const waiting = permissions.some(item => item.state !== 'stale');
+  useEffect(() => {
+    if (!waiting && !open) return;
+    const abort = new AbortController();
+    let version = -1;
+    let timer: number;
+    const check = async () => {
+      try {
+        if (document.hidden) return;
+        const response = await api.get('/api/workbench/approval-changes?version=' + version,
+          { cache: 'no-store', signal: abort.signal });
+        if (!response.ok || response.status === 204) return;
+        const data = await response.json();
+        if (abort.signal.aborted || !Array.isArray(data.closed)) return;
+        closed.current = new Set(data.closed);
+        for (const item of getSnapshot().items) {
+          const id = item.request.requestId;
+          if (closed.current.has(id)) { recovered.current.delete(id); remove(id); }
+        }
+        if (version !== -1 && open) void refresh();
+        version = data.version;
+      } catch { /* Retain current approvals when the host cannot confirm. */ }
+      finally { if (!abort.signal.aborted) timer = window.setTimeout(check, 1100); }
+    };
+    void check();
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [waiting, open, refresh]);
   const { hosts, pending, history, visibleWatches } = useMemo(() => {
     const hosts = [{ hostId: '', hostName: locale === 'en' ? 'This device' : '本机', items: local }, ...remote.hosts];
     const rows: InboxRow[] = [];

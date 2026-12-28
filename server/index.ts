@@ -160,9 +160,6 @@ import {
 } from "./permission-rules.js";
 // 持久授权（2026-11-12 变体 A「该 Agent 永久」）：落库 / 撤销 / 命中查询
 import { listGrants, addGrant, removeGrant } from "./permission-grants.js";
-// 待授权元数据（requestId → agentId + toolName）。落库键必须来自事件流
-// 而不是前端回传 —— 见 POST /api/permission-response 里的取用。
-import { takePendingPermissionMeta } from "./agents/permissionMeta.js";
 import { distillSkill } from "./skill-distill.js";
 // A164 扩展（技能 + MCP 的统一管理）。**只读用户的 Agent 目录**，
 // 不写任何 `~/.<agent>/` 下的东西 —— 见 PLAN-EXTENSIONS.md §2.1。

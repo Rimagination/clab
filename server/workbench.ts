@@ -5,7 +5,7 @@ import type { FileHit, MessageHit, WorkNotice } from '../shared/workbench.js';
 import db, { getMessagesBySession, getSession } from './db.js';
 import { resolveInside } from './fs.js';
 import { historySummary, visibleText, type HistorySourceRow } from './history.js';
-import { listPendingPermissionMeta } from './agents/permissionMeta.js';
+import { closedPermissionIds, listPendingPermissionMeta, permissionVersion } from './agents/permissionMeta.js';
 import { MessagingError, pendingQuestionSenders, pendingQuestionsFrom, sendSessionMessage } from './assistant/messaging.js';
 import { nativeActivity } from './library/native-activity.js';
 import { runHub } from './run-hub.js';
@@ -126,6 +126,11 @@ export function registerWorkbenchRoutes(app: Express) {
     const session = getSession(req.params.id);
     if (!session) return res.sendStatus(404);
     res.json({ text: historySummary(getMessagesBySession(session.id), { tokenBudget: 1400 }) });
+  });
+  app.get(base + '/approval-changes', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (String(permissionVersion()) === req.query.version) return res.status(204).end();
+    res.json({ version: permissionVersion(), closed: closedPermissionIds() });
   });
   app.get(base + '/inbox', (_req, res) => {
     const external = nativeActivity().filter(item => item.state === 'waiting').map(item => ({

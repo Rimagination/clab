@@ -4,9 +4,10 @@ import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import asar from '@electron/asar';
+import { windowsVersion } from '../shared/windows-version.mjs';
 
 const path = resolve(process.argv[2] ?? 'release/win-unpacked/resources/app.asar');
-const expected = JSON.parse(readFileSync('package.json', 'utf8')).version;
+const expected = windowsVersion(JSON.parse(readFileSync('package.json', 'utf8')).version);
 let count = 0;
 for (const name of asar.listPackage(path)) {
   const entry = name.slice(1);

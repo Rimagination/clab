@@ -27,6 +27,7 @@
 
 import type { CapabilityProfile } from './capabilities';
 import type { PermissionOption } from './permissions';
+import type { PermissionMode } from './types';
 import type { TurnProviderReceipt } from './turn-provider-receipt';
 
 // ============= 块 =============
@@ -398,6 +399,8 @@ export type RunEvent = Seq &
     | {
         type: 'permission_request';
         requestId: string;
+        permissionMode?: PermissionMode;
+        expiresAt?: number;
         toolUseId?: string;
         toolName: string;
         input: Record<string, unknown>;

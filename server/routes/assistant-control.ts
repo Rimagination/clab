@@ -367,10 +367,12 @@ export function registerAssistantControlRoutes(app: Express): void {
     const callerId=callerOf(res).sessionId;
     const policy=assistantScope(callerId) ? currentPolicy() : undefined;
     const level=delegationMode(callerId);
+    const ownerRun=runHub.activeRuns().find(run=>run.sessionId===callerId);
+    const automatic=agentId==='auto' && policy?.auto;
     if (level) {
-      if (agentId==='auto' && policy?.auto) {
-        const route=await routeAssistant(String(body.message ?? body.title ?? ''),level,undefined,getSession(callerId)?.agent_id ?? undefined);
-        if (!route?.choice) return res.status(409).json({error:'当前没有符合任务和预算的已授权成员。'});
+      if (automatic) {
+        const route=await routeAssistant(String(body.message ?? body.title ?? ''),level,undefined,callerId);
+        if (!route?.choice) return res.status(409).json({error:route?.denied ?? '没有其他符合条件的已授权成员，已停止自动分派。请汇报已有进展。'});
         agentId=route.choice.agent;
       }
       await refreshAllowance(agentId);
@@ -393,6 +395,12 @@ export function registerAssistantControlRoutes(app: Express): void {
     const host = getAssistantControlHost();
     if (message && !host) {
       return res.status(503).json({ error: '宿主控制通道尚未就绪，请稍后再试' });
+    }
+
+    if (automatic && ownerRun) {
+      const claim=runHub.claimAutoDispatch(ownerRun.runId,JSON.stringify([cwd,message || title]));
+      if (claim==='finished') return res.status(409).json({error:'发起委派的回合已结束，已停止自动分派。'});
+      if (claim==='duplicate') return res.status(409).json({error:'本轮已自动分派相同任务，请查看已有任务的结果。'});
     }
 
     try {
@@ -419,9 +427,7 @@ export function registerAssistantControlRoutes(app: Express): void {
         pinned: 0,
       });
 
-      const owner = callerOf(res).sessionId;
-      const ownerRun = runHub.activeRuns().find(run => run.sessionId === owner);
-      if (!setDelegationLink(session.id, owner, ownerRun?.runId ?? null)) {
+      if (!setDelegationLink(session.id, callerId, ownerRun?.runId ?? null)) {
         deleteSession(session.id);
         return res.status(409).json({ error: '委派层级过深，无法继续分派' });
       }
@@ -438,7 +444,7 @@ export function registerAssistantControlRoutes(app: Express): void {
         onAccepted: () => {
           accepted = true;
           settle(true);
-          if (owner === ASSISTANT_SESSION_ID && ownerRun) trackDelegation(session.id);
+          if (callerId === ASSISTANT_SESSION_ID && ownerRun) trackDelegation(session.id);
         },
       }).then(outcome => {
         if (outcome.error) {

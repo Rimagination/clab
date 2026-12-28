@@ -4,8 +4,24 @@ import type { ResearchAttentionItem } from './research-queue.js';
 import type { WorkNotice } from './workbench.js';
 
 export type MobileWork = WorkNotice & { retry?: boolean };
+export type DeliveryChange = {
+  path: string;
+  kind: 'added' | 'edited' | 'deleted';
+  reverted: boolean;
+  diff?: string;
+  preview?: string;
+  fileId?: string;
+  mime?: string;
+  size?: number;
+  limited?: boolean;
+};
+export type DeliveryFile = { mime: string; data: string; name: string };
+export type DeliveryVersion = { id: string; number: number; status: ConnectProjectTask['run']['status']; startedAt: number };
 export type MobileTask = ConnectProjectTask & {
-  changes?: Array<{ path: string; kind: 'added' | 'edited' | 'deleted'; reverted: boolean; diff?: string; preview?: string }>;
+  changes?: DeliveryChange[];
+  versions?: DeliveryVersion[];
+  previousRunId?: string;
+  note?: string;
   resultTruncated?: boolean;
 };
 export interface MobileInbox {
@@ -18,5 +34,5 @@ export interface MobileInbox {
 }
 export const mobileWorkLabel = { question: '成员提问', failed: '执行失败', interrupted: '执行中断', queue: '发送队列已暂停' };
 export const mobileChangeLabel = { added: '新增', edited: '修改', deleted: '删除' };
-export const mobileTaskLabel = { running: '正在执行', review: '待验收', failed: '执行失败', accepted: '已验收' };
+export const mobileTaskLabel = { queued: '排队中', running: '正在执行', review: '待验收', failed: '执行失败', accepted: '已验收' };
 

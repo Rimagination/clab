@@ -105,7 +105,13 @@ const listen = async server => {
 const local = express();
 local.use(express.json());
 const pageHtml = readFileSync(join(web, 'index.html'), 'utf8').replace('<head>', '<head><script>window.__CLAB_REMOTE_CHAT__=true</script>');
+const delivered = [];
 const gate = createRemoteChat({ app: local, mobileReview, configPath: join(root, 'pair.json'), remotePort,
+  nativeProviders: { ios: async (target, live) => {
+    assert.ok(live());
+    delivered.push(target);
+    return 'sent';
+  } },
   getSession: db.getSession, hasActiveRun: id => runHub.activeRuns().some(run => run.sessionId === id),
   webReady: () => true, render: res => res.type('html').send(pageHtml), localToken: process.env.CLAB_LOCAL_TOKEN });
 
@@ -208,6 +214,18 @@ try {
   await button('仅允许这次').waitFor({ state: 'hidden' });
   assert.equal(actions[0].decision.behavior, 'allow');
   await modal.getByRole('textbox', { name: '答复' }).fill('第二项');
+  approve('desktop-resolved');
+  await button('仅允许这次').waitFor({ timeout: 5000 });
+  const answeredAt = Date.now();
+  const otherDevice = await fetch(base + '/api/permission-response', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-clab-token': process.env.CLAB_LOCAL_TOKEN },
+    body: JSON.stringify({ requestId: 'desktop-resolved', behavior: 'deny' }) });
+  assert.equal(otherDevice.status, 200);
+  await button('仅允许这次').waitFor({ state: 'hidden', timeout: 2000 });
+  const syncMs = Date.now() - answeredAt;
+  assert.ok(syncMs <= 2000, '手机端审批状态更新超过 2 秒');
+  assert.equal(await modal.getByRole('textbox', { name: '答复' }).inputValue(), '第二项');
+  console.log('✓ 桌面处理后手机前台自动移除审批，保留其他草稿，耗时', syncMs, 'ms');
   await button('答复成员').click();
   await modal.getByText('选择哪项？').waitFor({ state: 'hidden' });
   assert.match((await answer).answer, /第二项/);
@@ -235,6 +253,45 @@ try {
   assert.equal((await api(endpoint, answerDecision)).status, 409);
   console.log('✓ 主控决策答复已入原会话，同一决策不能重复答复');
   console.log('✓ RemoteChat 单次审批、答复成员、按轮处理失败、重试、查看变更及真实验收');
+
+  const target = { platform: 'ios', binding: 'b'.repeat(32), token: 'a'.repeat(64) };
+  assert.equal((await api(endpoint + '/push', target)).status, 403, 'browser cannot subscribe a native device');
+  const invite = await admin('/pair', 'POST', {});
+  const code = new URLSearchParams(new URL(invite.url).hash.slice(1)).get('pair');
+  const direct = (path, body, cookie) => fetch(remote + '/api/remote/' + path, {
+    method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json', Origin: remote, ...(cookie && { cookie }) },
+  });
+  const registration = await direct('pair', { name: 'native test', code, client: 'mobile' });
+  assert.equal(registration.status, 200);
+  const cookie = registration.headers.get('set-cookie').split(';')[0];
+  const register = body => direct('review/push', body, cookie);
+  assert.equal((await register({ ...target, token: 'bad' })).status, 400);
+  assert.equal((await register({ ...target, platform: 'android' })).status, 503);
+  assert.equal((await register(target)).status, 200);
+  assert.ok(!JSON.stringify(await admin('')).includes(target.token));
+  approve('race');
+  for (let i = 0; !delivered.length && i < 35; i++) await delay(100);
+  assert.deepEqual(delivered, [target]);
+  assert.equal((await register({ action: 'unsubscribe', binding: 'c'.repeat(32) })).status, 409);
+  assert.equal((await register({ action: 'unsubscribe', binding: target.binding })).status, 200);
+  const permission = (await api(endpoint)).data.permissions.find(p => p.requestId === 'race');
+  const allow = permission.options.find(o => o.kind === 'allow_once');
+  const desktop = () => fetch(base + '/api/permission-response', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-clab-token': process.env.CLAB_LOCAL_TOKEN },
+    body: JSON.stringify({ requestId: 'race', behavior: 'allow', optionId: allow.id }) });
+  const mobile = () => direct('review', { action: 'answer-permission', requestId: 'race',
+    sessionId: caller.id, optionId: allow.id }, cookie);
+  const responses = (await Promise.all([desktop(), mobile(), desktop()])).map(r => r.status);
+  assert.equal(responses.filter(s => s === 200).length, 1, JSON.stringify(responses));
+  assert.ok(responses.every(s => [200, 404, 409].includes(s)), JSON.stringify(responses));
+  assert.equal(actions.filter(item => item.id === 'race').length, 1);
+  const changes = await fetch(base + '/api/workbench/approval-changes', {
+    headers: { 'x-clab-token': process.env.CLAB_LOCAL_TOKEN } });
+  assert.ok((await changes.json()).closed.includes('race'));
+  assert.equal((await mobile()).status, 409);
+  await direct('logout', {}, cookie);
+  assert.equal((await register(target)).status, 401);
+  console.log('✓ 原生配对专属注册、通知投递、解除绑定、跨端同时审批仅生效一次及撤销');
   await pair({ workspace: true, sessionId: caller.id });
   assert.equal((await api(taskPath)).data.changes[0].diff, undefined);
   await pair({ workspace: true, sessionId: taskSession.id });

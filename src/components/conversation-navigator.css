@@ -1,0 +1,21 @@
+.tc-chat-find {
+  flex: none;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--tc-edge);
+  background: var(--td-bg-color-container);
+  color: var(--td-text-color-primary);
+}
+.tc-chat-find .tc-icon-btn { width: 32px; height: 32px; flex-shrink: 0; }
+.tc-chat-find .tc-input:focus-within, [data-conversation-files] .tc-input:focus-within {
+  border-color: var(--tc-edge-strong);
+  box-shadow: var(--tc-focus-shadow);
+}
+.tc-chat-find mark { color: var(--td-brand-color); background: var(--td-brand-color-light); }
+[data-chat-located] {
+  outline: 2px solid var(--td-brand-color);
+  outline-offset: 3px;
+  border-radius: var(--td-radius-medium);
+}
+@media (pointer: coarse) {
+  .tc-chat-find .tc-icon-btn { width: 44px; height: 44px; }
+}

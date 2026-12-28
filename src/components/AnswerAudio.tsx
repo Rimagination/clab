@@ -13,9 +13,10 @@ interface AudioProps {
   messageId: string;
   label: string;
   note?: string;
+  expanded?: boolean;
 }
 
-export function AnswerAudio({ source, label, note, messageId }: AudioProps) {
+export function AnswerAudio({ source, label, note, messageId, expanded = false }: AudioProps) {
   const { t } = useTranslation();
   const player = useRef<HTMLAudioElement>(null);
   const [load, setLoad] = useState(false);
@@ -31,7 +32,10 @@ export function AnswerAudio({ source, label, note, messageId }: AudioProps) {
   const url = chatFileUrl(messageId, source, 'audio');
   const failed = status === 'failed';
   const button = failed ? t('chat.answer.retryVideo') : t(playing ? 'chat.answer.audioPause' : 'chat.answer.audioPlay', { name });
-  const timestamp = mediaTime(time) + ' / ' + mediaTime(duration);
+  const elapsed = mediaTime(time);
+  const total = mediaTime(duration);
+  const timestamp = elapsed + ' / ' + total;
+  const notice = status !== 'ready' && <span role="status">{t(failed ? 'chat.answer.audioUnavailable' : 'chat.answer.audioLoading')}</span>;
 
   useEffect(() => {
     const element = player.current;
@@ -96,12 +100,11 @@ export function AnswerAudio({ source, label, note, messageId }: AudioProps) {
       {failed ? <RotateCw size={17} /> : playing ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
     </button>
     <div className="tc-audio-main">
-      <div className="tc-audio-header">
+      {!expanded && <div className="tc-audio-header">
         <span title={name}>{name}</span>
         <small>{format}</small>
-        {status === 'ready' ? <time>{timestamp}</time>
-          : <span role="status">{t(failed ? 'chat.answer.audioUnavailable' : 'chat.answer.audioLoading')}</span>}
-      </div>
+        {notice || <time>{timestamp}</time>}
+      </div>}
       <input className="tc-answer-video-progress" type="range" min={0} max={duration || 1} step="0.1"
         disabled={!duration || failed} value={time} aria-label={t('chat.answer.audioSeek', { name })} aria-valuetext={timestamp}
         style={{ '--video-progress': (duration ? time / duration * 100 : 0) + '%' } as CSSProperties}
@@ -110,14 +113,19 @@ export function AnswerAudio({ source, label, note, messageId }: AudioProps) {
           if (player.current) player.current.currentTime = value;
           setTime(value);
         }} />
+      {expanded && <div className="tc-audio-timing">
+        {notice || <><time>{elapsed}</time><time>{total}</time></>}
+      </div>}
     </div>
-    <button type="button" className="tc-act-btn" title={t('chat.answer.copyPath')} aria-label={t('chat.answer.copyPath')}
-      onClick={async () => {
-        if (await copyText(path)) MessagePlugin.success(t('chat.copy.done'));
-        else MessagePlugin.warning(t('chat.copy.failedClipboard'));
-      }}><Copy size={15} /></button>
-    <button type="button" className="tc-act-btn" disabled={saving} title={t('chat.answer.audioSave')}
-      aria-label={t('chat.answer.audioSave')} onClick={save}><Download size={16} /></button>
-    {note && <span className="tc-audio-note">{note}</span>}
+    {!expanded && <>
+      <button type="button" className="tc-act-btn" title={t('chat.answer.copyPath')} aria-label={t('chat.answer.copyPath')}
+        onClick={async () => {
+          if (await copyText(path)) MessagePlugin.success(t('chat.copy.done'));
+          else MessagePlugin.warning(t('chat.copy.failedClipboard'));
+        }}><Copy size={15} /></button>
+      <button type="button" className="tc-act-btn" disabled={saving} title={t('chat.answer.audioSave')}
+        aria-label={t('chat.answer.audioSave')} onClick={save}><Download size={16} /></button>
+      {note && <span className="tc-audio-note">{note}</span>}
+    </>}
   </div>;
 }

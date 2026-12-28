@@ -20,7 +20,7 @@ import { registry } from '../agents/registry.js';
 import type { PermissionMode } from '../agents/types.js';
 import { restoreSdkImages } from '../agents/adapters/sdkToolResults.js';
 import { runHub, isSessionWorkActive } from '../run-hub.js';
-import { gitWriting, sessionMoving } from '../workspace-activity.js';
+import { gitWriting, sessionMoving, updateLiveApprovals } from '../workspace-activity.js';
 import { isolateSession } from '../worktree-review.js';
 import { isProjectTaskSessionReserved } from '../project-task-runs.js';
 import { activeResearchSessionIds, resumeArchivedResearch } from '../research-queue.js';
@@ -40,7 +40,7 @@ import { ensureAssistantSession } from '../assistant-session.js';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
 import { ensureStarterGroup } from '../starter-group.js';
 import { chatVideoMime } from '../../shared/chat-video.js';
-import { LIBRARY_FILE_PREFIX, chatAudioMime, chatProseLines, citesChatDocument, documentExtension, localFileReferences } from '../../shared/chat-media.js';
+import { LIBRARY_FILE_PREFIX, answerFileReferences, chatAudioMime, chatProseLines, citesChatDocument, documentExtension, localFileReferences } from '../../shared/chat-media.js';
 import { getConversation } from '../library/store.js';
 import { localDraftId } from '../library/continuation.js';
 import { chatFileEndpoints, chatFileTarget, chatFilePath, type ChatFileTarget } from '../../shared/chat-files.js';
@@ -49,6 +49,7 @@ import { videoPreview } from '../video-preview.js';
 import { citesChatImage } from '../../shared/markdown-image.js';
 import { FS_ERROR_TEXT, listDir, readFileInside, resolveInside, type FsErrorCode } from '../fs.js';
 import { resolveLibraryImage, resolveMessageImage } from '../library/images.js';
+import { resolveAntigravityFile } from '../library/antigravity-file.js';
 import { readOfficePreview } from '../office-preview.js';
 import { messageProviderReceipts, messageSpeeds } from '../turn-records.js';
 import { deleteNativeConversation, NativeDeletionError, nativeDeletionInProgress, nativeDeletionOptions, sessionNativeIdentity } from '../native-conversation-delete.js';
@@ -65,7 +66,7 @@ function parseJsonColumn(raw: string | null | undefined): unknown {
 
 // Some ACP clients keep using their initial working directory in conversations without a project.
 // Match only the actual author's directory. Never promote the parent profile to a file root.
-function messageFileRoot(message: db.DbMessage, session: db.DbSession, file?: string) {
+function messageFileRoot(message: Pick<db.DbMessage, 'role' | 'author_agent_id'>, session: db.DbSession, file?: string) {
   if (session.cwd) return session.cwd;
   const author = message.author_agent_id ?? session.agent_id;
   if (message.role === 'assistant' && author && /^[\w-]+$/.test(author) && file && path.isAbsolute(file)) {
@@ -180,9 +181,14 @@ function fileContext(messageId: string, file?: string) {
     const root = project && path.isAbsolute(project) && !/^[\\/]{2}/.test(project) ? project : null;
     const text = row.segments?.flatMap(s => s.kind === 'text' ? [s.text] : []).join('\n\n').trim();
     const message = { role: row.role, content: text || row.content, session_id: localDraftId(conv.conv_key) } as const;
-    return { message, root, blocks: null, archive: conv };
+    const ownsAntigravityThread = conv.source === 'antigravity' ? (id: string) => conv.source_id === id : undefined;
+    return { message, root, blocks: null, archive: conv, ownsAntigravityThread };
   }
-  const message = db.getMessage(messageId);
+  const saved = db.getMessage(messageId);
+  const live = saved ? undefined : runHub.activeReply(messageId);
+  const message = saved ?? (live && {
+    role: 'assistant' as const, content: '', session_id: live.sessionId, author_agent_id: live.agentId,
+  });
   const session = message && db.getSession(message.session_id);
   if (!message || !session) return;
   const author = message.author_agent_id ?? session.agent_id;
@@ -195,8 +201,8 @@ function fileContext(messageId: string, file?: string) {
       !!db.default.prepare('SELECT 1 FROM local_conversation_links WHERE session_id=? AND native_key=?')
         .get(session.id, 'antigravity:' + id);
   } : undefined;
-  return { message, root: messageFileRoot(message, session, file), blocks: chatMessageBlocks(message, session),
-    projectless: !session.cwd,
+  return { message, root: messageFileRoot(message, session, file), blocks: saved ? chatMessageBlocks(saved, session) : live?.blocks,
+    live: !!live, desktopMessage: session.cwd ? undefined : saved,
     codex: author === 'codex', ownsAntigravityThread, archive: null };
 }
 
@@ -270,13 +276,13 @@ const PERMISSION_MODES = Object.keys(PERMISSION_MODE_LABEL);
  *
  * 返回 `undefined` = 这一项不动；返回 `null` = 清空（回到「没选过」）。
  */
-function permissionModeOf(raw: unknown): { error?: string; value?: string | null } {
+function permissionModeOf(raw: unknown): { error?: string; value?: PermissionMode | null } {
   if (raw === undefined) return {};
   if (raw === null || raw === '') return { value: null };
   if (typeof raw !== 'string' || !PERMISSION_MODES.includes(raw)) {
     return { error: `权限模式不合法：${JSON.stringify(raw)}（可选：${PERMISSION_MODES.join(' | ')}）` };
   }
-  return { value: raw };
+  return { value: raw as PermissionMode };
 }
 
 export function registerSessionRoutes(app: Express): void {
@@ -693,6 +699,7 @@ export function registerSessionRoutes(app: Express): void {
         return res.status(404).json({ error: "会话不存在" });
       }
 
+      if (modeCheck.value !== undefined) updateLiveApprovals(sessionId, modeCheck.value ?? 'default');
       res.json({ success: true, projectId: updates.project_id });
     } catch (error: any) {
       console.error("[Update Session] Error:", error);
@@ -920,12 +927,18 @@ export function registerSessionRoutes(app: Express): void {
     if (!context) return res.sendStatus(404);
     const { message, root, blocks } = context;
     const texts = replyTexts(message.content, blocks);
-    const cited = (message.role === 'assistant' || !!context.archive) && replyCitesFile(texts, blocks, target);
+    // A partially typed path or a filename mentioned in passing is not a live file grant.
+    const cited = context.live ? texts.some(text => {
+      for (const line of chatProseLines(text)) {
+        if (answerFileReferences(line, target.resolve).some(ref => ref.explicit && ref.file === file)) return true;
+      }
+      return false;
+    }) : (message.role === 'assistant' || !!context.archive) && replyCitesFile(texts, blocks, target);
     const dir = root && message.role === 'assistant' ? messageFileDirectory(root, texts, file) : root;
     if (kind === 'image') {
       const image = context.archive ? resolveLibraryImage(context.archive, message, source, dir)
         : resolveMessageImage(dir, context.codex, message, source, cited, context.ownsAntigravityThread)
-          ?? (context.projectless && cited ? desktopDelivery(context.message, target) : null);
+          ?? (context.desktopMessage && cited ? desktopDelivery(context.desktopMessage, target) : null);
       if (!image?.mime) return res.sendStatus(404);
       if (req.query.locate === '1') return res.set('Cache-Control', 'no-store').json(chatFileLocation(root, image.abs, message));
       res.set({
@@ -937,11 +950,14 @@ export function registerSessionRoutes(app: Express): void {
       return res.type(image.mime).sendFile(image.abs);
     }
 
-    if (!dir || !cited) return res.sendStatus(404);
+    if (!cited) return res.sendStatus(404);
     const document = kind === 'document';
     const audio = kind === 'audio';
     if (/^[A-Za-z]:\//.test(file) && !path.isAbsolute(file)) return res.sendStatus(403);
-    const resolved = resolveInside(dir, path.isAbsolute(file) ? path.relative(dir, file) : file);
+    const nativeFile = message.role === 'assistant' && context.ownsAntigravityThread
+      ? resolveAntigravityFile(file, context.ownsAntigravityThread) : null;
+    const resolved = nativeFile ?? (dir && resolveInside(dir, path.isAbsolute(file) ? path.relative(dir, file) : file));
+    if (!resolved) return res.sendStatus(404);
     if ('error' in resolved) return res.sendStatus(FS_STATUS[resolved.error]);
     const stat = fs.statSync(resolved.abs, { throwIfNoEntry: false });
     if (!stat?.isFile()) return res.sendStatus(404);

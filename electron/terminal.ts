@@ -225,6 +225,15 @@ export function pickShell(
 
 type NodePty = typeof import('node-pty');
 
+// node-pty 1.1's bundled ConPTY waits for another data event after kill()
+// before draining the reader. A quiet detached Claude client may never write
+// again. Use its own deferred disposal when available, scoped to this PTY.
+function drainClaudeReader(pty: import('node-pty').IPty) {
+  if (process.platform !== 'win32') return;
+  const agent = (pty as { _agent?: { _conoutSocketWorker?: { dispose?: () => void } } })._agent;
+  agent?._conoutSocketWorker?.dispose?.();
+}
+
 let ptyModule: NodePty | null | undefined;
 const requirePty = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
 
@@ -332,6 +341,16 @@ export class TerminalSession {
     return this.startPipe(cwd, gen, picked);
   }
 
+  // Only used by the local background-session adapter. Never pass a renderer
+  // command through here or fall back to a shell when the PTY is unavailable.
+  attachClaude(cwd: string, command: string, prefixArgs: string[], job: string) {
+    const pty = loadPty();
+    if (!pty || this.state.running || !path.isAbsolute(command) || !/^[\da-f]{8,32}$/i.test(job)) return false;
+    return this.startPty(pty, cwd, ++this.generation, {
+      id: 'claude-attach', command, args: [...prefixArgs, 'attach', job],
+    }).ok;
+  }
+
   private startPty(
     pty: NodePty,
     cwd: string,
@@ -355,6 +374,7 @@ export class TerminalSession {
       });
     } catch (e) {
       if (useConptyDll && /conpty\.dll/i.test(String(e))) return this.startPty(pty, cwd, gen, picked, false);
+      if (shellId === 'claude-attach') return { ok: false, error: '无法连接 Claude Code 终端' };
       // PTY 起不来（比如 ConPTY 被安全软件拦）就退管道版，别让标签点不动
       console.warn(`[Terminal] PTY 启动失败，降级为管道版：${(e as Error).message}`);
       return this.startPipe(cwd, gen, picked);
@@ -386,6 +406,7 @@ export class TerminalSession {
     });
     // 代次比对：旧进程的退出事件晚于新进程启动时，绝不能打到新进程头上
     proc.onExit(({ exitCode }) => {
+      if (shellId === 'claude-attach' && this.pty === proc) drainClaudeReader(proc);
       if (gen !== this.generation) return;
       this.finish(typeof exitCode === 'number' ? exitCode : null);
     });
@@ -513,6 +534,8 @@ export class TerminalSession {
         pty.kill();
       } catch {
         /* 已经退了 */
+      } finally {
+        if (this.state.shellId === 'claude-attach') drainClaudeReader(pty);
       }
       return;
     }

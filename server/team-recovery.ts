@@ -37,6 +37,7 @@ interface RequestOptions {
   controllerAgentId?: string;
   worktree?: boolean;
   reviewWorktrees?: boolean;
+  teamCheck?: import('./team-checks.js').TeamCheckScope;
   knowledgePicks?: string[];
 }
 interface State {

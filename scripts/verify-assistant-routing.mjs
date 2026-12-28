@@ -12,14 +12,17 @@ import { CLAB_CONTROL_BASE_PATH, CLAB_CONTROL_TOKEN_HEADER, CLAB_CONTROL_TOKEN_E
 process.env.CLAB_AUTO_REFLECT='0';
 process.env[CLAB_LOCAL_TOKEN_ENV]=randomUUID();
 const {app}=await import('../server/index.ts');
+const {runHub}=await import('../server/run-hub.ts');
 const {registry}=await import('../server/agents/registry.ts');
-const {quotaSource,quotaLeft}=await import('../server/assistant/routing.ts');
-const {assistantUsage,admitCall}=await import('../server/assistant/policy.ts');
-const {getSession,updateSession,getMessagesBySession}=await import('../server/db.ts');
+const {quotaSource,quotaLeft,permitMember}=await import('../server/assistant/routing.ts');
+const {saveProvider,bindProvider}=await import('../server/shared-providers.ts');
+const {assistantUsage,recordAssistantCall}=await import('../server/assistant/policy.ts');
+const {default:db,getSession,updateSession,getMessagesBySession}=await import('../server/db.ts');
 const {setAssistantControlHost,clabMcpServerSpec,deriveCallerToken}=await import('../server/assistant-control.ts');
 const {ensureAssistantSession,setAssistantSessionModel}=await import('../server/assistant-session.ts');
 const {assistantTaskIds}=await import('../server/assistant/session-links.ts');
 const ids=['opencode','codex','workbuddy','qoder','antigravity'];
+const originalGet=registry.get.bind(registry);
 const rows=ids.map(id=>registry.get(id)).map(a=>({...a,status:{...a.status,availability:'ready',installed:true}}));
 registry.list=()=>rows;
 registry.get=id=>rows.find(a=>a.id===id);
@@ -74,20 +77,24 @@ async function turn(message,permissionMode,expected){
     assert.match(out,/"type":"run_end"[^\r\n]+"status":"ok"/);
     assert.equal(getSession(owner).agent_id,'opencode');
     assert.equal(getSession(owner).model,'fixture/model');
-  } else assert.match(out,/权限|额度|未授权|上限|已关闭助理委派|次数已用完/);
+  } else assert.match(out,/权限|额度|未授权|已关闭助理委派/);
 }
-async function createTask(agentId,parent,expected=200) {
+async function submitTask(agentId,parent,title,message) {
   const control=parent ? {[CLAB_CALLER_SESSION_HEADER]:parent,[CLAB_CONTROL_TOKEN_HEADER]:deriveCallerToken(parent)}
     : {[CLAB_CONTROL_TOKEN_HEADER]:clabMcpServerSpec().secretEnv[CLAB_CONTROL_TOKEN_ENV]};
   const r=await fetch(base+CLAB_CONTROL_BASE_PATH+'/sessions',{method:'POST',headers:{...headers,...control},
-    body:JSON.stringify({agentId,title:'测试分派',permissionMode:'bypassPermissions'})});
-  const result=await r.json();
-  assert.equal(r.status,expected,result.error);
-  return expected===200 ? getSession(result.session.id) : undefined;
+    body:JSON.stringify({agentId,title,message,permissionMode:'bypassPermissions'})});
+  return {status:r.status,result:await r.json()};
+}
+async function createTask(agentId,parent,expected=200,title='测试分派') {
+  const {status,result}=await submitTask(agentId,parent,title);
+  assert.equal(status,expected,result.error);
+  return expected===200 ? getSession(result.session.id) : result.error;
 }
 try {
   const initial=await request(settings);
   assert.equal('permission' in initial.policy,false);
+  assert.ok(!('daily' in initial.policy) && !('limits' in initial.policy));
   await turn('检查文件','plan',null);
   assert.equal((await createTask('codex')).permission_mode,'plan','unconfigured assistant inherits the composer');
   const policy={...initial.policy,auto:true,delegate:true,allowApi:false,agents:ids};
@@ -107,6 +114,33 @@ try {
   updateSession(owner,{permission_mode:'bypassPermissions'});
   const grandchild=await createTask('workbuddy',child.id);
   assert.equal(grandchild.permission_mode,'bypassPermissions','new delegations follow the composer');
+  await request(settings,{...policy,agents:['opencode','codex','workbuddy']});
+  const branch=await createTask('auto',child.id);
+  assert.equal(branch.agent_id,'workbuddy','automatic routing must skip both the caller and its controller');
+  const tasksBeforeLoop=assistantTaskIds(), usageBeforeLoop=assistantUsage();
+  assert.match(await createTask('auto',branch.id,409),/派回/);
+  assert.match(await createTask('auto',child.id,409,'@opencode 继续分派'),/派回/);
+  assert.deepEqual(assistantTaskIds(),tasksBeforeLoop);
+  assert.deepEqual(assistantUsage(),usageBeforeLoop);
+  const beginRun=()=>{
+    const runId=randomUUID();
+    runHub.create(runId,'bypassPermissions');
+    runHub.publish({type:'run_start',runId,seq:1,sessionId:child.id,agentId:'codex'});
+    return ()=>runHub.publish({type:'run_end',runId,seq:2,status:'ok'});
+  };
+  const finish=beginRun();
+  const repeat=title=>submitTask('auto',child.id,title,'检查摘要');
+  const concurrent=await Promise.all([repeat('任务一'),repeat('重复任务')]);
+  assert.deepEqual(concurrent.map(r=>r.status).sort(),[200,409]);
+  assert.match(concurrent.find(r=>r.status===409).result.error,/已自动分派相同任务/);
+  assert.equal(assistantTaskIds().length,tasksBeforeLoop.length+1);
+  assert.equal((await createTask('auto',child.id,200,'独立任务')).agent_id,'workbuddy');
+  finish();
+  const finishNext=beginRun();
+  assert.equal((await repeat('新一轮')).status,200);
+  finishNext();
+  await request(settings,policy);
+  console.log('PASS delegation cycles blocked, concurrent duplicates stopped, separate tasks and later turns unaffected');
   await request('/api/chat',{sessionId:child.id,backgroundTurn:true,message:'重新执行',permissionMode:'plan'});
   assert.equal(calls.at(-1).permissionMode,'bypassPermissions');
   assert.equal(getSession(child.id).permission_mode,'bypassPermissions');
@@ -135,12 +169,26 @@ try {
   await turn('修复这个 bug','plan',null);
   await request(settings,{...policy,delegate:false});
   await turn('@codex 写代码','default',null);
-  await request(settings,{...policy,agents:['opencode','workbuddy'],limits:{opencode:1}});
-  await turn('@opencode 测试','default',null);
-  await request(settings,{...policy,daily:assistantUsage().total+1});
+  const prior=assistantUsage();
+  const legacy={...policy,agents:['opencode','workbuddy'],daily:1,limits:{opencode:1,workbuddy:1,retired:1}};
+  const clean=await request(settings,legacy);
+  assert.ok(!('daily' in clean.policy) && !('limits' in clean.policy));
+  db.prepare('UPDATE assistant_routing SET config=? WHERE id=1').run(JSON.stringify(legacy));
+  await import('../server/assistant/policy.ts?upgrade');
+  assert.deepEqual((await request(settings)).policy,clean.policy,'upgrading old settings only removes obsolete fields');
+  assert.deepEqual(assistantUsage(),prior,'upgrading preserves call history');
+  await turn('@opencode 测试','default','opencode');
   await turn('你好','default','opencode');
-  await turn('你好','default',null);
-  assert.throws(()=>admitCall(randomUUID(),'workbuddy','review'),/用完/);
+  await turn('@workbuddy 撰写摘要','default','workbuddy');
+  recordAssistantCall(randomUUID(),'workbuddy','review');
+  const stats=JSON.parse(await request(settings+'?refresh=1'));
+  assert.equal(stats.used,prior.total+4);
+  for (const id of legacy.agents) {
+    const row=stats.agents.find(a=>a.id===id);
+    assert.equal(row.used,prior.byAgent.get(id)+2);
+    assert.equal(row.remaining,amounts[id],'quota comes from the provider, independently of usage');
+  }
+  console.log('PASS old call caps removed, usage retained and counted, missing quota stays unknown');
   const before=assistantUsage().total;
   await request('/api/chat',{sessionId:owner,message:'我的跟进',permissionMode:'default'});
   assert.equal(assistantUsage().total,before);
@@ -180,6 +228,53 @@ try {
     assert.equal(retryNeedsReview(reply.blocks,[{name:'write'}]),true);
   }
   console.log('PASS contextual SQL, explicit delegate isolation, controller history and reserve rejection before dispatch');
-  console.log('PASS controller identity, four modes, child permissions, quota routing, daily limits, private context and local commands');
+  const makeProvider=name=>saveProvider({name,protocol:'anthropic-messages',model:'fixture/model',
+    baseUrl:'https://fixture.example',key:'private-routing-fixture'});
+  const service=makeProvider('shared fixture');
+  for (const id of ['zcode','claude']) {
+    const agent=originalGet(id);
+    rows.push({...agent,status:{...agent.status,availability:'ready',installed:true}});
+    bindProvider(id,service.id,'fixture/model');
+  }
+  setAssistantSessionModel(getSession(owner),{agentId:'zcode',model:'fixture/model'});
+  const restricted={...policy,agents:['codex','claude']};
+  const view=await request(settings,restricted);
+  assert.doesNotMatch(JSON.stringify(view),/private-routing-fixture/);
+  const route=view.agents.find(a=>a.id==='zcode').apiRoute;
+  assert.equal(route,'shared:'+service.id);
+  const prompt='帮我处理';
+  const start=assistantUsage().total;
+  const beforeZCode=calls.length;
+  const ask=(options={})=>request('/api/chat',{sessionId:owner,agentId:'zcode',message:prompt,
+    permissionMode:'bypassPermissions',...options});
+  assert.match(await ask(),/ZCode 尚未获准使用共享 API，请勾选该成员并保存/);
+  const failed=getMessagesBySession(owner).at(-1);
+  assert.equal(retryNeedsReview(failed.blocks,failed.tool_calls),false);
+  assert.equal(calls.length,beforeZCode);
+  assert.equal(assistantUsage().total,start);
+  const scoped={...restricted,agents:['zcode','claude'],apiGrants:{zcode:route}};
+  await request(settings,{...scoped,apiGrants:{zcode:'direct'}},400);
+  await request(settings,{...restricted,apiGrants:scoped.apiGrants},400);
+  await request(settings,{...scoped,allowUnknown:false});
+  assert.match(permitMember('zcode','default'),/额度未知/);
+  await request(settings,scoped);
+  assert.equal((await request(settings)).policy.allowApi,false);
+  assert.match(permitMember('claude','default',true),/共享 API/);
+  assert.equal(permitMember('zcode','default',true),undefined);
+  await ask({regenerate:true,replaceMessageId:failed.id});
+  assert.equal(calls.length,beforeZCode+1);
+  assert.equal(calls.at(-1).id,'zcode');
+  assert.equal(calls.at(-1).model,'fixture/model');
+  assert.equal(assistantUsage().total,start+1);
+  await request(settings,{...scoped,auto:false,daily:1,limits:{zcode:1}});
+  assert.equal(permitMember('zcode','default'),undefined);
+  bindProvider('zcode',makeProvider('replacement').id,'fixture/model');
+  assert.match(permitMember('zcode','default'),/共享 API/);
+  await request(settings,scoped,400);
+  await request(settings,{...restricted,allowApi:true});
+  assert.match(permitMember('zcode','default'),/未授权，请勾选/);
+  assert.equal(permitMember('claude','default',true),undefined);
+  console.log('PASS ZCode shared API consent, scoped retry, quota checks, rebinding and legacy API settings');
+  console.log('PASS controller identity, four modes, child permissions, quota routing, private context and local commands');
 } finally {server.close();server.closeAllConnections();}
 process.exit(0);

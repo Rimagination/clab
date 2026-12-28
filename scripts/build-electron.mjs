@@ -23,8 +23,8 @@ const OUT_DIR = 'dist-electron';
 await rm(OUT_DIR, { recursive: true, force: true });
 await mkdir(OUT_DIR, { recursive: true });
 
-// App-only updates cannot add files to app.asar.unpacked. Bundle the
-// local, dependency-free usage worker into both server entry points.
+// Keep the local usage worker inside both server entry points so changes
+// to it don't require a second payload or affect older ASAR-only updaters.
 const usageWorker = await build({
   entryPoints: ['server/library/usage-import.ts'],
   bundle: true, platform: 'node', target: 'node22', format: 'cjs', write: false,

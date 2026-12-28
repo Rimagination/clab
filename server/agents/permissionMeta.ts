@@ -9,7 +9,8 @@
  * 遍历所有 Provider）；toolName 同理。可信来源只有事件流本身：
  *
  *   适配器 yield permission_request ──▶ RunProjector.push 在这里记一条
- *   POST /api/permission-response ──▶ takePendingPermissionMeta 取走落库
+ *   POST /api/permission-response ──▶ resolvePermissionOnce 认领并投递
+ *   仅实际接收答复的 Agent 与元数据匹配时，路由才允许保存持久授权。
  *
  * 单聊、群聊、工作流三条路径全部经过 RunProjector，所以这里是最唯一的
  * 收口点，不需要在每个泵里各记一遍。
@@ -24,13 +25,14 @@
  *
  * 生命周期：permission_request 事件发出时记入，答复被认领（或超时/收尾）
  * 时由路由层取走。为防「永远没人认领」的泄漏，表有硬上限，超限丢最旧的 ——
- * 一条待授权最多活 5 分钟（SDK/CLI 的超时兜底），512 条远超任何真实并发。
+ * 有明确期限的请求遵从适配器期限，ACP 等无独立超时的请求随本轮结束而失效。
  */
 
 import type { PermissionOption } from '../../shared/permissions.js';
 
 export interface PendingPermissionMeta {
   requestId: string;
+  runId?: string;
   agentId: string;
   toolName: string;
   sessionId: string;
@@ -52,6 +54,40 @@ export interface PendingPermissionMeta {
 
 const MAX_ENTRIES = 512;
 const pending = new Map<string, PendingPermissionMeta>();
+// A terminal receipt survives late clicks and stream replays from other devices.
+// Keep only IDs, never commands, choices or user data. Provider IDs are unique.
+const closed = new Set<string>();
+let version = 0;
+export function permissionVersion() { return version; }
+export function closedPermissionIds() { return [...closed]; }
+
+function expired(meta: PendingPermissionMeta, now: number) {
+  if (meta.expiresAt !== undefined) return now >= meta.expiresAt;
+  // Only unscoped legacy requests need a fallback timeout. ACP keeps waiting for the host reply.
+  return !meta.runId && now >= meta.at + 5 * 60_000;
+}
+
+function closePermission(key: string) {
+  pending.delete(key);
+  closed.add(key);
+  if (closed.size > MAX_ENTRIES) closed.delete(closed.values().next().value!);
+  version++;
+}
+
+export function closeRunPermissions(runId: string) {
+  for (const [key, meta] of pending) if (meta.runId === runId) closePermission(key);
+}
+
+export function resolvePermissionOnce(requestId: string, deliver: () => string | null) {
+  const key = requestId.trim();
+  if (closed.has(key)) return null;
+  const meta = pending.get(key);
+  // Provider resolution is synchronous. Never grant an expired request, or save
+  // a persistent choice if the provider no longer has the original request.
+  const hit = meta && expired(meta, Date.now()) ? null : deliver();
+  if (meta || hit) closePermission(key);
+  return hit;
+}
 
 /**
  * A228：待授权登记的观察钩子（可选）。index.ts 启动时挂上远程审批的外发。
@@ -71,7 +107,7 @@ export function setPendingPermissionObserver(fn: ((meta: PendingPermissionMeta) 
  * 记入一条待授权元数据。同一 requestId 重复到达（理论不该发生）以最新为准。
  */
 export function recordPendingPermissionMeta(meta: PendingPermissionMeta): void {
-  if (!meta.requestId || !meta.agentId || !meta.toolName) return;
+  if (!meta.requestId || !meta.agentId || !meta.toolName || closed.has(meta.requestId)) return;
   // Map 保持插入序：超限时淘汰最旧的一条（最先插入且仍存在的那个键）
   while (pending.size >= MAX_ENTRIES) {
     const oldest = pending.keys().next().value;
@@ -79,6 +115,7 @@ export function recordPendingPermissionMeta(meta: PendingPermissionMeta): void {
     pending.delete(oldest);
   }
   pending.set(meta.requestId, { ...meta });
+  version++;
   try {
     observer?.(pending.get(meta.requestId)!);
   } catch {
@@ -87,7 +124,7 @@ export function recordPendingPermissionMeta(meta: PendingPermissionMeta): void {
 }
 
 /**
- * 取走（读 + 删）。落库或清理都走这一个口，保证一条元数据至多被消费一次。
+ * 只移除元数据，供夹具清理使用。真实答复必须经过 resolvePermissionOnce。
  */
 export function takePendingPermissionMeta(requestId: string): PendingPermissionMeta | undefined {
   const key = requestId?.trim();
@@ -104,10 +141,12 @@ export function peekPendingPermissionMeta(requestId: string): PendingPermissionM
 }
 
 export function listPendingPermissionMeta(now = Date.now()): PendingPermissionMeta[] {
-  return [...pending.values()].filter(meta => now < (meta.expiresAt ?? meta.at + 5 * 60_000));
+  return [...pending.values()].filter(meta => !expired(meta, now));
 }
 
 /** 测试钩子（照 registry / permissionStore 的先例） */
 export function __resetPermissionMetaForTests(): void {
   pending.clear();
+  closed.clear();
+  version++;
 }

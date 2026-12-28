@@ -5,45 +5,55 @@ import { useTranslation } from '../i18n';
 import { findSenderTextarea } from '../senderEdit';
 
 export function usePromptSuggestion(sessionId: string | undefined, runId: string | undefined,
-  model: string, available: boolean) {
+  model: string, available: boolean, empty: boolean) {
   const [offer, setOffer] = useState<{ runId: string; model: string; text: string }>();
+  const [hidden, setHidden] = useState(false);
   const handled = useRef<string>();
   const pending = useRef<AbortController>();
-  const dismiss = () => {
-    pending.current?.abort();
-    handled.current = runId;
-    setOffer(undefined);
-  };
+
+  // The one-use prediction belongs to the turn, not to a particular draft.
+  useEffect(() => {
+    if (!sessionId || !runId) return;
+    const discard = () => {
+      pending.current?.abort();
+      handled.current = runId;
+      setOffer(undefined);
+    };
+    if (!available) { discard(); return; }
+    window.addEventListener('clab:prompt-suggestions-changed', discard);
+    return () => {
+      pending.current?.abort();
+      pending.current = undefined;
+      window.removeEventListener('clab:prompt-suggestions-changed', discard);
+      setOffer(undefined);
+      setHidden(false);
+    };
+  }, [sessionId, runId, model, available]);
 
   useEffect(() => {
-    if (!sessionId || !runId || handled.current === runId) return;
-    if (!available) { dismiss(); return; }
-    const controller = new AbortController();
-    pending.current = controller;
+    if (!empty) { setHidden(false); return; }
+    if (!available || !sessionId || !runId || handled.current === runId) return;
     // Let the sender clear its submitted draft and skip a StrictMode setup/cleanup cycle.
     const timer = window.setTimeout(async () => {
-      if (controller.signal.aborted || handled.current === runId) return;
+      if (handled.current === runId) return;
+      const controller = new AbortController();
+      pending.current = controller;
       handled.current = runId;
       try {
         const path = `/api/sessions/${encodeURIComponent(sessionId)}/prompt-suggestion/${encodeURIComponent(runId)}`;
         const result = await api.post(path, { signal: controller.signal });
         const text = result.ok && (await result.json()).text;
-        if (!controller.signal.aborted && typeof text === 'string' && text && (findSenderTextarea()?.value ?? '') === '') {
+        if (!controller.signal.aborted && typeof text === 'string' && text) {
           setOffer({ runId, model, text });
         }
       } catch { /* Suggestions are optional. */ }
     }, 100);
-    window.addEventListener('clab:prompt-suggestions-changed', dismiss);
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-      pending.current = undefined;
-      window.removeEventListener('clab:prompt-suggestions-changed', dismiss);
-      setOffer(undefined);
-    };
-  }, [sessionId, runId, model, available]);
+    // Editing can defer the initial request, but must not cancel one already in flight.
+    return () => clearTimeout(timer);
+  }, [sessionId, runId, model, available, empty]);
 
-  return { text: available && offer && offer.runId === runId && offer.model === model ? offer.text : undefined, dismiss };
+  const visible = available && empty && !hidden && offer?.runId === runId && offer?.model === model;
+  return { text: visible ? offer?.text : undefined, dismiss: () => setHidden(true) };
 }
 
 export function PromptSuggestion({ text, accept }: { text: string; accept: () => void }) {

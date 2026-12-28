@@ -8,7 +8,8 @@ import { encodePatch, reconstructCode, selectPayload } from '../shared/update-co
 import { canonicalManifestBody, evaluateManifest, sha512Base64 } from '../shared/update-manifest.js';
 import type { UpdateManifest } from '../shared/update.js';
 import { decideBootOutcome } from '../electron/updater/boot-outcome.js';
-import { fetchManifest, stageCode, downloadAsset } from '../electron/updater/transfer.js';
+import { updateVersion, windowsVersion } from '../shared/windows-version.mjs';
+import { fetchManifest, stagePayload, downloadAsset } from '../electron/updater/transfer.js';
 
 const dir = await mkdtemp(join(tmpdir(), 'clab-delta-test-'));
 const file = (name: string) => join(dir, name);
@@ -39,10 +40,16 @@ const originalFetch = globalThis.fetch;
 const empty = () => {};
 const base = file('base.asar');
 const target = file('ready.download');
-const run = () => stageCode(dir, target, base, current, patch, empty, empty);
+const run = () => stagePayload(dir, target, base, current.assets.asar, current.delivery!, patch, empty, empty);
 const ok = (buffer: Buffer) => new Response(new Uint8Array(buffer));
 const failure = (code: string) => (e: unknown) => (e as { code?: string }).code === code;
 try {
+  const revision = signed({ version: updateVersion('0.2.2.1') });
+  assert.equal(revision.version, '0.2.2+win.1');
+  assert.equal(windowsVersion(revision.version), '0.2.2.1');
+  assert.equal(windowsVersion('0.2.3-beta.1'), '0.2.3-beta.1');
+  assert.equal(evaluateManifest(revision, { ...opts, currentVersion: '0.2.2' }).status, 'available');
+  assert.equal(evaluateManifest(revision, { ...opts, currentVersion: updateVersion('0.2.2.1'), currentBuild: 2 }).status, 'latest');
   assert.equal(evaluateManifest(current, opts).status, 'available');
   assert.equal(evaluateManifest(current, { ...opts, currentBuild: 2 }).status, 'latest');
   assert.equal(evaluateManifest(current, { ...opts, currentBuild: 3 }).status, 'latest');
@@ -65,8 +72,13 @@ try {
   assert.equal(calls, 1);
   globalThis.fetch = async () => ok(Buffer.alloc(512 * 1024 + 1));
   await assert.rejects(fetchManifest(host + 'latest.json'), failure('manifest-invalid'));
-  globalThis.fetch = async url => String(url).endsWith('latest-v2.json') ? new Response(null, { status: 404 }) : Response.json(current);
+  const urls: string[] = [];
+  globalThis.fetch = async url => {
+    urls.push(String(url));
+    return String(url).endsWith('latest.json') ? Response.json(current) : new Response(null, { status: 404 });
+  };
   assert.deepEqual(await fetchManifest(host + 'latest.json'), current);
+  assert.deepEqual(urls, ['latest-v3.json', 'latest-v2.json', 'latest.json'].map(name => host + name));
   const split = Math.floor(bytes.length / 3);
   globalThis.fetch = async () => ok(bytes.subarray(0, split));
   await assert.rejects(run, failure('network'));

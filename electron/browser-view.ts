@@ -42,7 +42,7 @@ import path from 'node:path';
 import { clampCaptureRect, type DesignElementPick } from '../shared/design-mode.js';
 import { LEGACY_PASTED_IMAGE_DIRECTORY } from '../shared/pasted-image.js';
 import { refreshCdpDescriptor } from './cdp.js';
-import { createChatPreviewSession, type ChatPreview } from './chat-file.js';
+import { createChatPreviewSession, samePreview, type ChatPreview } from './chat-file.js';
 import { randomUUID } from 'node:crypto';
 import { PREVIEW_TAB_LIMIT, type PreviewFrame, type PreviewTab } from '../shared/browser-tabs.js';
 
@@ -53,6 +53,7 @@ export const BROWSER_PARTITION = 'persist:browser';
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:']);
 
 export interface BrowserNavState {
+  workspaceId?: string;
   localFile?: string;
   tabs?: PreviewTab[];
   activeTab?: string;
@@ -327,6 +328,7 @@ export class BrowserPanel {
   private visible = false;
   /** 渲染进程可见性意图：视图还没建出来时也要记住，建好那一刻就要对上 */
   private wantVisible = false;
+  private covered = false;
   private lastState: BrowserNavState = { ...EMPTY_STATE };
   private workspace?: string;
   private tabs: DesktopTab[] = [blank()];
@@ -380,7 +382,7 @@ export class BrowserPanel {
     // A second click reuses the tab, unless the agent has rewritten the file.
     const previous = this.tabs.find(t => t.file?.key === file.key);
     if (previous?.file && previous.view && !previous.view.webContents.isDestroyed()
-      && Buffer.compare(previous.file.data, file.data) === 0) {
+      && samePreview(previous.file, file)) {
       this.activate(previous);
       return previous.ready ?? false;
     }
@@ -483,10 +485,7 @@ export class BrowserPanel {
     });
 
     const wc = view.webContents;
-    if (preview) {
-      wc.once('destroyed', preview.dispose);
-      wc.on('will-attach-webview', event => event.preventDefault());
-    }
+    preview?.attach(wc);
     tab.view = view;
     wc.on('before-mouse-event', (_e, mouse) => {
       if (this.recording?.id !== tab.id || mouse.type !== 'mouseDown') return;
@@ -599,9 +598,16 @@ export class BrowserPanel {
     }
   }
 
+  // A native view sits above even a modal <dialog>. Keep the latest requested
+  // visibility while the main window is asking for a decision.
+  setCovered(covered: boolean): void {
+    this.covered = covered;
+    if (this.wantVisible) this.setVisible(true);
+  }
+
   setVisible(next: boolean): void {
     this.wantVisible = next;
-    if (!next) {
+    if (!next || this.covered) {
       if (this.view) this.view.setVisible(false);
       this.visible = false;
       return;
@@ -736,7 +742,7 @@ export class BrowserPanel {
   }
 
   getState(): BrowserNavState {
-    const tabs = { tabs:this.snapshot(), activeTab:this.active.id };
+    const tabs = { tabs:this.snapshot(), activeTab:this.active.id, workspaceId:this.workspace };
     if (!this.view || this.view.webContents.isDestroyed()) return { ...EMPTY_STATE, ...tabs };
     const wc = this.view.webContents;
     const next: BrowserNavState = {

@@ -478,6 +478,8 @@ export type ThemePreference = Theme | 'system';
  */
 export interface PermissionRequest {
   requestId: string;
+  /** Permission in effect when this tool asked for approval. */
+  permissionMode?: PermissionMode;
   toolUseId: string;
   toolName: string;
   input: Record<string, unknown>;

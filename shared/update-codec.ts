@@ -4,7 +4,7 @@ import fs, { createReadStream, createWriteStream } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { join } from 'node:path';
-import type { CodeDigest, UpdateDelivery, UpdateAsset, DeltaAsset } from './update.js';
+import type { CodeDigest, PayloadSet, UpdateAsset, DeltaAsset } from './update.js';
 import { MAX_CODE_BYTES } from './update.js';
 
 // Electron treats paths ending in .asar as directories. Only open the installed
@@ -22,25 +22,60 @@ export async function digestFile(path: string): Promise<CodeDigest> {
   return { size, sha512: hash.digest('base64') };
 }
 
-export async function unpackedFingerprint(root: string): Promise<string> {
+// CLU1: sorted depth-first files, each encoded as two uint32 LE lengths
+// (UTF-8 relative name, file), then name and content. No timestamps or links.
+// Check and materialise use the same stream. A check never writes a snapshot.
+export async function scanUnpacked(root: string, output?: string) {
   const digest = createHash('sha512');
-  async function visit(prefix: string) {
+  const archive = createHash('sha512');
+  let size = 0;
+  async function* visit(prefix: string): AsyncGenerator<Buffer> {
+    if (!prefix) yield Buffer.from('CLU1');
     const entries = await raw.promises.readdir(join(root, prefix), { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
       const name = prefix + entry.name;
-      if (entry.isDirectory()) await visit(name + '/');
+      if (entry.isDirectory()) yield* visit(name + '/');
       else if (entry.isFile()) {
-        const file = await digestFile(join(root, name));
-        digest.update(JSON.stringify([name, file.size, file.sha512]) + '\n');
+        const path = join(root, name);
+        const stat = await raw.promises.lstat(path);
+        const bytes = Buffer.from(name);
+        if (!stat.isFile() || stat.size > MAX_CODE_BYTES || bytes.length > 4096) throw new Error('包外文件无效');
+        const header = Buffer.alloc(8);
+        header.writeUInt32LE(bytes.length);
+        header.writeUInt32LE(stat.size, 4);
+        yield header;
+        yield bytes;
+        const hash = createHash('sha512');
+        let length = 0;
+        for await (const chunk of raw.createReadStream(path)) {
+          length += chunk.length;
+          hash.update(chunk);
+          yield chunk;
+        }
+        if (length !== stat.size) throw new Error('读取期间包外文件已改变');
+        digest.update(JSON.stringify([name, length, hash.digest('base64')]) + '\n');
       } else throw new Error('安装目录包含不支持的链接或特殊文件');
     }
   }
   if (!(await raw.promises.lstat(root)).isDirectory()) throw new Error('缺少安装依赖目录');
-  await visit('');
-  return digest.digest('base64');
+  async function* snapshot() {
+    for await (const block of visit('')) {
+      size += block.length;
+      if (size > MAX_CODE_BYTES) throw new Error('包外文件总体积超出限制');
+      archive.update(block);
+      yield block;
+    }
+  }
+  if (output) await pipeline(snapshot(), createWriteStream(output, { flags: 'wx', mode: 0o600 }));
+  else for await (const _ of snapshot()) { /* 只计算摘要 */ }
+  return { fingerprint: digest.digest('base64'), digest: { size, sha512: archive.digest('base64') } };
 }
 
-export function selectPayload(delivery: UpdateDelivery, base?: CodeDigest): UpdateAsset | DeltaAsset {
+export async function unpackedFingerprint(root: string): Promise<string> {
+  return (await scanUnpacked(root)).fingerprint;
+}
+
+export function selectPayload(delivery: PayloadSet, base?: CodeDigest): UpdateAsset | DeltaAsset {
   const patch = delivery.deltas.find(d => d.base.sha512 === base?.sha512 && d.base.size === base.size);
   return patch && patch.size < delivery.compressed.size ? patch : delivery.compressed;
 }

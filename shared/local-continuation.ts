@@ -1,3 +1,5 @@
+import type { NativeActivity } from './native-activity.js';
+
 export interface LocalContinuation {
   key: string;
   draftId: string;
@@ -7,6 +9,7 @@ export interface LocalContinuation {
   cwd: string;
   missingCwd: boolean;
   native: boolean;
+  active?: NativeActivity;
   nativePermission?: string;
   antigravityDesktop?: boolean;
 }

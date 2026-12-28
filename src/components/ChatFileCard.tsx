@@ -1,10 +1,12 @@
 import { useEffect, useImperativeHandle, useState, type MouseEvent, type Ref } from 'react';
-import { Film, Music2, Code2, Command, Copy, Ellipsis, ExternalLink, FileArchive, FileCode2, FileImage, FileSpreadsheet,
+import { Download, Film, Music2, Code2, Command, Copy, Ellipsis, ExternalLink, FileArchive, FileCode2, FileImage, FileSpreadsheet,
   FileText, FolderOpen, Image as Picture, Link2, Monitor, Plus, Presentation, Save, Share2, SquareArrowOutUpRight } from 'lucide-react';
 import { Dialog, MessagePlugin } from 'tdesign-react';
 import { AttachmentViewer, useAttachmentMenu } from './AttachmentMenu';
 import { AnswerAudio } from './AnswerAudio';
 import { AnswerVideo } from './AnswerVideo';
+import { FeatureDialog } from './FeatureDialog';
+import { CompactButton } from './CompactButton';
 import { chatLocalFile } from '../../shared/chat-media';
 import { chatFileUrl } from '../../shared/chat-files';
 import type { ExternalEditorBridge, ExternalEditorOption } from '../../shared/external-editor';
@@ -44,11 +46,12 @@ export function ChatMedia({ messageId, source, label, note }: {
   return <ChatFileCard item={item} messageId={messageId} player={{ note }} />;
 }
 
-export function ChatFileCard({ item, messageId, compact, inlineRef, player }: {
+export function ChatFileCard({ item, messageId, compact, inlineRef, player, shelf }: {
+  shelf?: { path: string; close: () => void; writable: boolean };
   item: Resource; messageId?: string; compact?: boolean; inlineRef?: Ref<InlineFileLink>;
   player?: { note?: string };
 }) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   const [state, setState] = useState<'ready' | 'opening' | 'saving' | 'failed'>('ready');
   const [menu, setMenu] = useState<{ x: number; y: number; more?: boolean; line?: number }>();
   const imageMenu = useAttachmentMenu();
@@ -64,7 +67,7 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player }: {
   const image = item.kind === 'image';
   const html = /^HTML?$/.test(item.format ?? '');
   const code = item.kind === 'code';
-  const textPreview = !!native && /^(?:TXT|MD|MARKDOWN|TEX|LOG|JSONL?|GEOJSON|GPX|KML)$/i.test(item.format ?? '');
+  const textPreview = !!native && /^(?:TXT|MD|MARKDOWN|TEX|LOG|JSONL?|XML|GEOJSON|GPX|KML)$/i.test(item.format ?? '');
   const audio = item.kind === 'audio';
   const video = item.kind === 'video';
   const systemDocument = !!native && /^(?:PDF|DOCX?|XLSX?|PPTX?|OD[TPS]|RTF|CSV|TSV|EPUB|PAGES|NUMBERS|MOV|AVI|MKV|WMV|FLV|TIFF?|HEIC)$/i.test(item.format ?? '');
@@ -82,6 +85,7 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player }: {
     const response = await api.get(url + '&locate=1');
     if (!response.ok) throw Error();
     const file: ChatFileLocation = await response.json();
+    if (shelf && file.path !== shelf.path) throw Error();
     if (typeof file.path !== 'string' || !/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(file.path)) throw Error();
     return file;
   }
@@ -138,6 +142,7 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player }: {
           if (video) file.video = true;
           const unhandled = window.dispatchEvent(new CustomEvent(ATTACH_CHAT_FILE, { detail: file, cancelable: true }));
           if (unhandled) MessagePlugin.warning(t('chat.answer.cannotAttach'));
+          else shelf?.close();
         }
       }
       setState('ready');
@@ -160,11 +165,11 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player }: {
   function openBrowser() {
     if (!requestOpenFileInWorkspace(() => void run('browser'))) {
       MessagePlugin.error(t('chat.answer.fileUnavailable'));
-    }
+    } else shelf?.close();
   }
   function openCard(line?: number) {
     if (html && embedded) return openBrowser();
-    if (textPreview) return void run('source');
+    if (textPreview && !(code && (line ?? item.lineNumber))) return void run('source');
     if (systemDocument) return void run('editor', 'system');
     if (audio || video) return setPlaying(true);
     if (code && native) return void run('code', undefined, line);
@@ -229,16 +234,17 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player }: {
     return items;
   }
 
-  function renderPlayer() {
+  function renderPlayer(expanded = false) {
     if (!messageId) return null;
     const Player = audio ? AnswerAudio : AnswerVideo;
-    return <Player source={item.url} messageId={messageId} label={item.label} note={player?.note} />;
+    return <Player source={item.url} messageId={messageId} expanded={expanded}
+      label={expanded ? name : item.label} note={player?.note} />;
   }
 
   return (
     <>
       {player ? <div className="contents" onContextMenu={context}>{renderPlayer()}</div>
-        : inlineRef && image && item.linkedFile ? null : compact ? <button type="button" className="tc-round-file" title={name} data-group-result={name}
+        : inlineRef && (item.inlineOnly || (image && item.linkedFile)) ? null : compact ? <button type="button" className="tc-round-file" title={name} data-group-result={name}
         onContextMenu={context}
         disabled={busy || !messageId} onClick={() => openCard()} aria-busy={busy}>
         <Icon size={15} aria-hidden="true" /><span className="truncate">{state === 'ready' ? name : status}</span>
@@ -256,6 +262,9 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player }: {
           <span className="tc-delivery-format" aria-live="polite">{status}</span>
         </span>
       </button>
+      {shelf?.writable && <CompactButton variant="text" disabled={busy} onClick={() => void run('attach')}>
+        <Plus size={14} aria-hidden="true" />{locale === 'en' ? 'Add to draft' : '加入草稿'}
+      </CompactButton>}
       <button type="button" className="tc-icon-btn" title={t('chat.moreActions')} aria-label={t('chat.moreActions')}
         aria-haspopup="menu" aria-expanded={!!menu} disabled={busy || !messageId}
         onClick={event => {
@@ -268,10 +277,22 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player }: {
       {imageMenu.popup}
       {preview && <AttachmentViewer file={{ ...imageTarget, ...preview }} images={[preview.url]} title={name}
         onClose={() => setPreview(undefined)} />}
-      {playing && messageId && <Dialog visible header={name} width="min(680px, 92vw)" footer={false}
-        onClose={() => setPlaying(false)} className="tc-dialog">
-        <div onContextMenu={context}>{renderPlayer()}</div>
-      </Dialog>}
+      {playing && messageId && (audio || video) && <FeatureDialog title={name} width={audio ? 520 : 1040}
+        anchor={audio ? 'data-audio-preview' : 'data-video-preview'}
+        heading={<div className="tc-media-preview-title">
+          <Icon size={16} aria-hidden="true" /><span className="truncate" title={name}>{name}</span>
+        </div>}
+        actions={<>
+          {audio && <button type="button" className="tc-icon-btn size-8" disabled={busy}
+            title={t('chat.answer.copyPath')} aria-label={t('chat.answer.copyPath')}
+            onClick={() => void run('absolute')}><Copy size={16} aria-hidden="true" /></button>}
+          <button type="button" className="tc-icon-btn size-8" disabled={busy} title={t('chat.answer.saveFile')}
+            aria-label={audio ? t('chat.answer.audioSave') : t('chat.answer.downloadVideo', { name })}
+            onClick={() => void run('save')}><Download size={16} aria-hidden="true" /></button>
+        </>}
+        closeOnOverlayClick closeOnEscape={!menu} onClose={() => setPlaying(false)}>
+        <div onContextMenu={context}>{renderPlayer(true)}</div>
+      </FeatureDialog>}
       {sharing && <Dialog visible header={t('chat.answer.shareTitle')} width="min(384px, 92vw)" footer={false}
         onClose={() => setSharing(false)} className="tc-dialog">
         <div className="tc-file-share">

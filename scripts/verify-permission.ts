@@ -112,15 +112,18 @@ function sdkApprovalContract(sdkSrc: string, approvalSrc: string): boolean {
   const wired = /createCanUseToolBridge\s*\(\s*\{[\s\S]*?^\s*ctx\s*,/m.test(sdk);
   const gateAt = bridge.search(/decideToolAccess\s*\(\s*ctx\.allowedTools\s*,/);
   const denied = /if\s*\(\s*!gate\.allowed\s*\)[\s\S]{0,260}?behavior:\s*['"]deny['"]/.test(bridge);
-  const bypassAt = bridge.search(/ctx\.permissionMode\s*===\s*['"]bypassPermissions['"]/);
-  return imported && wired && gateAt >= 0 && denied && bypassAt >= 0 && gateAt < bypassAt;
+  const bypassAt = bridge.search(/\bmode\s*===\s*['"]bypassPermissions['"]/);
+  const modeAt = bridge.indexOf('const mode = toolApprovalMode(ctx)');
+  return imported && wired && gateAt >= 0 && denied && gateAt < modeAt && modeAt < bypassAt;
 }
 
 /** CLI 双向通道必须遵守同一条顺序（两家适配器分叉 = 换个 Agent 就能绕过白名单）。 */
 function cliApprovalContract(cliSrc: string): boolean {
   const code = stripComments(cliSrc).split('const gate = decideToolAccess(ctx.allowedTools, ask.toolName);');
   if (code.length !== 2) return false;
-  return code[1].includes("ctx.permissionMode === 'bypassPermissions'") && code[1].includes('!gate.allowed');
+  const denied = code[1].indexOf('!gate.allowed');
+  const modeAt = code[1].indexOf('const mode = toolApprovalMode(ctx)');
+  return denied >= 0 && denied < modeAt && modeAt < code[1].indexOf("mode === 'bypassPermissions'");
 }
 
 /**
@@ -130,11 +133,16 @@ function cliApprovalContract(cliSrc: string): boolean {
  */
 function acpPermissionContract(acpSrc: string): boolean {
   const code = stripComments(acpSrc);
-  const stored = /turnPermissions\.set\s*\(\s*acpSessionId\s*,\s*\{[\s\S]*?allowedTools:\s*ctx\.conversationOnly\s*\?\s*\[\]\s*:\s*ctx\.allowedTools[\s\S]*?fullAccess:\s*ctx\.permissionMode\s*===\s*['"]bypassPermissions['"]\s*&&\s*!ctx\.conversationOnly/.test(code);
+  const stored = code.includes('this.turnPermissions.set(acpSessionId, {') &&
+    code.includes('allowedTools: ctx.conversationOnly ? [] : ctx.allowedTools,') &&
+    code.includes("permissionMode: ctx.conversationOnly ? 'default' : ctx.permissionMode,") &&
+    code.includes('liveApproval: ctx.conversationOnly ? undefined : ctx.liveApproval,');
   const readBack = /const\s+permissions\s*=\s*this\.turnPermissions\.get\s*\(\s*acpSessionId\s*\)/.test(code);
   const gate = code.includes('decideAcpToolAccess(') && /decideAcpToolAccess\(\s*permissions\?\.allowedTools,/.test(code);
   const denied = /if \(!allowed\) \{[\s\S]{0,250}reply\(once\('reject_once'\)\)/.test(code);
-  const fullAccessAllow = code.includes("const allow = once('allow_once')") && code.includes('if (permissions?.fullAccess ||') && code.indexOf('if (!allowed)') < code.indexOf('if (permissions?.fullAccess ||');
+  const modeAt = code.indexOf('toolApprovalMode(permissions)');
+  const fullAccessAllow = code.includes("const allow = once('allow_once')") &&
+    code.indexOf('if (!allowed)') < modeAt && modeAt < code.indexOf("if (mode === 'bypassPermissions' ||");
   return stored && readBack && gate && denied && fullAccessAllow;
 }
 
@@ -314,7 +322,7 @@ ok(argsOf('claude', 'plan', { model: 'sonnet' }).includes('sonnet'), 'claude 带
   );
   ok(APPROVAL_SRC.length > 0, 'SDK 适配器 import 的审批桥文件真实存在');
   ok(
-    /ctx\.permissionMode\s*===\s*['"]bypassPermissions['"]/.test(stripComments(APPROVAL_SRC)),
+    /\bmode\s*===\s*['"]bypassPermissions['"]/.test(stripComments(APPROVAL_SRC)),
     'workbuddy 声称支持：审批桥里确有 bypassPermissions 分支'
   );
 }
@@ -677,7 +685,7 @@ for (const id of ['codex', 'opencode', 'gemini']) {
   ok(/decideToolAccess\s*\(\s*ctx\.allowedTools\s*,/.test(bridgeCode), '接线：审批桥 canUseTool 里调了白名单判据');
   ok(/if\s*\(\s*!gate\.allowed\s*\)[\s\S]{0,260}?behavior:\s*['"]deny['"]/.test(bridgeCode), '接线：白名单拒绝时真的 deny');
   const gateAt = bridgeCode.search(/decideToolAccess\s*\(\s*ctx\.allowedTools\s*,/);
-  const bypassAt = bridgeCode.search(/ctx\.permissionMode\s*===\s*['"]bypassPermissions['"]/);
+  const bypassAt = bridgeCode.search(/\bmode\s*===\s*['"]bypassPermissions['"]/);
   ok(gateAt >= 0 && bypassAt >= 0 && gateAt < bypassAt, '白名单判断在 bypass 之前（顺序不能反）');
   ok(cliApprovalContract(CLI_SRC), 'claude CLI 双向通道也遵守「白名单先于 bypass」（两条通道不分叉）');
 
@@ -687,14 +695,15 @@ for (const id of ['codex', 'opencode', 'gemini']) {
   // 必须让 bypass 的**第一处**出现早于 decideToolAccess，否则探针自己就是假的。
   const bypassFirst = APPROVAL_SRC.replace(
     /const gate = decideToolAccess\(ctx\.allowedTools, toolName\);/,
-    "if (ctx.permissionMode === 'bypassPermissions') { return { behavior: 'allow', updatedInput: input }; }\n    const gate = decideToolAccess(ctx.allowedTools, toolName);"
+    "if (mode === 'bypassPermissions') { return { behavior: 'allow', updatedInput: input }; }\n    const gate = decideToolAccess(ctx.allowedTools, toolName);"
   );
   const brokenPairs: Array<[string, string, string]> = [
     ['SDK 不 import 审批桥', SDK_SRC.replace(/import \{[^}]*createCanUseToolBridge[^}]*\} from '\.\/sdkApproval\.js';/, ''), APPROVAL_SRC],
     ['SDK 没把 ctx 传进桥', SDK_SRC.replace(/^\s*ctx,\s*$/m, ''), APPROVAL_SRC],
     ['桥里删掉白名单 gate', SDK_SRC, APPROVAL_SRC.replace('const gate = decideToolAccess(ctx.allowedTools, toolName);', '// 故意删掉白名单')],
     ['白名单被拒时不 deny（只打日志）', SDK_SRC, APPROVAL_SRC.replace('if (!gate.allowed) {', 'if (false) {')],
-    ['bypass 分支被改名', SDK_SRC, APPROVAL_SRC.replace("ctx.permissionMode === 'bypassPermissions'", "ctx.permissionMode === 'default'")],
+    ['审批桥忽略运行中的切换', SDK_SRC, APPROVAL_SRC.replace('toolApprovalMode(ctx)', 'ctx.permissionMode')],
+    ['bypass 分支被改名', SDK_SRC, APPROVAL_SRC.replace("mode === 'bypassPermissions'", "mode === 'default'")],
     ['bypass 被提前到白名单之前（顺序反了）', SDK_SRC, bypassFirst],
   ];
   for (const [label, sdk, approval] of brokenPairs) {
@@ -711,7 +720,8 @@ for (const id of ['codex', 'opencode', 'gemini']) {
     ['turnPermissions 不存 allowedTools', acpSrc.replace('allowedTools: ctx.conversationOnly ? [] : ctx.allowedTools,', '')],
     ['授权时不读 turnPermissions', acpSrc.replace('this.turnPermissions.get(acpSessionId)', 'undefined')],
     ['白名单 gate 不读读回的白名单', acpSrc.replace('decideAcpToolAccess(\n        permissions?.allowedTools,', 'decideAcpToolAccess(\n        undefined,')],
-    ['fullAccess 自动放行失效', acpSrc.replace('permissions?.fullAccess ||', 'false ||')] as [string, string],
+    ['忽略运行中的切换', acpSrc.replace('liveApproval: ctx.conversationOnly ? undefined : ctx.liveApproval,', '')],
+    ['fullAccess 自动放行失效', acpSrc.replace("mode === 'bypassPermissions' ||", 'false ||')] as [string, string],
   ]) {
     ok(!acpPermissionContract(broken), `反向探针：${label} → ACP 契约必须变红`);
   }

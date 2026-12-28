@@ -240,7 +240,8 @@ export function worktreeArgs(args: string[]) {
 
 /** Check the whole batch before merging its first branch. Declared write sets
  * are advisory. Include untracked files and both sides of a rename. */
-export async function teamWorkspaceIssue(batch: WorktreeBatch, display: (id: string) => string) {
+export async function teamWorkspaceIssue(batch: WorktreeBatch, display: (id: string) => string,
+  changed?: (file: string, source: WorktreeSlot | null) => void) {
   const owners = new Map<string, string>();
   for (const slot of batch.slots.values()) {
     const head = await git(['rev-parse', 'HEAD'], slot.dir);
@@ -251,11 +252,13 @@ export async function teamWorkspaceIssue(batch: WorktreeBatch, display: (id: str
     for (const record of state.stdout.split('\0')) {
       if (!record) continue;
       const file = record.slice(3);
+      if (/^(?:DD|AU|UD|UA|DU|AA|UU)/.test(record)) return display(slot.agentId) + ' 的工作树有未解决的冲突。';
       const key = process.platform === 'win32' ? file.toLowerCase() : file;
       const other = owners.get(key);
       if (other && other !== slot.agentId) return display(other) + ' 和 ' + display(slot.agentId) +
         ' 都改动了 ' + file.replace(/[\r\n\t]/g, ' ').slice(0, 180) + '，存在合并冲突风险。';
       owners.set(key, slot.agentId);
+      changed?.(file, record[1] === 'D' || record.startsWith('D ') ? null : slot);
     }
   }
 }
@@ -332,10 +335,36 @@ export async function mergeWorktree(batch: WorktreeBatch, slot: WorktreeSlot, me
   return { kind: 'merged', files: count };
 }
 
-/** 删 worktree（目录一并删除）与分支。幂等：失败静默，检出在数据目录里 */
+// Git for Windows can follow directory junctions during recursive worktree
+// removal. Detach the dependency link itself first, and keep any checkout
+// with other links or an unreadable directory for manual review.
+async function prepareSlotRemoval(baseDir: string, dir: string) {
+  try {
+    if ((await fsPromises.lstat(dir)).isSymbolicLink()) return false;
+    const modules = path.join(dir, 'node_modules');
+    const queue = [dir];
+    let linked = false;
+    while (queue.length) {
+      const current = queue.pop()!;
+      for (const entry of await fsPromises.readdir(current, { withFileTypes: true })) {
+        const file = path.join(current, entry.name);
+        if (entry.isSymbolicLink()) {
+          if (file !== modules) return false;
+          const source = await fsPromises.realpath(path.join(baseDir, 'node_modules'));
+          if (path.relative(source, await fsPromises.realpath(file))) return false;
+          linked = true;
+        } else if (entry.isDirectory()) queue.push(file);
+      }
+    }
+    if (linked) await fsPromises.unlink(modules);
+    return true;
+  } catch { return false; }
+}
+
 async function cleanupSlot(baseDir: string, slot: WorktreeSlot): Promise<void> {
-  await git(['worktree', 'remove', '--force', slot.dir], baseDir);
-  await git(['branch', '-D', slot.branch], baseDir);
+  if (process.platform === 'win32' && !await prepareSlotRemoval(baseDir, slot.dir)) return;
+  const removed = await git(['worktree', 'remove', '--force', '--', slot.dir], baseDir);
+  if (removed.ok) await git(['branch', '-D', '--', slot.branch], baseDir);
 }
 
 /**

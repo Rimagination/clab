@@ -2115,15 +2115,22 @@ h4 {
  * 配半透明底才有意义 —— 实色底加深遮罩只会让界面变黑一块。 */
 .clab-close-window {
   margin: auto;
-  width: min(408px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px);
+  padding: 0;
+  width: min(416px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   color: var(--td-text-color-primary);
   border: 0;
   -webkit-app-region: no-drag;
 }
-.clab-close-window::backdrop { background: var(--tc-mask-soft); }
-.clab-close-destination { box-shadow: inset 0 0 0 1px var(--tc-edge); }
+.clab-close-window::backdrop {
+  background: var(--tc-mask-soft);
+  backdrop-filter: blur(8px);
+}
+.clab-close-window button { cursor: pointer; }
 .clab-close-destination:hover { background: var(--tc-fill-hover); }
+.clab-close-destination:active { background: var(--tc-fill-pressed); }
 .clab-close-quit { color: var(--td-error-color); }
 .clab-close-quit:hover { background: var(--td-error-color-focus); }
 .clab-close-window button:not(.tc-btn-secondary):focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: 2px; }

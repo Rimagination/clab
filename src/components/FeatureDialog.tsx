@@ -4,7 +4,7 @@ import { Dialog } from 'tdesign-react';
 import { useTranslation } from '../i18n';
 import './feature-dialog.css';
 
-export function FeatureDialog({ title, heading, subtitle, actions, width, height, expanded = false, onClose, onOpened, closeOnEscape = true, anchor, children }: {
+export function FeatureDialog({ title, heading, subtitle, actions, width, height, expanded = false, onClose, onOpened, closeOnEscape = true, closeOnOverlayClick = false, anchor, children }: {
   title: string;
   heading?: ReactNode;
   subtitle?: string;
@@ -15,6 +15,7 @@ export function FeatureDialog({ title, heading, subtitle, actions, width, height
   onClose: () => void;
   onOpened?: () => void;
   closeOnEscape?: boolean;
+  closeOnOverlayClick?: boolean;
   anchor?: `data-${string}`;
   children: ReactNode;
 }) {
@@ -38,7 +39,7 @@ export function FeatureDialog({ title, heading, subtitle, actions, width, height
   return <Dialog visible placement="center" className="clab-feature-modal" dialogClassName="clab-feature-card"
     width={expanded ? 'calc(100vw - 24px)' : `min(${width}px, calc(100vw - 24px))`}
     style={{ height: expanded ? 'calc(100dvh - 24px)' : height }} {...semantics}
-    closeOnEscKeydown={closeOnEscape} closeOnOverlayClick={false} onClose={onClose} onOpened={onOpened} closeBtn={false} footer={false}
+    closeOnEscKeydown={closeOnEscape} closeOnOverlayClick={closeOnOverlayClick} onClose={onClose} onOpened={onOpened} closeBtn={false} footer={false}
     header={<div className="clab-feature-heading">
       <div className="min-w-0">
         <h2 className={heading ? 'sr-only' : undefined} id={titleId}>{title}</h2>

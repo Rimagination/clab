@@ -1,5 +1,5 @@
 /**
- * 退出时替换 app.asar 的**独立小脚本**（源码字符串）。
+ * 退出时替换 app.asar 与可选 app.asar.unpacked 的独立脚本。
  *
  * ## 为什么把它写成字符串，而不是仓库里的 .cjs
  *
@@ -574,13 +574,76 @@ function cleanup() {
   rm(job.jobPath);
 }
 
-// 失败/回滚路径也不留渣：暂存包、健康文件、备份（旧 asar 还在时才敢删）全清掉。
-// 只保留 apply-state.json —— 那是下次启动给用户看的证据，由主进程按
-// 「记录版本 vs 当前版本」决定展示还是清理。
+// Only these siblings of the installed ASAR can be swapped. Never overlay a
+// live tree: starting from an empty directory also removes obsolete files.
+const tmp = job.targetAsar + '.new';
+const files = job.targetAsar + '.unpacked';
+const backupFiles = files + '.bak';
+const stagedFiles = job.stagedAsar + '.unpacked.download';
+let tmpFiles;
+let backedCode = false, backedFiles = false, placedCode = false, placedFiles = false;
+
+function prepareFiles() {
+  const spec = job.unpacked;
+  const stat = fs.lstatSync(stagedFiles);
+  if (!stat.isFile() || stat.size !== spec.size || stat.size > 256 * 1024 * 1024) throw new Error('包外快照体积无效');
+  const hash = () => require('node:crypto').createHash('sha512');
+  const bytes = fs.readFileSync(stagedFiles);
+  if (bytes.length !== spec.size || hash().update(bytes).digest('base64') !== spec.sha512 ||
+      bytes.toString('ascii', 0, 4) !== 'CLU1') throw new Error('包外快照校验失败');
+  if (!fs.lstatSync(files).isDirectory() || fs.existsSync(backupFiles)) throw new Error('包外文件目录或备份状态异常');
+  tmpFiles = fs.mkdtempSync(files + '.new-');
+  const fingerprint = hash();
+  const seen = new Set();
+  for (let pos = 4; pos < bytes.length;) {
+    if (bytes.length - pos < 8) throw new Error('包外快照头不完整');
+    const count = bytes.readUInt32LE(pos), size = bytes.readUInt32LE(pos + 4);
+    pos += 8;
+    if (!count || count > 4096 || pos + count + size > bytes.length) throw new Error('包外文件越界');
+    const name = bytes.toString('utf8', pos, pos + count);
+    const parts = name.split('/');
+    if (!Buffer.from(name).equals(bytes.subarray(pos, pos + count)) || seen.has(name.toLowerCase()) ||
+        parts.some(p => !p || /[\x00-\x1f\\:*?"<>|]|[. ]$/.test(p) ||
+          /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(p))) throw new Error('包外文件路径无效');
+    seen.add(name.toLowerCase());
+    pos += count;
+    const data = bytes.subarray(pos, pos + size);
+    pos += size;
+    const dest = path.join(tmpFiles, ...parts);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, data, { flag: 'wx' });
+    const sha = hash().update(fs.readFileSync(dest)).digest('base64');
+    fingerprint.update(JSON.stringify([name, size, sha]) + '\n');
+  }
+  if (fingerprint.digest('base64') !== spec.fingerprint) throw new Error('包外目录校验失败');
+}
+
+// Take the new entry point out of service first, restore the original
+// directory, then make the old entry point launchable. Preserve backups if
+// rollback itself is blocked by a lock.
+async function restore() {
+  if (placedCode) {
+    await renameWithRetry(job.targetAsar, tmp, LOCK_TIMEOUT_MS, '撤下新包');
+    placedCode = false;
+  }
+  if (placedFiles) {
+    await renameWithRetry(files, tmpFiles, LOCK_TIMEOUT_MS, '撤下新目录');
+    placedFiles = false;
+  }
+  if (backedFiles) {
+    await renameWithRetry(backupFiles, files, LOCK_TIMEOUT_MS, '恢复旧目录');
+    backedFiles = false;
+  }
+  if (backedCode) {
+    await renameWithRetry(job.backupPath, job.targetAsar, LOCK_TIMEOUT_MS, '恢复旧包');
+    backedCode = false;
+  }
+}
+
 function cleanupFailure() {
-  try {
-    if (fileExists(job.targetAsar)) rm(job.backupPath);
-  } catch { /* 备份不在就算了 */ }
+  if (tmpFiles) rm(tmpFiles);
+  rm(tmp);
+  if (job.unpacked) rm(stagedFiles);
   rm(job.stagedAsar);
   rm(job.healthPath);
   cleanup();
@@ -616,11 +679,9 @@ function cleanupFailure() {
     return;
   }
 
-  // 2) 备份旧 asar，放入新 asar（同目录临时名再 rename，避免半截文件被加载）
-  //    两次 rename 都要等锁；预算耗尽时由 catch 写明「谁还持有」。
-  const tmp = job.targetAsar + '.new';
+  // 2) 在安装盘校验所有内容，先移走旧入口，最后才放入新入口。
   rm(tmp);
-  fs.copyFileSync(job.stagedAsar, tmp);
+  fs.copyFileSync(job.stagedAsar, tmp, fs.constants.COPYFILE_EXCL);
   // Check the bytes on the destination volume before moving the working app.
   if (job.stagedSha512) {
     const hash = require('node:crypto').createHash('sha512');
@@ -631,9 +692,18 @@ function cleanupFailure() {
     }
   }
   if (!fileExists(job.targetAsar)) throw new Error('缺少已安装的应用包');
+  if (job.unpacked) prepareFiles();
   rm(job.backupPath);
   await renameWithRetry(job.targetAsar, job.backupPath, LOCK_TIMEOUT_MS, '备份旧包');
+  backedCode = true;
+  if (job.unpacked) {
+    await renameWithRetry(files, backupFiles, LOCK_TIMEOUT_MS, '备份旧目录');
+    backedFiles = true;
+    await renameWithRetry(tmpFiles, files, LOCK_TIMEOUT_MS, '放入新目录');
+    placedFiles = true;
+  }
   await renameWithRetry(tmp, job.targetAsar, LOCK_TIMEOUT_MS, '放入新包');
+  placedCode = true;
   writeMarker({ state: 'unconfirmed', attempts: 1, version: job.version, trace: snapshotTrace() });
   trace('新 asar 已就位，等待健康文件');
 
@@ -657,6 +727,10 @@ function cleanupFailure() {
   if (healthy) {
     writeMarker({ state: 'confirmed', attempts: 1, version: job.version, trace: snapshotTrace() });
     rm(job.backupPath);
+    if (job.unpacked) {
+      rm(backupFiles);
+      rm(stagedFiles);
+    }
     rm(job.stagedAsar);
     // 成功即清：状态文件不该常驻，下一次启动读不到任何记录就无需展示
     rm(job.markerPath);
@@ -668,21 +742,22 @@ function cleanupFailure() {
   // 4) 等不到健康文件 = 新版本没起来（或起来就崩）→ 自动回滚并重启旧版本
   try { killPid(child.pid); } catch { /* 已经退了 */ }
   await sleep(1500);
-  rm(job.targetAsar);
-  if (fs.existsSync(job.backupPath)) await renameWithRetry(job.backupPath, job.targetAsar, LOCK_TIMEOUT_MS, '恢复旧包');
+  await restore();
   writeMarker({ state: 'rolled-back', attempts: 1, version: job.version, trace: snapshotTrace() });
   launchApp();
   cleanupFailure();
-})().catch(err => {
-  // 走到这里说明「备份/落盘」中途出错：此时旧 asar 可能已经被改名到 .bak，
-  // 若不还原，下一次手动启动会因为找不到 app.asar 直接起不来。
-  try {
-    if (!fileExists(job.targetAsar) && fs.existsSync(job.backupPath)) {
-      fs.renameSync(job.backupPath, job.targetAsar);
-    }
-  } catch { /* 还原失败只能留给人工处理 */ }
-
+})().catch(async err => {
   let error = String((err && err.message) || err);
+  let restored = true;
+  try {
+    if (backedCode && !placedCode && !backedFiles) {
+      // No directory swap took place. Preserve the failed rename's lock trace.
+      fs.renameSync(job.backupPath, job.targetAsar);
+    } else await restore();
+  } catch (rollbackError) {
+    restored = false;
+    error += '，还原失败，已保留备份：' + rollbackError.message;
+  }
   const code = err && err.code;
   if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
     // 只取证、不终止：把真正持有 app.asar 的进程名字写进提示，用户照着关。
@@ -705,6 +780,6 @@ function cleanupFailure() {
   }
   writeMarker({ state: 'failed', version: job.version, error: error, trace: snapshotTrace() });
   cleanupFailure();
-  try { launchApp(); } catch { /* 起不来时用户仍可手动启动 */ }
+  if (restored) try { launchApp(); } catch { /* 起不来时用户仍可手动启动 */ }
 });
 `;

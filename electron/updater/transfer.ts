@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, open, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { DeltaAsset, UpdateAsset, UpdateManifest } from '../../shared/update.js';
+import type { CodeDigest, DeltaAsset, PayloadSet, UpdateAsset, UpdateManifest } from '../../shared/update.js';
 import { checkAssetUrl } from '../../shared/update-manifest.js';
-import { digestFile, reconstructCode, selectPayload } from '../../shared/update-codec.js';
+import { digestFile, reconstructCode, scanUnpacked, selectPayload } from '../../shared/update-codec.js';
 
 export class UpdateFailed extends Error {
   constructor(public code: string, message: string, public status?: number) { super(message); }
@@ -51,15 +51,16 @@ async function* chunks(res: Response, ms: number) {
 }
 
 export async function fetchManifest(legacyUrl: string): Promise<unknown> {
-  // A v1 client strips unknown fields before verification. Keep both manifests
-  // independently signed, and only consult v1 when v2 is genuinely absent.
-  const url = legacyUrl.replace(/\/latest\.json$/, '/latest-v2.json');
-  let res: Response;
-  try { res = await fetchChecked(url, 0, 20_000); }
-  catch (error) {
-    if (url === legacyUrl || !(error instanceof UpdateFailed) || error.status !== 404) throw error;
-    res = await fetchChecked(legacyUrl, 0, 20_000);
+  // Never downgrade on a network, parsing or authentication failure.
+  let res: Response | undefined;
+  for (const name of ['latest-v3.json', 'latest-v2.json', 'latest.json']) {
+    const url = legacyUrl.replace(/\/latest\.json$/, '/' + name);
+    try { res = await fetchChecked(url, 0, 20_000); break; }
+    catch (error) {
+      if (url === legacyUrl || !(error instanceof UpdateFailed) || error.status !== 404) throw error;
+    }
   }
+  if (!res) throw new UpdateFailed('network', '找不到更新清单');
   let size = 0;
   const parts: Uint8Array[] = [];
   for await (const block of chunks(res, 20_000)) {
@@ -136,9 +137,8 @@ function isPatch(asset: CodeAsset): asset is DeltaAsset {
   return 'base' in asset;
 }
 
-export async function stageCode(dir: string, target: string, installed: string, manifest: UpdateManifest,
+export async function stagePayload(dir: string, target: string, installed: string, expected: CodeDigest, delivery: PayloadSet,
   choice: CodeAsset, onChoice: (asset: CodeAsset) => void, progress: Progress) {
-  const delivery = manifest.delivery!;
   let asset = choice;
   if ('base' in asset) {
     const actual = await digestFile(installed).catch(() => undefined);
@@ -157,10 +157,57 @@ export async function stageCode(dir: string, target: string, installed: string, 
   }
   const temp = join(dir, randomUUID() + '.download');
   try {
-    await reconstructCode(input, temp, manifest.assets.asar, isPatch(asset) ? { path: installed, digest: asset.base } : undefined);
+    await reconstructCode(input, temp, expected, isPatch(asset) ? { path: installed, digest: asset.base } : undefined);
     await rename(temp, target);
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {});
     throw new UpdateFailed('digest', '重建失败，原应用未改动。' + (error instanceof Error ? error.message : ''));
   }
+}
+
+export interface UpdatePlan {
+  code: CodeAsset;
+  files?: CodeAsset;
+  installedFingerprint: string;
+}
+
+export async function planUpdate(manifest: UpdateManifest, resources: string, runtime: string,
+  platform: string, arch: string): Promise<UpdatePlan | undefined> {
+  const info = manifest.delivery;
+  if (!info || info.arch !== arch || info.platform !== platform || manifest.runtimeVersion !== runtime) return;
+  const local = await scanUnpacked(join(resources, 'app.asar.unpacked')).catch(() => undefined);
+  if (!local) return;
+  const changed = local.fingerprint !== info.unpackedSha512;
+  if (changed && !info.unpacked) return;
+  const base = info.deltas.length ? await digestFile(join(resources, 'app.asar')).catch(() => undefined) : undefined;
+  return {
+    code: selectPayload(info, base),
+    files: changed && info.unpacked ? selectPayload(info.unpacked, local.digest) : undefined,
+    installedFingerprint: local.fingerprint,
+  };
+}
+
+export function downloadInfo(plan: UpdatePlan) {
+  const method: 'delta' | 'compressed' = isPatch(plan.code) || (plan.files && isPatch(plan.files)) ? 'delta' : 'compressed';
+  return { method, size: plan.code.size + (plan.files?.size ?? 0) };
+}
+
+export function stagedSnapshot(staged: string) { return staged + '.unpacked.download'; }
+
+export async function stageUpdate(dir: string, staged: string, resources: string, manifest: UpdateManifest,
+  plan: UpdatePlan, onChoice: (plan: UpdatePlan) => void, progress: Progress) {
+  const info = manifest.delivery!;
+  const base = join(dir, randomUUID() + '.download');
+  const report = (received: number) => progress(received, downloadInfo(plan).size);
+  try {
+    const local = await scanUnpacked(join(resources, 'app.asar.unpacked'), plan.files && isPatch(plan.files) ? base : undefined);
+    if (local.fingerprint !== plan.installedFingerprint) throw new UpdateFailed('unsupported', '本机运行文件已变化，请重新检查更新');
+    await stagePayload(dir, staged, join(resources, 'app.asar'), manifest.assets.asar, info, plan.code,
+      asset => { plan.code = asset; onChoice(plan); }, report);
+    if (plan.files) {
+      const files = info.unpacked!;
+      await stagePayload(dir, stagedSnapshot(staged), base, files.target, files, plan.files,
+        asset => { plan.files = asset; onChoice(plan); }, received => report(plan.code.size + received));
+    }
+  } finally { await rm(base, { force: true }).catch(() => {}); }
 }

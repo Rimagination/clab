@@ -8,13 +8,14 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as wait } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { chromium } from 'playwright-core';
+import { windowsVersion } from '../shared/windows-version.mjs';
 
 assert.equal(process.platform, 'win32');
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
 assert.equal(process.env.GITHUB_REPOSITORY, 'Rimagination/clab');
 const repo = 'Rimagination/clab';
-const current = JSON.parse(readFileSync('package.json','utf8')).version;
+const current = windowsVersion(JSON.parse(readFileSync('package.json','utf8')).version);
 const previous = '0.2.0';
 const proof = join(process.env.RUNNER_TEMP, 'clab-release-proof');
 const target = join(proof, 'app');
@@ -147,7 +148,7 @@ async function launch(version, first) {
     assert.ok(state.supported);
     if (first) {
       assert.equal(state.phase, 'available');
-      assert.equal(state.release.version, current);
+      assert.equal(windowsVersion(state.release.version), current);
     } else assert.equal(state.phase,'latest');
     console.log('PASS live updater', version, first ? 'signed update available' : 'manifest verified, up to date');
     await page.goto(new URL('/settings?section=about',page.url()).href);

@@ -7,11 +7,11 @@ import { localManagement } from '../local-access.js';
 import { agentHistorySources, importAgentHistories, mirroredSessions } from './agent-history.js';
 import { getMeta, isDeletedLibraryConversation, libraryDb, setMeta } from './store.js';
 import { nativeAgents, type NativeActivity, type NativeAgent, type NativeActivitySnapshot } from '../../shared/native-activity.js';
+import { registerNativeFollowup } from './native-followup.js';
 
-type Entry = { item: NativeActivity; filename: string; root: string };
+type Entry = { item: NativeActivity; filename: string; root: string; inode: number; generation: FSWatcher[]; turn?: string };
 const watchers = new Map<NativeAgent, FSWatcher[]>();
 const entries = new Map<string, Entry>();
-const pending = new Map<string, NodeJS.Timeout>();
 const minute = 60000;
 const enabled = (id: NativeAgent) => getMeta('live-activity:' + id) === '1';
 const eligible = (agent: NativeAgent, name: string) => agent === 'codex'
@@ -38,9 +38,15 @@ export function nativeEvent(agent: NativeAgent, raw: string): NativeActivity['st
       if (p?.type === 'turn_aborted') return 'stopped';
       if (p?.type === 'error') return 'failed';
       if (p?.type === 'request_user_input' || p?.type === 'permission_request') return 'waiting';
+      if (p?.type === 'item_completed') {
+        if (p.item?.type === 'AgentMessage' && p.item.phase === 'final_answer') return 'finished';
+        if (['UserMessage', 'AgentMessage', 'CommandExecution', 'McpToolCall'].includes(p.item?.type)) return 'running';
+      }
     }
-    if (row.type === 'response_item' && p?.type === 'function_call') return p.name === 'request_user_input' ? 'waiting' : 'tool';
-    if (row.type === 'response_item' && p?.type === 'function_call_output') return 'running';
+    if (row.type === 'response_item' && ['function_call', 'custom_tool_call'].includes(p?.type)) {
+      return p.name === 'request_user_input' ? 'waiting' : 'tool';
+    }
+    if (row.type === 'response_item' && ['function_call_output', 'custom_tool_call_output'].includes(p?.type)) return 'running';
   } else {
     if (row.type === 'user' && !row.isMeta) return 'running';
     if (row.type === 'system' && row.subtype === 'turn_duration') return 'finished';
@@ -72,8 +78,10 @@ async function inspect(agent: NativeAgent, root: string, relative: string, gener
     if (agent === 'codex') {
       const head = Buffer.alloc(Math.min(4096, info.size));
       await file.read(head, 0, head.length, 0);
-      const meta = head.toString();
-      if (!meta.includes(id) || /"subagent"\s*:/.test(meta)) return;
+      const meta = head.toString().split('\n', 1)[0];
+      if (!/"type"\s*:\s*"session_meta"/.test(meta) ||
+          /"payload"\s*:\s*\{[^{}]*?"id"\s*:\s*"([\da-f-]+)"/i.exec(meta)?.[1] !== id ||
+          /"subagent"\s*:/.test(meta)) return;
     }
     const key = agent + ':' + id;
     if (owned(key, id) || isDeletedLibraryConversation(key)) return;
@@ -85,20 +93,55 @@ async function inspect(agent: NativeAgent, root: string, relative: string, gener
       if (!state) continue;
       const event = JSON.parse(line);
       if (agent === 'claude' && event.sessionId !== id) return;
+      // Claude also emits turn_duration after an API failure. It is a timing
+      // record, never evidence that the failed request subsequently succeeded.
+      if (agent === 'claude' && event.type === 'system' && event.subtype === 'turn_duration') {
+        for (let j = i - 1; j >= 0; j--) {
+          const previous = nativeEvent(agent, lines[j]);
+          if (!previous) continue;
+          if (previous === 'failed' && JSON.parse(lines[j]).sessionId === id) state = 'failed';
+          break;
+        }
+      }
       at = Date.parse(event.timestamp);
       break;
     }
     if (!state || !Number.isFinite(at) || !at || at > Date.now() + minute || watchers.get(agent) !== generation) return;
-    const previous = entries.get(key)?.item;
+    const prior = entries.get(key);
+    const previous = prior?.item;
     if (previous && previous.at > at) return;
     const since = previous?.state === state ? previous.since : at;
-    entries.set(key, { item: { id: key, state, agent, at, since }, root, filename });
+    // A turn can keep writing tool results while a follow-up is being composed.
+    // Carry its marker across tail reads, but never across another task start.
+    let turn = prior?.inode === info.ino ? prior.turn : undefined;
+    if (agent === 'codex') {
+      for (let i = lines.length - 1; i >= 0; i--) {
+        // A large initial context may push task_started outside the tail.
+        if (!lines[i].includes('"task_started"') && !lines[i].includes('"turn_id"')) continue;
+        try {
+          const row = JSON.parse(lines[i]);
+          if (row.type === 'event_msg' && row.payload?.type === 'task_started') {
+            turn = String(row.payload.turn_id ?? row.timestamp);
+          } else if ((row.type === 'turn_context' || (row.type === 'event_msg' && row.payload?.type === 'item_completed'))
+            && typeof row.payload?.turn_id === 'string') {
+            turn = row.payload.turn_id;
+          } else continue;
+          break;
+        } catch { /* First or last line may be incomplete. */ }
+      }
+    }
+    const entry = { item: { id: key, state, agent, at, since }, root, filename, inode: info.ino, generation, turn };
+    entries.set(key, entry);
+    return entry;
   } finally { await file.close(); }
 }
 
 async function start(agent: NativeAgent) {
   if (watchers.has(agent) || !enabled(agent)) return;
   const generation: FSWatcher[] = [];
+  // A write queued just before monitoring is turned off must not suppress
+  // the initial scan when it is immediately enabled again.
+  const pending = new Set<string>();
   watchers.set(agent, generation);
   const source = (await agentHistorySources()).find(s => s.agent === agent)!;
   for (const root of source.roots.filter(dir => path.basename(dir) !== 'archived_sessions')) {
@@ -109,12 +152,16 @@ async function start(agent: NativeAgent) {
       if (!eligible(agent, relative)) return;
       const key = path.join(root, relative);
       if (pending.has(key)) return;
-      pending.set(key, setTimeout(() => {
+      pending.add(key);
+      setTimeout(() => {
         pending.delete(key);
+        if (watchers.get(agent) !== generation) return;
         void inspect(agent, root, relative, generation).catch(() => {
-          for (const [id, entry] of entries) if (entry.filename === key) entries.delete(id);
+          for (const [id, entry] of entries) {
+            if (entry.generation === generation && entry.filename === key) entries.delete(id);
+          }
         });
-      }, 400).unref());
+      }, 400).unref();
     };
     try {
       const watcher = watch(root, { recursive: true, persistent: false }, (_event, file) => { if (file) queue(file); });
@@ -157,7 +204,20 @@ export function nativeActivity(): NativeActivity[] {
     if (age > ttl * minute || owned(key, key.split(':')[1]) || isDeletedLibraryConversation(key)) entries.delete(key);
     else items.push(item);
   }
-  return items.sort((a,b) => b.at - a.at);
+  return items.sort((a,b) => Number(b.state === 'waiting') - Number(a.state === 'waiting') || b.at - a.at);
+}
+
+// Re-open the exact file before any native write. The watcher's coalescing
+// delay must never allow a stale waiting, completion or replacement through.
+async function currentEntry(id: string) {
+  const entry = entries.get(id);
+  if (!entry || !nativeActivity().includes(entry.item)) return;
+  const { filename, root, item } = entry;
+  const generation = watchers.get(item.agent);
+  if (!generation) return;
+  const relative = path.relative(root, filename).replaceAll('\\', '/');
+  const fresh = await inspect(item.agent, root, relative, generation).catch(() => undefined);
+  if (fresh && fresh.inode === entry.inode && nativeActivity().includes(fresh.item)) return fresh;
 }
 
 function snapshot(): NativeActivitySnapshot {
@@ -167,13 +227,14 @@ function snapshot(): NativeActivitySnapshot {
 export function registerNativeActivity(app: Express) {
   for (const id of nativeAgents) if (enabled(id)) void start(id);
   const route = '/api/library/live';
+  const revoke = registerNativeFollowup(app, route, currentEntry);
   app.get(route, localManagement, (_req, res) => { res.json(snapshot()); });
   app.put(route, localManagement, async (req, res) => {
     const { agent, enabled: on } = req.body ?? {};
     if (!nativeAgents.includes(agent) || typeof on !== 'boolean') return res.sendStatus(400);
     setMeta('live-activity:' + agent, on ? '1' : '0');
     if (on) await start(agent);
-    else stop(agent);
+    else { stop(agent); revoke(agent); }
     res.json(snapshot());
   });
   app.post(route + '/open', localManagement, async (req, res) => {

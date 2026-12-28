@@ -207,6 +207,10 @@
 }
 @container (max-width: 540px) {
   .assistant-toolbar-head { column-gap: 0; }
+  .assistant-toolbar .assistant-actions {
+    grid-area: auto / 1 / auto / -1;
+    flex-wrap: wrap;
+  }
   .assistant-toolbar [data-conversation-forwards], .assistant-task-counts {
     grid-column: 1 / -1;
     padding: 2px 8px;

@@ -85,12 +85,31 @@ rl.on('line', line => {
   if (promptsWaiting.has(msg.id) && msg.result) {
     const prompt = promptsWaiting.get(msg.id);
     promptsWaiting.delete(msg.id);
+    if (mode === 'agy-permission' && prompt.params.prompt[0].text === 'repeat' &&
+        msg.result.outcome.optionId === 'once') {
+      prompt.params.prompt[0].text = 'second';
+      requestCommand(prompt);
+      return;
+    }
     notify('session/update', {
       sessionId: prompt.params.sessionId,
       update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: msg.result.outcome.optionId } },
     });
     respond(prompt.id, { stopReason: 'end_turn' });
     return;
+  }
+  function requestCommand(prompt) {
+    const id = 'command-' + ++permissionSeq;
+    const command = 'node -e "console.log(' + permissionSeq + ')"';
+    promptsWaiting.set(id, prompt);
+    send({ jsonrpc: '2.0', id, method: 'session/request_permission', params: {
+      sessionId: prompt.params.sessionId,
+      toolCall: { kind: 'execute', title: command, rawInput: { command }, toolCallId: id },
+      options: [
+        { optionId: 'once', kind: 'allow_once', name: 'Allow' },
+        { optionId: 'reject', kind: 'reject_once', name: 'Deny' },
+      ],
+    } });
   }
   if (msg.method === 'initialize') {
     if (mode === 'hang-init') return; // 永不回复，进程保持存活
@@ -237,6 +256,7 @@ rl.on('line', line => {
       return;
     }
     if (mode === 'agy-permission') {
+      if (msg.params.prompt[0].text === 'repeat') return requestCommand(msg);
       const id = 'tool-approval-' + ++permissionSeq;
       promptsWaiting.set(id, msg);
       send({ jsonrpc: '2.0', id, method: 'session/request_permission', params: {
@@ -1026,7 +1046,9 @@ console.log('[通用 ACP] 全放行、场景工具限制及手动授权等待');
 {
   setMode('agy-permission');
   resetLaunches();
-  const adapter = new AcpAdapter(buildDef(), {
+  const def = buildDef();
+  def.descriptor.id = 'antigravity';
+  const adapter = new AcpAdapter(def, {
     requestTimeoutMs: INJECTED_TIMEOUT,
     initTimeoutMs: INJECTED_TIMEOUT,
   });
@@ -1037,6 +1059,12 @@ console.log('[通用 ACP] 全放行、场景工具限制及手动授权等待');
     say('AP1', '当前轮全放行返回一次性允许，且不发授权卡',
       open.events.some(e => e.type === 'text' && e.content === 'once') &&
       !open.events.some(e => e.type === 'permission_request' || e.type === 'error'));
+    const repeat = await collect(adapter, {
+      ...makeCtx('agy-full'), prompt: 'repeat', allowedTools: ['shell'], permissionMode: 'bypassPermissions',
+    }, WATCHDOG_MS);
+    say('AP9', 'Antigravity 续聊时连续两条命令分别允许一次，不弹出 Allow / Deny',
+      repeat.events.some(e => e.type === 'text' && e.content === 'once') &&
+      !repeat.events.some(e => e.type === 'permission_request' || e.type === 'error'));
     const ambiguous: AgentEvent[] = [];
     for await (const event of adapter.send({
       ...makeCtx('agy-ambiguous'), prompt: 'ambiguous', allowedTools: ['shell'], permissionMode: 'bypassPermissions',

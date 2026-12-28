@@ -4,9 +4,10 @@ name: 发布更新资产
 #   · Clab-<version>-x64-setup.exe —— 首装和 0.1.0 手动升级
 #   · app-<version>.asar               —— 代码层替换用
 #   · Clab-<version>-x64-full.zip —— 运行时版本不一致时的完整包
-#   · latest.json                      —— 已签名的更新清单
+#   · latest.json / latest-v2.json / latest-v3.json —— 各代客户端的独立签名清单
+#   · *.asar.br / *.unpacked.br / *.delta.br —— 两类压缩包及直达差分
 #
-# 客户端固定读 `/releases/latest/download/latest.json`，因此这个 Release
+# 客户端固定读 `/releases/latest/download/` 下的清单，因此这个 Release
 # 必须是「最新」的 —— 打 tag 前确认它确实要比线上版本新。
 #
 # 签名私钥只放仓库 Secrets（CLAB_UPDATE_PRIVATE_KEY，base64 PKCS#8）。
@@ -80,13 +81,16 @@ jobs:
       - name: 验证差分更新与失败处理
         run: node --import tsx scripts/verify-delta-update.ts
 
+      - name: 验证包外文件差分、安装与回滚
+        run: node --import tsx scripts/verify-unpacked-update.ts
+
       - name: 解析版本号
         shell: pwsh
         env:
           REQUESTED_CHANNEL: ${{ github.event.inputs.channel || 'stable' }}
         run: |
           $ref = $env:GITHUB_REF_NAME
-          $pkgVersion = node -p "require('./package.json').version"
+          $pkgVersion = node --input-type=module -e "import {windowsVersion} from './shared/windows-version.mjs'; import {readFileSync} from 'node:fs'; console.log(windowsVersion(JSON.parse(readFileSync('package.json','utf8')).version))"
           if ($ref -like 'v*') {
             $version = $ref.Substring(1)
             # tag 与 package.json 必须一致：electron-builder 打出的 asar 里
@@ -274,11 +278,14 @@ jobs:
             'release/update/latest.json',
             "release/update/app-$env:VERSION.asar",
             "release/update/Clab-$env:VERSION-x64-full.zip",
-            'release/update/latest-v2.json'
+            'release/update/latest-v2.json',
+            'release/update/latest-v3.json'
           )
-          $delivery = (Get-Content 'release/update/latest-v2.json' -Raw | ConvertFrom-Json).delivery
-          $assets += "release/update/$($delivery.compressed.name)"
-          foreach ($delta in $delivery.deltas) { $assets += "release/update/$($delta.name)" }
+          $delivery = (Get-Content 'release/update/latest-v3.json' -Raw | ConvertFrom-Json).delivery
+          foreach ($set in @($delivery, $delivery.unpacked)) {
+            $assets += "release/update/$($set.compressed.name)"
+            foreach ($delta in $set.deltas) { $assets += "release/update/$($delta.name)" }
+          }
           # 已安装的老版本固定读 /releases/latest，测试包不能占用正式发布入口。
           $beta = $env:UPDATE_CHANNEL -eq 'beta'
           $existing = gh release view $tag --json isPrerelease --jq '.isPrerelease' 2>$null

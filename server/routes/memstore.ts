@@ -8,6 +8,7 @@
  *   POST /api/memstore/:id/approve            批准候选
  *   POST /api/memstore/:id/reject             拒绝候选
  *   POST /api/memstore/:id/supersede          用新断言取代旧记忆
+ *   POST /api/memstore/:id/delete-preference  删除一条助理私有偏好及其修订
  *   GET  /api/memstore/conflicts              冲突队列
  *   POST /api/memstore/conflicts/:id/resolve  裁决冲突（keep=a|b|both）
  *   POST /api/memstore/reflect                触发反思（全量增量 / 单会话）
@@ -18,7 +19,11 @@
 
 import type { Express } from 'express';
 import { ASSISTANT_MEMORY_LIMIT } from '../../shared/assistant-session.js';
-import { assistantMemoryScope } from '../assistant-memory.js';
+import { assistantMemoryScope, assistantPreferencePlan, deleteAssistantPreference, preferenceSubject } from '../assistant-memory.js';
+import { temporaryInstruction } from '../assistant/observations.js';
+import { getSession, updateSession } from '../db.js';
+import { registry } from '../agents/registry.js';
+import { isSessionWorkActive } from '../run-hub.js';
 import { redactForStorage } from '../kb/redact.js';
 import {
   approveMemory,
@@ -40,6 +45,14 @@ import { getPaper } from '../library/store.js';
 import { reflect } from '../memstore/reflector.js';
 import { runConsolidation, lastConsolidation } from '../memstore/consolidate.js';
 import { buildMemoryInjection, type MemoryIntent } from '../memstore/injector.js';
+
+// A resumed native thread can still contain the previous preference even after an edit.
+function resetAssistantThread() {
+  const session = getSession(assistantMemoryScope.scopeKey);
+  if (!session) return;
+  updateSession(session.id, { sdk_session_id: null, sdk_thread_permission: null });
+  if (session.agent_id) void registry.getProvider(session.agent_id)?.resetSession?.(session.id);
+}
 
 export function registerMemstoreRoutes(app: Express): void {
   app.get('/api/memstore/summary', (_req, res) => {
@@ -81,6 +94,17 @@ export function registerMemstoreRoutes(app: Express): void {
       res.json({ injection });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Keep the draft out of URLs, saved messages and context manifests.
+  app.post('/api/memstore/assistant/preview', (req, res) => {
+    const query = req.body?.request;
+    if (typeof query !== 'string' || query.length > 1500) return res.status(400).json({ error: '预览提问请控制在 1500 字内。' });
+    try {
+      res.set('Cache-Control', 'no-store').json({ memories: assistantPreferencePlan(query.trim()).preview() });
+    } catch {
+      res.status(500).json({ error: '暂时无法预览，请稍后重试。' });
     }
   });
 
@@ -149,11 +173,26 @@ export function registerMemstoreRoutes(app: Express): void {
 
   app.post('/api/memstore/:id/invalidate', (req, res) => {
     try {
+      const row = getMemory(req.params.id ?? '');
+      const assistant = row?.scope === assistantMemoryScope.scope && row.scope_key === assistantMemoryScope.scopeKey;
+      if (assistant && isSessionWorkActive(assistantMemoryScope.scopeKey, true)) return res.status(409).json({ error: '请等助理完成本轮回复再修改记忆。' });
       const by = typeof req.body?.by === 'string' ? req.body.by : 'user';
       const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
       const m = invalidateMemory(req.params.id ?? '', by, note);
       if (!m) return res.status(404).json({ error: '记忆不存在' });
+      if (assistant) resetAssistantThread();
       res.json({ ok: true, memory: m });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memstore/:id/delete-preference', (req, res) => {
+    try {
+      if (isSessionWorkActive(assistantMemoryScope.scopeKey, true)) return res.status(409).json({ error: '请等助理完成本轮回复再删除记忆。' });
+      if (!deleteAssistantPreference(req.params.id)) return res.status(409).json({ error: '此偏好已更新或不可删除，请刷新后再试。' });
+      resetAssistantThread();
+      res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -187,10 +226,12 @@ export function registerMemstoreRoutes(app: Express): void {
       if (!claim) return res.status(400).json({ error: '请输入修改后的记忆。' });
       const old = getMemory(req.params.id ?? '');
       if (!old) return res.status(404).json({ error: '记忆不存在' });
-      const assistantEdit = !convKey && old.scope === assistantMemoryScope.scope && old.scope_key === assistantMemoryScope.scopeKey;
+      const assistantEdit = old.scope === assistantMemoryScope.scope && old.scope_key === assistantMemoryScope.scopeKey;
       if (!convKey && !assistantEdit) return res.status(400).json({ error: '缺少证据来源 convKey' });
       if (assistantEdit) {
+        if (isSessionWorkActive(assistantMemoryScope.scopeKey, true)) return res.status(409).json({ error: '请等助理完成本轮回复再修改记忆。' });
         if (old.status !== 'active') return res.status(409).json({ error: '这条记忆已更新或停用，请刷新后再试。' });
+        if (temporaryInstruction(claim)) return res.status(400).json({ error: '临时要求请直接写在提问中。原偏好已保留。' });
         if (claim.length > ASSISTANT_MEMORY_LIMIT) return res.status(400).json({ error: `一条记忆最多 ${ASSISTANT_MEMORY_LIMIT} 个字。` });
         if (redactForStorage(claim).redactedCount) return res.status(400).json({ error: '请去掉凭据信息再保存。' });
         if (old.claim === claim) return res.json({ ok: true, old, created: old });
@@ -207,6 +248,7 @@ export function registerMemstoreRoutes(app: Express): void {
           type: old.type,
           scope: old.scope,
           scopeKey: old.scope_key,
+          subject: assistantEdit ? preferenceSubject(claim, old.subject) : old.subject,
           claim,
           confidence: assistantEdit ? 1 : 0.7,
           author: 'user',
@@ -217,6 +259,7 @@ export function registerMemstoreRoutes(app: Express): void {
         'user'
       );
       if (assistantEdit && !r.created) return res.status(409).json({ error: '已有相同的记忆，原条目仍在使用。' });
+      if (assistantEdit) resetAssistantThread();
       res.json({ ok: !!r.created, old: r.old, created: r.created });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });

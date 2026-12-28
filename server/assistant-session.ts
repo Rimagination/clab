@@ -4,6 +4,7 @@ import path from 'node:path';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../shared/assistant-session.js';
 import type { AssistantModel } from '../shared/wechat.js';
 import { loadAssistantDefault } from './assistant-model.js';
+import { assistantModelRows } from './assistant-memory.js';
 import { registry } from './agents/registry.js';
 import { getCachedDefaultModelForAgent } from './agents/modelCatalog.js';
 import { findDef } from './agents/definitions.js';
@@ -57,8 +58,10 @@ export function importAssistantHistory(session: DbSession, key: string, history:
   if (messages.length) createMessages(messages);
 }
 
-export function assistantHistory(sessionId: string): AssistantText[] {
-  return getMessagesBySession(sessionId).filter(message => message.content.trim()).slice(-12)
+export function assistantHistory(sessionId: string, omitCurrent = false): AssistantText[] {
+  const rows = getMessagesBySession(sessionId);
+  if (omitCurrent) rows.pop();
+  return assistantModelRows(rows, getSession(sessionId)?.title ?? '').filter(message => message.content.trim()).slice(-12)
     .map(({ role, content }) => ({ role, text: content.slice(0, 2400) }));
 }
 

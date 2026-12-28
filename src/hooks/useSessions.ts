@@ -529,14 +529,13 @@ export function useSessions(discussionReady = false) {
         previous.map(s => s.id === sessionId ? { ...s, permissionMode } : s)
       );
       show(value);
-      if (target.isLocal) return;
-      await saveSessionPermission(sessionId, target.permissionMode, value, async () => {
+      return saveSessionPermission(sessionId, target.permissionMode, value, async () => {
         const res = await api.patch(`/api/sessions/${sessionId}`, {
           headers: JSON_REQUEST,
           body: JSON.stringify({ permissionMode: value }),
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-      }, show);
+      }, show, target.isLocal);
     },
     [sessions]
   );

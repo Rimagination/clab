@@ -15,6 +15,8 @@ import { historySummary, HISTORY_TOKEN_BUDGET } from '../history.js';
 import { resolveModelForAgent } from '../model-routing.js';
 import { libraryNativeIdentity } from '../native-conversation-delete.js';
 import { getConversation, getConversationMeta, type LibraryMessage } from './store.js';
+import { nativeActivity } from './native-activity.js';
+import { inNativeClient } from '../../shared/native-activity.js';
 
 export class ContinuationError extends Error {
   constructor(message: string, readonly status = 409) { super(message); }
@@ -90,6 +92,8 @@ function inspect(key: string) {
   const revision = createHash('sha256').update(JSON.stringify([row, nativeKey, native, nativePermission, missingCwd, store])).digest('hex');
   const plan: LocalContinuation = {
     key, draftId: localDraftId(key),
+    active: nativeKey && (agentId === 'claude' || agentId === 'codex')
+      ? nativeActivity().find(item => item.id === nativeKey && inNativeClient(item)) : undefined,
     revision, agentId, cwd, missingCwd, native, nativePermission,
     antigravityDesktop: store === 'antigravity' || undefined,
     sessionId: typeof existing?.id === 'string' ? existing.id : undefined,
@@ -154,6 +158,7 @@ export function prepareContinuation(key: string, input: Record<string, unknown>)
       target.status.version, target.status.nativeAutoApproval);
     if (reason) throw new ContinuationError(reason, 400);
     const useNative = usesOriginalThread(plan, agentId, cwd, permissionMode);
+    if (useNative && plan.active) throw new ContinuationError('原客户端仍在处理这条会话，请先跟进原会话。');
     const { messages } = getConversation(key);
     const sessionId = randomUUID();
     const rows = historyRows(sessionId, plan.agentId, messages, row.created_at || Date.now());

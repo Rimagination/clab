@@ -20,7 +20,19 @@ const profile = path.join(directory, 'profile');
 let electron;
 try {
   const now = new Date().toISOString();
-  await writeFile(path.join(directory, 'scene.html'), '<title>File preview</title><main>preview</main><script>document.body.style.background="teal"</script>');
+  await mkdir(path.join(directory, 'vendor'));
+  await writeFile(path.join(directory, 'vendor/scene.js'), 'window.sceneColor = "teal"');
+  await writeFile(path.join(directory, 'private.js'), 'window.privateLoaded = true');
+  await writeFile(path.join(directory, 'scene.html'), `<title>File preview</title>
+    <style>body{margin:0;overflow:hidden}main,canvas{width:1920px;height:1080px}</style>
+    <main><canvas width="1920" height="1080"></canvas></main>
+    <script src="./vendor/scene.js"></script>
+    <script>
+      document.body.style.background = window.sceneColor;
+      const script = document.createElement('script');
+      script.src = 'private.js';
+      document.body.append(script);
+    </script>`);
   for (const id of ['preview-team', 'another-team']) {
     db.createSession({
       id, kind: 'group', title: '浏览器验证', agent_id: null, model: '', agent_ids: '["pi","qoder"]',
@@ -296,7 +308,7 @@ try {
   const fileCard = page.locator('#msg-preview-team-reply [data-answer-document-card]');
   await fileCard.locator('.tc-icon-btn').click();
   await page.getByRole('menuitem', { name: '内置浏览器', exact: true }).click();
-  const waitForFile = async () => {
+  const waitForFile = async (color = 'teal') => {
     await pane.locator('[data-browser-viewport]').waitFor();
     await page.waitForFunction(async () => {
       const state = await window.clab.browserState();
@@ -313,10 +325,20 @@ try {
       const view = find();
       if (!view) throw Error('No visible file view ' + JSON.stringify(children().map(v =>
         [v.getVisible(), v.getBounds(), v.webContents?.getURL().split(':')[0]])));
-      const state = await view.webContents.executeJavaScript('[document.body.style.background,typeof window.clab,typeof window.require]');
+      const state = await view.webContents.executeJavaScript(`(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const canvas = document.querySelector('canvas');
+        const box = canvas.getBoundingClientRect();
+        return [document.body.style.background, typeof window.clab, typeof window.require, typeof window.privateLoaded,
+          canvas.width, canvas.height, [innerWidth, innerHeight, box.x, box.y, box.width, box.height]];
+      })()`);
       return [windows.length, ...state];
     });
-    assert.deepEqual(result, [1, 'teal', 'undefined', 'undefined']);
+    const bounds = result.pop();
+    const [width, height, x, y, w, h] = bounds;
+    assert.ok(w > 0 && h > 0 && x >= -1 && y >= -1 && x + w <= width + 1 && y + h <= height + 1 &&
+      Math.abs(w / h - 16 / 9) < 0.01, 'Canvas should fit the viewport ' + JSON.stringify(bounds));
+    assert.deepEqual(result, [1, color, 'undefined', 'undefined', 'undefined', 1920, 1080]);
     return (await current()).activeTab;
   };
   const fileTab = await waitForFile();
@@ -329,6 +351,14 @@ try {
   await pane.locator('[data-browser-new]').click();
   await pane.locator('[data-browser-close-tab]').nth(1).click();
   assert.equal(await waitForFile(), fileTab);
+  await pane.getByLabel('最小化网页预览').click();
+  await pane.waitFor({ state: 'hidden' });
+  await writeFile(path.join(directory, 'vendor/scene.js'), 'window.sceneColor = "navy"');
+  await fileCard.locator('.tc-delivery-main').click();
+  await page.waitForFunction(async previous => (await window.clab.browserState()).activeTab !== previous, fileTab);
+  await waitForFile('navy');
+  assert.equal((await current()).tabs.length, 1);
+  await writeFile(path.join(directory, 'vendor/scene.js'), 'window.sceneColor = "teal"');
   await pane.locator('[data-browser-close-tab]').click();
   await pane.waitFor({ state: 'hidden' });
   assert.ok(!(await current()).tabs.some(t => t.id === fileTab));
@@ -342,6 +372,29 @@ try {
   await address.fill(url + '/direct');
   await address.press('Enter');
   await at(url + '/direct');
+  // A renderer screenshot cannot tell whether Electron is drawing the native
+  // web page over Settings. Check the view itself and its identity on return.
+  const directView = visible => electron.evaluate(async ({ BrowserWindow }, { address, visible }) => {
+    const main = BrowserWindow.getAllWindows()[0];
+    for (let i = 0; i < 40; i++) {
+      const view = main.contentView.children.find(child => child.webContents?.getURL() === address);
+      if (view?.getVisible() === visible) return view.webContents.id;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    throw Error('Expected native preview visibility: ' + visible);
+  }, { address: url + '/direct', visible });
+  const viewId = await directView(true);
+  await page.locator('[data-nav-rail]').getByRole('button', { name: '设置', exact: true }).click();
+  const modal = page.locator('[data-settings-modal]');
+  await modal.waitFor();
+  assert.equal(await directView(false), viewId);
+  await modal.locator('[data-settings-section="appearance"]').click();
+  await modal.locator('[data-settings-panel="appearance"]').waitFor();
+  assert.equal(await directView(false), viewId);
+  await modal.locator('[data-settings-close]').click();
+  await modal.waitFor({ state: 'hidden' });
+  assert.equal(await directView(true), viewId);
+  console.log('PASS settings covers the native view across sections and restores the same preview');
   await pane.locator('[data-browser-close-tab]').click();
   await pane.waitFor({ state: 'hidden' });
   assert.notEqual((await current()).url, url + '/direct');

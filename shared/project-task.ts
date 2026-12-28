@@ -1,4 +1,4 @@
-export type ProjectTaskRunState = 'running' | 'review' | 'failed' | 'accepted';
+export type ProjectTaskRunState = 'queued' | 'running' | 'review' | 'failed' | 'accepted';
 
 export interface ProjectTaskRun {
   id: string;
@@ -12,7 +12,23 @@ export interface ProjectTaskRun {
   error: string | null;
   fileCount: number;
   startedAt: number;
+  completedAt?: number | null;
+  note?: string | null;
+  hold?: string | null;
 }
+
+export type BoardTask = {
+  id: string; title: string; projectId: string; agentId: string | null;
+  runId: string | null; state: ProjectTaskRunState | 'todo'; hold: string | null;
+  position?: number; progress?: string;
+};
+export interface TaskBoardData {
+  tasks: BoardTask[];
+  projects: { id: string; name: string; path: string }[];
+  limit: number;
+}
+export type TaskToolRecord = { name: string; status: string; command?: string; output?: string; source?: string };
+export type TaskSource = { citation: string; excerpt: string | null };
 
 export type ProjectTaskLink = { id: string; title: string; projectId: string; projectName: string };
 

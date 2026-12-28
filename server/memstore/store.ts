@@ -369,7 +369,7 @@ export function listMemories(opts: {
   const sql = `SELECT * FROM memory WHERE ${where.join(' AND ')}
                ORDER BY
                  CASE status WHEN 'conflicted' THEN 0 WHEN 'candidate' THEN 1 WHEN 'active' THEN 2 ELSE 3 END,
-                 recorded_at DESC
+                 recorded_at DESC, rowid DESC
                LIMIT ?`;
   return dbh.prepare(sql).all(...args) as unknown as MemoryRow[];
 }

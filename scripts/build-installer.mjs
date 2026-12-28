@@ -36,6 +36,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { hardDeleteAndReport } from './lib/hard-delete.mjs';
+import { windowsVersion } from '../shared/windows-version.mjs';
 
 const rawArgs = process.argv.slice(2);
 
@@ -87,6 +88,15 @@ function mirrorsFromNpmrc() {
 }
 
 const env = { ...process.env };
+if (isWinTarget) {
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+  const version = windowsVersion(pkg.version);
+  if (version !== pkg.version) {
+    // Stamp the packaged package.json, PE file/product version and NSIS consistently.
+    env.BUILD_NUMBER = version.split('.')[3];
+    extraArgs.push('--config.extraMetadata.version=' + version, '--config.buildVersion=' + version);
+  }
+}
 delete env.NODE_OPTIONS;
 delete env.ELECTRON_RUN_AS_NODE;
 

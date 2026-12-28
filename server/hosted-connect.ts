@@ -31,6 +31,12 @@ type Bridge = {
   close(): void;
 };
 class PhoneError extends Error {}
+type PhoneReceipt = {
+  sessionId: string;
+  deviceId: string;
+  fingerprint: string;
+  status: 'pending' | 'queued' | 'accepted' | 'uncertain';
+};
 class HostRequestError extends PhoneError {
   constructor(message: string, readonly status: number) { super(message); }
 }
@@ -95,6 +101,9 @@ export function createHostedConnect({
   const hostId = createHash('sha256').update(hostKey).digest('hex').slice(0, 32);
   const statePath = join(dataDirectory, 'clab-connect-devices.json');
   const devices = new Map<string, StoredDevice>();
+  // Bound the short-lived acknowledgement cache. Ordinary chat messages also
+  // keep their client id in history, including after a host restart.
+  const receipts = new Map<string, PhoneReceipt>();
   try {
     const saved = JSON.parse(readFile(statePath)) as { hostId: string; devices: StoredDevice[] };
     if (configured && saved.hostId === hostId && Array.isArray(saved.devices)) for (const record of saved.devices) {
@@ -324,6 +333,10 @@ export function createHostedConnect({
     }
 
     check();
+    if (input.action === 'resume') return { deviceId: device.id };
+    if (input.deviceId !== undefined && input.deviceId !== device.id) {
+      throw new PhoneError('设备授权已变化，请重新打开原主机。');
+    }
     if (input.action === 'upload') {
       const result = uploads.chunk(device.id, input);
       if (!result) throw new PhoneError('附件传输中断，请重新选择文件。');
@@ -356,9 +369,19 @@ export function createHostedConnect({
       }), work: work.slice(0, 24), count: research.length + permissions.length + tasks.length + work.length,
         notificationsEnabled: !!device.push };
     }
+    if (input.action === 'project-file') {
+      const file = direct && typeof input.taskId === 'string' && typeof input.runId === 'string' &&
+        typeof input.fileId === 'string' && mobileReview?.file(input.taskId, input.runId, input.fileId, device.workspace);
+      if (!file) throw new PhoneError('无法读取此版本，请核对原主机和授权。');
+      return file;
+    }
     if (input.action === 'project-task' || input.action === 'project-task-accept' || input.action === 'project-task-continue') {
       const id = typeof input.taskId === 'string' && SESSION_ID.test(input.taskId) ? input.taskId : '';
-      const task = id && (mobileReview ? mobileReview.task(id, direct ? device.workspace : undefined) : projectTask?.(id));
+      const version = input.action === 'project-task' ? input.runId : undefined;
+      if (version !== undefined && (typeof version !== 'string' || !direct || !mobileReview)) {
+        throw new PhoneError('此版本不可用。');
+      }
+      const task = id && (mobileReview ? mobileReview.task(id, direct ? device.workspace : undefined, version) : projectTask?.(id));
       if (!task) throw new PhoneError('找不到原项目任务，请确认手机连接的是这台主机。');
       if (input.action === 'project-task') return task;
       if (task.run.id !== input.runId) throw new PhoneError('这项任务已有新结果，请刷新后再处理。');
@@ -549,7 +572,7 @@ export function createHostedConnect({
         row.orchestration === 'research' ? requestJson<ResearchQueueState>(researchPath) : null,
         readProfile(),
       ]);
-      return { phoneVersion: 2, runId: activeRun()?.runId, paused: !!row.paused_message_id, model: row.model,
+      return { phoneVersion: 2, receipts: true, runId: activeRun()?.runId, paused: !!row.paused_message_id, model: row.model,
         attentionCount: attentionKeys().size, session: { ...sessionSummary(row), cwd: row.cwd || null, running: research?.active || isRunning?.(id) },
         messages: recent.reverse(), hasEarlier: before > recent.length, userProfile: identity?.profile, canManage: !direct,
         research: research && { active: research.active, steering: research.steering, goal: research.task?.goal?.slice(0, 700),
@@ -564,37 +587,83 @@ export function createHostedConnect({
       }
       return requestJson(`${researchPath}/assignments/${input.proposalId}/${input.decision}`, {});
     }
+    const messageId = typeof input.messageId === 'string' && isUuid(input.messageId) ? input.messageId : undefined;
+    const existingReceipt = () => {
+      if (!messageId) return;
+      const known = receipts.get(messageId);
+      if (known && (known.deviceId !== device.id || known.sessionId !== id)) {
+        throw new PhoneError('这条消息不属于当前设备或会话。');
+      }
+      const stored = message?.(messageId);
+      if (stored && (stored.session_id !== id || stored.role !== 'user')) throw new PhoneError('消息编号不可用。');
+      return stored ? 'accepted' : known?.status;
+    };
+    if (input.action === 'message-receipt') {
+      if (!messageId) throw new PhoneError('消息编号无效。');
+      return { status: existingReceipt() ?? 'missing' };
+    }
     const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (!text || text.length > 20_000) throw new PhoneError('请输入 1 至 20,000 字。');
     if (input.action === 'send') {
-      if (input.mode === 'queue-direct') {
-        if (row.kind !== 'direct' || !activeRun() || activeRun()?.runId !== input.runId || typeof input.messageId !== 'string' ||
-            !isUuid(input.messageId) || input.batch) throw new PhoneError('本轮已结束，请确认后再发送。');
-        await requestJson('/api/sessions/' + id + '/followups', { action: 'add', id: input.messageId, message: text });
-        return { queued: true };
-      }
-      const { model, member } = input;
-      if (member && (typeof member !== 'string' || !sessionSummary(row).members.includes(member) || row.orchestration === 'research'))
-        throw new PhoneError('请重新选择群成员。');
-      if (model && (!row.agent_id || !(await availableModels(row.agent_id)).some(item => item.modelId === model)))
-        throw new PhoneError('请选择当前助手支持的模型。');
-      if (input.batch && row.orchestration === 'research') throw new PhoneError('研究队列仅支持文字。');
-      const send = () => uploads.submit(device.id, input.batch, text, message =>
-        requestJson(row.kind === 'group' ? '/api/group-chat' : '/api/chat', { sessionId: id, message, phoneChoices: { model, member } }));
-      if (row.orchestration !== 'research' || input.mode !== 'auto') return send();
-      const shouldQueue = async () => {
-        const state = await requestJson<ResearchQueueState>(researchPath);
-        return state.active || state.paused || state.items?.length || state.task?.decision || isRunning?.(id);
-      };
-      if (!await shouldQueue()) {
-        try { return await send(); }
-        catch (error) {
-          // A busy response can race the status read. Only retry a rejected request.
-          if (!(error instanceof HostRequestError) || error.status !== 409 || !await shouldQueue()) throw error;
+      const submit = async () => {
+        if (input.mode === 'queue-direct') {
+          if (row.kind !== 'direct' || !activeRun() || activeRun()?.runId !== input.runId || typeof input.messageId !== 'string' ||
+              !isUuid(input.messageId) || input.batch) throw new PhoneError('本轮已结束，请确认后再发送。');
+          await requestJson('/api/sessions/' + id + '/followups', { action: 'add', id: input.messageId, message: text });
+          return { queued: true };
         }
+        const { model, member } = input;
+        if (member && (typeof member !== 'string' || !sessionSummary(row).members.includes(member) || row.orchestration === 'research'))
+          throw new PhoneError('请重新选择群成员。');
+        if (model && (!row.agent_id || !(await availableModels(row.agent_id)).some(item => item.modelId === model)))
+          throw new PhoneError('请选择当前助手支持的模型。');
+        if (input.batch && row.orchestration === 'research') throw new PhoneError('研究队列仅支持文字。');
+        const send = () => uploads.submit(device.id, input.batch, text, message =>
+          requestJson<{ queued?: boolean }>(row.kind === 'group' ? '/api/group-chat' : '/api/chat',
+            { sessionId: id, clientMessageId: messageId, message, phoneChoices: { model, member } }));
+        if (row.orchestration !== 'research' || input.mode !== 'auto') return send();
+        const shouldQueue = async () => {
+          const state = await requestJson<ResearchQueueState>(researchPath);
+          return state.active || state.paused || state.items?.length || state.task?.decision || isRunning?.(id);
+        };
+        if (!await shouldQueue()) {
+          try { return await send(); }
+          catch (error) {
+            // A busy response can race the status read. Only retry a rejected request.
+            if (!(error instanceof HostRequestError) || error.status !== 409 || !await shouldQueue()) throw error;
+          }
+        }
+        const result = await requestJson<{ queued?: boolean }>(researchPath + '/follow-up', { text, mode: 'queue' });
+        return { accepted: true, queued: result?.queued ?? true };
+      };
+      if (input.messageId === undefined) return submit();
+      if (!messageId) throw new PhoneError('消息编号无效。');
+      const fingerprint = createHash('sha256').update(JSON.stringify([text, input.mode, input.model, input.member, input.batch])).digest('hex');
+      const status = existingReceipt();
+      if (status) {
+        const known = receipts.get(messageId);
+        if (known ? known.fingerprint !== fingerprint : message?.(messageId)?.content !== text || input.batch) {
+          throw new PhoneError('这条消息的内容已变化，请先核对原记录。');
+        }
+        if (status === 'accepted' || status === 'queued') return { accepted: true, queued: status === 'queued' };
+        throw new PhoneError('原主机尚未确认这条消息，请先核对回执。');
       }
-      const result = await requestJson<{ queued?: boolean }>(researchPath + '/follow-up', { text, mode: 'queue' });
-      return { accepted: true, queued: result?.queued ?? true };
+      if (receipts.size >= 1024) {
+        const oldest = [...receipts].find(([, receipt]) => receipt.status !== 'pending');
+        if (!oldest) throw new PhoneError('等待确认的消息过多，请稍后再试。');
+        receipts.delete(oldest[0]);
+      }
+      const receipt: PhoneReceipt = { deviceId: device.id, sessionId: id, fingerprint, status: 'pending' };
+      receipts.set(messageId, receipt);
+      try {
+        const result = await submit();
+        receipt.status = result?.queued ? 'queued' : 'accepted';
+        return result;
+      } catch (error) {
+        if (error instanceof PhoneError && (!(error instanceof HostRequestError) || error.status < 500)) receipts.delete(messageId);
+        else receipt.status = 'uncertain';
+        throw error;
+      }
     }
     if (input.action === 'follow-up' && row.orchestration === 'research' && ['queue', 'steer'].includes(String(input.mode))) {
       await requestJson(researchPath + '/follow-up', { text, mode: input.mode });
@@ -755,7 +824,7 @@ export function createHostedConnect({
     } else connect();
     scheduleExpiry();
     void notifyPending().catch(() => {});
-    notificationTimer = setInterval(() => void notifyPending().catch(() => {}), 5000).unref();
+    notificationTimer = setInterval(() => void notifyPending().catch(() => {}), 1500).unref();
   }
 
   return {

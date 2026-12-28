@@ -504,6 +504,7 @@ function AnswerMarkdownImpl({
   text,
   userText = false,
   streaming,
+  live = streaming,
   cwd,
   at,
   sessionId,
@@ -513,6 +514,8 @@ function AnswerMarkdownImpl({
   text: string;
   userText?: boolean;
   streaming: boolean;
+  /** Earlier paragraphs can stop growing before the reply has been saved. */
+  live?: boolean;
   /** 会话工作目录：代码改动卡要靠它把相对路径补成绝对路径 */
   cwd?: string | null;
   /** 消息时间（证据块摘要里的「时间」），没有就不显示 */
@@ -529,12 +532,13 @@ function AnswerMarkdownImpl({
   const planStreaming = streaming || settling;
   const plan = useMemo(() => {
     const content = planStreaming ? trimTrailingEmptyFence(shown) : shown;
-    const options = { streaming: planStreaming, figures: true, videos: !!messageId,
-      localFiles: !!messageId, imageLinks: !!(messageId || archive) };
+    const saved = !!messageId && !live;
+    const options = { streaming: planStreaming, figures: true, videos: saved,
+      localFiles: saved, inlineFilesOnly: !!messageId && (live || planStreaming), imageLinks: saved || !!archive };
     const all = planAnswer(content, options);
     const mentions = messageId ? all.flatMap(seg => seg.kind === 'links' ? seg.items.map(item => ({ messageId, item })) : []) : [];
     return { content, options, all, mentions };
-  }, [shown, planStreaming, messageId, archive]);
+  }, [shown, planStreaming, live, messageId, archive]);
   const available = useFileMentions(plan.mentions);
   const segments = useMemo(() => {
     if (!messageId || plan.mentions.every(({ item }) => available(messageId, item.url))) return plan.all;
@@ -595,7 +599,7 @@ function AnswerMarkdownImpl({
         switch (seg.kind) {
           case 'figure':
             return <AnswerFigure key={`${key}:${sessionId ?? archive?.key ?? ''}`} figure={seg} sessionId={sessionId}
-              messageId={messageId} manuscript={answer.manuscript} archive={archive} />;
+              messageId={live ? undefined : messageId} manuscript={answer.manuscript} archive={archive} />;
           case 'image-gallery':
             return <ChatImageGallery key={key} title={seg.title} standalone={seg.images.length === 1}
               caption={seg.images.length === 1 ? seg.images[0].note : undefined} images={seg.images.map(image =>

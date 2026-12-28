@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
+import type { PermissionMode } from '../shared/types.js';
 import { getSession } from './db.js';
 import { runHub, withSessionWork } from './run-hub.js';
 
@@ -69,7 +70,19 @@ export function stopWorkspaceRequest(id: string): boolean {
   return true;
 }
 
-export function withWorkspaceWork(handler: (req: Request, res: Response, controller: AbortController) => Promise<unknown>) {
+// Track the whole request, including gaps between group members. Only a successful
+// permission PATCH can change a live approval. Never replay already issued requests.
+interface LiveApproval { sessionId: string; mode?: PermissionMode }
+const liveApprovals = new Set<LiveApproval>();
+
+export function updateLiveApprovals(sessionId: string, mode: PermissionMode) {
+  for (const approval of liveApprovals) {
+    if (approval.sessionId === sessionId) approval.mode = mode;
+  }
+}
+
+export function withWorkspaceWork(handler: (req: Request, res: Response, controller: AbortController,
+  liveApproval: LiveApproval) => Promise<unknown>) {
   return withSessionWork(async (req, res) => {
     const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
     const bound = sessionId ? getSession(sessionId)?.cwd : undefined;
@@ -86,9 +99,12 @@ export function withWorkspaceWork(handler: (req: Request, res: Response, control
     try { if (directory) release = occupyWorkspace(directory, sessionId); }
     catch (error) { return res.status(409).json({ error: (error as Error).message }); }
     const controller = new AbortController();
+    const liveApproval = { sessionId };
+    liveApprovals.add(liveApproval);
     if (key) controllers.set(key, controller);
-    try { return await handler(req, res, controller); }
+    try { return await handler(req, res, controller, liveApproval); }
     finally {
+      liveApprovals.delete(liveApproval);
       if (key) controllers.delete(key);
       release?.();
     }

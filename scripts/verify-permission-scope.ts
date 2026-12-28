@@ -32,7 +32,10 @@ import { AcpAdapter } from '../server/agents/adapters/acp.js';
 import { RunProjector } from '../server/agents/projector.js';
 import {
   __resetPermissionMetaForTests,
+  listPendingPermissionMeta,
   peekPendingPermissionMeta,
+  recordPendingPermissionMeta,
+  resolvePermissionOnce,
   takePendingPermissionMeta,
 } from '../server/agents/permissionMeta.js';
 import {
@@ -160,7 +163,7 @@ function makeBridge(agentId: string | undefined, memory?: ApprovalMemory, mode: 
     ],
     expiresInMs: 60_000,
   });
-  return { bridge, events, replies };
+  return { bridge, events, replies, ctx };
 }
 
 const countOf = (events: AgentEvent[], type: string) =>
@@ -183,6 +186,24 @@ const flush = () => new Promise<void>(r => setTimeout(r, 0));
   const full = makeBridge(undefined, undefined, 'bypassPermissions');
   eq((await full.bridge('Bash', { command: 'echo fixture' })).behavior, 'allow', '完全访问自动处理普通命令');
   eq(countOf(full.events, 'permission_request'), 0, '完全访问没有普通审批卡');
+
+  const live = makeBridge(undefined);
+  const change: { mode?: SendContext['permissionMode'] } = {};
+  live.ctx.liveApproval = change;
+  const pending = live.bridge('Bash', { command: 'ls' });
+  await flush();
+  change.mode = 'bypassPermissions';
+  eq((await live.bridge('Bash', { command: 'ls' })).behavior, 'allow', 'SDK 同一轮切到完全访问，下一条命令自动允许');
+  live.ctx.allowedTools = [];
+  eq((await live.bridge('Bash', { command: 'ls' })).behavior, 'deny', 'SDK 动态切换也遵守场景限制');
+  live.ctx.allowedTools = undefined;
+  change.mode = 'default';
+  const later = live.bridge('Bash', { command: 'ls' });
+  await flush();
+  const requests = live.events.filter(e => e.type === 'permission_request');
+  eq(requests.map(e => e.permissionMode), ['default', 'default'], 'SDK 切回默认恢复审批，保留旧请求的权限');
+  for (const request of requests) live.replies.settle(request.requestId, { behavior: 'deny', optionId: 'reject_once' });
+  eq((await Promise.all([pending, later])).map(r => r.behavior), ['deny', 'deny'], 'SDK 切换前的请求仍由用户决定');
 }
 
 section('[C] SDK 审批桥（生产代码）：授权命中不弹卡，门禁仍然最前');
@@ -302,11 +323,11 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   };
   const internal = adapter as unknown as {
     streams: Map<string, AsyncQueue<AgentEvent>>;
-    turnPermissions: Map<string, { allowedTools?: string[]; fullAccess: boolean; clabTools: boolean }>;
+    turnPermissions: Map<string, Pick<SendContext, 'permissionMode' | 'liveApproval'> & { allowedTools?: string[]; clabTools: boolean }>;
     handleServerRequest: (msg: Record<string, unknown>) => void;
   };
   internal.streams.set('acp-s', queue);
-  const manual = { fullAccess: false, clabTools: false };
+  const manual = { permissionMode: 'default' as const, clabTools: false };
   internal.turnPermissions.set('acp-s', manual);
 
   const ask = (id: number, toolTitle: string, options: unknown, command = 'ls') =>
@@ -365,7 +386,7 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   await flush();
   ok(countOf(events, 'permission_request') === 3, '没授权的工具（即便别的 agent 有）→ 照常弹卡');
 
-  internal.turnPermissions.set('acp-s', { ...manual, fullAccess: true });
+  internal.turnPermissions.set('acp-s', { ...manual, permissionMode: 'bypassPermissions' });
   ask(6, '临时工具', ACP_OPTIONS.filter(o => o.kind !== 'allow_once'));
   await flush();
   eq(countOf(events, 'permission_request'), 3, '全放行没有单次允许选项时不能选择永久授权');
@@ -387,6 +408,23 @@ section('[D] ACP（生产代码）：命中授权按协议正常路径回选，�
   } finally {
     savePermissionRules([]);
   }
+
+  const liveApproval: { mode?: SendContext['permissionMode'] } = {};
+  internal.turnPermissions.set('acp-s', { ...manual, liveApproval });
+  const prior = countOf(events, 'permission_request');
+  const n = responses.length;
+  ask(11, '动态命令', ACP_OPTIONS);
+  await flush();
+  liveApproval.mode = 'bypassPermissions';
+  ask(12, '动态命令', ACP_OPTIONS);
+  ask(13, '动态命令', ACP_OPTIONS);
+  ask(14, '动态命令', ACP_OPTIONS, 'rm -rf /');
+  liveApproval.mode = 'default';
+  ask(15, '动态命令', ACP_OPTIONS);
+  await flush();
+  eq(countOf(events, 'permission_request'), prior + 2, 'ACP 同一轮仅切换前和恢复默认后的请求弹卡');
+  eq(responses.slice(n).map(r => [r.id, (r.result as any).outcome.optionId]),
+    [[12, 'o1'], [13, 'o1'], [14, 'o3']], 'ACP 不追认旧请求，连续单次批准新请求并拒绝高危命令');
 }
 
 // ============= [E] 投影器：note 块 + 落库元数据 =============
@@ -396,6 +434,7 @@ section('[E] 投影器：note 落成 NoteBlock，permission_request 登记落库
   __resetPermissionMetaForTests();
   const projector = new RunProjector({
     runId: 'run-1',
+    permissionMode: 'default',
     sessionId: 's1',
     messageId: 'm1',
     agentId: 'agent-x',
@@ -418,12 +457,38 @@ section('[E] 投影器：note 落成 NoteBlock，permission_request 登记落库
     input: { command: 'ls' },
   });
   eq(reqEvents.length, 1, 'permission_request 照常透传');
+  ok(reqEvents[0].type === 'permission_request' && reqEvents[0].permissionMode === 'default',
+    '审批卡收到发起请求时的权限模式');
   const meta = peekPendingPermissionMeta('pr-1');
   ok(!!meta, '落库元数据已登记');
   eq(meta?.agentId, 'agent-x', 'agentId 来自投影器 meta（事件流本身，不是前端回传）');
   eq(meta?.toolName, 'Bash', 'toolName 来自事件');
   eq(takePendingPermissionMeta('pr-1')?.toolName, 'Bash', 'take 取走（至多消费一次）');
   eq(takePendingPermissionMeta('pr-1'), undefined, '再取为空（防重复落库）');
+  let deliveries = 0;
+  const deliver = () => { deliveries++; return 'agent-x'; };
+  const pending = { requestId: 'pr-2', agentId: 'agent-x', toolName: 'Bash', sessionId: 'session-x', at: Date.now() };
+  recordPendingPermissionMeta(pending);
+  eq(resolvePermissionOnce('pr-2', deliver), 'agent-x', '原始请求送达');
+  recordPendingPermissionMeta(pending);
+  eq(peekPendingPermissionMeta('pr-2'), undefined, '事件重放不会重新挂起已处理的审批');
+  eq(resolvePermissionOnce(' pr-2 ', deliver), null, '其他设备的迟到答复不能再次生效');
+  recordPendingPermissionMeta({ ...pending, requestId: 'pr-3', expiresAt: Date.now() - 1 });
+  eq(resolvePermissionOnce('pr-3', deliver), null, '超时的请求不再转交 Agent');
+  eq(deliveries, 1, '重复和过期请求均未触发底层应答');
+  const at = Date.now() - 745_000;
+  recordPendingPermissionMeta({ ...pending, requestId: 'legacy', at });
+  recordPendingPermissionMeta({ ...pending, requestId: 'acp-live', at, runId: 'run-1' });
+  recordPendingPermissionMeta({ ...pending, requestId: 'sdk-expired', at, runId: 'run-1', expiresAt: at + 300_000 });
+  eq(listPendingPermissionMeta().map(meta => meta.requestId), ['acp-live'], '等待超过 5 分钟时，仅保留无独立超时的本轮审批');
+  eq(resolvePermissionOnce('acp-live', deliver), 'agent-x', '仍等待的 ACP 请求可正常答复');
+  eq(resolvePermissionOnce('sdk-expired', deliver), null, '本轮有明确期限的审批仍按时过期');
+  projector.push({ type: 'permission_request', requestId: 'stopped', toolName: 'Bash', input: {} });
+  recordPendingPermissionMeta({ ...pending, requestId: 'other', at, runId: 'run-2' });
+  projector.finish('aborted');
+  eq(resolvePermissionOnce('stopped', deliver), null, '停止本轮后不再向客户端转发旧审批');
+  eq(resolvePermissionOnce('other', deliver), 'agent-x', '其他回合的审批独立生效');
+  eq(deliveries, 3, '有效请求各送达一次');
 }
 
 // ============= [F] 源码契约（跨文件不变量） =============
@@ -479,8 +544,8 @@ section('[F] 源码契约：查表顺序、落库键来源、选择器条件渲�
   const indexSrc = src('../server/routes/chat.ts');
   ok(/app\.get\("\/api\/permission-grants"/.test(indexSrc), 'GET /api/permission-grants 路由在');
   ok(/app\.delete\("\/api\/permission-grants"/.test(indexSrc), 'DELETE /api/permission-grants 路由在');
-  ok(/parsed\.persistAgent/.test(indexSrc) && /takePendingPermissionMeta\(requestId\.trim\(\)\)/.test(indexSrc),
-    'persistAgent 与待答复元数据在答复路由里被消费');
+  ok(/const key = requestId\.trim\(\)[\s\S]*?peekPendingPermissionMeta\(key\)[\s\S]*?const hit = resolvePermissionOnce\(key,[\s\S]*?parsed\.persistAgent && meta\?\.agentId === hit/.test(indexSrc),
+    '持久授权先认领同一请求，且服务端记录的 Agent 必须实际收到答复');
   ok(/addGrant\(meta\.agentId, meta\.toolName\)/.test(indexSrc),
     '落库键取自服务端元数据（requestId → agentId + toolName，事件流是唯一来源）');
   ok(!/addGrant\(\s*req\.body/.test(indexSrc) && !/addGrant\(\s*b\.agentId/.test(indexSrc),

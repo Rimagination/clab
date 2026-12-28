@@ -940,6 +940,15 @@ function registerIpc() {
     return openInExternalEditor(file, line, editor);
   });
 
+  // Separate from arbitrary links. Only the main Clab window can ask the
+  // installed Codex client to open an existing local UUID (never a prompt).
+  ipcMain.handle('clab:open-codex-thread', async (event, id: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:open-codex-thread')) return false;
+    if (typeof id !== 'string' || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) return false;
+    try { await shell.openExternal('codex://threads/' + id); return true; }
+    catch { return false; }
+  });
+
   // A174：正文外链的「系统浏览器」打开方式。
   //
   // 主进程侧再收敛一次协议：渲染层只挑 http/https，但渲染层可能被绕过
@@ -1487,13 +1496,13 @@ async function runningTaskCount(powerOnly = false): Promise<number> {
   }
 }
 
-// The renderer supplies Clab's themed dialog. If it cannot present one, keep
-// a native path for startup, unresponsive pages and native browser overlays.
+// Reserve the native prompt for windows that cannot present Clab's dialog.
 function askWindow(win: BrowserWindow, prompt: ClosePrompt): Promise<CloseChoice | undefined> {
   const wc = win.webContents;
-  if (!win.isVisible() || win.isMinimized() || wc.isLoadingMainFrame() || wc.isCrashed() ||
-      win.contentView.children.some(view => view.getVisible())) return Promise.resolve(undefined);
-  return new Promise(resolve => {
+  if (!win.isVisible() || win.isMinimized() || wc.isLoadingMainFrame() || wc.isCrashed()) return Promise.resolve(undefined);
+  browserPanel.setCovered(true);
+  return new Promise<CloseChoice | undefined>(resolve => {
+    if (win.isFocused()) wc.focus();
     let shown = false;
     const timeout = setTimeout(() => finish(undefined), 1500);
     const cancel = () => finish('cancel');
@@ -1520,7 +1529,7 @@ function askWindow(win: BrowserWindow, prompt: ClosePrompt): Promise<CloseChoice
     win.once('unresponsive', stalled);
     win.once('closed', cancel);
     wc.send('clab:close-prompt', prompt);
-  });
+  }).finally(() => browserPanel.setCovered(false));
 }
 
 async function handleCloseRequest(win: BrowserWindow) {

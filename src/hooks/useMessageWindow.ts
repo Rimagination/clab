@@ -14,7 +14,7 @@ export function historyHeight(message: Message) {
 export type HistoryListeners = Map<string, (visible: boolean) => void>;
 
 /** Keep anchors for the turn rail and deep links, without mounting the entire Markdown tree. */
-export function useMessageWindow(root: RefObject<HTMLDivElement>, messages: Message[], origin?: 'latest' | 'start') {
+export function useMessageWindow(root: RefObject<HTMLDivElement>, messages: Message[], origin?: 'latest' | 'start', chunked = false) {
   const enabled = origin && messages.length > 72;
   const listeners = useRef<HistoryListeners>(new Map()).current;
   const anchor = useRef<{ element: HTMLElement; top: number; scrollTop: number }>();
@@ -30,7 +30,11 @@ export function useMessageWindow(root: RefObject<HTMLDivElement>, messages: Mess
       return;
     }
     const slots = list.querySelectorAll<HTMLElement>('[data-history-slot]');
-    visibleRef.current = new Set(Array.from(slots, slot => slot.dataset.historySlot!).filter(id => visibleRef.current.has(id)));
+    // Changing the row layout (for example after the first model switch) replaces
+    // the slots even if the message ids stay the same. Track the mounted nodes.
+    visibleRef.current = new Set(Array.from(slots)
+      .filter(slot => slot.childElementCount && visibleRef.current.has(slot.dataset.historySlot!))
+      .map(slot => slot.dataset.historySlot!));
     let disposed = false;
     const observer = new IntersectionObserver(entries => {
       if (disposed || !viewport.isConnected) return;
@@ -70,7 +74,7 @@ export function useMessageWindow(root: RefObject<HTMLDivElement>, messages: Mess
     }, { root: viewport, rootMargin: '1100px 0px' });
     slots.forEach(slot => observer.observe(slot));
     return () => { disposed = true; observer.disconnect(); anchor.current = undefined; };
-  }, [enabled, root, listeners, messages.length, messages[0]?.id, messages.at(-1)?.id]);
+  }, [enabled, root, listeners, chunked, messages.length, messages[0]?.id, messages.at(-1)?.id]);
 
   useLayoutEffect(() => {
     const list = root.current;
@@ -96,6 +100,7 @@ export function useMessageWindow(root: RefObject<HTMLDivElement>, messages: Mess
 
   return {
     enabled,
+    firstPinned: Math.max(0, messages.length - eager),
     listeners,
     pinned: (index: number) => origin === 'latest' ? index >= messages.length - eager : index < eager,
   };

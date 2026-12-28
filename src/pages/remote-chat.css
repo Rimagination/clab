@@ -1,5 +1,9 @@
 .remote-workspace-top { display: flex; flex: none; align-items: center; gap: 8px; min-height: 53px; padding: 5px 15px; background: var(--tc-layer-1); border-bottom: 1px solid var(--tc-edge-strong); }
 .remote-workspace-name { font-size: var(--text-title-lg); font-weight: var(--tc-fw-bold); }
+.remote-return { display: inline-flex; align-items: center; gap: 4px; flex: none; min-height: 44px; color: inherit; }
+@media (max-width: 480px) {
+  .remote-workspace-top:has(.remote-return) :is(.remote-workspace-name, .remote-host-mark) { display: none; }
+}
 .remote-host-mark, .remote-run-label { display: inline-flex; flex: none; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 999px; font-size: var(--text-secondary); }
 .remote-host-mark { background: var(--tc-fill-hover); color: var(--td-text-color-secondary); }
 .remote-host-mark > span { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }

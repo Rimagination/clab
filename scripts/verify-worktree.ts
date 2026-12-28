@@ -98,6 +98,10 @@ ok(fs.existsSync(path.join(alpha.dir, 'node_modules')), '水合：node_modules �
 {
   const out = await mergeWorktree(batch, alpha, 'Alpha');
   ok(out.kind === 'clean', 'clean：没有文件改动 → clean', JSON.stringify(out));
+  ok(fs.readFileSync(path.join(repo, 'node_modules', 'lib.js'), 'utf8') === 'dep\n',
+    'clean：删除工作树不会沿着目录联接删除主项目依赖');
+  ok(fs.readFileSync(path.join(beta.dir, 'node_modules', 'lib.js'), 'utf8') === 'dep\n',
+    'clean：其他工作树仍可读取主项目依赖');
   ok(
     gitSync(['branch', '--list', alpha.branch], repo).trim() === '',
     'clean：分支随即删除，不留残骸'

@@ -1,4 +1,4 @@
-import { assistantPermission } from '../../shared/assistant-routing.js';
+import { assistantPermission, memberApiAllowed, memberBlock, memberBlockReason } from '../../shared/assistant-routing.js';
 import { isContinueRequest } from '../../shared/conversation-continue.js';
 import { runHub } from '../run-hub.js';
 import type { PermissionMode } from '../../shared/types.js';
@@ -14,33 +14,36 @@ import { readAgentQuotaGroups } from '../agents/quota-registry.js';
 import { boundProvider } from '../shared-providers.js';
 import { localManagement } from '../local-access.js';
 import { assistantClabToolsAvailable } from './availability.js';
-import { assistantUsage, currentPolicy, fixedAgent, initialPolicy, recentCalls, remainingCalls, savePolicy, validatePolicy } from './policy.js';
+import { assistantUsage, currentPolicy, fixedAgent, initialPolicy, recentCalls, savePolicy, validatePolicy } from './policy.js';
 import { parentOf } from './session-links.js';
 
 const snapshots = new Map<string,AgentQuotaGroup>();
 export const quotaSource = { read: readAgentQuotaGroups };
 
-export function assistantScope(session: string) {
+function* delegationChain(session: string) {
   let id: string | undefined = session;
   for (let i=0; id && i<=32; i++) {
-    if (id===owner) return true;
+    yield id;
+    if (id===owner) return;
     id=parentOf(id);
   }
+}
+
+export function assistantScope(session: string) {
+  for (const id of delegationChain(session)) if (id===owner) return true;
   return false;
 }
 
 // A running caller passes on the exact mode it started with. For a new
 // delegation, ignore old child session settings and read the composer once.
 export function delegationMode(caller: string): PermissionMode | undefined {
-  let id: string | undefined = caller;
-  for (let depth=0; id && depth<=32; depth++) {
+  for (const id of delegationChain(caller)) {
     const active = runHub.activeAssistantMode(id);
     if (active) return active;
     if (id === owner) {
       const session=getSession(owner);
       return session && assistantPermission(session.permission_mode);
     }
-    id = parentOf(id);
   }
 }
 
@@ -78,15 +81,15 @@ export async function refreshAllowance(agent: string) {
   if (!checked || Date.parse(checked) < Date.now()-90000) await refresh([agent]);
 }
 
-function members(): Member[] {
-  const usage = assistantUsage();
+function members(usage?: Map<string,number>): Member[] {
   return available().map(a=>{
-    const api = a.kind==='http' || !!boundProvider(a.id);
-    return {id:a.id,name:a.name,ready:a.status.availability==='ready',api,
+    const provider = boundProvider(a.id);
+    const apiRoute = provider ? 'shared:' + provider.id : a.kind === 'http' ? 'direct' : undefined;
+    return {id:a.id,name:a.name,ready:a.status.availability==='ready',api:!!apiRoute,apiRoute,providerName:provider?.name,
       capabilities:a.capabilities,modes:permissionSupportFor(a.id,a.status.version,a.status.nativeAutoApproval,a.kind).enforced,
       control:assistantClabToolsAvailable(a.id),
-      isolated:registry.supportsIsolatedReview(a.id),remaining:api?null:quotaLeft(snapshots.get(a.id)),
-      used:usage.byAgent.get(a.id) ?? 0};
+      isolated:registry.supportsIsolatedReview(a.id),remaining:apiRoute?null:quotaLeft(snapshots.get(a.id)),
+      used:usage?.get(a.id) ?? 0};
   });
 }
 
@@ -102,26 +105,23 @@ export function taskNeeds(text: string) {
   return needs;
 }
 
-export function rejection(p: AssistantPolicy, row: Member, permission: PermissionMode, total: number) {
-  if (!p.agents.includes(row.id) || row.api && !p.allowApi) return '未授权该成员或 API';
-  if (!row.ready) return '尚未就绪';
-  if (!row.modes.includes(permission)) return '无法强制当前权限';
-  if (p.daily && total>=p.daily || p.limits[row.id] && row.used>=p.limits[row.id]) return '今日调用次数已用完';
-  if (row.remaining===null ? !p.allowUnknown : row.remaining<=p.reserve)
-    return row.remaining===null ? '额度未知' : `剩余额度 ${row.remaining}%，已达 ${p.reserve}% 保留线`;
+export function rejection(p: AssistantPolicy, row: Member, permission: PermissionMode, requireSelection = true) {
+  const block = memberBlock(p, row, permission, requireSelection);
+  const reason = memberBlockReason(block, row, p);
+  return reason && row.name + ' ' + reason;
 }
 
-export function rankMembers(p: AssistantPolicy, rows: Member[], total: number, fixed: string,
+export function rankMembers(p: AssistantPolicy, rows: Member[], fixed: string,
   text: string, permission: PermissionMode, required?:string) {
   const needs = taskNeeds(text);
   const candidates=rows.filter(row=>(!required || row.id===required) && (p.delegate || row.id===fixed));
   const ranked = candidates.flatMap(row=>{
-    if (rejection(p,row,permission,total)) return [];
+    if (memberBlock(p,row,permission)) return [];
     const has = (skill:string)=>skill==='control' ? p.delegate && (row.id!==fixed || row.control) : row.capabilities.includes(skill);
     if (needs.some(skill=>!has(skill) && ['tools','control','image','search'].includes(skill))) return [];
     const matches = needs.filter(has);
-    const score = matches.length * 150 + (row.remaining ?? -5) + (fixed===row.id ? (needs.length ? 12 : 150) : 0) - Math.min(10,row.used);
-    const reason = [...matches.length ? matches : ['chat'],permission,row.remaining === null ? 'unknown' : Math.floor(row.remaining)+'%'].join(' ');
+    const score = matches.length * 150 + (row.remaining ?? -5) + (fixed===row.id ? (needs.length ? 12 : 150) : 0);
+    const reason = [...matches.length ? matches : ['chat'],permission,row.remaining === null ? 'unknown' : row.remaining+'%'].join(' ');
     return [{agent:row.id,permission,score,reason}];
   }).sort((a,b)=>b.score-a.score || a.agent.localeCompare(b.agent));
   return ranked[0];
@@ -137,7 +137,7 @@ function needsConversation(text: string) {
   return /刚才|刚刚|上一[轮条次步]|上面说|前面说|你说的|按你|接着|不记得|还记得|忘了|那个问题|这件事|这个问题|按原计划|之前的|继续处理|^(?:那就|请|帮我|直接)*修复一下|\b(?:previous|as discussed|that query)\b/i.test(input.slice(0, 200));
 }
 
-export async function routeAssistant(text:string, sessionMode:string, required?:string, exclude?:string) {
+export async function routeAssistant(text:string, sessionMode:string, required?:string, callerSession?:string) {
   const policy=currentPolicy();
   if (!policy?.auto) return;
   const permission=assistantPermission(sessionMode);
@@ -150,18 +150,31 @@ export async function routeAssistant(text:string, sessionMode:string, required?:
   if (required && addressed && required!==addressed)
     return {policy,permission,fixed,choice:undefined,denied:'当前上下文需要留在原会话，无法转给指定成员'};
   required=required ?? addressed;
-  if (!required && !exclude && needsConversation(text)) required=fixed;
-  const ids=policy.agents.filter(id=>!required||id===required);
-  if (registry.needsProbe(ids)) await registry.ensureProbed(ids,2200);
+  if (!required && !callerSession && needsConversation(text)) required=fixed;
+  // A new session ID must not let an automatic delegation return to an ancestor agent.
+  const excluded=new Set<string>();
+  if (callerSession) {
+    for (const id of delegationChain(callerSession)) {
+      const agent=getSession(id)?.agent_id;
+      if (agent) excluded.add(agent);
+    }
+    if (required ? excluded.has(required) : policy.agents.every(id=>excluded.has(id)))
+      return {policy,permission,fixed,choice:undefined,denied:'已停止自动分派，避免把任务派回当前成员或上级。请汇报已有进展。'};
+  }
+  const ids=policy.agents.filter(id=>!excluded.has(id) && (!required||id===required));
+  if (ids.length && registry.needsProbe(ids)) await registry.ensureProbed(ids,2200);
   await refresh(ids);
-  const rows=members().filter(a=>a.id!==exclude);
-  const total=assistantUsage().total;
-  const choice=rankMembers(policy,rows,total,fixed,text,permission,required);
+  const rows=members().filter(a=>!excluded.has(a.id));
+  const choice=rankMembers(policy,rows,fixed,text,permission,required);
   if (required && !choice) {
     const row=rows.find(a=>a.id===required);
-    const reason=!policy.delegate && required!==fixed ? '已关闭助理委派' :
-      row ? rejection(policy,row,permission,total) || '缺少任务所需能力' : '未授权该成员';
-    return {policy,permission,choice,fixed,denied:(row?.name ?? '指定成员')+' '+reason};
+    const denied=!policy.delegate && required!==fixed ? '已关闭助理委派' :
+      row ? rejection(policy,row,permission) || row.name+' 缺少任务所需能力' : '指定成员未授权或不可用';
+    return {policy,permission,choice,fixed,denied};
+  }
+  if (!choice && !callerSession && !rows.some(a=>(policy.delegate || a.id===fixed) && !memberBlock(policy,a,permission))) {
+    const row=rows.find(a=>a.id===fixed);
+    if (row) return {policy,permission,choice,fixed,denied:rejection(policy,row,permission)};
   }
   return { policy,permission,choice,fixed,denied:undefined };
 }
@@ -174,17 +187,19 @@ export function permitMember(agent:string, permission:PermissionMode, delegated=
   }
   if (delegated && !p.delegate) return '已关闭助理委派';
   const row=members().find(a=>a.id===agent);
-  if (!p.auto && !delegated) {
-    if (!row?.modes.includes(permission)) return '主控不支持当前权限';
-    return rejection({...p,agents:[agent]},row,permission,assistantUsage().total);
-  }
-  return row ? rejection(p,row,permission,assistantUsage().total) : '未授权该成员';
+  return row ? rejection(p,row,permission,p.auto || delegated) : '未授权该成员';
 }
 
 export function routingView(): AssistantRoutingView {
-  const fixed=fixedAgent(), config=currentPolicy();
-  return {fixed,mode:assistantPermission(getSession(owner)?.permission_mode),policy:config ?? initialPolicy(fixed),configured:!!config,
-    used:assistantUsage().total,agents:members(),recent:recentCalls()};
+  const fixed=fixedAgent(), config=currentPolicy(), usage=assistantUsage(), agents=members(usage.byAgent);
+  const policy=config ?? initialPolicy(fixed);
+  // A changed binding needs fresh consent. Never copy an old grant to a new provider.
+  if (policy.apiGrants) {
+    policy.apiGrants=Object.fromEntries(Object.entries(policy.apiGrants)
+      .filter(([id,route])=>agents.some(a=>a.id===id && a.apiRoute===route)));
+  }
+  return {fixed,mode:assistantPermission(getSession(owner)?.permission_mode),policy,configured:!!config,
+    used:usage.total,agents,recent:recentCalls()};
 }
 
 export async function checkReviewAllowance(id:string) {
@@ -192,7 +207,6 @@ export async function checkReviewAllowance(id:string) {
   const p=currentPolicy();
   if (!p) return;
   if (id==='codex') await refresh([id]);
-  if (remainingCalls(p,assistantUsage(),id)<=0) return '今日助理或复盘成员的调用次数已用完';
   if (id!=='codex' && (!p.allowApi || !registry.supportsIsolatedReview(id) || registry.get(id)?.kind!=='http'))
     return '复盘通道不可用，未改用其他服务';
   const remaining=id==='codex' ? quotaLeft(snapshots.get(id)) : null;
@@ -203,18 +217,18 @@ export function registerAssistantRouting(app: Express) {
   const path='/api/assistant/routing';
   app.get(path,localManagement,async (req,res)=>{
     const p=currentPolicy();
-    if (req.query.refresh==='1' && p) await refresh(p.agents,true);
+    if (req.query.refresh==='1') await refresh([fixedAgent(), ...(p?.agents ?? [])],true);
     res.set('Cache-Control','no-store').json(routingView());
   });
   app.put(path,localManagement,(req,res)=>{
     try {
       const rows=members();
-      const policy=validatePolicy(req.body,new Set(rows.map(a=>a.id)),new Set(rows.filter(a=>a.isolated).map(a=>a.id)));
+      const policy=validatePolicy(req.body,rows);
       const reviewer=rows.find(a=>a.id===policy.reviewAgent);
       if (reviewer?.api && reviewer.id!=='codex' && !policy.allowApi)
         throw new Error('选择 API 复盘前请先允许 API。');
-      if (policy.auto && !rows.some(a=>policy.agents.includes(a.id) && (!a.api||policy.allowApi) &&
-          a.modes.length)) throw new Error('所选成员无法执行当前权限，请调整授权。');
+      if (policy.auto && !rows.some(a=>policy.agents.includes(a.id) && memberApiAllowed(policy,a) &&
+          a.modes.length)) throw new Error('请至少授权一位支持助理权限模式的成员。');
       savePolicy(policy);
       res.json(routingView());
     } catch (err) { res.status(400).json({error:(err as Error).message}); }

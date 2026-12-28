@@ -199,9 +199,13 @@ try {
   assert.equal(git(base, 'rev-parse', 'HEAD'), original);
   console.log('PASS active and recent sessions, paused tasks, hidden/staged/untracked edits, locks, independent commits and mismatched paths preserved');
 } finally {
+  // The desktop initializes all three SQLite stores. Windows keeps open database files locked.
+  if (fs.existsSync(path.join(data, 'memory.db'))) (await import('../server/memstore/store.ts')).memDb().close();
+  if (fs.existsSync(path.join(data, 'library.db'))) (await import('../server/library/store.ts')).libraryDb().close();
   db.default.close();
   const fixture = fs.realpathSync.native(root);
   assert.equal(path.dirname(fixture), parent);
   assert.match(path.basename(fixture), /^clab-archived-[A-Za-z0-9]+$/);
-  fs.rmSync(fixture, { recursive: true, maxRetries: 3 });
+  // The async Windows removal path also handles read-only Git objects.
+  await fs.promises.rm(fixture, { recursive: true, maxRetries: 2 });
 }

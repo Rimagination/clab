@@ -23,7 +23,7 @@ interface PermissionCardProps {
 
 /** 取命令 / 路径：不再截断（截断即假授权 —— 看不清就点了允许）。 */
 const commandOf = (input: Record<string, unknown>): string => {
-  const v = input.command ?? input.file_path ?? input.filePath ?? input.path ?? input.target_file;
+  const v = input.command ?? input.CommandLine ?? input.file_path ?? input.filePath ?? input.path ?? input.target_file;
   if (typeof v === 'string' && v) return v;
   for (const value of Object.values(input)) {
     if (typeof value === 'string' && value) return value;
@@ -44,8 +44,12 @@ export function permissionWaitingDetail(request: PermissionRequest): string {
 export function PermissionCard({ item, sessionLabel, onResolve }: PermissionCardProps) {
   const { t } = useTranslation();
   const { request } = item;
-  const tool = getToolConfig(request.toolName);
   const cmd = commandOf(request.input);
+  // ACP can use the entire command as its title. Keep the full text in the expandable body.
+  const duplicate = !!cmd && (cmd === request.input.command || cmd === request.input.CommandLine)
+    && request.toolName.trim() === cmd.trim();
+  const tool = getToolConfig(duplicate ? 'Bash' : request.toolName);
+  const mode = request.permissionMode;
   const [expanded, setExpanded] = useState(false);
   const [left, setLeft] = useState(() => remainingMs(item.expiresAt, Date.now()));
 
@@ -105,9 +109,9 @@ export function PermissionCard({ item, sessionLabel, onResolve }: PermissionCard
           不把「没有超时」当成需要用户操心的信息；有真实兜底的仍显示倒计时
           （不伪造，见 verify-a132 的 remainingMs 契约）。 */}
       <div className="flex items-center gap-2" data-permission-head>
-        <span className="flex items-center gap-1.5" style={{ color: tool.color }}>
+        <span className="flex min-w-0 items-center gap-1.5" style={{ color: tool.color }}>
           <span className="flex items-center">{tool.icon}</span>
-          <span className="text-body-lg font-medium">{tool.label}</span>
+          <span className="break-all text-body-lg font-medium">{tool.label}</span>
         </span>
         {sessionLabel && (
           <span
@@ -131,6 +135,13 @@ export function PermissionCard({ item, sessionLabel, onResolve }: PermissionCard
         </span>
       </div>
 
+      {mode && (
+        <p className="pt-1 text-secondary" data-permission-turn-mode>
+          {t('permission.card.turnMode', {
+            mode: t(mode === 'bypassPermissions' ? 'chat.permission.bypass' : `chat.permission.${mode}`),
+          })}
+        </p>
+      )}
       {cmd && (
         <div className="pt-2">
           <div

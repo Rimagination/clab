@@ -24,7 +24,7 @@ import os from 'os';
 import path from 'path';
 import fs from 'fs';
 import { AsyncQueue, PendingReplies, linkAbort } from '../channel.js';
-import { decideToolAccess, isFileEdit } from '../toolPolicy.js';
+import { decideToolAccess, isFileEdit, toolApprovalMode } from '../toolPolicy.js';
 import { evaluateToolCall } from '../permission-gate.js';
 import { currentPermissionRules } from '../../permission-rules.js';
 import { hasPiSession } from '../../dangling.js';
@@ -1386,8 +1386,9 @@ export class CliAdapter implements AgentProvider {
         return;
       }
 
-      if (ctx.permissionMode === 'bypassPermissions' || verdict.auto ||
-          (ctx.permissionMode === 'acceptEdits' && isFileEdit(ask.toolName))) {
+      const mode = toolApprovalMode(ctx);
+      if (mode === 'bypassPermissions' || verdict.auto ||
+          (mode === 'acceptEdits' && isFileEdit(ask.toolName))) {
         respond({ behavior: 'allow', updatedInput: ask.input });
         return;
       }
@@ -1414,6 +1415,7 @@ export class CliAdapter implements AgentProvider {
       queue.push({
         type: 'permission_request',
         requestId,
+        permissionMode: mode,
         toolUseId: ask.toolUseId,
         toolName: ask.toolName,
         input: ask.input,

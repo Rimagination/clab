@@ -204,6 +204,9 @@ contextBridge.exposeInMainWorld('clab', {
     if (typeof url !== 'string') return Promise.resolve(false);
     return ipcRenderer.invoke('clab:open-external', url);
   },
+  openCodexThread(id) {
+    return ipcRenderer.invoke('clab:open-codex-thread', id);
+  },
 
   /**
    * 关于页：应用版本与构建信息。

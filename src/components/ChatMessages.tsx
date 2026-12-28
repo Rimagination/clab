@@ -1,5 +1,5 @@
 import { findListedModel, modelName } from '../modelPresentation';
-import { Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AssistantHandoffButton, AssistantHandoffContext, handoffText } from './AssistantHandoff';
 import { FeatureDialog } from './FeatureDialog';
 import { ContextMenu } from './ContextMenu';
@@ -1105,7 +1105,7 @@ function RetryFailedTurn({ message, model, busy, sessionMissing, retry, chooseMo
       {changed && <p>{t('chat.error.retryChanged', { model })}</p>}
       {risk && <p>{t(reviewing ? 'chat.error.retryRisk' : 'chat.error.retryInterrupted')}</p>}
       <div className="flex flex-wrap items-center gap-2">
-        {accessBlocked && <AssistantRouting revision={0} recovery />}
+        {accessBlocked && <AssistantRouting recovery />}
         {!accessBlocked && chooseModel && !changed && !reviewing && (
           <button type="button" className="tc-btn-secondary" disabled={busy} data-chat-failure-switch
             onClick={chooseModel}>{t('chat.switch.model')}</button>
@@ -1120,7 +1120,7 @@ function RetryFailedTurn({ message, model, busy, sessionMissing, retry, chooseMo
           <RefreshCw size={14} aria-hidden="true" />
           {reviewing ? t('chat.error.retryConfirm') : risk ? t('chat.error.retryReview')
             : sessionMissing ? t('chat.error.sessionMissingAction')
-            : model ? t('chat.error.retryWith', { model }) : t('chat.error.retry')}
+            : model && !accessBlocked ? t('chat.error.retryWith', { model }) : t('chat.error.retry')}
         </button>
         {edit && !reviewing && <button type="button" className="tc-btn-secondary" disabled={busy}
           data-chat-failure-edit onClick={edit}>{t('chat.edit.action')}</button>}
@@ -1401,20 +1401,42 @@ const MessageRow = memo(function MessageRow({
   );
 });
 
-// Scrolling mounts just the rows crossing the window, without reconciling the full timeline.
-function HistoryRow({ message, index, pinned, listeners, children }: {
-  message: Message; index: number; pinned: boolean; listeners: HistoryListeners; children: React.ReactNode;
+// Subscribe to the current row renderer only once the content enters the window.
+// A streaming update must not allocate a MessageRow or reconcile its props for
+// thousands of off-screen messages. The slot itself stays put for deep links.
+const HistoryRenderer = createContext<(message: Message) => React.ReactNode>(() => null);
+
+function VisibleHistoryMessage({ message }: { message: Message }) {
+  const render = useContext(HistoryRenderer);
+  return render(message);
+}
+
+const HistoryRow = memo(function HistoryRow({ message, index, pinned, listeners }: {
+  message: Message; index: number; pinned: boolean; listeners: HistoryListeners;
 }) {
   const [visible, setVisible] = useState(false);
   useLayoutEffect(() => {
     listeners.set(message.id, setVisible);
     return () => { listeners.delete(message.id); };
   }, [listeners, message.id]);
-  return <div data-history-slot={message.id} data-history-index={index} className="min-w-0">
-    {pinned || message.isStreaming || visible ? children :
-      <div id={'msg-' + message.id} data-message-id={message.id} style={{ height: historyHeight(message) }} aria-hidden="true" />}
+  const mounted = pinned || message.isStreaming || visible;
+  return <div data-history-slot={message.id} data-history-index={index} className="min-w-0"
+    id={mounted ? undefined : 'msg-' + message.id} data-message-id={mounted ? undefined : message.id}
+    aria-hidden={mounted ? undefined : true} style={mounted ? undefined : { height: historyHeight(message) }}>
+    {mounted && <VisibleHistoryMessage message={message} />}
   </div>;
-}
+});
+
+// The provider still updates visible messages. Stable chunks skip rebuilding
+// thousands of placeholder elements on every delta of a long direct reply.
+const chunkSize = 64;
+const HistoryChunk = memo(function HistoryChunk({ rows, start, firstPinned, listeners }: {
+  rows: Message[]; start: number; firstPinned: number; listeners: HistoryListeners;
+}) {
+  return rows.map((message, i) => <HistoryRow key={message.id} message={message} index={start + i}
+    pinned={i >= firstPinned} listeners={listeners} />);
+}, (a, b) => a.start === b.start && a.firstPinned === b.firstPinned && a.listeners === b.listeners &&
+  a.rows.length === b.rows.length && a.rows.every((row, i) => row === b.rows[i]));
 
 interface ChatMessagesProps {
   historyOrigin?: 'latest' | 'start';
@@ -1526,7 +1548,10 @@ export function ChatMessages({
   useEffect(() => { setMenu(undefined); setPreview(undefined); }, [currentSessionId]);
   /** 消息区根节点：选区工具条用它判断「选区是不是在这片消息里」 */
   const rootRef = useRef<HTMLDivElement>(null);
-  const history = useMessageWindow(rootRef, messages, researchMode ? undefined : historyOrigin);
+  const plain = historyOrigin === 'latest' && !researchMode && !groupMode && !groupActivity &&
+    !switches?.length && !messages.some(m => m.note);
+  const history = useMessageWindow(rootRef, messages, researchMode ? undefined : historyOrigin, plain);
+  const chunked = history.enabled && plain;
   /** A115：用户自己的资料（昵称 + 头像）—— 用户消息那颗头像用它渲染 */
   const userProfile = useUserProfile();
   /** A97：验证结果（按会话取一次，前端按 message_id 分组） */
@@ -1688,7 +1713,8 @@ export function ChatMessages({
             cwd={sessionCwd}
             at={at}
             sessionId={currentSessionId}
-            messageId={isStreaming ? undefined : messageId}
+            messageId={messageId}
+            live={isStreaming}
           />
           <StreamCursorLine
             phase={
@@ -1863,7 +1889,9 @@ export function ChatMessages({
               : invalidModel ? t('chat.error.modelRejected')
               : sessionMissing ? t('chat.error.sessionMissingTitle')
               : t(failure.kind === 'balance' ? 'chat.error.balanceTitle' : 'chat.error.replyUnavailable')}</strong>
-            {accessBlocked ? <p>{failure.reason.replace(/^本轮未发送。/, '')}</p>
+            {accessBlocked ? <p>{failure.reason.replace(/^本轮未发送。/, '')
+              .replace(/未授权该成员或 API。请在「用量与授权」中检查设置。$/, '尚未获得调用授权，请在「用量与授权」中勾选该成员并保存。')
+              .replace(/。请在「用量与授权」中检查设置。$/, '。')}</p>
               : invalidModel ? null : failure.kind === 'balance' ? <p>{t('chat.error.balanceHint')}</p>
               : sessionMissing ? <p>{t('chat.error.sessionMissingHint')}</p>
               : (!upstreamFailure || upstreamFailure.kind === 'unknown') && <p>{message.providerReceipt?.notCalled ? failure.reason
@@ -1881,10 +1909,10 @@ export function ChatMessages({
                 chooseModel={invalidModel || failure.kind === 'balance' || failure.kind === 'quota' ? onChooseRetryModel : undefined}
                 model={retryModel} sessionMissing={sessionMissing} retry={onRegenerate} />
             )}
-          <details className="tc-chat-failure-details">
+          {!accessBlocked && <details className="tc-chat-failure-details">
             <summary><ChevronRight size={14} aria-hidden="true" />{t('chat.error.details')}</summary>
             <pre>{failure.message}</pre>
-          </details>
+          </details>}
         </div>
       </section>
     ) : null;
@@ -1977,6 +2005,7 @@ export function ChatMessages({
   const { rows, lastQuestionIndex } = useMemo(() => {
     const grouped: (Message | Message[])[] = [];
     let lastQuestionIndex = -1;
+    if (chunked) return { rows: grouped, lastQuestionIndex };
     for (const message of messages) {
       const process = researchMode && message.role === 'assistant' && (
         message.groupPhase === 'note' || /^research-(?:plan|search|review)$/.test(message.groupPhase ?? '') ||
@@ -1993,7 +2022,7 @@ export function ChatMessages({
       }
     }
     return { rows: grouped, lastQuestionIndex };
-  }, [messages, researchMode]);
+  }, [messages, researchMode, chunked]);
 
   const switchModelLabel = useCallback((modelId: string) => {
     const id = (modelId ?? '').trim();
@@ -2091,9 +2120,7 @@ export function ChatMessages({
     ? rows.slice(lastQuestionIndex + 1).filter(Array.isArray).flat() : [];
   const renderHistoryRow = (message: Message, index: number) => {
     if (!history.enabled || message.note) return renderRow(message);
-    return <HistoryRow message={message} index={index} pinned={history.pinned(index)} listeners={history.listeners}>
-      {renderRow(message)}
-    </HistoryRow>;
+    return <HistoryRow message={message} index={index} pinned={history.pinned(index)} listeners={history.listeners} />;
   };
   const timeline = useMemo(() => {
     const visibleSwitches = groupMode ? [] : switches ?? [];
@@ -2207,29 +2234,38 @@ export function ChatMessages({
         setMenu({ x: event.clientX, y: event.clientY, message, text });
       }}
     >
-      {timeline.map(item => item.kind === 'switch' ? (
-        <Fragment key={item.event.id}>
-          {renderSwitchRow(item.event)}
-          {item.event.handoffSummary && (
-            <details data-handoff-summary className="group -mt-6 min-w-0 pl-5 text-caption text-[var(--td-text-color-secondary)]">
-              <summary className="flex min-h-8 w-fit cursor-pointer items-center gap-1 rounded focus-visible:shadow-[var(--tc-focus-shadow)]">
-                <ChevronRight size={14} className="group-open:rotate-90" aria-hidden="true" />
-                {t('chat.switch.handoff')}
-              </summary>
-              <div className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-body [overflow-wrap:anywhere]">
-                {item.event.handoffSummary}
-              </div>
-            </details>
-          )}
-        </Fragment>
-      ) : (
-        <Fragment key={Array.isArray(item.row) ? item.row[0].id : item.row.id}>
-          {Array.isArray(item.row)
-            ? (!renderResearchActivity || item.index <= lastQuestionIndex) && renderResearchProcess(item.row)
-            : renderHistoryRow(item.row, item.index)}
-          {item.index === lastQuestionIndex && groupActivity}
-        </Fragment>
-      ))}
+      <HistoryRenderer.Provider value={renderRow}>
+        {chunked ? Array.from({ length: Math.ceil(messages.length / chunkSize) }, (_, i) => {
+          const start = i * chunkSize;
+          return <HistoryChunk key={messages[start].id} rows={messages.slice(start, start + chunkSize)}
+            start={start} firstPinned={Math.max(0, Math.min(chunkSize, history.firstPinned - start))}
+            listeners={history.listeners} />;
+        }) : timeline.map(item => item.kind === 'switch' ? (
+          <Fragment key={item.event.id}>
+            {renderSwitchRow(item.event)}
+            {item.event.handoffSummary && (
+              <details data-handoff-summary className="group -mt-6 min-w-0 pl-5 text-caption text-[var(--td-text-color-secondary)]">
+                <summary className="flex min-h-8 w-fit cursor-pointer items-center gap-1 rounded focus-visible:shadow-[var(--tc-focus-shadow)]">
+                  <ChevronRight size={14} className="group-open:rotate-90" aria-hidden="true" />
+                  {t('chat.switch.handoff')}
+                  {item.event.handoffSummary.startsWith('【附件交接】') && item.event.handoffSummary.split('\n\n', 1)[0].includes('未交接') &&
+                    <span>{en ? ' · Some attachments unavailable' : ' · 有附件未交接'}</span>}
+                </summary>
+                <div className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-body [overflow-wrap:anywhere]">
+                  {item.event.handoffSummary}
+                </div>
+              </details>
+            )}
+          </Fragment>
+        ) : (
+          <Fragment key={Array.isArray(item.row) ? item.row[0].id : item.row.id}>
+            {Array.isArray(item.row)
+              ? (!renderResearchActivity || item.index <= lastQuestionIndex) && renderResearchProcess(item.row)
+              : renderHistoryRow(item.row, item.index)}
+            {item.index === lastQuestionIndex && groupActivity}
+          </Fragment>
+        ))}
+      </HistoryRenderer.Provider>
       {lastQuestionIndex < 0 && groupActivity}
       {renderResearchActivity?.(recentSteps.length ? renderResearchProcess(recentSteps, true) : undefined)}
       

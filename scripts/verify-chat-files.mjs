@@ -10,6 +10,8 @@ import { chatFileUrl } from '../shared/chat-files.ts';
 import db, { createMessage, createSession } from '../server/db.ts';
 import { upsertConversation } from '../server/library/store.ts';
 import { app } from '../server/index.ts';
+import { runHub } from '../server/run-hub.ts';
+import { previewReferences, readPreviewAssets } from '../electron/chat-preview-assets.ts';
 
 const root = join(process.env.CLAB_DATA_DIR, 'workspace');
 const at = new Date().toISOString();
@@ -30,7 +32,7 @@ try {
       model: '', created_at: at, updated_at: at });
   }
   const reply = { role: 'assistant', author_agent_id: 'claude', content: '报告', created_at: at };
-  for (const [ext, endpoint] of [['png','image'], ['pdf','document'], ['md','document'], ['ts','document'],
+  for (const [ext, endpoint] of [['png','image'], ['pdf','document'], ['md','document'], ['ts','document'], ['json','document'], ['xml','document'],
     ['html','document'], ['wav','audio'], ['mp4','video']]) {
     const name = '交付 100% 完成.' + ext;
     const file = join(root, '中文 报告', name);
@@ -87,6 +89,52 @@ try {
   await check('/api/chat/document?messageId=direct-png&source=report.png', 400);
   console.log('PASS invalid paths and mismatched endpoints rejected before file access');
 
+  const html = pathToFileURL(join(root, 'scene.html')).href;
+  const shot = pathToFileURL(join(root, 'other', 'shot.png')).href;
+  await writeFile(join(root, 'scene.html'), '<title>Scene</title>');
+  await writeFile(join(root, 'other', 'shot.png'), 'PNG');
+  const text = '查看 [场景](' + html + ') 和 [画面](' + shot + ')。notes.txt [尚未写完](unfinished.html';
+  await writeFile(join(root, 'notes.txt'), 'private');
+  await writeFile(join(root, 'unfinished.html'), 'private');
+  const plan = planAnswer(text, { streaming: true, inlineFilesOnly: true });
+  assert.match(plan[0].text, /#clab-file-0-html.*#clab-file-1-png/);
+  assert.deepEqual(plan[1].items.map(i => [i.url, i.inlineOnly]), [[html, true], [shot, true]]);
+  const runId = 'live-files';
+  runHub.create(runId);
+  let seq = 0;
+  const publish = event => runHub.publish({ runId, seq: ++seq, ...event });
+  publish({ type: 'run_start', sessionId: 'direct', agentId: 'claude', messageId: 'writing' });
+  const fileRequest = source => chatFileUrl('writing', source);
+  publish({ type: 'block_open', block: { id: 'private', type: 'thinking', text, state: 'done' } });
+  await check(fileRequest(html), 404);
+  publish({ type: 'block_open', block: { id: 'answer', type: 'text', text, state: 'streaming' } });
+  await check(fileRequest(html));
+  await check(fileRequest(shot) + '&locate=1');
+  await check(fileRequest('notes.txt'), 404);
+  await check(fileRequest('unfinished.html'), 404);
+  await check(chatFileUrl('another-reply', html), 404);
+  publish({ type: 'run_end', status: 'ok' });
+  await check(fileRequest(html), 404);
+  createMessage({ ...reply, id: 'writing', session_id: 'direct', content: '[画面](' + shot + ')' });
+  await check(fileRequest(shot));
+  await check(fileRequest(html), 404);
+  console.log('PASS only complete links in the active reply, saved citations take over on completion');
+
+  await writeFile(join(outside, 'escape.js'), 'outside');
+  await writeFile(join(root, 'other', '图 表.js'), 'ok');
+  const refs = previewReferences(Buffer.from(`
+    <script src="./other/图%20表.js?v=2"></script><script src="shortcut/escape.js"></script>
+    <script src="../escape.js"></script><script src="%2e%2e/escape.js"></script>
+    <script src="//localhost/x.js"></script><script src="https://example.org/x.js"></script>
+    <script src="file:///some.js"></script><script src="notes.txt"></script>
+    <img src="other/shot.png"><!-- <script src="hidden.js"></script> -->`));
+  assert.equal(refs.size, 3);
+  const assets = await readPreviewAssets(root, refs);
+  assert.deepEqual([...assets.keys()], ['/other/' + encodeURIComponent('图 表.js') + '?v=2', '/other/shot.png']);
+  await writeFile(join(root, 'other', '图 表.js'), 'changed');
+  assert.equal([...assets.values()][0].data.toString(), 'ok');
+  console.log('PASS local preview snapshots declared assets only, without parent, network or symlink escapes');
+
   // The native report belongs to Antigravity's own thread, outside the group workspace.
   const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
   const oldHome = process.env[homeKey];
@@ -118,10 +166,42 @@ try {
     assert.equal((await (await check(locate('report-literal', nativePath))).json()).path, file);
     await check(image('report-uncited'), 404);
     await check(image('report-other'), 404);
+    const scratch = join(folder, 'scratch', '核验 100%');
+    await mkdir(scratch, { recursive: true });
+    const files = ['verify_all_66_refs.json', 'PMC13022338.xml', 'sample.wav', 'sample.mp4'];
+    const sources = files.map(name => pathToFileURL(join(scratch, name)).href);
+    for (const name of files) await writeFile(join(scratch, name), 'bytes-' + name);
+    const text = sources.map((url, i) => '- [' + files[i] + '](' + url + ')').join('\n');
+    const report = { ...reply, session_id: 'report-group', author_agent_id: 'antigravity', content: text };
+    createMessage({ ...report, id: 'native-files' });
+    createMessage({ ...report, id: 'wrong-author', author_agent_id: 'claude' });
+    const key = 'antigravity:' + token;
+    upsertConversation({ conv_key: key, source: 'antigravity', source_id: token, agent: 'antigravity',
+      title: '报告', project_dir: null, message_count: 1, created_at: Date.now(), updated_at: Date.now() },
+      [{ seq: 0, role: 'assistant', author: null, content: text, ts: null }]);
+    for (const id of ['native-files', LIBRARY_FILE_PREFIX + '0:' + key]) {
+      for (const [i, url] of sources.entries()) {
+        const request = chatFileUrl(id, url);
+        assert.equal(await (await check(request)).text(), 'bytes-' + files[i]);
+        assert.equal((await (await check(request + '&locate=1')).json()).path, join(scratch, files[i]));
+      }
+    }
+    const uncited = join(scratch, 'private.json');
+    await writeFile(uncited, 'private');
+    await check(chatFileUrl('native-files', pathToFileURL(uncited).href), 404);
+    const shortcut = join(scratch, 'shortcut');
+    await symlink(outside, shortcut, process.platform === 'win32' ? 'junction' : 'dir');
+    await writeFile(join(outside, 'other.json'), 'private');
+    const alias = pathToFileURL(join(shortcut, 'other.json')).href;
+    createMessage({ ...report, id: 'native-alias', content: '[link](' + alias + ')' });
+    await check(chatFileUrl('native-alias', alias), 403);
+    await check(chatFileUrl('wrong-author', sources[0]), 403);
     db.prepare("UPDATE group_member_sessions SET token=? WHERE session_id='report-group'").run(token.replace(/^9/, '8'));
+    await check(chatFileUrl('native-files', sources[0]), 403);
+    await check(chatFileUrl('native-files', sources[1]) + '&locate=1', 403);
     await check(image('report-answer'), 404);
     await check(locate('report-literal', nativePath), 404);
-    console.log('PASS Antigravity images require matching author, native thread and saved reference');
+    console.log('PASS Antigravity files require matching author, native thread, exact path and visible reference');
 
     const output = join(home, 'Desktop', '中文 报告');
     await mkdir(output, { recursive: true });

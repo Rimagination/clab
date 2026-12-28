@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-  <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#1d1d1d" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f9fafb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1b1b1c" media="(prefers-color-scheme: dark)">
   <title>Clab 跨设备</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/app-icon.png">
@@ -13,22 +13,45 @@
 </head>
 <body>
   <div class="app">
-    <header id="home-bar" class="toolbar">
-      <button id="connection" class="brand-button" type="button" aria-label="连接与设备">
-        <span class="brand-mark"><img src="/clab-logo.svg" width="32" height="32" alt=""></span>
-        <strong>Clab</strong>
-      </button>
-      <div class="toolbar-actions" id="home-actions" hidden>
-        <button id="toggle-search" class="icon-button" type="button" aria-label="搜索会话" aria-expanded="false" data-icon="search"></button>
-        <button id="new-chat" class="icon-button" type="button" aria-label="新建会话" aria-haspopup="dialog" data-icon="plus" hidden></button>
-      </div>
-    </header>
+    <aside id="sidebar">
+      <header id="home-bar" class="toolbar">
+        <button id="connection" class="brand-button" type="button" aria-label="连接与设备">
+          <span class="brand-mark"><img src="/clab-logo.svg" width="32" height="32" alt=""></span>
+          <strong>Clab</strong>
+          <span class="host" id="host" hidden><span class="online-dot" id="host-dot"></span><span id="host-text">原主机</span></span>
+        </button>
+        <div class="toolbar-actions" id="home-actions" hidden>
+          <button id="toggle-search" class="icon-button" type="button" aria-label="搜索会话" aria-expanded="false" data-icon="search"></button>
+          <button id="new-chat" class="icon-button" type="button" aria-label="新建会话" aria-haspopup="dialog" data-icon="plus" hidden></button>
+        </div>
+      </header>
+      <section id="home" class="home" hidden aria-label="会话">
+        <div class="list-controls">
+          <nav class="list-tabs" aria-label="会话范围">
+            <button id="all-sessions" type="button" aria-pressed="true">全部会话</button>
+            <button id="active-sessions" type="button" aria-pressed="false">仅运行中</button>
+          </nav>
+          <button id="filter" class="filter-button" type="button" aria-label="会话分组方式" aria-haspopup="dialog">
+            <span data-icon="filter"></span><span id="filter-label">按项目</span>
+          </button>
+        </div>
+        <div id="search-box" class="search-box" hidden><span data-icon="search"></span><input id="search" type="search" placeholder="搜索会话或项目" aria-label="搜索会话或项目"></div>
+        <div id="list" class="session-list"></div>
+      </section>
+      <nav id="dock" aria-label="手机工作区" hidden>
+        <button id="conversations" type="button" aria-current="page"><span data-icon="chat"></span>会话</button>
+        <button id="attention" type="button"><span data-icon="inbox"><b id="attention-count" hidden></b></span>需要我</button>
+        <button id="tasks" type="button"><span data-icon="tasks"></span>任务</button>
+        <button id="profile" type="button"><span data-icon="user"></span>我的</button>
+      </nav>
+    </aside>
     <header id="thread-bar" class="toolbar thread-bar" hidden>
       <button id="back" class="thread-key" type="button" aria-label="返回会话" data-icon="chevron-left"></button>
       <div class="thread-heading">
         <h1 id="title"></h1>
         <button type="button" id="thread-location" aria-label="查看会话位置" aria-haspopup="dialog" disabled><span data-icon="monitor"></span><span id="context"></span></button>
       </div>
+      <button type="button" class="full-mode" id="full-mode" hidden title="完整模式可使用研究工具和已授权的开发工作区">完整模式<span data-icon="chevron-right"></span></button>
       <div id="thread-tools" class="thread-tools">
         <button id="thread-tools-toggle" class="thread-key" type="button" aria-label="会话功能" aria-expanded="false" aria-controls="thread-menu">
           <span data-icon="more"></span><span id="thread-attention-dot" class="thread-key-dot" aria-hidden="true" hidden></span>
@@ -61,23 +84,18 @@
         <p id="welcome-copy" role="status">在电脑上的 Clab 打开「设置 → 远程访问」，点「连接手机」，再用相机扫码。</p>
         <button id="retry" type="button" class="primary" hidden>重试连接</button>
       </section>
+      <section id="start" hidden aria-labelledby="start-title">
+        <img src="/clab-logo.svg" alt="" width="48" height="48">
+        <h1 id="start-title">在这台设备上继续工作</h1>
+        <p>从左侧选择会话，或查看原主机的任务进度。</p>
+        <div class="start-actions">
+          <button type="button" class="primary" id="start-chat" hidden><span data-icon="plus"></span>新建会话</button>
+          <button type="button" id="start-tasks"><span data-icon="tasks"></span>查看任务</button>
+        </div>
+      </section>
       <section id="desk" hidden aria-labelledby="desk-title">
         <div class="home-heading"><h1 id="desk-title"></h1><button id="refresh-desk" class="icon-button" type="button" aria-label="刷新" data-icon="refresh"></button></div>
         <div id="desk-list"></div>
-      </section>
-      <section id="home" class="home" hidden>
-        <div class="home-heading">
-          <div><h1>会话</h1><div class="host"><span class="online-dot" id="host-dot"></span><span id="host-text">原主机</span></div></div>
-          <button id="filter" class="filter-button" type="button" aria-label="会话分组方式" aria-haspopup="dialog">
-            <span data-icon="filter"></span><span id="filter-label">按项目</span>
-          </button>
-        </div>
-        <div id="search-box" class="search-box" hidden><span data-icon="search"></span><input id="search" type="search" placeholder="搜索会话或项目" aria-label="搜索会话或项目"></div>
-        <nav class="list-tabs" aria-label="会话范围">
-          <button id="all-sessions" type="button" aria-pressed="true">全部会话</button>
-          <button id="active-sessions" type="button" aria-pressed="false">正在执行<span id="active-count" hidden></span></button>
-        </nav>
-        <div id="list" class="session-list"></div>
       </section>
       <section id="thread" class="thread" aria-label="对话" hidden>
         <button id="earlier" class="history-trigger" type="button" hidden>加载更早的消息</button>
@@ -94,31 +112,27 @@
       </section>
     </main>
 
-    <nav id="dock" aria-label="手机工作区" hidden>
-      <button id="conversations" type="button" aria-current="page"><span data-icon="chat"></span>会话</button>
-      <button id="attention" type="button"><span data-icon="inbox"><b id="attention-count" hidden></b></span>需要我</button>
-      <button id="tasks" type="button"><span data-icon="tasks"></span>任务</button>
-      <button id="profile" type="button"><span data-icon="user"></span>我的</button>
-    </nav>
     <div id="composer-dock" class="composer-dock" hidden>
       <button id="latest" class="icon-button latest" type="button" aria-label="回到最新消息" data-icon="down" hidden></button>
       <form id="composer">
         <p id="queue-status" class="queue-status" hidden></p>
-        <div id="phone-options" hidden>
-          <button type="button" id="select-model" hidden></button>
-          <button type="button" id="select-member" hidden></button>
-          <button type="button" id="pause-run" hidden>暂停</button>
-          <button type="button" id="stop-run" hidden>停止</button>
-        </div>
         <div id="queued-files" hidden></div>
+        <textarea id="text" rows="1" maxlength="20000" required aria-label="输入消息" placeholder="输入消息"></textarea>
         <div class="input-row">
           <input id="upload" type="file" accept="image/jpeg,image/png,image/gif,image/webp,.txt,.md,.csv,.log,.json" multiple hidden>
           <button id="attach" type="button" data-icon="attach" class="icon-button" aria-label="添加附件" hidden></button>
-          <textarea id="text" rows="1" maxlength="20000" required aria-label="输入消息" placeholder="输入消息"></textarea>
+          <div id="phone-options" hidden>
+            <button type="button" id="select-model" hidden></button>
+            <button type="button" id="select-member" hidden></button>
+            <button type="button" id="pause-run" hidden>暂停</button>
+            <button type="button" id="stop-run" hidden>停止</button>
+          </div>
           <button id="send" class="send-button" type="submit" aria-label="发送" data-icon="send" disabled></button>
         </div>
       </form>
       <p id="feedback" class="feedback" role="status" hidden></p>
+      <button id="receipt-check" class="draft-action" type="button" hidden>核对发送回执</button>
+      <button id="discard-files" class="draft-action" type="button" hidden>附件需重新选择，也可点此移除附件</button>
     </div>
   </div>
 

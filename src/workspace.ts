@@ -34,6 +34,7 @@ export type EasyRagResult =
   | { state: 'missing' | 'unavailable' | 'opened' };
 
 interface ClabBridge {
+  openCodexThread?(id: string): Promise<boolean>;
   knowledgeNotes?: {
     (action: 'page', id: string): Promise<boolean>;
     (action: 'authorize' | 'authorizeSearch'): Promise<boolean | { error: FeishuAuthIssue }>;
@@ -60,6 +61,10 @@ export function localFilePath(file: File): string {
 
 export function easyRagBridge() {
   return bridge()?.easyRag;
+}
+
+export function codexThreadBridge() {
+  return bridge()?.openCodexThread;
 }
 
 export function notesBridge() {

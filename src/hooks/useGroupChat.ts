@@ -8,6 +8,7 @@ import { parseOrchestrationMode } from '../../shared/orchestration';
 import { groupReplyOptions, type GroupReplyTarget } from '../../shared/group-addressing';
 import type { TurnEdit } from '../../shared/failed-turn';
 import type { GroupProgressEvent } from '../../shared/group-progress';
+import type { AssistantTeamStart } from '../../shared/assistant-team';
 import type { WorkflowRecovery } from '../../shared/workflow-runs';
 import { groupWorktreeState } from '../sessionFlags';
 import { signalMember } from '../groupMotion';
@@ -480,6 +481,7 @@ function createEventStreamSession(opts: {
         pushPermission(
           {
             requestId: data.requestId,
+            permissionMode: data.permissionMode,
             toolUseId: data.toolUseId || '',
             toolName: data.toolName,
             input: data.input,
@@ -669,6 +671,7 @@ export function useGroupChat(options: UseGroupChatOptions) {
     async (messageContent: string, options?: {
       invite?: boolean; onAccepted?: () => void; replyTargets?: GroupReplyTarget[];
       knowledgePicks?: string[]; expectedReplyOwner?: string; teamRecovery?: {ticket:string;confirm:boolean};
+      assistantTeam?: AssistantTeamStart;
       editTurn?: TurnEdit & { replyIds: string[] };
     }) => {
       const recovery = options?.teamRecovery;
@@ -692,14 +695,23 @@ export function useGroupChat(options: UseGroupChatOptions) {
         timestamp: new Date(),
       });
       if (deliveryPending) reportDelivery('pending');
-      else if (!options?.invite && !recovery && !edit) addUserMessage(clientMessageId);
+      else if (!options?.invite && !recovery && !edit && !options?.assistantTeam) addUserMessage(clientMessageId);
 
       let inviteAccepted = false;
       let editAccepted = false;
+      let teamAccepted = false;
       const stream = createEventStreamSession({
         upsertMessage,
         currentSessionId,
         onGroupInit: (_id, userMessageId, knowledgePicksAccepted) => {
+          if (options?.assistantTeam) {
+            if (!teamAccepted) {
+              teamAccepted = true;
+              addUserMessage(userMessageId);
+              options.onAccepted?.();
+            }
+            return;
+          }
           if (edit) {
             if (!editAccepted && userMessageId === edit.userId) {
               editAccepted = true;
@@ -732,6 +744,9 @@ export function useGroupChat(options: UseGroupChatOptions) {
           signal: stream.signal,
           body: JSON.stringify(recovery ? {
             sessionId: currentSessionId, controlId: stream.controlId, teamRecovery: recovery,
+          } : options?.assistantTeam ? {
+            sessionId: currentSessionId, controlId: stream.controlId, clientMessageId,
+            message: messageContent, assistantTeam: options.assistantTeam,
           } : {
             controlId: stream.controlId,
             sessionId: currentSessionId,
@@ -760,7 +775,7 @@ export function useGroupChat(options: UseGroupChatOptions) {
             reportDelivery(response.status >= 500 || response.status === 408 ? 'unknown' : 'rejected');
             return;
           }
-          if (options?.invite || recovery || edit) {
+          if (options?.invite || recovery || edit || options?.assistantTeam) {
             const result = await response.json().catch(() => null);
             throw new Error(result?.error || `HTTP ${response.status}`);
           }
@@ -779,6 +794,7 @@ export function useGroupChat(options: UseGroupChatOptions) {
         // 这里再补一条「请求失败」等于把用户的主动操作报成故障
         if (stream.isStopped()) return;
         if (deliveryPending) return;
+        if (options?.assistantTeam && !teamAccepted) throw error;
         if (recovery || (edit && !editAccepted)) {
           MessagePlugin.error((error as Error).message);
           return;

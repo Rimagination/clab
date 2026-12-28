@@ -23,6 +23,7 @@ import {
 import { DetailEmptyState } from './DetailEmptyState';
 import { PanelHeader } from './PanelHeader';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
+import { FileSelectionQuote } from './FileSelectionQuote';
 import { keepWorkspaceOpen } from '../sessionOrganizer';
 import { closeBrowserPage, hasBrowserView, openPreviewLink, selectBrowserWorkspace } from '../browserPanel';
 import { useAttachmentMenu } from './AttachmentMenu';
@@ -733,6 +734,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
       {tab === 'browser' ? (
         <WorkspaceBrowser
           isolated
+          sessionId={sessionId}
           onCloseLastTab={closePreviewBrowser}
           onSendFeedback={onSendFeedback}
           onInsertFeedback={onInsertFeedback}
@@ -762,6 +764,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
       ) : preview ? (
         <FilePreview
           sessionId={sessionId}
+          onInsert={onInsertFeedback}
           state={preview}
           onEdit={() => setEditPath(preview.entry.path)}
           onClose={closePreview}
@@ -939,7 +942,7 @@ function OfficeFilePreview({ office }: { office: OfficePreview }) {
         className={active === index ? 'tc-btn-brand shrink-0' : 'tc-btn-secondary shrink-0'} onClick={() => setActive(index)}>{title}</button>)}
     </div>}
     {office.limited && <p className="shrink-0 px-3 py-1 text-caption text-[var(--td-text-color-secondary)]">预览已截取部分内容。完整文件可用系统程序打开。</p>}
-    <div className="min-h-0 flex-1 overflow-auto p-3">
+    <div key={active} className="min-h-0 flex-1 overflow-auto p-3" data-quote-section={section?.title ?? ''}>
       {!!section?.rows?.length && columns > 0 ? <table className="border-collapse text-caption">
         <thead className="sticky top-0 bg-[var(--td-bg-color-container)]"><tr><th className="border border-[var(--tc-edge)]" />
           {Array.from({ length: columns }, (_, column) => <th scope="col" key={column} className="border border-[var(--tc-edge)] px-3 py-1">
@@ -960,12 +963,14 @@ function OfficeFilePreview({ office }: { office: OfficePreview }) {
 function FilePreview({
   sessionId,
   state,
+  onInsert,
   onClose,
   onOpenExternal,
   onEdit,
 }: {
   sessionId: string;
   state: PreviewState;
+  onInsert?: (text: string) => void;
   onClose: () => void;
   onOpenExternal: () => void;
   onEdit?: () => void;
@@ -1057,6 +1062,8 @@ function FilePreview({
         >
           {entry.name}
         </span>
+        {onInsert && !loading && !error && !showHtmlPreview && (data?.kind === 'text' || data?.kind === 'office') &&
+          <FileSelectionQuote key={state.revision} path={entry.path} onInsert={onInsert} />}
         {htmlPreviewAllowed && (
           <div
             className="flex shrink-0 items-center gap-0.5 rounded-md p-0.5"
@@ -1127,6 +1134,7 @@ function FilePreview({
         <div
           className="chat-markdown min-h-0 min-w-0 flex-1 overflow-auto px-3 py-2"
           data-markdown-preview
+          data-quote-section=""
         >
           {/* 动态 chunk 还没到时给一句人话，不要白屏 —— 面板里白屏最容易被
               读成「这个功能是假的」 */}
@@ -1198,6 +1206,7 @@ function FilePreview({
                   className="min-w-0 flex-1 py-2 pl-1 pr-3"
                   style={{ ...mono, color: 'var(--td-text-color-primary)' }}
                   data-html-source-pane={isHtml ? '' : undefined}
+                  data-quote-lines
                 >
                   {shown.join('\n')}
                 </pre>

@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { FirstTaskAction } from '../firstTask';
 import {
   ArrowLeft,
   ChevronRight,
@@ -129,6 +130,7 @@ interface ConversationListProps {
   runningIds: string[];
   getAgent: (id: string | undefined) => RegisteredAgent | undefined;
   onNewTask: () => void;
+  firstAction?: FirstTaskAction;
   onOpenSchedules: () => void;
   onOpenKnowledgeSearch: (scope: ConversationScope, query: string) => void;
   onOpenLocalConversation: (key: string) => void;
@@ -165,6 +167,7 @@ export function ConversationList({
   activeRuns,
   getAgent,
   onNewTask,
+  firstAction,
   onOpenSchedules,
   onOpenKnowledgeSearch,
   onOpenLocalConversation,
@@ -533,6 +536,10 @@ export function ConversationList({
                   <SquarePen size={14} />
                   {t('chat.newSession')}
                 </button>
+                <button type="button" className={MENU_ITEM_CLASS} data-open-task-board
+                  onClick={() => { setAddMenuOpen(false); runQuickAction('task-board'); }}>
+                  <ListChecks size={14} />{locale === 'en' ? 'Task board' : '任务看板'}
+                </button>
                 <button type="button" className={MENU_ITEM_CLASS} data-dispatch-task
                   onClick={() => { setAddMenuOpen(false); runQuickAction('dispatch', ''); }}>
                   <Send size={14} />{locale === 'en' ? 'Dispatch task' : '派发任务'}
@@ -595,6 +602,11 @@ export function ConversationList({
           title={t('organize.title')} aria-label={t('organize.title')} onClick={() => openOrganizer(undefined, undefined, showArchived)}>
           <ListChecks size={16} aria-hidden="true" />
         </button>}
+      </div>}
+      {firstAction && !showLocalHistory && !hasFilters && <div className="flex shrink-0 px-3 pb-2">
+        <button type="button" className="tc-btn-brand w-full min-w-0" data-first-task onClick={firstAction.run}>
+          <span className="truncate">{firstAction.label}</span>
+        </button>
       </div>}
       <ConversationFilterChips scope={scope} onChange={setScope} />
       {!showLocalHistory && <FleetFilter list={fleet} />}

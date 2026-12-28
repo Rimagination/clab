@@ -4,7 +4,7 @@ import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
 import { CodexSdkAdapter } from '../agents/adapters/codex-sdk.js';
 import { findDef } from '../agents/definitions.js';
 import { registry } from '../agents/registry.js';
-import { admitCall, currentPolicy } from './policy.js';
+import { currentPolicy, recordAssistantCall } from './policy.js';
 import { getCachedDefaultModelForAgent } from '../agents/modelCatalog.js';
 import { finishTurnUsage, startTurnUsage } from '../turn-records.js';
 import { redactOrFail } from '../kb/redact.js';
@@ -48,7 +48,7 @@ export async function askReviewer(prompt: string, signal: AbortSignal) {
       registry.get(agentId)?.kind!=='http')) throw new Error('review channel unavailable');
   const ctx = {sessionId:id,model,prompt,signal,isolatedReview:true,noProviderFallback:true};
   const start = Date.now();
-  admitCall(id,agentId,'review');
+  recordAssistantCall(id,agentId,'review');
   startTurnUsage({ id, roundId: id, sessionId: ASSISTANT_SESSION_ID, agentId, model, phase: 'personal-review' });
   let answer = '';
   let done: TurnUsageReport | undefined;

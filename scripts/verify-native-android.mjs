@@ -20,7 +20,7 @@ const shell = (...parts) => adb('shell', ...parts);
 assert.equal(await shell('getprop', 'ro.kernel.qemu'), '1');
 assert.equal((await adb('emu', 'avd', 'name')).split(/\s+/)[0], 'clabtest');
 const pkg = 'app.clab.mobile';
-assert.match(await adb('install', '-r', resolve('.tmp/clab-android/Clab-debug.apk')), /Success/);
+assert.match(await adb('install', '-r', resolve(process.env.CLAB_TEST_APK || '.tmp/clab-android/Clab-debug.apk')), /Success/);
 const start = () => shell('am', 'start', '-W', '-n', pkg + '/.MainActivity');
 const stop = () => shell('am', 'force-stop', pkg);
 await stop();

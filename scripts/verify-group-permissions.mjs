@@ -8,12 +8,14 @@ import { AGENT_DEFS, RETIRED_AGENT_IDS } from '../server/agents/definitions.ts';
 import { registry } from '../server/agents/registry.ts';
 import * as db from '../server/db.ts';
 import { registerChatRoutes } from '../server/routes/chat.ts';
+import { registerSessionRoutes } from '../server/routes/sessions.ts';
+import { toolApprovalMode } from '../server/agents/toolPolicy.ts';
 import { createTurnRunner, explicitlyTextOnly } from '../server/turn-runner.ts';
 import { canSetGroupModel } from '../server/team-blueprints.ts';
 import { describeMemberContext } from '../server/group-member-sessions.ts';
 import { SUMMARY_TOKEN_BUDGET } from '../server/history.ts';
 import { estimateTokens } from '../server/kb/chunk.ts';
-import { saveSessionPermission, waitForSessionPermission } from '../src/lib/session-permissions.ts';
+import { saveSessionPermission, trackFirstSend, waitForApprovalChange, waitForSessionPermission } from '../src/lib/session-permissions.ts';
 
 const full = 'bypassPermissions';
 assert.equal(explicitlyTextOnly('@Codex 简单回答，不调用任何工具。'), true);
@@ -45,10 +47,30 @@ await assert.rejects(waitForSessionPermission('first', full), /权限/);
 await Promise.all([confirmed, failed]);
 assert.equal(restored, 'acceptEdits');
 console.log('PASS immediate send, ordered switches, independent sessions and failed save');
+const draft = [];
+const changeDraft = () => saveSessionPermission('draft', 'default', full, async () => { draft.push('saved'); },
+  () => { draft.push('restored'); }, true);
+await changeDraft();
+assert.deepEqual(draft, []);
+const created = trackFirstSend('draft');
+const change = changeDraft();
+const answer = waitForApprovalChange('draft').then(() => { draft.push('answered'); });
+await Promise.resolve();
+assert.deepEqual(draft, []);
+created(true);
+await Promise.all([change, answer]);
+assert.deepEqual(draft, ['saved', 'answered']);
+const aborted = trackFirstSend('draft');
+const cancelled = changeDraft();
+aborted(false);
+assert.equal(await cancelled, false);
+assert.deepEqual(draft, ['saved', 'answered', 'restored']);
+console.log('PASS draft changes wait for the first send and a failed creation never grants access');
 
 const app = express();
 app.use(express.json());
 registerChatRoutes(app, { serverPort: null, port: 0 });
+registerSessionRoutes(app);
 const original = registry.get.bind(registry);
 let piVersion;
 registry.get = id => {
@@ -60,9 +82,11 @@ registry.needsProbe = () => false;
 registry.ensureProbed = async () => {};
 const calls = [];
 const efforts = new Map();
+let onTurn;
 registry.stream = async function* (id, ctx) {
   efforts.set(id, ctx.reasoningEffort);
   calls.push([id, ctx.permissionMode]);
+  if (onTurn) await onTurn(ctx);
   yield { type: 'text', content: 'fixture result' };
   yield { type: 'done' };
 };
@@ -86,6 +110,41 @@ async function run(fields, status = 200, path = group) {
   return calls.slice().sort();
 }
 try {
+  const direct = { sessionId: randomUUID(), agentId: 'antigravity' };
+  assert.deepEqual(await run({ ...direct, permissionMode: full }, 200, '/api/chat'), [['antigravity', full]]);
+  direct.requireExistingSession = true;
+  await run({ ...direct, permissionMode: 'default' }, 409, '/api/chat');
+  assert.deepEqual(await run(direct, 200, '/api/chat'), [['antigravity', full]]);
+  db.updateSession(direct.sessionId, { permission_mode: 'default' });
+  await run({ ...direct, permissionMode: full }, 409, '/api/chat');
+  assert.equal(db.getSession(direct.sessionId).permission_mode, 'default');
+  console.log('PASS Antigravity saved access and stale single-chat permissions in both directions');
+  const patch = async (id, permissionMode) => {
+    const res = await fetch(origin + '/api/sessions/' + id, {
+      method: 'PATCH', headers: { origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ permissionMode }),
+    });
+    await res.text();
+    return res.status;
+  };
+  const other = { sessionId: randomUUID(), agentId: 'antigravity' };
+  await run(other, 200, '/api/chat');
+  const switches = [];
+  let finished;
+  onTurn = async ctx => {
+    finished = ctx;
+    for (const [id, mode] of [[other.sessionId, full], [direct.sessionId, 'invalid'],
+      [direct.sessionId, full], [direct.sessionId, 'acceptEdits'], [direct.sessionId, 'default']]) {
+      switches.push([await patch(id, mode), toolApprovalMode(ctx), ctx.permissionMode]);
+    }
+  };
+  assert.deepEqual(await run(direct, 200, '/api/chat'), [['antigravity', 'default']]);
+  onTurn = undefined;
+  assert.deepEqual(switches, [[200, 'default', 'default'], [400, 'default', 'default'], [200, full, 'default'],
+    [200, 'acceptEdits', 'default'], [200, 'default', 'default']]);
+  assert.equal(await patch(direct.sessionId, full), 200);
+  assert.equal(toolApprovalMode(finished), 'default');
+  console.log('PASS live approval updates only the active session after a valid PATCH and preserves native launch mode');
   const agents = AGENT_DEFS.map(d => d.descriptor.id).filter(id => !RETIRED_AGENT_IDS.includes(id));
   for (const agentId of agents) {
     const sessionId = randomUUID();
@@ -113,8 +172,20 @@ try {
   assert.deepEqual(await run({ ...req, orchestration: 'broadcast', message: '请每人独立给出一份发布检查清单' }), pair);
   const script = { ...req, source: 'export default async ctx => ctx.assign("pi","fixture")' };
   assert.deepEqual(await run(script, 200, workflow), [['pi', full]]);
+  const changes = [];
+  onTurn = async ctx => {
+    for (const mode of ['default', full]) {
+      changes.push([await patch(sessionId, mode), toolApprovalMode(ctx)]);
+    }
+  };
+  await run({ ...req, replyTarget: { agentId: 'pi' } });
+  await run(script, 200, workflow);
+  assert.deepEqual(changes, [[200, 'default'], [200, full], [200, 'default'], [200, full]]);
   const reviewEvents = [];
+  const approvals = [];
+  onTurn = ctx => { approvals.push(toolApprovalMode(ctx)); };
   const runner = createTurnRunner({ session: db.getSession(sessionId), permissionMode: full,
+    liveApproval: { mode: 'acceptEdits' },
     signal: new AbortController().signal, emitBlocks() {}, teamRound: true,
     emitFrame(frame) { if (frame.type === 'group_review') reviewEvents.push(frame); } });
   calls.length = 0;
@@ -122,6 +193,8 @@ try {
     await runner.runAgent('codex', 'fixture', phase);
   }
   assert.deepEqual(calls.map(([,mode]) => mode), ['plan', full, 'plan', 'plan']);
+  assert.deepEqual(approvals, ['plan', 'acceptEdits', 'plan', 'plan']);
+  onTurn = undefined;
   assert.deepEqual(reviewEvents, [{ type: 'group_review', agentId: 'codex' }]);
   db.updateSession(sessionId, { permission_mode: 'plan' });
   for (const path of [group, workflow]) {

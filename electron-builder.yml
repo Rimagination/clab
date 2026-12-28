@@ -240,7 +240,9 @@ nsis:
   artifactName: ${productName}-${version}-${arch}-setup.${ext}
   oneClick: false
   perMachine: false
-  allowToChangeInstallationDirectory: true
+  # 首次安装的目录页由自定义钩子提供。升级复用原路径和快捷方式。
+  include: build/clab-installer.nsh
+  allowToChangeInstallationDirectory: false
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: Clab

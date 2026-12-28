@@ -13,6 +13,10 @@ import { FeatureDialog } from './FeatureDialog';
 import { PersonalFollowups } from './PersonalFollowups';
 import { LearningPanel, useAssistantLearning, useSeenOffer } from './AssistantLearning';
 import { AssistantRouting } from './AssistantRouting';
+import { ForwardList, useConversationForwards } from './ConversationForwardLinks';
+import { SettingDisclosure } from './SettingDisclosure';
+import { AssistantTeamLaunch, type TeamMessageUpdate } from './AssistantTeamLaunch';
+import { runQuickAction } from '../quickActions';
 import { assistantAttention, type AssistantInbox } from './WorkInbox';
 import './assistant-toolbar.css';
 
@@ -43,20 +47,23 @@ function useAssistantToolbar(events: Set<string>) {
   return { expanded, toggle, fold, manual, folded };
 }
 
-export function AssistantTaskTree({ onOpenSession, onLibrary, onRefresh, openRequest, onDraft, revision, forwardLinks,
+export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary, onRefresh, openRequest, onDraft, revision, refreshMessages,
   renderHeader, inbox, onInbox }: {
   renderHeader: (toggle: ReactNode) => ReactNode;
   inbox: AssistantInbox;
   onInbox: () => void;
-  forwardLinks?: ReactNode;
+  refreshMessages: (id: string, force: boolean) => void;
   onLibrary: (key: string) => void;
   onOpenSession: (id: string, message?: string) => void;
+  upsertGroupMessage: TeamMessageUpdate;
   onDraft: (text: string) => void;
   revision: number;
   onRefresh: () => Promise<unknown>;
   openRequest?: number;
 }) {
   const en = useTranslation().locale === 'en';
+  const forwards = useConversationForwards(ASSISTANT_SESSION_ID, refreshMessages);
+  const pastForwards = forwards.filter(link => link.status !== 'running');
   const [snapshot, setSnapshot] = useState<AssistantTaskSnapshot>({ tasks: [], agents: [] });
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -250,9 +257,14 @@ export function AssistantTaskTree({ onOpenSession, onLibrary, onRefresh, openReq
         {pending.length > 0 ? <button type="button" className="assistant-task-counts assistant-inbox text-secondary" onClick={onInbox}>
           {en ? 'Needs you' : '需要我'} ({pending.length})<ChevronRight size={13} aria-hidden="true" />
         </button> : summary && <span className="assistant-task-counts text-caption tabular-nums">{summary}</span>}
-        {forwardLinks}
+        <ForwardList sessionId={ASSISTANT_SESSION_ID} links={forwards.filter(link => link.status === 'running')}
+          openSession={onOpenSession} />
         <div className="assistant-actions">
-          <AssistantRouting revision={revision} />
+          <AssistantTeamLaunch onOpenSession={onOpenSession} onMessage={upsertGroupMessage} />
+          <CompactButton variant="text" onClick={() => runQuickAction('task-board')}>
+            {en ? 'Task board' : '任务看板'}
+          </CompactButton>
+          <AssistantRouting />
           <CompactButton variant="text" onClick={() => setOpen(true)}>
             <span className="inline-flex items-center gap-1">{seeAll}<ChevronRight aria-hidden="true" /></span>
           </CompactButton>
@@ -274,6 +286,10 @@ export function AssistantTaskTree({ onOpenSession, onLibrary, onRefresh, openReq
           onLater={id => { fold(['offer:' + id]); close(); }}
           onLibrary={key => { close(); onLibrary(key); }} />
         <PersonalFollowups onChange={refresh} onOpen={id => { close(); onOpenSession(id); }} />
+        {pastForwards.length > 0 && <SettingDisclosure label={en ? 'Forwarding history' : '转发记录'} data-forward-history>
+          <ForwardList history sessionId={ASSISTANT_SESSION_ID} links={pastForwards}
+            openSession={(id, message) => { close(); onOpenSession(id, message); }} />
+        </SettingDisclosure>}
         <h3 className="py-2 text-body font-medium">{en ? 'Delegated tasks' : '委派任务'}</h3>
         {!!tasks.length && <details className="mb-2" data-delegation-timeline>
           <summary className="cursor-pointer py-2 text-body">{en ? 'Communication timeline' : '通信时间线'}</summary>

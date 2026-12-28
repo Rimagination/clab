@@ -1,6 +1,6 @@
 import { ASSISTANT_SESSION_ID as owner } from '../../shared/assistant-session.js';
-import type { AssistantPolicy, AssistantRoutingView } from '../../shared/assistant-routing.js';
-import db, { getSession, withTransaction } from '../db.js';
+import type { AssistantPolicy, AssistantRouteMember, AssistantRoutingView } from '../../shared/assistant-routing.js';
+import db, { getSession } from '../db.js';
 import { dayBounds } from './review-budget.js';
 
 db.exec(`
@@ -9,8 +9,9 @@ db.exec(`
     id TEXT PRIMARY KEY, agent TEXT NOT NULL, started INTEGER NOT NULL, reason TEXT NOT NULL, task TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS assistant_calls_day ON assistant_calls(started,agent);
-  UPDATE assistant_routing SET config=json_remove(config,'$.permission')
-    WHERE json_valid(config) AND json_type(config,'$.permission') IS NOT NULL;
+  UPDATE assistant_routing SET config=json_remove(config,'$.permission','$.daily','$.limits')
+    WHERE json_valid(config) AND (json_type(config,'$.permission') IS NOT NULL
+      OR json_type(config,'$.daily') IS NOT NULL OR json_type(config,'$.limits') IS NOT NULL);
 `);
 
 export function currentPolicy(): AssistantPolicy | undefined {
@@ -20,29 +21,31 @@ export function currentPolicy(): AssistantPolicy | undefined {
 
 export function initialPolicy(fixed: string): AssistantPolicy {
   return {auto:false, agents:fixed ? [fixed] : [], delegate:true,
-    allowApi:false, allowUnknown:true, reserve:10, daily:0, limits:{}, reviewAgent:'codex'};
+    allowApi:false, allowUnknown:true, reserve:10, reviewAgent:'codex'};
 }
 
-export function validatePolicy(value: AssistantPolicy, ids: Set<string>, reviewers: Set<string>): AssistantPolicy {
-  const number = (n:number, max = 10000) => Number.isInteger(n) && n >= 0 && n <= max;
-  if (!value || !Array.isArray(value.agents) || value.agents.some(id => !ids.has(id)) ||
+export function validatePolicy(value: AssistantPolicy, rows: AssistantRouteMember[]): AssistantPolicy {
+  const members = new Map(rows.map(row => [row.id, row]));
+  if (!value || !Array.isArray(value.agents) || value.agents.some(id => !members.has(id)) ||
       [value.auto,value.delegate,value.allowApi,value.allowUnknown].some(v => typeof v !== 'boolean') ||
-      !number(value.daily) || !number(value.reserve,100) || !value.limits || typeof value.limits !== 'object' ||
-      Array.isArray(value.limits) || Object.entries(value.limits).some(([id,n]) => !ids.has(id) || !number(n)) ||
-      !reviewers.has(value.reviewAgent)) throw new Error('请检查成员、复盘通道和每日上限。');
-  const {auto,delegate,allowApi,allowUnknown,reserve,daily,reviewAgent} = value;
+      !Number.isInteger(value.reserve) || value.reserve < 0 || value.reserve > 100 ||
+      !members.get(value.reviewAgent)?.isolated) throw new Error('请检查成员、复盘通道和保留额度。');
+  const {auto,delegate,allowApi,allowUnknown,reserve,reviewAgent} = value;
   const agents = [...new Set(value.agents)];
   if (auto && !agents.length) throw new Error('请至少选择一位可参与自动选择的成员。');
-  return {auto,agents,delegate,allowApi,allowUnknown,reserve,daily,reviewAgent,
-    limits:Object.fromEntries(Object.entries(value.limits).filter(([,n]) => n>0))};
+  const grants = value.apiGrants === undefined ? {} : value.apiGrants;
+  if (!grants || typeof grants !== 'object' || Array.isArray(grants) ||
+      Object.entries(grants).some(([id,route]) => !agents.includes(id) || typeof route !== 'string' ||
+        route !== members.get(id)?.apiRoute)) throw new Error('成员的 API 连接已变更，请重新打开并核对授权。');
+  return {auto,agents,delegate,allowApi,allowUnknown,reserve,reviewAgent,
+    ...(Object.keys(grants).length && { apiGrants: grants })};
 }
 
 export function savePolicy(value: AssistantPolicy) {
   db.prepare('INSERT OR REPLACE INTO assistant_routing VALUES(1,?)').run(JSON.stringify(value));
 }
 
-// A reservation is a Clab invocation, including errors. It intentionally
-// survives a deleted chat and is independent of token/billing telemetry.
+// Count started calls, including errors, independently of chat deletion and billing telemetry.
 export function assistantUsage(now = Date.now()) {
   const {start,end}=dayBounds(now);
   const count = db.prepare(`SELECT agent,count(*) n FROM (
@@ -56,18 +59,8 @@ export function assistantUsage(now = Date.now()) {
   return { total, byAgent };
 }
 
-export function remainingCalls(policy: AssistantPolicy, usage: ReturnType<typeof assistantUsage>, id: string) {
-  const cap = policy.limits[id];
-  return Math.min(policy.daily ? policy.daily - usage.total : Infinity, cap ? cap - (usage.byAgent.get(id) ?? 0) : Infinity);
-}
-
-export function admitCall(id: string, agent: string, reason: string, task = id, now = Date.now()) {
-  withTransaction(() => {
-    const policy = currentPolicy();
-    if (policy && remainingCalls(policy,assistantUsage(now),agent) <= 0)
-      throw new Error('助理或该成员的每日调用次数已用完，请在「用量与授权」中查看。');
-    db.prepare('INSERT INTO assistant_calls VALUES(?,?,?,?,?)').run(id,agent,now,reason,task);
-  });
+export function recordAssistantCall(id: string, agent: string, reason: string, task = id, now = Date.now()) {
+  db.prepare('INSERT INTO assistant_calls VALUES(?,?,?,?,?)').run(id,agent,now,reason,task);
 }
 
 export function recentCalls(): AssistantRoutingView['recent'] {

@@ -22,6 +22,12 @@
 
 import type { ScenarioTool } from '../../shared/scenarios.js';
 import { describeTools, SCENARIO_TOOL_LABEL } from '../../shared/scenarios.js';
+import type { SendContext } from './types.js';
+
+/** Read once per tool call. Do not change the native sandbox or the resume-token scope. */
+export function toolApprovalMode(ctx: Pick<SendContext, 'liveApproval' | 'permissionMode'>) {
+  return ctx.liveApproval?.mode ?? ctx.permissionMode ?? 'default';
+}
 
 /**
  * 内部分类。

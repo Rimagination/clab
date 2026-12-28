@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { FeatureDialog } from './FeatureDialog';
-import { CalendarClock, IdCard, MoreHorizontal } from 'lucide-react';
+import { CalendarClock, Files, IdCard, MoreHorizontal, Search } from 'lucide-react';
+import { openConversationTool } from './ConversationNavigator';
 import { PanelHeader } from './PanelHeader';
 import { ClabAvatar } from './ClabAvatar';
 import { StatusDot } from './StatusDot';
@@ -95,7 +96,7 @@ export function ChatHeader({
   detailsAction,
   onOpenSession,
 }: ChatHeaderProps) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
   const [showDetail, setShowDetail] = useState(false);
   // A224：定时任务管理（⋯ 菜单入口）
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -114,7 +115,9 @@ export function ChatHeader({
     status: { availability: 'needs-auth' },
   } : agent) : null;
   /** 状态词由 `agentStatusViewOf` 的 key 决定展示语言，判定逻辑不变 */
-  const statusText = agent && meta ? t((meta.labelKey as MessageKey | undefined) ?? STATUS_KEY[meta.key] ?? 'status.unknown') : t('chat.offline');
+  const statusText = isAssistant && meta?.labelKey === 'contacts.runtimeReady' && agent?.kind !== 'http'
+    ? (locale === 'en' ? 'Client ready' : '客户端就绪')
+    : agent && meta ? t((meta.labelKey as MessageKey | undefined) ?? STATUS_KEY[meta.key] ?? 'status.unknown') : t('chat.offline');
 
   const closeMore = () => {
     if (moreRef.current) moreRef.current.open = false;
@@ -238,6 +241,16 @@ export function ChatHeader({
               <IdCard size={14} />
               {t('chat.agentDetail')}
             </button>
+            {sessionId && !isNewChatShell && <>
+              <button type="button" className={MENU_ITEM_CLASS} data-find-in-chat
+                onClick={() => { closeMore(); openConversationTool(sessionId, 'chat-find'); }}>
+                <Search size={14} />{locale === 'en' ? 'Find in chat' : '在会话中查找'}
+              </button>
+              <button type="button" className={MENU_ITEM_CLASS} data-show-chat-files
+                onClick={() => { closeMore(); openConversationTool(sessionId, 'chat-files'); }}>
+                <Files size={14} />{locale === 'en' ? 'Chat files' : '会话文件'}
+              </button>
+            </>}
             {/* A224：定时任务。低频配置，收在「⋯」里与详情同一层；
                 有 sessionId 才渲染（新建空壳会话还没落库，没有可挂任务的对象） */}
             {sessionId && (

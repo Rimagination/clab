@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ComponentProps } from 'react';
 import { MessagePlugin } from 'tdesign-react';
 import { api } from '../../api';
 import { ChatInput } from '../ChatInput';
+import { NativeFollowup } from '../NativeFollowup';
 import { NewChatControls } from '../NewChatControls';
 import { agentEntryAction, type AgentSetupSection, type PermissionMode, type RegisteredAgent, type Session } from '../../types';
 import { discardDraftItems, draftPrefix, readDraftFiles, readDraftItem, writeDraftItem } from '../../draftStorage';
@@ -36,6 +37,23 @@ export function useLocalContinuation(key: string | null) {
     })();
     return () => abort.abort();
   }, [key, epoch]);
+  const activeKey = choice?.plan.key === key ? choice.plan.active?.id : undefined;
+  useEffect(() => {
+    if (!activeKey || !key) return;
+    const abort = new AbortController();
+    const timer = window.setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const res = await api.get(endpoint(key), { signal: abort.signal });
+        if (!res.ok) return;
+        const plan = await res.json() as LocalContinuation;
+        if (!abort.signal.aborted && !plan.active && plan.key === key) {
+          setChoice(prev => prev?.plan.key === key ? { ...prev, plan } : prev);
+        }
+      } catch { /* Keep the active warning until the server confirms a change. */ }
+    }, 4000);
+    return () => { clearInterval(timer); abort.abort(); };
+  }, [key, activeKey]);
   return {
     choice: choice?.plan.key === key ? choice : undefined, error: key ? error : '',
     retry: () => retry(value => value + 1),
@@ -72,7 +90,8 @@ export function LocalConversationComposer({ choice, agents, select, onSetup, onO
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const needsDirectory = plan.missingCwd && (!cwd || cwd === plan.cwd);
   const native = usesOriginalThread(plan, agentId, cwd, permission);
-  const notice = needsDirectory ? (en ? 'Choose a new working directory above.' : '原工作目录不可用，请在上方重新选择。')
+  const notice = native && plan.active ? (en ? 'Active in the original client. Follow up there.' : '原客户端仍在处理，请跟进原会话。')
+    : needsDirectory ? (en ? 'Choose a new working directory above.' : '原工作目录不可用，请在上方重新选择。')
     : action !== 'chat' ? (en ? 'Connect this agent or select another.' : '连接原助手，或选择其他助手接手。')
     : native && plan.antigravityDesktop
       ? (en ? 'Continue the original thread. Quit Antigravity Desktop before sending.' : '将续接桌面版原会话，发送前请退出 Antigravity 桌面版。')
@@ -88,7 +107,7 @@ export function LocalConversationComposer({ choice, agents, select, onSetup, onO
   };
 
   async function submit(message: string) {
-    if (submitting.current || unsupported) return;
+    if (submitting.current || unsupported || (native && plan.active)) return;
     submitting.current = true;
     setBusy(true);
     try {
@@ -126,6 +145,7 @@ export function LocalConversationComposer({ choice, agents, select, onSetup, onO
     <div className="px-4 pt-2">
       <div className="tc-chat-column flex flex-wrap items-center gap-2 text-secondary text-[var(--td-text-color-secondary)]" role="status">
         <span className="min-w-0 break-words">{notice}</span>
+        {plan.active && <NativeFollowup item={plan.active} />}
         {agent && action !== 'chat' && <button type="button" className="tc-btn-secondary"
           onClick={() => onSetup(agentId, action === 'details' ? undefined : action)}>
           {action === 'install' ? (en ? 'Install' : '去安装') : action === 'key' ? (en ? 'Set API key' : '填写 API Key')
@@ -137,7 +157,7 @@ export function LocalConversationComposer({ choice, agents, select, onSetup, onO
       onChange={value => { if (!submitting.current) { setText(value); writeDraftItem(draftPrefix + draftId, value); } }}
       permissionSupport={agent?.permissionSupport} permissionMode={permission} onPermissionModeChange={setPermission}
       reasoningEffort={effort} onReasoningEffortChange={setEffort}
-      isLoading={false} onStop={() => {}} sendBlocked={busy || unsupported || needsDirectory || action !== 'chat'}
+      isLoading={false} onStop={() => {}} sendBlocked={busy || unsupported || needsDirectory || action !== 'chat' || (native && !!plan.active)}
       agentControls={<NewChatControls agents={agents} agentId={agentId} existing disabled={busy}
         onSelectAgent={id => { if (id !== agentId) { setEffort(''); setPermission(initialPermission(id)); select(id); } }} />}
       onSend={message => { void submit(message); return false; }} />

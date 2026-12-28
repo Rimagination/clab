@@ -31,7 +31,9 @@ function hasDarkOpening(video: HTMLVideoElement): boolean {
   }
 }
 
-export function AnswerVideo({ source, label, note, messageId }: { source: string; label: string; note?: string; messageId: string }) {
+export function AnswerVideo({ source, label, note, messageId, expanded = false }: {
+  source: string; label: string; note?: string; messageId: string; expanded?: boolean;
+}) {
   const { t } = useTranslation();
   const player = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -97,6 +99,7 @@ export function AnswerVideo({ source, label, note, messageId }: { source: string
   const fullscreenLabel = t(fullscreen ? 'chat.answer.exitVideoFullscreen' : 'chat.answer.videoFullscreen');
   const active = load && !failed;
   const canPlay = active && ready;
+  const playLabel = t(playing ? 'chat.answer.pauseVideo' : 'chat.answer.playVideo', { name });
   return (
     <figure className="tc-answer-video" data-answer-video>
       <div ref={player} className="tc-answer-video-player">
@@ -140,15 +143,21 @@ export function AnswerVideo({ source, label, note, messageId }: { source: string
             <button type="button" onClick={retry}>{t('chat.answer.retryVideo')}</button>
           </div> : !ready ? <p className="tc-answer-video-status" role={load ? 'status' : undefined}>
             {load ? t('chat.answer.loadingVideo') : name}
-          </p> : <button className="tc-answer-video-frame" type="button" onClick={start} onDoubleClick={start}
-            aria-label={t('chat.answer.playVideo', { name })} tabIndex={-1} />}
+          </p> : <button className="tc-answer-video-frame" type="button" onClick={expanded ? toggle : start}
+            aria-label={expanded ? playLabel : t('chat.answer.playVideo', { name })} tabIndex={-1}>
+            {expanded && !playing && time === 0 && <span className="tc-resource-play" aria-hidden="true">
+              <Play size={20} fill="currentColor" />
+            </span>}
+          </button>}
         </div>
         <div className="tc-answer-video-controls" role="group" aria-label={name}>
           <button type="button" onClick={toggle} disabled={!canPlay}
             title={t(playing ? 'chat.answer.pauseVideo' : 'chat.answer.startVideo')}
-            aria-label={t(playing ? 'chat.answer.pauseVideo' : 'chat.answer.playVideo', { name })}>
-            {playing ? <Pause aria-hidden="true" size={17} /> : <Play aria-hidden="true" size={17} />}
+            aria-label={playLabel}>
+            {playing ? <Pause aria-hidden="true" size={17} fill={expanded ? 'currentColor' : 'none'} />
+              : <Play aria-hidden="true" size={17} fill={expanded ? 'currentColor' : 'none'} />}
           </button>
+          {expanded && <span className="tc-answer-video-time" aria-hidden="true">{elapsed}</span>}
           <input type="range" className="tc-answer-video-progress" min={0} max={duration || 1} step="any"
             value={time} disabled={!canPlay || !duration}
             aria-label={t('chat.answer.videoProgress')} aria-valuetext={elapsed + ' / ' + total}
@@ -158,7 +167,7 @@ export function AnswerVideo({ source, label, note, messageId }: { source: string
               if (video.current) video.current.currentTime = position;
               setTime(position);
             }} />
-          <span className="tc-answer-video-time" aria-hidden="true">{elapsed} <span>/</span> {total}</span>
+          <span className="tc-answer-video-time" aria-hidden="true">{!expanded && <>{elapsed} / </>}{total}</span>
           <button type="button" onClick={() => setMuted(previous => !previous)} disabled={!canPlay}
             aria-label={muteLabel} title={muteLabel}>
             {muted ? <VolumeX aria-hidden="true" size={17} /> : <Volume2 aria-hidden="true" size={17} />}
@@ -169,12 +178,12 @@ export function AnswerVideo({ source, label, note, messageId }: { source: string
           </button>
         </div>
       </div>
-      <figcaption className="tc-answer-video-caption">
+      {!expanded && <figcaption className="tc-answer-video-caption">
         <a href={url} download={name} aria-label={t('chat.answer.downloadVideo', { name })}>
           <Download size={13} aria-hidden="true" /><span title={name}>{name}</span>
         </a>
         {note && <span>{note}</span>}
-      </figcaption>
+      </figcaption>}
     </figure>
   );
 }

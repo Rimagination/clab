@@ -79,7 +79,10 @@ export function groupTasks(origin?: string) {
 function output(track: Track, request: string, resultId: string | undefined, valid: boolean) {
   const message = resultId && getMessage(resultId);
   if (!message || message.session_id !== track.session || message.author_agent_id !== track.agent || message.role !== 'assistant') return;
-  db.prepare('INSERT OR IGNORE INTO child_outputs(message,track,request,valid) VALUES(?,?,?,?)')
+  // A resumed team may validate the same saved answer after fixing its workspace.
+  db.prepare(`INSERT INTO child_outputs(message,track,request,valid) VALUES(?,?,?,?)
+    ON CONFLICT(message) DO UPDATE SET valid=1 WHERE excluded.valid=1
+    AND child_outputs.track=excluded.track AND child_outputs.request=excluded.request`)
     .run(message.id,track.id,request,Number(valid && !!message.content.trim()));
   return message.id;
 }
@@ -93,7 +96,7 @@ export function groupRecorder(session: string, origin: string): NonNullable<Orch
       .get('group-'+randomUUID(),session,origin,task.id,agent,task.subtask,task.acceptance,
         JSON.stringify(task.dependsOn),JSON.stringify(task.requires),status === 'done' ? 'finished' : status,issue ?? null,now) as unknown as Track;
     if (result?.messageId) {
-      const id = output(row,origin,result.messageId,status === 'done');
+      const id = output(row,origin,result.messageId,status === 'done' || status === 'pending');
       if (id && status === 'done') db.prepare('UPDATE child_tracks SET adopted=? WHERE id=?').run(id,row.id);
     }
   };

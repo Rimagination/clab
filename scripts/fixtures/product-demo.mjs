@@ -168,6 +168,10 @@ export function groupReply() {
 
 export function response(url) {
   const { pathname: path } = url;
+  if (path === '/api/group-chat/recovery') return null;
+  if (/^\/api\/team-blueprints\/[^/]+\/models$/.test(path)) {
+    return { defaults: Object.fromEntries(team.map(id => [id, models[id][0][0]])) };
+  }
   const profile = path.match(/^\/api\/agents\/([^/]+)\/card-stats$/)?.[1];
   if (profile) return cardStats[profile] ?? {};
   const modelAgent = path.match(/^\/api\/agents\/([^/]+)\/models$/)?.[1];

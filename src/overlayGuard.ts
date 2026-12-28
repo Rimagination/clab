@@ -19,7 +19,8 @@
  *
  * ## 怎么算「浮层可见」
  *
- * 认两类选择器：
+ * 认三类选择器：
+ *   · `[aria-modal="true"]` / `dialog[open]` —— 设置等自绘模态窗口和原生对话框。
  *   · `[data-clab-overlay]` —— 我们自己的浮层（自绘菜单、弹出面板）。
  *     这是**约定**：新增自绘浮层时给它加这个属性，哨兵才认。
  *   · `[class*="t-popup"]` / `[class*="t-dialog"]` / `[class*="t-message"]`
@@ -49,7 +50,7 @@
  */
 
 const OVERLAY_SELECTOR =
-  '[data-clab-overlay], [class*="t-popup"], [class*="t-dialog"], [class*="t-message"]';
+  '[aria-modal="true"], dialog[open], [data-clab-overlay], [class*="t-popup"], [class*="t-dialog"], [class*="t-message"]';
 
 /** `checkVisibility` 在部分环境下不存在，按可选能力用。 */
 interface MaybeCheckVisibility {
@@ -117,7 +118,7 @@ function ensureObserver(): void {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ['style', 'class', 'hidden', 'open'],
+    attributeFilter: ['style', 'class', 'hidden', 'open', 'aria-modal', 'data-clab-overlay'],
   });
 }
 

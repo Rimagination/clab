@@ -175,6 +175,15 @@ const send = async (text, group = false) => {
 };
 const offers = [];
 page.on('request', req => { if (req.url().includes('/prompt-suggestion/')) offers.push(req.url()); });
+async function clearAndCheckHint(expected, requestCount = offers.length) {
+  await textarea.press('ControlOrMeta+a');
+  await textarea.press('Backspace');
+  await hint.waitFor();
+  assert.equal(await textarea.inputValue(), '');
+  assert.equal(await hint.locator('span').innerText(), expected);
+  assert.equal(await page.locator('[data-send-ready]').count(), 0);
+  assert.equal(offers.length, requestCount);
+}
 page.on('pageerror', error => console.error(error.message));
 await page.route('**/api/agents/*/models', route => route.fulfill({ json: {
   models: [{ modelId: model, name: model }], defaultModel: model,
@@ -200,33 +209,43 @@ try {
   assert.equal(calls, 1);
   await textarea.dispatchEvent('keydown', { key: 'Tab', isComposing: true, bubbles: true, composed: true });
   assert.equal(await textarea.inputValue(), '');
+  await textarea.dispatchEvent('compositionstart', { bubbles: true, composed: true });
+  await hint.waitFor({ state: 'hidden' });
+  await textarea.dispatchEvent('compositionend', { bubbles: true, composed: true });
+  await hint.waitFor();
   await textarea.press('Tab');
   await hint.waitFor({ state: 'hidden' });
   assert.equal(await textarea.inputValue(), predicted);
   assert.equal(calls, 1);
-  await textarea.fill('');
-  assert.equal(await hint.count(), 0);
+  await clearAndCheckHint(predicted, 1);
   await send('列出修改日期');
   await hint.waitFor();
   await textarea.press('Escape');
   await hint.waitFor({ state: 'hidden' });
   assert.equal(await textarea.inputValue(), '');
+  await textarea.fill('先试试自己的写法');
+  await clearAndCheckHint(predicted, 2);
   await send('继续对比');
   await hint.waitFor();
   await textarea.fill('自己写');
   await hint.waitFor({ state: 'hidden' });
   assert.equal(await textarea.inputValue(), '自己写');
+  await clearAndCheckHint(predicted, 3);
+  await textarea.fill('还是换一个');
+  await clearAndCheckHint(predicted, 3);
   mode = 'late';
   const pending = page.waitForRequest('**/prompt-suggestion/*');
   await send('只看最近一次');
   await pending;
-  const cancelled = source.signal.aborted ? Promise.resolve() : once(source.signal, 'abort', { signal: AbortSignal.timeout(3000) });
+  const late = page.waitForResponse('**/prompt-suggestion/*');
   await textarea.fill('未发送的草稿');
-  await cancelled;
+  assert.equal(source.signal.aborted, false);
   source.publish('迟到的建议');
+  await (await late).finished();
   await page.waitForFunction(() => document.querySelector('[data-send-ready]'));
   assert.equal(await textarea.inputValue(), '未发送的草稿');
   assert.equal(await hint.count(), 0);
+  await clearAndCheckHint('迟到的建议', 4);
   mode = 'native';
   await page.goto(base + '/chat/' + groupId);
   const beforeGroup = offers.length;
@@ -245,6 +264,7 @@ try {
   assert.equal(await textarea.inputValue(), '');
   await textarea.press('ArrowRight');
   assert.equal(await textarea.inputValue(), predicted);
+  await clearAndCheckHint(predicted, beforeGroup + 1);
   assert.equal(groupCalls.length, 2);
   assert(groupCalls.every(c => c.source.signal.aborted));
   mode = 'error';
@@ -317,6 +337,7 @@ try {
   await page.locator('[data-chat-composer]').screenshot({ path: shots + '/dark.png' });
   await hint.getByRole('button').click();
   assert.equal(await textarea.inputValue(), '把结果整理成表格');
+  await clearAndCheckHint('把结果整理成表格');
   assert.equal((await (await fetch(offers.at(-1), { method: 'POST' })).json()).text, null);
   assert.equal(requests.length, 1);
   await page.goto(base + '/chat/' + groupId);

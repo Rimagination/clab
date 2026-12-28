@@ -3,6 +3,8 @@ import fs, { promises as io } from 'node:fs';
 import path from 'node:path';
 import db from './db.js';
 import { resolveInside } from './fs.js';
+import { captureProjectMedia, deliveryMime } from './project-media.js';
+import { saveTaskSources } from './task-sources.js';
 import { git } from './worktree.js';
 import { compareTurnFiles, textWithRevertedHunks, turnLineCounts, type TurnEditSummary } from '../shared/turn-review-diff.js';
 
@@ -34,6 +36,17 @@ db.exec(`
     FOREIGN KEY(session_id, round_id) REFERENCES turn_file_reviews(session_id, round_id) ON DELETE CASCADE
   );
   CREATE INDEX IF NOT EXISTS turn_file_changes_round ON turn_file_changes(session_id, round_id);
+  CREATE TABLE IF NOT EXISTS project_delivery_files (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    round_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    data BLOB,
+    UNIQUE(session_id, round_id, path),
+    FOREIGN KEY(session_id, round_id) REFERENCES turn_file_reviews(session_id, round_id) ON DELETE CASCADE
+  );
   CREATE TABLE IF NOT EXISTS turn_schedule_artifacts (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -80,7 +93,7 @@ function allowed(rel: string) {
     !excluded.test(rel) && !privateFile.test(rel);
 }
 
-async function scan(root: string, recordOutputs = false): Promise<FileScan> {
+async function scan(root: string, recordOutputs = false, delivery = false): Promise<FileScan> {
   const files = new Map<string, FileVersion | null>();
   const outputs = recordOutputs ? new Map<string, FileInfo>() : undefined;
   const listed = await git(['ls-files', '-c', '-o', '--exclude-standard', '-z', '--', '.'], root);
@@ -113,7 +126,7 @@ async function scan(root: string, recordOutputs = false): Promise<FileScan> {
       const stats = await io.lstat(absolute);
       if (!stats.isFile() || stats.nlink > 1 || await io.realpath(absolute) !== absolute) return null;
       outputs?.set(rel, { size: stats.size, modified: stats.mtimeMs, changed: stats.ctimeMs });
-      if (stats.size > MAX_FILE) return null;
+      if (stats.size > MAX_FILE || (delivery && deliveryMime(rel))) return null;
       const bytes = await io.readFile(absolute);
       total += bytes.length;
       if (total > MAX_TOTAL || bytes.length > MAX_FILE) throw new Error('scan-limit');
@@ -171,7 +184,7 @@ export function turnChangedPathsForMessage(session: string, message: string): st
   return rows.map(row => row.path);
 }
 
-export async function beginTurnFiles(session: string, round: string, cwd: string | undefined, scheduleAttempt?: string) {
+export async function beginTurnFiles(session: string, round: string, cwd: string | undefined, scheduleAttempt?: string, delivery = false) {
   const save = (root: string | null, status: string, version: string | null = null) => {
     db.prepare(`INSERT INTO turn_file_reviews (session_id, round_id, root, status, after_version) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(session_id, round_id) DO UPDATE SET status=excluded.status, after_version=excluded.after_version`)
@@ -186,16 +199,18 @@ export async function beginTurnFiles(session: string, round: string, cwd: string
   }
   active.add(review);
   let before: FileScan | undefined;
-  try { before = await scan(root, !!scheduleAttempt); } catch { /* A run must still proceed without file review. */ }
-  return async () => {
+  try { before = await scan(root, !!scheduleAttempt || delivery, delivery); } catch { /* A run must still proceed without file review. */ }
+  return async (reply?: string) => {
     try {
       if (!before) return save(root, 'unavailable');
-      const after = await scan(root, !!scheduleAttempt);
+      const after = await scan(root, !!scheduleAttempt || delivery, delivery);
+      const media = delivery && !review.overlap ? await captureProjectMedia(root, before, after) : [];
       // When two Clab rounds overlap on one worktree, their edits have no reliable owner.
       if (review.overlap) return save(root, 'overlap');
       db.exec('BEGIN IMMEDIATE');
       try {
         save(root, before.partial || after.partial ? 'partial' : 'ready', fingerprint(after)?.version ?? null);
+        if (delivery && reply) saveTaskSources(session, round, reply, before.files);
         const insert = db.prepare(`INSERT INTO turn_file_changes
           (id, session_id, round_id, path, before_text, after_text, before_mode) VALUES (?, ?, ?, ?, ?, ?, ?)`);
         for (const rel of new Set([...before.files.keys(), ...after.files.keys()])) {
@@ -203,6 +218,13 @@ export async function beginTurnFiles(session: string, round: string, cwd: string
           const next = after.files.get(rel);
           if (previous === null || next === null || previous?.text === next?.text) continue;
           insert.run(randomUUID(), session, round, rel, previous?.text ?? null, next?.text ?? null, previous?.mode ?? null);
+        }
+        if (media.length) {
+          const addFile = db.prepare(`INSERT INTO project_delivery_files
+            (id, session_id, round_id, path, kind, size, data) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+          for (const file of media) {
+            addFile.run(randomUUID(), session, round, file.path, file.kind, file.size, file.bytes ?? null);
+          }
         }
         if (scheduleAttempt && after.outputs) {
           const insertOutput = db.prepare(`INSERT INTO turn_schedule_artifacts

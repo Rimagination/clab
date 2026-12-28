@@ -6,6 +6,7 @@ import { api } from '../api';
 import { useTranslation } from '../i18n';
 import { AgentAvatar } from './AgentAvatar';
 import { ActivityAvatar } from './ActivityAvatar';
+import { NativeFollowup } from './NativeFollowup';
 
 const endpoint = '/api/library/live';
 const names = { codex: 'Codex', claude: 'Claude Code' };
@@ -59,8 +60,8 @@ export function ExternalActivity({ onOpen }: { onOpen: (key: string) => void }) 
     </button>
     {expanded && <div className="px-2 py-1">
       <p className="mb-1 text-[var(--td-text-color-secondary)]">{en
-        ? 'Read local log events only. Opening a session syncs that conversation. Respond in its original client.'
-        : '只读本机日志中的运行状态。打开时同步该条会话，答复和审批仍在原客户端进行。'}</p>
+        ? 'Read status from local logs. Open to sync one session or follow up to check available actions.'
+        : '从本机日志读取状态。点击会话同步记录，点「跟进」查看原客户端支持的操作。'}</p>
       {nativeAgents.map(agent => <div key={agent} className="flex min-h-9 items-center gap-2">
         <AgentAvatar id={agent} name={names[agent]} tileSize={20} />
         <span className="min-w-0 flex-1">{names[agent]}</span>
@@ -71,14 +72,17 @@ export function ExternalActivity({ onOpen }: { onOpen: (key: string) => void }) 
       {data?.unavailable.map(agent => <p key={agent} className="tc-hint">{names[agent]}{en ? ' logs unavailable' : ' 日志目录不可用'}</p>)}
     </div>}
     {error && <p role="alert" className="px-2 text-[var(--td-error-color)]">{en ? 'Could not refresh' : '读取或更新监控设置失败'}</p>}
-    {data?.items.map(item => <button key={item.id} type="button" data-native-status={item.state}
-      className="tc-list-item flex min-h-10 w-full items-center gap-2 px-2 text-left"
+    {data?.items.map(item => <div key={item.id} className="flex min-w-0 items-center gap-1">
+      <button type="button" data-native-status={item.state}
+      className="tc-list-item flex min-h-10 min-w-0 flex-1 items-center gap-2 px-2 text-left"
       title={item.id} onClick={() => void openNativeActivity(item.id, onOpen)}>
       <ActivityAvatar phase={item.state === 'waiting' ? 'question' : item.state}>
         <AgentAvatar id={item.agent} name={names[item.agent]} tileSize={20} />
       </ActivityAvatar>
       <span className="min-w-0 flex-1 truncate">{names[item.agent]} {item.id.slice(-6)}</span>
       <span>{labels[item.state][en ? 1 : 0]}</span>
-    </button>)}
+    </button>
+      <NativeFollowup item={item} />
+    </div>)}
   </section>;
 }

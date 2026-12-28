@@ -165,6 +165,12 @@
 }
 
 .pf-step { min-width: 0; }
+/* Keep every tool reachable by keyboard and find-in-page. Offscreen rows can
+   skip layout and paint while retaining their measured height after expansion. */
+.pf-steps[data-long-trace] > .pf-step:not(:focus-within) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 28px;
+}
 .pf-step-head[aria-expanded='true'] .pf-verb,
 .pf-step-head[aria-expanded='true'] .pf-target { color: var(--td-text-color-primary); }
 .pf-step.is-error :is(.pf-ico, .pf-meta, .pf-tool-result) { color: var(--td-error-color); }

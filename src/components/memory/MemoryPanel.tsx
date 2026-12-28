@@ -35,11 +35,13 @@ const SCOPES: Record<string, string> = {
 
 interface MemRow {
   id: string;
+  author: string;
   type: string;
   scope: string;
   scope_key: string | null;
   claim: string;
   recorded_at: number;
+  preview?: { effective: string; reason: string };
 }
 interface EvidenceRow {
   conv_key: string;
@@ -76,7 +78,7 @@ function jsonBody(data: object) {
   return { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
 }
 
-function useMemoryData<T>(url: string, watch = false, identity = url) {
+function useMemoryData<T>(url: string, watch = false, identity = url, preview?: string) {
   const [revision, setRevision] = useState(0);
   const [result, setResult] = useState<{ url: string; identity: string; revision: number; data?: T; error?: string }>();
   useEffect(() => {
@@ -87,7 +89,10 @@ function useMemoryData<T>(url: string, watch = false, identity = url) {
   }, [watch]);
   useEffect(() => {
     const controller = new AbortController();
-    void readJson<T>(api.get(url, { signal: controller.signal }), '读取失败，请重试。').then(
+    const { signal } = controller;
+    const request = preview === undefined ? api.get(url, { signal })
+      : api.post(url, { ...jsonBody({ request: preview }), signal });
+    void readJson<T>(request, '读取失败，请重试。').then(
       data => { if (!controller.signal.aborted) setResult({ url, identity, revision, data }); },
       (error: Error) => {
         if (!controller.signal.aborted) setResult(previous => ({
@@ -97,7 +102,7 @@ function useMemoryData<T>(url: string, watch = false, identity = url) {
       },
     );
     return () => controller.abort();
-  }, [url, identity, revision]);
+  }, [url, identity, revision, preview]);
   const current = result?.identity === identity ? result : undefined;
   const loading = current?.url !== url || current.revision !== revision;
   return {
@@ -112,15 +117,15 @@ function refreshMemory() {
   window.dispatchEvent(new Event(REFRESH));
 }
 
-function SearchField({ value, onChange, label, inputRef }: {
-  value: string; onChange: (next: string) => void; label: string; inputRef?: RefObject<HTMLInputElement>;
+function SearchField({ value, onChange, label, inputRef, maxLength }: {
+  value: string; onChange: (next: string) => void; label: string; inputRef?: RefObject<HTMLInputElement>; maxLength?: number;
 }) {
   const fallbackRef = useRef<HTMLInputElement>(null);
   const input = inputRef ?? fallbackRef;
   return (
     <div className="mem-search">
       <Search size={16} aria-hidden="true" />
-      <input ref={input} aria-label={label} placeholder={label} value={value} onChange={e => onChange(e.target.value)} />
+      <input ref={input} aria-label={label} placeholder={label} value={value} maxLength={maxLength} onChange={e => onChange(e.target.value)} />
       {value && <button type="button" className="mem-icon-button" aria-label={'清空' + label} onClick={() => {
         onChange(''); input.current?.focus();
       }}><X size={14} aria-hidden="true" /></button>}
@@ -361,10 +366,12 @@ function MemoryList({ status, project, assistantOnly = false, onOpenConversation
 }) {
   const [query, setQuery] = useState('');
   const [submitted, setSubmitted] = useState('');
+  const [preview, setPreview] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
   const [type, setType] = useState('');
   const [visible, setVisible] = useState(40);
   const [expanded, setExpanded] = useState<string>();
-  const [confirm, setConfirm] = useState<string>();
+  const [confirm, setConfirm] = useState<'invalidate' | 'delete-preference'>();
   const [edit, setEdit] = useState<{ id: string; claim: string }>();
   const [removed, setRemoved] = useState<string[]>([]);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -382,18 +389,21 @@ function MemoryList({ status, project, assistantOnly = false, onOpenConversation
   if (submitted) params.set('q', submitted);
   const filterIdentity = params.toString();
   params.set('limit', String(visible + 1));
-  const result = useMemoryData<{ memories?: MemRow[] }>('/api/memstore?' + params, true, filterIdentity);
+  const result = useMemoryData<{ memories?: MemRow[] }>(
+    preview ? '/api/memstore/assistant/preview' : '/api/memstore?' + params,
+    true, preview ? 'preview:' + submitted : filterIdentity, preview ? submitted : undefined);
   const allRows = (result.data?.memories ?? []).filter(row => !removed.includes(row.id));
   const rows = allRows.slice(0, visible);
   const pendingQuery = submitted !== query.trim();
-  const filtered = Boolean(submitted || type);
+  const filtered = !preview && Boolean(submitted || type);
   const candidate = status === 'candidate';
   const clearSelection = () => { setVisible(40); setExpanded(undefined); setConfirm(undefined); setEdit(undefined); };
   const reset = () => { setQuery(''); setSubmitted(''); setType(''); clearSelection(); };
 
-  const act = (id: string, action: 'approve' | 'reject' | 'invalidate') => void review.commit(
+  const act = (id: string, action: 'approve' | 'reject' | 'invalidate' | 'delete-preference') => void review.commit(
     id, '/api/memstore/' + encodeURIComponent(id) + '/' + action, { by: 'user' },
-    action === 'approve' ? '已保存到记忆' : action === 'reject' ? '已忽略这条建议' : '已停止使用这条记忆',
+    action === 'approve' ? '已保存到记忆' : action === 'reject' ? '已忽略这条建议'
+      : action === 'delete-preference' ? '已删除这条私有偏好' : '已停止使用这条记忆',
     () => {
       setRemoved(ids => [...ids, id]);
       setExpanded(undefined);
@@ -412,12 +422,19 @@ function MemoryList({ status, project, assistantOnly = false, onOpenConversation
   return (
     <section aria-label={candidate ? '待确认记忆' : '已保存记忆'} className="mem-collection">
       <div className="mem-toolbar">
-        <SearchField value={query} label="搜索记忆内容" onChange={value => { setQuery(value); clearSelection(); }} />
-        <EnumSelect label="记忆类型" size="compact" value={type} onChange={value => { setType(value); clearSelection(); }}
+        <SearchField value={query} inputRef={inputRef} label={preview ? '输入提问，例如「这次请用英文回答」' : '搜索记忆内容'}
+          maxLength={preview ? 1500 : undefined} onChange={value => { setQuery(value); clearSelection(); }} />
+        {!preview && <EnumSelect label="记忆类型" size="compact" value={type} onChange={value => { setType(value); clearSelection(); }}
           options={[{ value: '', label: '全部类型', Icon: ListFilter },
-            ...Object.entries(TYPES).map(([value, label]) => ({ value, label, Icon: ListFilter }))]} />
+            ...Object.entries(TYPES).map(([value, label]) => ({ value, label, Icon: ListFilter }))]} />}
+        {assistantOnly && <button className="tc-btn-secondary" type="button" aria-pressed={preview}
+          disabled={Boolean(review.busy)} onClick={() => { reset(); setPreview(!preview); inputRef.current?.focus(); }}>
+          {preview ? '退出预览' : '预览偏好'}</button>}
       </div>
       <h2 ref={heading} className="sr-only" tabIndex={-1}>{candidate ? '待确认列表' : '已保存列表'}</h2>
+      {assistantOnly && <p className="mem-note">{preview
+        ? '预览助理私聊会带入的已确认偏好。提问仅在本机匹配，不保存，也不调用模型。'
+        : '更换模型后，助理仍会使用这里的偏好。群聊和其他成员不会收到这些偏好。'}</p>}
       <Status feedback={review.feedback} />
       {!pendingQuery && result.error && <ErrorState message={result.error} onRetry={result.retry} />}
       {pendingQuery || (!result.data && !result.error) ? <Loading /> : !result.data ? null
@@ -441,7 +458,14 @@ function MemoryList({ status, project, assistantOnly = false, onOpenConversation
                     <button type="button" className="mem-record-toggle" aria-expanded={opened}
                       aria-controls={opened ? detailId : undefined}
                       onClick={() => { setExpanded(opened ? undefined : memory.id); setConfirm(undefined); setEdit(undefined); }}>
-                      <span className="mem-record-main"><span className="mem-claim">{memory.claim}</span><Meta memory={memory} /></span>
+                      <span className="mem-record-main">
+                        <span className="mem-claim">{memory.claim}</span>
+                        {memory.preview && <span className="mem-note block">
+                          {!memory.preview.effective ? '本次不带入' : memory.preview.effective === memory.claim
+                            ? '本次带入' : '本次只带入「' + memory.preview.effective + '」'} · {memory.preview.reason}
+                        </span>}
+                        <Meta memory={memory} />
+                      </span>
                       <span className="mem-record-affordance">{opened ? '收起' : candidate ? '查看并确认' : '查看来源'}
                         <ChevronRight size={16} aria-hidden="true" /></span>
                     </button>
@@ -468,17 +492,22 @@ function MemoryList({ status, project, assistantOnly = false, onOpenConversation
                               <button className="mem-text-button" type="button" disabled={Boolean(review.busy)}
                                 onClick={() => act(memory.id, 'reject')}>忽略这条</button>
                             </>
-                          ) : confirm === memory.id ? (
+                          ) : confirm ? (
                             <>
-                              <span className="mem-note">这条记忆将停止用于后续会话。</span>
+                              <span className="mem-note">{confirm === 'delete-preference'
+                                ? '永久删除这条偏好及其修订记录，保留原聊天记录。'
+                                : '这条记忆将停止用于后续会话。'}</span>
                               <button className="tc-btn-secondary" type="button" disabled={Boolean(review.busy)}
-                                onClick={() => act(memory.id, 'invalidate')}>确认停止使用</button>
+                                onClick={() => act(memory.id, confirm)}>{confirm === 'delete-preference' ? '确认删除' : '确认停止使用'}</button>
                               <button className="mem-text-button" type="button" disabled={Boolean(review.busy)} onClick={() => setConfirm(undefined)}>取消</button>
                             </>
                           ) : <>
                             {canEdit && <button className="mem-text-button" type="button" disabled={Boolean(review.busy)}
                               onClick={() => setEdit({ id: memory.id, claim: memory.claim })}>修改</button>}
-                            <button className="mem-text-button" type="button" disabled={Boolean(review.busy)} onClick={() => setConfirm(memory.id)}>停止使用</button>
+                            <button className="mem-text-button" type="button" disabled={Boolean(review.busy)} onClick={() => setConfirm('invalidate')}>停止使用</button>
+                            {canEdit && memory.type === 'preference' && memory.author === 'user' &&
+                              <button className="mem-text-button" type="button" disabled={Boolean(review.busy)}
+                                onClick={() => setConfirm('delete-preference')}>删除</button>}
                           </>}
                           {review.busy === memory.id && <span className="mem-note" role="status">正在保存…</span>}
                         </div>}

@@ -7,9 +7,8 @@
  * ## 为什么不做安装包更新
  *
  * 项目没有代码签名证书。NSIS 安装包每次启动/更新都会触发 UAC 与
- * SmartScreen 警告，用户会以为装了个流氓软件。所以更新走「只替换
- * `resources/app.asar`」这一条代码层路径；只有 Electron / 原生依赖
- * 真的变了（清单里的 `runtimeVersion` 与本机不一致）时才给全量 zip。
+ * SmartScreen 警告。应用内只更新 resources 下的 app.asar 和
+ * app.asar.unpacked，运行环境变化时提供完整包。
  */
 
 /** 仓库 slug —— 与 package.json 的 repository 保持一致 */
@@ -25,6 +24,7 @@ export const UPDATE_RELEASES_PAGE = `https://github.com/${UPDATE_REPO_SLUG}/rele
 /** 清单格式版本。字段口径变了就改它，客户端据此拒绝旧格式 */
 export const UPDATE_SCHEMA_VERSION = 1;
 export const DELTA_SCHEMA_VERSION = 2;
+export const UNPACKED_SCHEMA_VERSION = 3;
 export const MAX_CODE_BYTES = 256 * 1024 * 1024;
 export const MAX_UPDATE_BASES = 6;
 
@@ -32,13 +32,17 @@ export type CodeDigest = Pick<UpdateAsset, 'size' | 'sha512'>;
 export interface DeltaAsset extends UpdateAsset {
   base: CodeDigest;
 }
-export interface UpdateDelivery {
+export interface PayloadSet {
+  compressed: UpdateAsset;
+  deltas: DeltaAsset[];
+}
+export interface UpdateDelivery extends PayloadSet {
   build: number;
   platform: 'win32';
   arch: 'x64';
   unpackedSha512: string;
-  compressed: UpdateAsset;
-  deltas: DeltaAsset[];
+  /** v3 独立签名的包外文件快照。v2 只含目录指纹。 */
+  unpacked?: PayloadSet & { target: CodeDigest };
 }
 
 /** 发布资产 */
@@ -105,7 +109,7 @@ export interface UpdateReleaseInfo {
   releasedAt: string;
   notes: string;
   channel: string;
-  /** asar 体积（字节） */
+  /** 本次需要下载的所有资产总字节数 */
   size: number;
   /** 完整包体积（字节） */
   fullSize: number;

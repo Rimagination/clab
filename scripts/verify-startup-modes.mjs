@@ -178,6 +178,29 @@ try {
   await prompt.waitFor({ state: 'hidden' });
   await expectWindows(true, false);
   console.log('PASS caption and system close always ask, duplicate requests, keyboard and button cancel');
+  // A WebContentsView is above the DOM. It must yield to the same dialog even
+  // if another preview visibility update arrives before the user chooses.
+  const preview = () => electron.evaluate(({ BrowserWindow }) => {
+    const view = BrowserWindow.getAllWindows()[0].contentView.children[0];
+    return { id: view.webContents.id, visible: view.getVisible() };
+  });
+  assert(await page.evaluate(url => {
+    window.clab.browserRect({ x: 230, y: 100, width: 450, height: 360 });
+    window.clab.browserVisible(true);
+    return window.clab.browserLoad(url);
+  }, local + '/no-close-handler'));
+  const original = await preview();
+  assert(original.visible);
+  await nativeClose();
+  await prompt.waitFor();
+  await page.evaluate(() => window.clab.browserVisible(true));
+  assert.deepEqual(await preview(), { ...original, visible: false });
+  assert.equal(await page.locator(':focus').getAttribute('data-close-choice'), 'cancel');
+  await page.keyboard.press('Escape');
+  await prompt.waitFor({ state: 'hidden' });
+  assert.deepEqual(await preview(), original);
+  await page.evaluate(() => { window.clab.browserVisible(false); window.clab.browserClosePage(); });
+  console.log('PASS web preview yields to the themed close prompt and resumes the same tab on Escape');
   async function checkFold(action) {
     const opened = electron.waitForEvent('window', { timeout: 12000 });
     if (action === 'menu') {

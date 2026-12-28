@@ -161,6 +161,8 @@ export type AgentEvent =
   | {
       type: 'permission_request';
       requestId: string;
+      /** Approval mode when the request was issued. A later change does not answer it. */
+      permissionMode?: PermissionMode;
       toolUseId?: string;
       toolName: string;
       input: Record<string, unknown>;
@@ -795,6 +797,8 @@ export interface SendContext {
   inputFormat?: 'text' | 'stream-json' | 'pi-rpc';
   /** 权限模式，映射到各 CLI 的审批参数 */
   permissionMode?: PermissionMode;
+  /** Session changes affect subsequent host approval checks, not native launch settings. */
+  liveApproval?: Readonly<{ mode?: PermissionMode }>;
   /** Enable the provider's web search for the research retrieval phase. */
   liveWebSearch?: boolean;
   /** 我的助理本轮可调用宿主提供的 Clab 受控能力（按轮 stdio MCP）。 */

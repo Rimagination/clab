@@ -35,6 +35,7 @@ export interface AnswerLinkItem {
   localFile?: string;
   /** Explicit Markdown link, as distinct from a filename mentioned in prose. */
   linkedFile?: boolean;
+  inlineOnly?: boolean;
   fileIndex?: number;
   lineNumber?: number;
   mediaType?: string;
@@ -505,7 +506,7 @@ function countLines(body: string): number {
   return body.split('\n').length;
 }
 
-export function planAnswer(text: string, opts: { streaming?: boolean; figures?: boolean; videos?: boolean; imageLinks?: boolean; localFiles?: boolean;
+export function planAnswer(text: string, opts: { streaming?: boolean; figures?: boolean; videos?: boolean; imageLinks?: boolean; localFiles?: boolean; inlineFilesOnly?: boolean;
   includeMention?: (source: string) => boolean } = {}): AnswerSegment[] {
   const streaming = !!opts.streaming;
   const lines = text.split('\n');
@@ -647,14 +648,17 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
     // Keep the prose in place. Only an opaque index, never a file URL, reaches the Markdown host.
     const head = resource(line);
     let body = line;
-    if (!head && opts.localFiles && !streaming) {
+    if (!head && (opts.inlineFilesOnly || (opts.localFiles && !streaming))) {
+      // While the author is still writing, bind only complete Markdown links.
+      // Do not probe filenames, create delivery cards or preload media.
       const refs = answerFileReferences(line, chatFilePath)
-        .filter(ref => ref.explicit || !opts.includeMention || opts.includeMention(ref.source));
+        .filter(ref => ref.explicit || (!opts.inlineFilesOnly && (!opts.includeMention || opts.includeMention(ref.source))));
       let start = 0;
       if (refs.length) {
         body = '';
         for (const ref of refs) {
           const item = fileItem(ref.source, ref.file, ref.alt, ref.explicit);
+          if (opts.inlineFilesOnly) item.inlineOnly = true;
           const format = isCodeFile(ref.file) ? 'code' : ref.file.split('.').at(-1)!.toLowerCase();
           const position = ref.line ? '-L' + ref.line : '';
           if (ref.line && !item.lineNumber) item.lineNumber = ref.line;

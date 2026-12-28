@@ -5,6 +5,8 @@ import { PROFILE_AVATARS, avatarPresetOf } from '../src/userAvatarPresets.js';
 import type { ConnectAttachment } from '../shared/connect-attachments.js';
 
 const iconPaths: Record<string, string> = {
+  document: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M8 13h8m-8 4h6',
+  shield: 'M12 2 4 5v6c0 5 3 9 8 11 5-2 8-6 8-11V5ZM8.5 12l2.5 2.5 4.5-5',
   tasks: 'M9 5h11M9 12h11M9 19h11M3 5l1 1 2-2M3 12l1 1 2-2M3 19l1 1 2-2',
   user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z',
   refresh: 'M3 12a9 9 0 0 1 15.4-6.4L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.4 6.4L3 16M3 21v-5h5',

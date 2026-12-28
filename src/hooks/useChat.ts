@@ -5,6 +5,7 @@ import { Message, type MessageDelivery, PermissionMode, Session, CustomAgent, Im
 // A132：答复口与待授权队列都收到全局 store 里，这里只负责把流事件喂进去。
 // 以前这里既攥单值 state、又自己 fetch 答复，导致并行会话后来的顶掉前一条。
 import { push as pushPermission, markSessionEnded } from '../permissions/permissionStore';
+import { trackFirstSend, waitForSessionPermission } from '../lib/session-permissions';
 // C8：SSE 静默看门狗。后端心跳注释帧唤醒 read()；这里检测 60s 无任何帧并重连。
 import { createSilenceWatchdog } from '../lib/sse-watchdog';
 // F0-02②：SSE 分帧/解析与群聊共用一份，不再各写一遍。
@@ -463,6 +464,14 @@ export function useChat(options: UseChatOptions) {
   ) => {
     if (!messageContent.trim()) return;
     const watching = newChatOptions?.queueRun;
+    if (!watching && currentSession && !currentSession.isLocal) {
+      try {
+        await waitForSessionPermission(currentSession.id, currentSession.permissionMode);
+      } catch (error) {
+        MessagePlugin.warning((error as Error).message);
+        return false;
+      }
+    }
     const editTurn = newChatOptions?.editTurn;
     if (editTurn) {
       const turn = lastTurn(currentSession?.messages ?? []);
@@ -792,6 +801,8 @@ export function useChat(options: UseChatOptions) {
       }));
     };
 
+    let finishCreation = !watching && !imageMode && (!currentSession || currentSession.isLocal)
+      ? trackFirstSend(turn.sessionId) : undefined;
     try {
       // The server owns automatic delivery. Rejoining its existing stream must never POST a second turn.
       const response = watching
@@ -936,6 +947,8 @@ export function useChat(options: UseChatOptions) {
 
       /** init / run_start 共用：把临时会话与气泡 id 换成后端的真值 */
       const applyInit = (sid: string, mid: string, modelId?: string, modelEffective?: string) => {
+        finishCreation?.(sid === turn.sessionId);
+        finishCreation = undefined;
         if (sid) realSessionId = sid;
         if (mid) realAssistantMessageId = mid;
         if (modelId) usedModel = modelId;
@@ -1116,6 +1129,7 @@ export function useChat(options: UseChatOptions) {
             pushPermission(
               {
                 requestId: data.requestId,
+                permissionMode: data.permissionMode,
                 toolUseId: data.toolUseId || '',
                 toolName: data.toolName,
                 input: data.input,
@@ -1259,6 +1273,7 @@ export function useChat(options: UseChatOptions) {
         return s;
       }));
     } finally {
+      finishCreation?.(false);
       if (deliveryPending) reportDelivery('unknown');
       // 看门狗：不管 run_end 有没有到、流有没有正常读完，这一轮都必须收尾。
       // isStreaming 停在 true 的代价是气泡永久转圈 —— 宁多关一次，不可漏关。

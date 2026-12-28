@@ -1,5 +1,6 @@
 import { useSyncExternalStore, useMemo } from 'react';
 import type { PermissionOption, PermissionRequest } from '../types';
+import { waitForApprovalChange } from '../lib/session-permissions';
 import {
   behaviorOfKind,
   classifyPermissionAck,
@@ -181,6 +182,8 @@ export async function answer(
 ): Promise<void> {
   const item = items.get(requestId);
   if (!item) return;
+  await waitForApprovalChange(item.sessionId);
+  if (items.get(requestId) !== item || item.state === 'stale') return;
 
   const behavior = behaviorOfKind(option.kind);
   const reasonCode = reasonCodeOfKind(option.kind);

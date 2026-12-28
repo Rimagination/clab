@@ -43,7 +43,7 @@ import type {
   PermissionDecision,
   SendContext,
 } from '../types.js';
-import { decideAcpToolAccess } from '../toolPolicy.js';
+import { decideAcpToolAccess, toolApprovalMode } from '../toolPolicy.js';
 import { evaluateToolCall } from '../permission-gate.js';
 import { currentPermissionRules } from '../../permission-rules.js';
 // 「该 Agent 永久」的落库查询（2026-11-12 变体 A）：命中即在弹卡前自动放行
@@ -691,8 +691,8 @@ export class AcpAdapter implements AgentProvider {
    * 那时手里只有 acpSessionId，拿不到当初的 SendContext，
    * 所以必须在这里按会话存一份，否则白名单在 ACP 上无从判断。
    */
-  private turnPermissions = new Map<string, {
-    allowedTools?: ScenarioTool[]; cwd?: string; fullAccess: boolean; autoEdit: boolean; clabTools: boolean;
+  private turnPermissions = new Map<string, Pick<SendContext, 'permissionMode' | 'liveApproval'> & {
+    allowedTools?: ScenarioTool[]; cwd?: string; clabTools: boolean;
   }>();
   /** 待答复的权限请求：requestId → { rpcId, acpSessionId, options } */
   private pendingPerms = new Map<
@@ -1133,13 +1133,14 @@ export class AcpAdapter implements AgentProvider {
         return;
       }
       const allow = once('allow_once');
-      if (permissions?.fullAccess || (permissions?.autoEdit && toolCall.kind === 'edit') || control ||
+      const mode = permissions ? toolApprovalMode(permissions) : 'default';
+      if (mode === 'bypassPermissions' || (mode === 'acceptEdits' && toolCall.kind === 'edit') || control ||
           (canonical && verdict.auto)) {
         if (allow) {
           reply(allow);
           return;
         }
-        if (permissions?.fullAccess) {
+        if (mode === 'bypassPermissions') {
           queue.push({ type: 'note', level: 'warn',
             text: `${this.descriptor.name} 未提供明确的单次授权选项，已跳过「${title}」。完全访问不会自动授予永久权限。` });
           reply(once('reject_once'));
@@ -1161,6 +1162,7 @@ export class AcpAdapter implements AgentProvider {
       queue.push({
         type: 'permission_request',
         requestId,
+        permissionMode: mode,
         toolUseId: toolCall.toolCallId as string | undefined,
         toolName: title,
         input,
@@ -1687,8 +1689,8 @@ export class AcpAdapter implements AgentProvider {
     this.turnPermissions.set(acpSessionId, {
       cwd: ctx.cwd,
       allowedTools: ctx.conversationOnly ? [] : ctx.allowedTools,
-      fullAccess: ctx.permissionMode === 'bypassPermissions' && !ctx.conversationOnly,
-      autoEdit: ctx.permissionMode === 'acceptEdits' && !ctx.conversationOnly,
+      permissionMode: ctx.conversationOnly ? 'default' : ctx.permissionMode,
+      liveApproval: ctx.conversationOnly ? undefined : ctx.liveApproval,
       clabTools,
     });
 

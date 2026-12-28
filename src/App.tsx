@@ -52,6 +52,8 @@ import { AssistantHandoffContext } from './components/AssistantHandoff';
 import { isGroupReplyOwner } from '../shared/group-reply-owner';
 import { lastTurn } from '../shared/failed-turn';
 import { discussionCandidate } from '../shared/starter-group';
+import { firstTaskAgent, firstTaskSetup, isFirstTask, readyForFirstTask, type FirstTaskAction } from './firstTask';
+import { contactName } from './types';
 import { FeatureDialog } from './components/FeatureDialog';
 import { KbReferences } from './components/kb/KbReferences';
 import { citedKbIds, KB_PANEL_EVENT, type KbPanelRequest, type KbTrace } from './components/kb/panelEvents';
@@ -65,6 +67,8 @@ import { ConversationActions, type ConversationMenuTarget, type ConversationMenu
 import { HandoffDialog, type ForwardRecipient } from './components/HandoffDialog';
 import { ContactsPanel } from './components/ContactsPanel';
 import { ProjectTaskSwitcher } from './components/ProjectTaskSwitcher';
+import { TaskBoard } from './components/TaskBoard';
+import { openConversationTool } from './components/ConversationNavigator';
 import { ExtensionPanel } from './components/ExtensionPanel';
 import { ExtensionDetail } from './components/ExtensionDetail';
 import { openNativeActivity } from './components/ExternalActivity';
@@ -296,14 +300,14 @@ function AppContent() {
   const detailSetup = useMemo<{ section: AgentSetupSection } | undefined>(() =>
     detailAgentId && (setup === 'install' || setup === 'login' || setup === 'key')
     ? { section: setup } : undefined, [detailAgentId, setup]);
-  const openAgentDetail = useCallback((agentId: string, section?: AgentSetupSection) => {
+  const openAgentDetail = useCallback((agentId: string, section?: AgentSetupSection, draftId?: string) => {
     const params = new URLSearchParams({ agent: agentId });
     if (section) params.set('setup', section);
     if (viewLocation.pathname === '/contacts' && viewLocation.search === `?${params}`) return;
     const contactsListIndex = location.pathname === '/contacts' && !detailAgentId
       ? window.history.state?.idx
       : location.state?.contactsListIndex;
-    navigate(`/contacts?${params}`, { state: { contactsListIndex } });
+    navigate(`/contacts?${params}`, { state: { contactsListIndex, draftId } });
   }, [navigate, detailAgentId, location, viewLocation.pathname, viewLocation.search]);
   const closeAgentDetail = useCallback(() => {
     const from = location.state?.contactsListIndex;
@@ -1685,11 +1689,43 @@ function AppContent() {
     [handleStartChatWith],
   );
 
+  const firstTask = useMemo(() => isFirstTask(sessions), [sessions]);
+  const firstAgent = useMemo(() => firstTask ? firstTaskAgent(registry.agents) : undefined, [firstTask, registry.agents]);
   const draftAgents = registry.agents.filter(agent => agentEntryAction(agent) === 'chat');
-  const defaultDraftAgent = draftAgents.find(agent => agent.diagnostic?.source === 'runtime' &&
+  const defaultDraftAgent = firstAgent?.id ?? draftAgents.find(agent => agent.diagnostic?.source === 'runtime' &&
     agent.diagnostic.class === 'ok')?.id ?? draftAgents.find(agent => agent.status.availability === 'ready')?.id ?? draftAgents[0]?.id;
 
   const handleNewTask = () => handleStartChatWith(defaultDraftAgent ?? '', true);
+  // Keep the setup round-trip scoped to the original detail view and draft.
+  // Returning to Contacts through any other path must not redirect the user.
+  const setupDraft = detailSetup && detailAgentId && location.state?.draftId
+    ? sessions.find(s => s.id === location.state.draftId && !s.archivedAt &&
+      s.agentId === detailAgentId && !s.messages.length && !s.messageCount) : undefined;
+  const returnToDraft = useCallback(() => {
+    if (!setupDraft) return;
+    setCurrentSessionId(setupDraft.id);
+    navigate(`/chat/${encodeURIComponent(setupDraft.id)}`, { replace: true });
+  }, [setupDraft, setCurrentSessionId, navigate]);
+  useEffect(() => {
+    if (setupDraft && detailAgent && readyForFirstTask(detailAgent)) returnToDraft();
+  }, [setupDraft, detailAgent, returnToDraft]);
+
+  const suggested = location.pathname === '/' && !location.search &&
+    !sessions.some(s => s.isLocal) ? firstAgent : undefined;
+  const firstAction: FirstTaskAction | undefined = suggested ? {
+    label: firstTaskSetup(suggested)?.label ?? t('chat.first.start', { name: contactName(suggested) }),
+    run: () => {
+      const setup = firstTaskSetup(suggested);
+      if (setup) openAgentDetail(suggested.id, setup.section);
+      else handleStartFreshChat(suggested.id);
+    },
+  } : undefined;
+  const setupAgent = firstTask && currentSession && currentSession.kind !== 'group' &&
+    currentAgent && currentAgent.kind !== 'http' && registry.agents.includes(currentAgent) ? currentAgent : undefined;
+  const setupAction = setupAgent && firstTaskSetup(setupAgent);
+  const draftSetup: FirstTaskAction | undefined = setupAction && setupAgent && currentSession ? {
+    label: setupAction.label, run: () => openAgentDetail(setupAgent.id, setupAction.section, currentSession.id),
+  } : undefined;
   const [scheduleTarget, setScheduleTarget] = useState<
     { id: string; title: string } & ({ kind: 'group' } | { kind: 'direct' }) | 'all' | null
   >(null);
@@ -2084,10 +2120,13 @@ function AppContent() {
    */
   const permissionMode: PermissionMode = currentSession?.permissionMode ?? 'default';
   const setPermissionMode = useCallback(
-    (mode: PermissionMode) => {
-      if (currentSession) void setSessionPermissionMode(currentSession.id, mode);
+    async (mode: PermissionMode) => {
+      if (!currentSession || mode === permissionMode) return;
+      const saved = await setSessionPermissionMode(currentSession.id, mode);
+      if (saved === false) MessagePlugin.warning(t('chat.permission.saveFailed'));
+      if (saved && activeSessionIds.includes(currentSession.id)) MessagePlugin.info(t('chat.permission.liveChange'));
     },
-    [currentSession, setSessionPermissionMode]
+    [currentSession, permissionMode, activeSessionIds, setSessionPermissionMode]
   );
 
   /**
@@ -2300,6 +2339,7 @@ function AppContent() {
   };
 
   const [palette, setPalette] = useState<QuickActionRequest>();
+  const [boardOpen, setBoardOpen] = useState(false);
   const [compare, setCompare] = useState<{ id: string; prompt: string }>();
   const [taskRequest, setTaskRequest] = useState(0);
   const [requestedFile, setRequestedFile] = useState<{ id: string; cwd: string; file: FileHit }>();
@@ -2316,7 +2356,8 @@ function AppContent() {
       return next;
     });
   };
-  const quickCommands: QuickAction[] = ['new-chat', 'tasks', 'inbox', 'dispatch', 'organize'];
+  const quickCommands: QuickAction[] = ['new-chat', 'tasks', 'task-board', 'inbox', 'dispatch', 'organize'];
+  if (workChat?.messages.length) quickCommands.push('chat-find', 'chat-files');
   if (writable) {
     if (fleet.hosts.length && !writable.isLocal) quickCommands.push('transfer');
     quickCommands.push('reference');
@@ -2344,6 +2385,14 @@ function AppContent() {
   const runAction = async (action: QuickAction, query?: string) => {
     setPalette(undefined);
     if (action === 'new-chat') return handleNewTask();
+    if (action === 'task-board') return setBoardOpen(true);
+    if (action === 'chat-find' || action === 'chat-files') {
+      if (workChat) {
+        if (workspaceCoversChat) hideWorkspace();
+        openConversationTool(workChat.id, action);
+      }
+      return;
+    }
     if (action === 'organize') { openOrganizer(workChat?.isLocal ? undefined : workChat?.id); return; }
     if (action === 'settings') return handleOpenSettings();
     if (action === 'inbox') return navigate('/attention');
@@ -2454,6 +2503,7 @@ function AppContent() {
   const renderConversationList = (archivedOnly: boolean) => (
     <ConversationList
       archivedOnly={archivedOnly}
+      firstAction={!archivedOnly && compact ? firstAction : undefined}
       unreadReplies={unreadReplies}
       activeRuns={activeRuns}
       assistantInbox={workInbox}
@@ -2593,6 +2643,10 @@ function AppContent() {
             主界面继续渲染 —— 遮罩后面能看见原来的会话，关掉就接着看。 */}
         <>
           {fleet.dialog && <FleetDialogs onLocal={openWorkSession} onRefresh={fetchSessions} />}
+          {boardOpen && <TaskBoard agents={contactAgents.filter(agent => agent.status.availability === 'ready')}
+            initialTask={projectTaskId || undefined} initialProject={currentSession?.projectId}
+            onOpen={(project, session, task) => { setBoardOpen(false); void openTaskWorkspace(project, session, task); }}
+            onProjectsChanged={() => void fetchProjects()} onClose={() => setBoardOpen(false)} />}
           {palette && <WorkbenchPalette key={palette.action} request={palette} session={workChat}
             sessions={sessions} agents={contactAgents} projects={projects} commands={quickCommands}
             onSession={openWorkSession} onCommand={action => void runAction(action)} onClose={() => setPalette(undefined)}
@@ -2814,9 +2868,13 @@ function AppContent() {
                 ) : detailAgent ? (
                   <AgentDetailPanel
                     agent={detailAgent}
-                    onBack={closeAgentDetail}
-                    onStartChat={handleStartFreshChat}
-                    onStartConnectedAgent={handleStartConnectedAgent}
+                    onBack={setupDraft ? returnToDraft : closeAgentDetail}
+                    onStartChat={id => setupDraft?.agentId === id ? returnToDraft() : handleStartFreshChat(id)}
+                    onStartConnectedAgent={agent => {
+                      if (setupDraft?.agentId !== agent.id) return handleStartConnectedAgent(agent);
+                      registry.rememberAgent(agent);
+                      returnToDraft();
+                    }}
                     // 同族的 Agent 可以直接跳转到各自的资料页。
                     onSelectAgent={openAgentDetail}
                     personalAccountAgent={detailAgent.id === 'gemini' ? registry.getAgent('antigravity') : undefined}
@@ -2856,10 +2914,10 @@ function AppContent() {
                       */}
                       <GuestNotice sessionId={currentSession.id} />
                       {currentSession.id === ASSISTANT_SESSION_ID
-                        ? <AssistantTaskTree openRequest={taskRequest} onLibrary={handleSelectChatArchive}
+                        ? <AssistantTaskTree upsertGroupMessage={upsertGroupMessage} openRequest={taskRequest} onLibrary={handleSelectChatArchive}
                             revision={currentSession.messages.length} onDraft={text => insertQuote(ASSISTANT_SESSION_ID, text)}
                             renderHeader={renderChatHeader} inbox={workInbox} onInbox={() => navigate('/attention')}
-                            onOpenSession={openWorkSession} onRefresh={fetchSessions} forwardLinks={forwardLinks} />
+                            onOpenSession={openWorkSession} onRefresh={fetchSessions} refreshMessages={loadSessionMessages} />
                         : renderChatHeader()}
                       <ParentLink hub={childHub} id={currentSession.id} go={openWorkSession}/>
                       {sharedDirectory && <div role="status" className="tc-chat-column flex items-center gap-2 px-4 py-1 text-caption"
@@ -2947,6 +3005,7 @@ function AppContent() {
                         onBranch={!(currentSession?.kind === 'group') ? handleBranch : undefined}
                         onForward={currentSession.messages.length ? message => setForwardSource({ id: currentSession.id, messageId: message.id }) : undefined}
                         onRebindAgent={handleRebindAgent}
+                        draftSetup={draftSetup}
                         agentSwitching={agentSwitchSession === currentSession.id}
                         agentSwitchBusy={activeSessionIds.includes(currentSession.id)}
                         // A207 补充（方案 C）：悬空回合只有一条流内状态行，
@@ -3012,7 +3071,7 @@ function AppContent() {
                           else if (drawerWorkspace) closeWorkspace();
                           return await sendMessage(prompt);
                         }}
-                        onInsertFeedback={prompt => {
+                        onInsertFeedback={writable?.id !== currentSession.id ? undefined : prompt => {
                           appendDraftToSession(currentSession.id, prompt);
                           if (workspaceFocused) setFocusedWorkspaceSession(null);
                           else if (drawerWorkspace) closeWorkspace();
@@ -3023,6 +3082,7 @@ function AppContent() {
                 ) : (
                   <MainEmptyState
                     onGoContacts={() => handleNavigate('contacts')}
+                    firstAction={firstAction}
                     nav={nav}
                     contactsNoMatch={contactsNoMatch}
                     onClearContactsSearch={() => setContactsKeyword('')}
@@ -3030,10 +3090,7 @@ function AppContent() {
                 )}
                 {terminalOpen && writable?.cwd && !detailAgent && (
                   <TerminalDrawer key={writable.id + ':' + writable.cwd} sessionId={writable.id} cwd={writable.cwd}
-                    onInsert={text => {
-                      const existing = inputValue.trimEnd();
-                      setInputValue(existing ? `${existing}\n\n${text}` : text);
-                    }} />
+                    onInsert={text => insertQuote(writable.id, text)} />
                 )}
               </main>
           ) : null}
@@ -3155,11 +3212,13 @@ function AppContent() {
 /** 未选中会话时的空态 */
 function MainEmptyState({
   onGoContacts,
+  firstAction,
   nav,
   contactsNoMatch,
   onClearContactsSearch,
 }: {
   onGoContacts: () => void;
+  firstAction?: FirstTaskAction;
   nav: NavKey;
   contactsNoMatch?: boolean;
   onClearContactsSearch?: () => void;
@@ -3192,17 +3251,15 @@ function MainEmptyState({
     <div className="tc-empty-stage flex flex-1 flex-col items-center justify-center px-4 text-center sm:px-8">
       <ClabCrabOutline />
       <h3 className="tc-empty-title" style={{ color: 'var(--td-text-color-primary)' }}>
-        选择一个会话，或发起新会话
+        {firstAction ? t('chat.new.subtitle') : '选择一个会话，或发起新会话'}
       </h3>
-      <button
-        type="button"
-        onClick={onGoContacts}
-        className="tc-btn-brand mt-6"
-      >
-        {/* A37：去掉行尾的「→」。按钮本身有底色和圆角，已经明确是「可点」，
-            再挂一个箭头是重复的指示。 */}
-        打开通讯录
-      </button>
+      <div className="mt-6 flex max-w-full flex-wrap justify-center gap-2">
+        {firstAction && <button type="button" className="tc-btn-brand max-w-full"
+          data-first-task onClick={firstAction.run}><span className="truncate">{firstAction.label}</span></button>}
+        <button type="button" onClick={onGoContacts} className={firstAction ? 'tc-btn-secondary' : 'tc-btn-brand'}>
+          {t('chat.first.contacts')}
+        </button>
+      </div>
     </div>
   );
 }

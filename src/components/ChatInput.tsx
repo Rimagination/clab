@@ -799,15 +799,15 @@ export function ChatInput({
     clearAttachments, mergeAttachments, replace: replaceComposerText, openModels: toggleModelPopup,
   });
   const suggestionRunId = isGroup ? groupSuggestionRunId : session?.messages.at(-1)?.suggestionRunId;
+  const [composing, setComposing] = useState(false);
+  const composerEmpty = !inputValue && !composing && !quick.visible && !attachments.length && !pendingPastes;
   const suggestion = usePromptSuggestion(session?.id, isLoading || pausing ? undefined : suggestionRunId,
-    selectedModel, !quick.visible && !inputValue && !attachments.length && !pendingPastes && !sendBlocked &&
-      !agentSwitching && !modelSwitching && !pausing && !guiding && (isGroup || !modelUnavailable) &&
-      !followups?.queue.items.length && !followups?.queue.active);
+    selectedModel, !sendBlocked && !agentSwitching && !modelSwitching && !pausing && !guiding &&
+      (isGroup || !modelUnavailable) && !followups?.queue.items.length && !followups?.queue.active, composerEmpty);
   function acceptSuggestion() {
     const input = findSenderTextarea();
     if (!suggestion.text || !input || input.disabled || input.value || inputValue) return;
     replaceComposerText(0, 0, suggestion.text);
-    suggestion.dismiss();
   }
 
   async function sendGuidance(item: ChatFollowup, continueQueue?: boolean) {
@@ -921,7 +921,8 @@ export function ChatInput({
       {/* A215：内容列宽度与居中规则的唯一来源（.tc-chat-column，见 index.css）。
           流内的「上一轮指令未完成」状态条用的是同一个类，改宽度只改一处。 */}
       <div className="tc-chat-column relative" ref={groupComposer}
-        onCompositionStartCapture={suggestion.dismiss}
+        onCompositionStartCapture={() => setComposing(true)}
+        onCompositionEndCapture={() => setComposing(false)}
         onKeyDownCapture={event => {
           if ((event.target as Element).closest('[data-queued-guidance]')) return;
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;

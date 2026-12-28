@@ -3,14 +3,14 @@ import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
 import type { MobileInbox, MobileTask, MobileWork } from '../shared/mobile-review.js';
 import { CLI_PERMISSION_OPTIONS } from '../shared/permissions.js';
 import type { RemoteWorkspaceGrant } from '../shared/remote-chat.js';
-import { compareTurnFiles } from '../shared/turn-review-diff.js';
+import { projectDeliverables, projectDeliveryFile } from './project-deliverables.js';
 import { listPendingPermissionMeta } from './agents/permissionMeta.js';
 import { recordAssistantAnswer } from './assistant-attention.js';
 import db, { getLatestSessionRun, getLatestUserMessageId, getMessage, getSession } from './db.js';
 import { connectProjectAttention, connectProjectTask } from './project-task-runs.js';
 import { listResearchAttention } from './research-queue.js';
 import { isSessionWorkActive, runHub } from './run-hub.js';
-import { readTurnChange, turnFiles } from './turn-files.js';
+import { turnFiles } from './turn-files.js';
 import { notices } from './workbench.js';
 
 const valid = (s: unknown): s is string => typeof s === 'string' && /^[\w-]{1,120}$/.test(s);
@@ -70,44 +70,59 @@ function reports() {
   }) };
 }
 
-// Never accept a path or an arbitrary change id. A chat pairing sees only the
-// relative change list. Snapshot text additionally requires this exact workspace grant.
-function reviewTask(id: string, grant?: RemoteWorkspaceGrant): MobileTask | undefined {
+// The remote boundary revalidates the paired device and directory identity on
+// every request. Also bind history and files to this task's current workspace.
+function taskGrant(id: string, grant?: RemoteWorkspaceGrant) {
+  if (!grant || !valid(id)) return false;
+  const row = db.prepare('SELECT session_id,workspace FROM project_task_runs WHERE task_id=? ORDER BY rowid DESC LIMIT 1')
+    .get(id);
+  if (!row || row.session_id !== grant.sessionId || row.workspace !== grant.root) return false;
+  const session = getSession(grant.sessionId);
+  return !!session && !session.archived_at && session.cwd === grant.root;
+}
+
+function reviewFile(id: string, runId: string, fileId: string, grant?: RemoteWorkspaceGrant) {
+  if (!grant || !taskGrant(id, grant) || !valid(runId) || !valid(fileId)) return;
+  const bound = db.prepare('SELECT 1 FROM project_task_runs WHERE task_id=? AND id=? AND session_id=? AND workspace=?')
+    .get(id, runId, grant.sessionId, grant.root);
+  if (bound) return projectDeliveryFile(id, runId, fileId);
+}
+
+function reviewTask(id: string, grant?: RemoteWorkspaceGrant, version?: string): MobileTask | undefined {
   const item = valid(id) && connectProjectTask(id);
   if (!item) return;
-  const row = db.prepare('SELECT session_id, run_id, result, workspace FROM project_task_runs WHERE id=? AND task_id=?')
-    .get(item.run.id, id) as { session_id: string; run_id: string; result?: string; workspace?: string } | undefined;
-  if (!row?.session_id) return item;
+  const allowed = taskGrant(id, grant);
+  if (version !== undefined && (!allowed || !valid(version))) return;
+  const row = db.prepare('SELECT * FROM project_task_runs WHERE id=? AND task_id=?')
+    .get(version ?? item.run.id, id) as {
+      id: string; session_id: string; run_id: string; agent_id: string; status: MobileTask['run']['status'];
+      workspace: string; result: string | null; error: string | null; note?: string;
+    } | undefined;
+  if (!row || row.session_id !== item.run.sessionId || (version && row.workspace !== grant?.root)) return;
+  if (!row.session_id) return item;
   const session = getSession(row.session_id);
-  if (!session || session.archived_at || row.session_id !== item.run.sessionId) return;
-  if (!row.run_id || item.run.status === 'running') return item;
-  const files = turnFiles(row.session_id, row.run_id);
-  const allowed = grant?.sessionId === session.id && grant.root === row.workspace &&
-    grant.root === files.root && grant.root === session.cwd;
-  const result = row.result || item.run.result;
-  let remaining = 12000;
-  let previewBudget = 24000;
-  const changes = files.changes.slice(0, 40).map(change => {
-    let diff: string | undefined, preview: string | undefined;
-    if (allowed && (remaining > 0 || previewBudget > 0) && !change.revertedAt) {
-      const data = readTurnChange(session.id, change.id);
-      if (data && remaining > 0) {
-        const lines = compareTurnFiles(data.before, data.after).rows.filter(r => r.changed).flatMap(r =>
-          [r.before && '- ' + r.before.text, r.after && '+ ' + r.after.text].filter(Boolean)).join('\n');
-        const size = Math.min(remaining, 3500);
-        diff = lines.slice(0, size) + (lines.length > size ? '\n…' : '');
-        remaining -= diff.length;
-      }
-      // Stored text only. No path supplied by the device, disk read or HTML renderer.
-      if (data?.after && previewBudget > 0 && /\.(md|txt|csv|tsv|rst|markdown)$/i.test(change.path)) {
-        const size = Math.min(previewBudget, 8000);
-        preview = data.after.slice(0, size) + (data.after.length > size ? '\n…' : '');
-        previewBudget -= preview.length;
-      }
-    }
-    return { path: change.path.slice(0, 360), kind: change.kind, reverted: !!change.revertedAt, diff, preview };
-  });
-  return { ...item, run: { ...item.run, result: result?.slice(0, 6000) ?? null }, changes, resultTruncated: (result?.length ?? 0) > 6000 };
+  if (!session || session.archived_at) return;
+
+  const versions = allowed ? db.prepare(`SELECT id,status,started_at AS startedAt,
+    row_number() OVER (ORDER BY rowid) AS number FROM project_task_runs
+    WHERE task_id=? AND session_id=? AND workspace=? ORDER BY rowid DESC LIMIT 100`)
+    .all(id, row.session_id, row.workspace) as MobileTask['versions'] : undefined;
+  if (version && !versions?.some(v => v.id === version)) return;
+  const run = row.id === item.run.id ? item.run : {
+    id: row.id, agentId: row.agent_id, sessionId: row.session_id, status: row.status,
+    error: row.error?.slice(0, 1200) ?? null, progress: null, fileCount: 0, result: null,
+  };
+  const note = allowed ? row.note?.slice(0, 6000) : undefined;
+  if (['running', 'queued'].includes(run.status)) return { ...item, run, versions, note };
+  const result = row.result || run.result;
+  const delivery = allowed && row.run_id ? projectDeliverables(id, row.id) : undefined;
+  // Keep the existing relative text change list for ordinary chat pairings.
+  const changes = delivery?.changes ?? (row.run_id ? turnFiles(session.id, row.run_id).changes.slice(0, 40)
+    .map(change => ({ path: change.path, kind: change.kind, reverted: !!change.revertedAt })) : []);
+  return { ...item, versions, note, previousRunId: delivery?.previousRunId,
+    run: { ...run, fileCount: delivery?.total ?? run.fileCount, result: result?.slice(0, 6000) ?? null },
+    changes: changes.map(change => ({ ...change, path: change.path.slice(0, 360) })),
+    resultTruncated: (result?.length ?? 0) > 6000 };
 }
 
 type Plan = { path: string; body: object; finish?: () => void };
@@ -209,5 +224,5 @@ function updateNotice(input: Record<string, unknown>) {
   return true;
 }
 
-export const mobileReview = { inbox, task: reviewTask, resolve, work, reports, noticeHistory, updateNotice };
+export const mobileReview = { inbox, task: reviewTask, file: reviewFile, resolve, work, reports, noticeHistory, updateNotice };
 

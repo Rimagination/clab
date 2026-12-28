@@ -56,6 +56,11 @@ export function overlappingFiles(a: TeamTask, b: TeamTask) {
   return a.writes.some(x => b.writes.some(y => x === y || x.startsWith(y + '/') || y.startsWith(x + '/')));
 }
 
+export function declaredFile(file: string, writes: string[]) {
+  const path = key(file);
+  return writes.some(item => path === item || path.startsWith(item + '/'));
+}
+
 export function readTeamPlan(plan: Record<string, unknown> | null, members: string[], display: (id: string) => string) {
   if (!plan || !Array.isArray(plan.assignments) || !plan.assignments.length || plan.assignments.length > 8)
     throw new Error('分工需要 1 到 8 项任务');

@@ -18,6 +18,7 @@ import {
   CliConfiguredModel,
 } from '../types';
 import { NewChatControls } from '../components/NewChatControls';
+import type { FirstTaskAction } from '../firstTask';
 import { blocksPermissionMode, isModeGap, supportLimitation } from '../scenarios';
 import { parseChatInvite } from '../../shared/chat-invite';
 import { groupMentionName, groupReplyTargets, toggleGroupMention, type GroupReplyTarget } from '../../shared/group-addressing';
@@ -26,6 +27,7 @@ import { groupReplyOwnerOf, usesGroupReplyOwner } from '../../shared/group-reply
 import { formatTps, totalTps } from '../../shared/output-speed';
 import { ChatMessages, GroupStartupStatus } from '../components/ChatMessages';
 import { ConversationTurnRail, JumpToLatest } from '../components/ConversationTurnRail';
+import { ConversationNavigator } from '../components/ConversationNavigator';
 import { SCROLL_RESTICK_GAP, SCROLL_UNSTICK_GAP, useChatBottomPin } from '../hooks/useChatBottomPin';
 import { DetailEmptyState } from '../components/DetailEmptyState';
 import { CompactButton } from '../components/CompactButton';
@@ -247,6 +249,7 @@ interface ChatPageProps {
   onForward?: (message: Message) => void;
   /** 为当前单聊选择接下来回复的 Agent。 */
   onRebindAgent?: (agentId: string) => void;
+  draftSetup?: FirstTaskAction;
   agentSwitching?: boolean;
   agentSwitchBusy?: boolean;
   modelSwitching?: boolean;
@@ -339,6 +342,7 @@ export function ChatPage({
   onBranch,
   onForward,
   onRebindAgent,
+  draftSetup,
   agentSwitching = false,
   agentSwitchBusy = false,
   modelSwitching = false,
@@ -1039,6 +1043,9 @@ export function ChatPage({
               `flex-col + min-h-0` 与原结构等价，滚动容器仍然是唯一的
               `data-chat-scroll`。 */}
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {currentSession && !showNewChatView && !showMessagesSkeleton && !messagesFailed &&
+            <ConversationNavigator key={'navigator-' + currentSession.id} sessionId={currentSession.id} messages={currentSession.messages}
+              scrollRef={scrollContainerRef} onBeforeJump={leaveLatest} writable={!currentSession.archivedAt && !isResearch} />}
           {/* 消息区域。`data-chat-scroll` 是给打靶脚本量的：
               切换会话时这个容器的 scrollTop 变了几次（换成平滑滚动会动
               几十次，见 useLayoutEffect 里的 pendingJump 说明）。
@@ -1054,7 +1061,14 @@ export function ChatPage({
             className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-6 [overflow-anchor:none] [scrollbar-gutter:stable]"
             onScroll={handleScrollFollow}
           >
-            {showNewChatView && isAssistant ? (
+            {showNewChatView && draftSetup ? (
+              <div className="tc-chat-column flex min-h-full flex-col items-center justify-center py-3" data-first-setup="">
+                <div><DetailEmptyState message={t('chat.new.subtitle')} description={t('chat.first.keepDraft')} /></div>
+                <button type="button" className="tc-btn-brand max-w-full" onClick={draftSetup.run}>
+                  <span className="truncate">{draftSetup.label}</span>
+                </button>
+              </div>
+            ) : showNewChatView && isAssistant ? (
               <div className="tc-chat-column flex min-h-full flex-col justify-center py-3" data-personal-starters="">
                 <div>
                   <DetailEmptyState message={t('chat.personal.greeting')}
@@ -1241,7 +1255,7 @@ export function ChatPage({
             agentSwitching={agentSwitching}
             openModelsRef={openModelsRef}
             modelSwitching={modelSwitching}
-            sendBlocked={savingGroup || !messagesLoaded || messagesFailed || (!!editing && loading) ||
+            sendBlocked={savingGroup || !messagesLoaded || messagesFailed || (showNewChatView && !!draftSetup) || (!!editing && loading) ||
               (!isGroup && !isAssistant && blocksPermissionMode(permissionMode, currentAgent?.permissionSupport))}
             onSend={handleSend}
             onStop={handleStop ?? onStop}

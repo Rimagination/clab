@@ -213,7 +213,10 @@ export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions
   const ready = work.ready && items !== undefined;
   const titleOf = (row: InboxRow) => row.type === 'approval' && !row.host ? sessionTitle(row.item.sessionId) : row.title;
   const term = search?.trim().toLocaleLowerCase();
-  const rows = history ? work.history : work.pending;
+  // Preserve the chronological order within each group. A stream of failures
+  // should never push a request that is blocking a live task below the fold.
+  const rows = history ? work.history : [...work.pending.filter(waitingForUser),
+    ...work.pending.filter(row => !waitingForUser(row))];
   const visible = !term ? rows : rows.filter(row =>
     [titleOf(row), hostOf(row), row.type === 'schedule' && row.item.run.error,
       row.type === 'notice' && row.item.detail, row.type === 'research' && row.item.sessionTitle]

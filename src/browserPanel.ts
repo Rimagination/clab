@@ -26,6 +26,7 @@ import type { PreviewFrame, PreviewTab, TabAction } from '../shared/browser-tabs
 export type { DesignElementPick };
 
 export interface BrowserNavState {
+  workspaceId?: string;
   localFile?: string;
   tabs?: PreviewTab[];
   activeTab?: string;

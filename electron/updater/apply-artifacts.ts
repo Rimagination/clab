@@ -79,12 +79,12 @@ function removeFile(path: string, result: ApplyArtifactResult): void {
  * `keep` 传本次要保留的绝对路径。删除一律 `force` + 记失败：清残留失败
  * 不该把一次本来可用的更新变成失败。
  */
-export function sweepStagedFiles(dir: string, keep?: string): ApplyArtifactResult {
+export function sweepStagedFiles(dir: string, keep?: string, keepSnapshot?: string): ApplyArtifactResult {
   const result: ApplyArtifactResult = { removed: [], failed: [] };
   for (const name of readdirSafe(dir)) {
     if (!STAGED_SUFFIXES.some(suffix => name.endsWith(suffix))) continue;
     const full = join(dir, name);
-    if (keep && full === keep) continue;
+    if (full === keep || full === keepSnapshot) continue;
     removeFile(full, result);
   }
   return result;

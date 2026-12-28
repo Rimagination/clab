@@ -4,15 +4,15 @@
  * ## 职责边界
  *
  * 这里只做**副作用**：HTTPS 下载、落盘、写标记、退出时交给分离进程替换
- * `resources/app.asar`。判定逻辑（版本、验签、哈希、路径）全部在
+ * `resources/app.asar` 和可选的 `app.asar.unpacked`。判定逻辑（版本、验签、哈希、路径）在
  * `shared/update-manifest.ts`，由 `verify:a171-update` 穷举。
  *
  * ## 三条不可退让的约束
  *
  * 1. **绝不写用户数据目录**。下载与标记落在系统 temp 下的
  *    `clab-update/`，`data/`（会话库、图片缓存）一个字节都不碰。
- * 2. **只有白名单里的那个文件会被替换**：`<resources>/app.asar`。
- *    清单里的文件名已经在解析阶段拒绝路径分隔符 / `..` / 盘符。
+ * 2. 只有 resources 下的固定应用包和同名 .unpacked 目录可以替换。
+ *    包外快照先校验再写入全新的目录，与应用包一起提交或回滚。
  * 3. **fail closed**：网络、验签、摘要、写盘任一失败都停在 error 态，
  *    没有「跳过校验继续装」的分支。
  *
@@ -29,8 +29,8 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { digestFile as fileDigest, unpackedFingerprint, selectPayload } from '../../shared/update-codec.js';
-import { UpdateFailed, fetchManifest, stageCode, type CodeAsset } from './transfer.js';
+import { digestFile as fileDigest, unpackedFingerprint } from '../../shared/update-codec.js';
+import { UpdateFailed, fetchManifest, planUpdate, downloadInfo, stageUpdate, stagedSnapshot, type UpdatePlan } from './transfer.js';
 import type { UpdateAsset, UpdateManifest, UpdateReleaseInfo, UpdateState } from '../../shared/update.js';
 import { evaluateManifest, isLegacyPubkeyFailure, parseManifest } from '../../shared/update-manifest.js';
 import {
@@ -43,6 +43,7 @@ import {
 } from './config.js';
 import { clearApplyArtifacts, sweepStagedFiles } from './apply-artifacts.js';
 import { decideBootOutcome, isDismissableError } from './boot-outcome.js';
+import { windowsVersion, updateVersion } from '../../shared/windows-version.mjs';
 import { createElapsed, roundMs } from './clock.js';
 import { SWAP_HELPER_SOURCE } from './swap-helper-source.js';
 
@@ -85,10 +86,9 @@ function applyArtifactScope(): { stagingDir: string; backupPath: string } {
 
 interface PendingAsset {
   manifest: UpdateManifest;
-  choice: CodeAsset;
+  plan: UpdatePlan;
   version: string;
   asset: UpdateAsset;
-  stagedPath: string;
 }
 
 interface ApplyMarker {
@@ -134,14 +134,6 @@ function installedBuild(): number {
   return Number.isSafeInteger(pkg.clabBuild) && pkg.clabBuild > 0 ? pkg.clabBuild : 0;
 }
 
-async function compatible(manifest: UpdateManifest): Promise<boolean> {
-  const info = manifest.delivery;
-  if (!info || info.arch !== process.arch || info.platform !== process.platform ||
-      manifest.runtimeVersion !== process.versions.electron) return false;
-  try {
-    return info.unpackedSha512 === await unpackedFingerprint(join(process.resourcesPath, 'app.asar.unpacked'));
-  } catch { return false; }
-}
 /* ══════════════ 控制器 ══════════════ */
 
 /**
@@ -160,6 +152,7 @@ function fullZipUrl(version?: string): string {
 class UpdateController {
   private state: UpdateState;
   private pending: PendingAsset | null = null;
+  private handoff?: Promise<{ ok: boolean; error?: string }>;
   private checkTimer: ReturnType<typeof setTimeout> | null = null;
   private intervalTimer: ReturnType<typeof setInterval> | null = null;
   private started = false;
@@ -317,7 +310,7 @@ class UpdateController {
     try {
       const raw = await fetchManifest(manifestUrl());
       const decision = evaluateManifest(raw, {
-        currentVersion: this.state.currentVersion,
+        currentVersion: updateVersion(this.state.currentVersion),
         currentBuild: this.state.currentBuild,
         runtimeVersion: process.versions.electron,
         publicKeyBase64: UPDATE_PUBLIC_KEY_BASE64,
@@ -358,25 +351,21 @@ class UpdateController {
       // Only use fields covered by the verified canonical representation.
       const manifest = parseManifest(raw).manifest!;
       if (manifest.channel !== 'stable') throw new UpdateFailed('manifest-invalid', '更新渠道不匹配');
-      const requiresFull = decision.requiresFull || !await compatible(manifest);
+      const plan = await planUpdate(manifest, process.resourcesPath, process.versions.electron, process.platform, process.arch);
       const info = manifest.delivery;
-      const base = !requiresFull && info?.deltas.length
-        ? await fileDigest(join(process.resourcesPath, 'app.asar')).catch(() => undefined) : undefined;
-      const choice = !requiresFull && info ? selectPayload(info, base) : undefined;
       const release: UpdateReleaseInfo = {
-        version: manifest.version,
+        version: windowsVersion(manifest.version),
         releasedAt: manifest.releasedAt,
         notes: manifest.notes,
         channel: manifest.channel,
         build: info?.build,
-        method: !choice ? 'full' : 'base' in choice ? 'delta' : 'compressed',
-        size: choice?.size ?? manifest.assets.full.size,
-        codeSize: manifest.assets.asar.size,
+        ...(plan ? downloadInfo(plan) : { method: 'full' as const, size: manifest.assets.full.size }),
+        codeSize: manifest.assets.asar.size + (plan?.files ? info!.unpacked!.target.size : 0),
         fullSize: manifest.assets.full.size,
         fullUrl: manifest.assets.full.url,
-        requiresFull,
+        requiresFull: !plan,
       };
-      this.pending = choice ? { manifest, choice, version: manifest.version, asset: manifest.assets.asar, stagedPath: '' } : null;
+      this.pending = plan ? { manifest, plan, version: release.version, asset: manifest.assets.asar } : null;
       // 这里同样不清 error：上一次交接失败的提示要和新版本信息一起显示
       this.set({ phase: 'available', release, checkedAt: new Date().toISOString() });
       return this.getState();
@@ -405,14 +394,10 @@ class UpdateController {
     try {
       const dir = ensureStagingDir();
       const pending = this.pending;
-      if (!await compatible(pending.manifest)) throw new UpdateFailed('unsupported', '本机运行文件已变化，请重新检查更新');
       const staged = stagedFile(dir, pending.asset.name);
-      await stageCode(dir, staged, join(process.resourcesPath, 'app.asar'), pending.manifest, pending.choice, asset => {
-        pending.choice = asset;
-        this.set({
-          release: { ...release, size: asset.size, method: 'base' in asset ? 'delta' : 'compressed' },
-          progress: { received: 0, total: asset.size, percent: 0 },
-        });
+      await stageUpdate(dir, staged, process.resourcesPath, pending.manifest, pending.plan, plan => {
+        this.lastEmit = 0;
+        this.set({ release: { ...release, ...downloadInfo(plan) } });
       }, (received, total) => {
         const now = Date.now();
         if (now - this.lastEmit < 100) return;
@@ -425,9 +410,7 @@ class UpdateController {
           },
         });
       });
-      this.pending.stagedPath = staged;
-      // 清掉旧版本残留与半成品，只保留本次待安装的那一个
-      sweepStagedFiles(dir, staged);
+      sweepStagedFiles(dir, staged, pending.plan.files ? stagedSnapshot(staged) : undefined);
       this.set({
         phase: 'ready',
         progress: undefined,
@@ -450,14 +433,28 @@ class UpdateController {
    * 抛出去会被 Electron 包成 `Error invoking remote method ...`，用户只
    * 能看到一串英文。任何读不出来 / 对不上都得转成一句中文 + 可重试状态。
    */
-  async quitAndInstall(): Promise<{ ok: boolean; error?: string }> {
+  quitAndInstall(): Promise<{ ok: boolean; error?: string }> {
+    // Both windows can request installation while the two hashes are being
+    // checked. Only one helper may own the backups, even before app.quit().
+    if (!this.handoff) {
+      this.handoff = this.prepareInstall().catch(error =>
+        this.abandonStaged('io', '准备更新失败，请重新下载。' + (error instanceof Error ? error.message : ''))
+      ).then(result => {
+        if (!result.ok) this.handoff = undefined;
+        return result;
+      });
+    }
+    return this.handoff;
+  }
+
+  private async prepareInstall(): Promise<{ ok: boolean; error?: string }> {
     // 单调时钟：只用来量「交接前的准备工作花了多久」，墙钟只进 ISO 时间戳
     const elapsed = createElapsed();
     if (!this.state.supported) return { ok: false, error: '当前不是打包版，不能替换 app.asar' };
     if (this.state.phase !== 'ready' || !this.pending) {
       return { ok: false, error: '没有已下载好的更新' };
     }
-    const { asset, version } = this.pending;
+    const { asset, version, manifest, plan } = this.pending;
     const dir = ensureStagingDir();
     // 路径必须走同一个函数：下载时写哪儿、交接时读哪儿，不允许各写一遍
     const stagedPath = stagedFile(dir, asset.name);
@@ -484,8 +481,23 @@ class UpdateController {
       return { ok: false, error: '找不到 resources/app.asar（不是打包形态）' };
     }
 
+    const delivery = manifest.delivery!;
+    const snapshot = plan.files ? delivery.unpacked!.target : undefined;
+    try {
+      if (snapshot) {
+        const actual = await fileDigest(stagedSnapshot(stagedPath));
+        if (actual.size !== snapshot.size || actual.sha512 !== snapshot.sha512) {
+          return this.abandonStaged('digest', '暂存的包外文件与清单不一致，请重新下载');
+        }
+      }
+      if (await unpackedFingerprint(targetAsar + '.unpacked') !== plan.installedFingerprint) {
+        return this.abandonStaged('digest', '本机运行文件已变化，请重新检查更新');
+      }
+    } catch {
+      return this.abandonStaged('io', '无法读取更新所需的包外文件，请重新检查更新');
+    }
     const nonce = randomUUID();
-    const build = this.pending.manifest.delivery!.build;
+    const build = delivery.build;
     const helperPath = join(dir, 'update-swap.cjs');
     const jobPath = join(dir, 'apply-job.json');
     writeFileSync(helperPath, SWAP_HELPER_SOURCE, 'utf8');
@@ -499,6 +511,7 @@ class UpdateController {
           stagedAsar: stagedPath,
           stagedSize: asset.size,
           stagedSha512: asset.sha512,
+          unpacked: snapshot && { ...snapshot, fingerprint: delivery.unpackedSha512 },
           build,
           nonce,
           backupPath: `${targetAsar}.bak`,
@@ -572,8 +585,10 @@ class UpdateController {
     // 「请求了替换」，helper 可能还没起来 —— 此时标记健康会误导 helper，
     // 也会把已下载好的暂存 asar 一并清掉。
     if (marker?.state !== 'unconfirmed') return;
-    const version = this.state.currentVersion;
-    if (marker.version !== version || (marker.build !== undefined && marker.build !== this.state.currentBuild)) return;
+    // A previous helper expects its original signed SemVer string in the receipt.
+    const version = marker.version;
+    if (typeof version !== 'string' || windowsVersion(version) !== this.state.currentVersion ||
+        (marker.build !== undefined && marker.build !== this.state.currentBuild)) return;
     try {
       ensureStagingDir();
       writeFileSync(

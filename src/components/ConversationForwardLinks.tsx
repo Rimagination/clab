@@ -15,13 +15,14 @@ interface ForwardLink {
   error?: string;
 }
 
-export function ConversationForwardLinks({ sessionId, refreshMessages, openSession, agentName }: {
+interface ForwardProps {
   sessionId: string;
   refreshMessages: (id: string, force: boolean) => void;
   openSession: (id: string, messageId: string) => void;
-  agentName: (id: string) => string | undefined;
-}) {
-  const { t } = useTranslation();
+  agentName?: (id: string) => string | undefined;
+}
+
+export function useConversationForwards(sessionId: string, refreshMessages: ForwardProps['refreshMessages']) {
   const [links, setLinks] = useState<ForwardLink[]>([]);
 
   useEffect(() => {
@@ -31,7 +32,7 @@ export function ConversationForwardLinks({ sessionId, refreshMessages, openSessi
     const read = async () => {
       try {
         const res = await api.get(`/api/sessions/${encodeURIComponent(sessionId)}/forwards`, { signal: controller.signal });
-        if (!res.ok) return;
+        if (!res.ok) throw new Error();
         const data = await res.json() as { forwards?: ForwardLink[] };
         if (controller.signal.aborted) return;
         const forwards = Array.isArray(data.forwards) ? data.forwards : [];
@@ -48,14 +49,28 @@ export function ConversationForwardLinks({ sessionId, refreshMessages, openSessi
     return () => { controller.abort(); window.clearTimeout(timer); };
   }, [refreshMessages, sessionId]);
 
+  return links;
+}
+
+export function ConversationForwardLinks({ refreshMessages, ...props }: ForwardProps) {
+  const links = useConversationForwards(props.sessionId, refreshMessages);
+  return <ForwardList {...props} links={links} />;
+}
+
+export function ForwardList({ links, sessionId, openSession, agentName, history }: Omit<ForwardProps, 'refreshMessages'> & {
+  links: ForwardLink[];
+  history?: boolean;
+}) {
+  const { t } = useTranslation();
   if (!links.length) return null;
-  return <div data-conversation-forwards className="mx-6 flex shrink-0 gap-2 overflow-x-auto pb-1 text-caption">
+  return <div data-conversation-forwards className={history ? 'grid gap-1 text-secondary'
+    : 'mx-6 flex shrink-0 gap-2 overflow-x-auto pb-1 text-secondary'}>
     {links.map(link => {
       const incoming = link.targetId === sessionId;
-      const targetName = (link.targetAgentId && agentName(link.targetAgentId)) || link.targetTitle;
-      return <div key={link.id} className="flex min-w-0 shrink-0 items-center gap-2 text-[var(--td-text-color-secondary)]">
+      const targetName = (link.targetAgentId && agentName?.(link.targetAgentId)) || link.targetTitle;
+      return <div key={link.id} className={`flex min-w-0 shrink-0 items-center gap-2 text-[var(--td-text-color-secondary)] ${history ? 'flex-wrap' : ''}`}>
         <button type="button" data-forward-link={incoming ? 'origin' : 'target'}
-          className="inline-flex h-8 min-w-0 max-w-[min(55vw,360px)] items-center gap-1.5 rounded-md px-2 text-left hover:bg-[var(--tc-fill-hover)]"
+          className={`inline-flex h-8 min-w-0 items-center gap-1.5 rounded-md px-2 text-left hover:bg-[var(--tc-fill-hover)] ${history ? 'max-w-full' : 'max-w-[min(55vw,360px)]'}`}
           title={incoming ? link.sourceTitle : link.targetTitle}
           onClick={() => openSession(incoming ? link.sourceId : link.targetId, incoming ? link.sourceMessageId : link.id)}>
           {incoming ? <ArrowUpLeft size={14} className="shrink-0" aria-hidden="true" /> : <Forward size={14} className="shrink-0" aria-hidden="true" />}
@@ -65,7 +80,7 @@ export function ConversationForwardLinks({ sessionId, refreshMessages, openSessi
         {incoming && link.status === 'running' && <span role="status" className="flex items-center gap-1.5">
           <Loader2 size={13} className="animate-spin" aria-hidden="true" />{t('handoff.running')}
         </span>}
-        {incoming && link.status === 'error' && <span role="status" title={link.error ?? undefined}
+        {(incoming || history) && link.status === 'error' && <span role="status" title={link.error ?? undefined}
           className="max-w-[min(45vw,320px)] truncate text-[var(--td-error-color)]">{link.error || t('handoff.failed')}</span>}
       </div>;
     })}

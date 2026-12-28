@@ -1,5 +1,5 @@
 /** 会话内的过程摘要、可展开的实际步骤和答案正文。 */
-import { useEffect, useId, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { Check, ChevronRight, Copy, SquareEqual } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
 import { copyText } from '../clipboard';
@@ -185,7 +185,7 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
     () => timelineOf(visibleBlocks, isStreaming), [visibleBlocks, isStreaming]);
 
   /** 每秒刷新一次墙钟。 */
-  const [, setTick] = useState(0);
+  const [tick, setTick] = useState(0);
   useEffect(() => {
     if (!isStreaming) return;
     const iv = setInterval(() => setTick(n => n + 1), 1000);
@@ -250,16 +250,26 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
 
   /** 每一步的明细独立展开。 */
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(new Set());
-  const toggleRow = (activityId: string, id: string, standalone = false) => {
+  const toggleRow = useCallback((activityId: string, id: string, open: boolean, standalone = false) => {
     // 流式的单条思考可能变成多步活动。此时既保留组开关，也保留这条详情的开关。
-    if (standalone || !openIds.has(id)) setManualFold(previous => ({ ...previous, [activityId]: openIds.has(id) }));
+    if (standalone || !open) setManualFold(previous => ({ ...previous, [activityId]: open }));
     setOpenIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
+  // Streaming combines several activity groups. Preserve their original ids so
+  // opening a step survives the transition back to the final, interleaved view.
+  const groupOfStep = useMemo(() => {
+    if (!isStreaming) return;
+    const ids = new Map<string, string>();
+    for (const entry of progress) {
+      if (entry.kind === 'activity') for (const item of entry.items) ids.set(item.id, entry.id);
+    }
+    return ids;
+  }, [isStreaming, progress]);
 
   if (steps.length === 0 && !hasAnswer) return null;
 
@@ -288,7 +298,7 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
             <div className="pf-prose tc-answer min-w-0 max-w-full break-words" key={entry.id}
               data-flow-answer={entry.answer || undefined} data-flow-narration={!entry.answer || undefined}>
               <AnswerMarkdown text={entry.text} streaming={writing} cwd={cwd} at={at} sessionId={sessionId}
-                messageId={isStreaming ? undefined : messageId} />
+                messageId={messageId} live={isStreaming} />
               {writing && <span className="pf-caret" aria-hidden="true" />}
             </div>
           );
@@ -333,7 +343,7 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
               aria-expanded={expandable ? !folded : undefined}
               aria-controls={folded ? undefined : stepsId}
               title={hidden ? t('chat.trace.redactedReason') : label}
-              onClick={!expandable ? undefined : single ? () => toggleRow(entry.id, single.id, true)
+              onClick={!expandable ? undefined : single ? () => toggleRow(entry.id, single.id, openIds.has(single.id), true)
                 : () => setManualFold(previous => ({ ...previous, [entry.id]: !folded }))}>
               <ActivityIcon size={16} strokeWidth={1.75} className="pf-activity-icon" aria-hidden="true" />
               <span className="pf-trace-summary pf-verb" aria-live={active ? 'polite' : undefined} aria-atomic="true">
@@ -355,10 +365,11 @@ export function ProcessFlow({ blocks, isStreaming = false, memberName, reconnect
               <span className="pf-time tabular-nums" aria-live="off" data-flow-clock={clockMs}>{formatHandledDurationText(clockMs, locale) || t('chat.turnUsage.zeroTime')}</span>}
             {showClock &&
               <span className="pf-time" data-flow-clock={clockMs}>{clockText}</span>}
-            {!folded && (single ? <ThinkingNote id={stepsId} text={thought} /> : <div className="pf-steps" id={stepsId} data-flow-steps>
+            {!folded && (single ? <ThinkingNote id={stepsId} text={thought} /> : <div className="pf-steps" id={stepsId} data-flow-steps data-long-trace={stepCount > 60 || undefined}>
               {entry.items.map(item => (
-                <FlowRow key={item.id} item={item} cwd={cwd} open={openIds.has(item.id)} onToggle={() => toggleRow(
-                  progress.find(group => group.kind === 'activity' && group.items.includes(item))?.id ?? entry.id, item.id)} />
+                <FlowRow key={item.id} item={item} cwd={cwd} open={openIds.has(item.id)} onToggle={toggleRow}
+                  activityId={groupOfStep?.get(item.id) ?? entry.id}
+                  liveTick={item.kind === 'thinking' && item.status === 'running' ? tick : undefined} />
               ))}
             </div>)}
           </div>
@@ -431,16 +442,19 @@ function ToolPath({ path, cwd }: { path: string; cwd?: string }) {
 
 // ── 单行步骤（思考 / 工具） ─────────────────────────────────────────
 
-function FlowRow({
+const FlowRow = memo(function FlowRow({
   item,
   cwd,
   open,
+  activityId,
   onToggle,
 }: {
   item: TraceItem & { completion?: StepCompletion };
   cwd?: string;
   open: boolean;
-  onToggle: () => void;
+  activityId: string;
+  liveTick?: number;
+  onToggle: (activityId: string, id: string, open: boolean) => void;
 }) {
   const { t } = useTranslation();
   const isThink = item.kind === 'thinking';
@@ -525,7 +539,7 @@ function FlowRow({
         data-clickable={clickable ? '1' : undefined}
         aria-expanded={clickable ? open : undefined}
         aria-controls={detailVisible ? detailId : undefined}
-        onClick={clickable ? onToggle : undefined}
+        onClick={clickable ? () => onToggle(activityId, item.id, open) : undefined}
       >
         <Icon className="pf-ico" size={16} strokeWidth={1.75} aria-hidden="true" />
         <span className="pf-verb">{redacted ? t('chat.trace.redacted') : verb}</span>
@@ -565,7 +579,7 @@ function FlowRow({
       {detailVisible && item.thinking && <ThinkingNote id={detailId} text={item.thinking.text} />}
     </div>
   );
-}
+});
 
 function renderDetailLines(lines: { kind: 'add' | 'del' | 'ctx'; text: string }[]) {
   const shown = lines.slice(0, DETAIL_LINE_LIMIT);

@@ -26,7 +26,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { AsyncQueue, PendingReplies } from '../channel.js';
-import { decideToolAccess, isFileEdit } from '../toolPolicy.js';
+import { decideToolAccess, isFileEdit, toolApprovalMode } from '../toolPolicy.js';
 import { evaluateToolCall } from '../permission-gate.js';
 import { currentPermissionRules } from '../../permission-rules.js';
 // 「该 Agent 永久」的落库查询（2026-11-12 变体 A）。带失效式缓存，
@@ -150,14 +150,15 @@ export function createCanUseToolBridge(
     }
 
     // 全放行模式直接过（risky 也不问了 —— 用户已经表态）
-    if (ctx.permissionMode === 'bypassPermissions') {
+    const mode = toolApprovalMode(ctx);
+    if (mode === 'bypassPermissions') {
       return { behavior: 'allow', updatedInput: input };
     }
 
     // 用户规则明示允许（A40 的 auto）：到这一步已经过完高危检查，
     // 不必再为「已经表过态的工具」反复弹窗。内置分类器的 risky 不享受
     // 这个待遇 —— 它只负责解释，不负责免问。
-    if (verdict.auto || (ctx.permissionMode === 'acceptEdits' && isFileEdit(toolName))) {
+    if (verdict.auto || (mode === 'acceptEdits' && isFileEdit(toolName))) {
       return { behavior: 'allow', updatedInput: input };
     }
 
@@ -185,6 +186,7 @@ export function createCanUseToolBridge(
     queue.push({
       type: 'permission_request',
       requestId,
+      permissionMode: mode,
       toolUseId: toolOptions?.toolUseID,
       toolName,
       input: (input ?? {}) as Record<string, unknown>,

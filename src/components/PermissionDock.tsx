@@ -49,6 +49,7 @@ export function PermissionDock({ currentSessionId, sessionLabel }: PermissionDoc
         </div>
       )}
       <PermissionCard
+        key={head.request.requestId}
         item={head}
         sessionLabel={sessionLabel ?? ''}
         onResolve={(opt, opts) => void answer(head.request.requestId, opt, opts)}

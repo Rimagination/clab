@@ -99,7 +99,7 @@ export class GroupSchedule {
       canCancel: this.editable(next) && (/^work-|^discussion-(?:open-|question-|answer-|extra$)/.test(next.taskId)
         || (['broadcast','relay','debate'].includes(this.mode) && next.task !== '汇总结果')),
       canSteer: this.acceptsGuidance && this.editable(next) && ['discussion','leader','supervisor','relay','debate'].includes(this.mode)
-        && next.taskId !== 'discussion-summary' && !next.taskId.startsWith('review-')
+        && next.taskId !== 'discussion-summary' && next.taskId !== 'team-tests' && !next.taskId.startsWith('review-')
         && !['汇总结果','整理交付','整理结论与分歧'].includes(next.task),
     };
   }

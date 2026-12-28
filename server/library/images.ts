@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { chatImageFile, citesChatImage, codexImageTags, manuscriptImageFile } from '../../shared/markdown-image.js';
 import { readFileInside, resolveInside } from '../fs.js';
+import { resolveAntigravityFile } from './antigravity-file.js';
 import type { LibraryConversation, LibraryMessage } from './store.js';
 
 let codexVisualizations: string[] | undefined;
@@ -63,14 +64,9 @@ export function resolveMessageImage(
   // Antigravity saves generated images outside the project. Neither the link nor
   // the author alone authorizes a file from a different native conversation.
   if (absolute && ownsAntigravityThread && message.role === 'assistant' && chatImageFile(source)) {
-    const home = homedir();
-    const relative = path.relative(home, filename);
-    const match = /^\.gemini\/(?:antigravity-cli|antigravity)\/brain\/([\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})\//i
-      .exec(relative.replace(/\\/g, '/'));
-    if (!match || !ownsAntigravityThread(match[1])) return null;
-    const checked = resolveInside(home, relative);
-    if ('error' in checked || path.relative(path.join(checked.rootReal, relative), checked.abs)) return null;
-    const result = readFileInside(home, relative);
+    const checked = resolveAntigravityFile(filename, ownsAntigravityThread);
+    if (!checked) return null;
+    const result = readFileInside(checked.rootReal, checked.relative);
     if (!('error' in result) && result.kind === 'image') return result;
   }
   return null;

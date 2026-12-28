@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { writeConfigFile } from './config-file.js';
+import { configuredNativePush, nativeNotifier, nativeTarget, type NativeProviders, type NativeTarget } from './native-push.js';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import { isAbsolute, join } from 'node:path';
@@ -41,7 +42,7 @@ const RESEARCH_ITEM_PATH = /^\/api\/research\/[\w-]{1,120}\/queue\/[\w-]{1,120}$
 const TEAM_READ_PATH = /^\/api\/research\/[\w-]{1,120}\/team(?:\/batches\/[\w-]{1,120})?$/;
 const TEAM_WRITE_PATH = /^\/api\/research\/[\w-]{1,120}\/team\/(?:draft|reset|batches(?:\/[\w-]{1,120}\/(?:stop|assess|learn|publish))?|versions\/(?:[1-9]\d*\/apply|rollback))$/;
 
-type Device = RemoteChatDevice & { hash: string; workspaceIdentity?: string; reviewOnly?: boolean };
+type Device = RemoteChatDevice & { hash: string; workspaceIdentity?: string; reviewOnly?: boolean; push?: NativeTarget };
 type Config = { enabled: boolean; origin: string; devices: Device[]; lanAddress?: string };
 type HostListener = { server: Server | HttpsServer; address: string; fingerprint?: string };
 const lanOrigin = (address: string, port: number) => `https://${address}:${port}`;
@@ -67,7 +68,8 @@ function loadConfig(file: string, port: number): Config {
       Number.isSafeInteger(device.expiresAt) && device.pairedAt <= Date.now() && device.expiresAt > device.pairedAt &&
       device.expiresAt <= device.pairedAt + (device.previewPort === undefined ? DEVICE_LIFETIME : PREVIEW_LIFETIME) &&
       (device.previewPort === undefined || (!device.workspace && !device.reviewOnly && Number.isInteger(device.previewPort))) &&
-      /^[a-f0-9]{64}$/.test(device.hash) && device.expiresAt > Date.now()).slice(0, DEVICE_LIMIT) };
+      /^[a-f0-9]{64}$/.test(device.hash) && device.expiresAt > Date.now()).slice(0, DEVICE_LIMIT)
+      .map(device => ({ ...device, push: device.reviewOnly === true ? nativeTarget(device.push) : undefined })) };
   } catch {
     return { enabled: false, origin: REMOTE_CHAT_LOCAL_ORIGIN, devices: [] };
   }
@@ -86,6 +88,7 @@ function configuredRelay() {
 }
 
 interface RemoteChatOptions {
+  nativeProviders?: NativeProviders;
   teamSpaces?: ReturnType<typeof import('./team-space.js').registerTeamSpaceRoutes>;
   guestLinks?: typeof import('./guest-links.js').registerGuestLinks;
   mobileReview?: typeof reviewService;
@@ -100,11 +103,18 @@ interface RemoteChatOptions {
   remotePort?: number;
 }
 
-export function createRemoteChat({ app, localToken, render, webReady, getSession, hasActiveRun, mobileReview, guestLinks, teamSpaces, mainPort, configPath = CONFIG_PATH, remotePort = REMOTE_CHAT_PORT }: RemoteChatOptions) {
+export function createRemoteChat({ app, localToken, render, webReady, getSession, hasActiveRun, mobileReview, guestLinks, teamSpaces, mainPort, configPath = CONFIG_PATH, remotePort = REMOTE_CHAT_PORT, nativeProviders = configuredNativePush() }: RemoteChatOptions) {
   let config = loadConfig(configPath, remotePort);
   const relaySettings = configuredRelay();
   const relay = relaySettings && connectClabRelay(relaySettings, remotePort);
   let listener: HostListener | undefined;
+  const notifier = mobileReview && nativeNotifier(nativeProviders,
+    () => config.enabled && listener?.server.listening ? config.devices : [],
+    mobileReview.inbox, (id, push) => {
+      if (config.devices.some(d => d.id === id && d.push === push)) {
+        save({ ...config, devices: config.devices.map(d => d.id === id ? { ...d, push: undefined } : d) });
+      }
+    });
   let generation = 0;
   let changing = false;
   let ticket: { id: string; hash: string; expiresAt: number; workspace?: RemoteWorkspaceGrant; workspaceIdentity?: string; previewPort?: number } | undefined;
@@ -146,6 +156,8 @@ export function createRemoteChat({ app, localToken, render, webReady, getSession
       internal.once('error', reject);
       internal.listen(0, '127.0.0.1', resolve);
     });
+    // This loopback transport should not keep the process alive after the host stops.
+    internal.unref();
     const address = internal.address();
     if (!address || typeof address === 'string') throw new Error('Clab Connect bridge unavailable');
     return {
@@ -330,6 +342,7 @@ export function createRemoteChat({ app, localToken, render, webReady, getSession
   }
 
   function stop() {
+    notifier?.stop();
     generation++;
     relay?.stop();
     ticket = undefined;
@@ -340,6 +353,7 @@ export function createRemoteChat({ app, localToken, render, webReady, getSession
   }
 
   function syncRelay() {
+    notifier?.sync();
     if (config.enabled && !config.lanAddress && config.origin === relaySettings?.origin && listener?.server.listening) relay?.start();
     else relay?.stop();
   }
@@ -576,13 +590,35 @@ export function createRemoteChat({ app, localToken, render, webReady, getSession
     next();
   });
   if (mobileReview) {
+    remote.post('/api/remote/review/push', (req, res) => {
+      const device = pairedDevice(req);
+      if (hostedRequests.has(req) || !device?.reviewOnly || device.id !== res.locals.device.id) return res.sendStatus(403);
+      const remove = req.body?.action === 'unsubscribe';
+      const push = remove ? undefined : nativeTarget(req.body);
+      if (!remove && !push) return res.sendStatus(400);
+      if (push && !nativeProviders[push.platform]) return res.status(503).json({ error: '原主机未配置实时通知。' });
+      if (remove && device.push && device.push.binding !== req.body?.binding) return res.sendStatus(409);
+      if (push?.binding !== device.push?.binding || push?.token !== device.push?.token || push?.platform !== device.push?.platform) {
+        save({ ...config, devices: config.devices.map(d => d.id === device.id ? { ...d, push } : d) });
+        notifier?.sync();
+      }
+      res.json({ enabled: !!push });
+    });
     remote.get('/api/remote/review', (_req, res) => res.json(mobileReview.inbox()));
     remote.get('/api/remote/review/summary', (_req, res) => res.json({ count: mobileReview.inbox().count }));
     remote.get('/api/remote/review/reports', (_req, res) => res.json(mobileReview.reports()));
     remote.get('/api/remote/review/tasks/:id', (req, res) => {
-      const task = mobileReview.task(req.params.id, res.locals.reviewGrant);
+      const version = req.query.runId;
+      if (version !== undefined && typeof version !== 'string') return res.sendStatus(400);
+      const task = mobileReview.task(req.params.id, res.locals.reviewGrant, version);
       if (!task) return res.status(404).json({ error: '任务已不可用。' });
       res.json(task);
+    });
+    remote.get('/api/remote/review/tasks/:id/runs/:runId/files/:fileId', (req, res) => {
+      const { id, runId, fileId } = req.params;
+      const file = mobileReview.file(id, runId, fileId, res.locals.reviewGrant);
+      if (!file) return res.status(404).json({ error: '无法读取此版本，请核对原主机和授权。' });
+      res.set('X-Content-Type-Options', 'nosniff').json(file);
     });
   }
   remote.use((req, res) => {

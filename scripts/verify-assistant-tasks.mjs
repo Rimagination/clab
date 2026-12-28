@@ -268,14 +268,17 @@ try {
     }
     await page.reload();
     await page.locator('[data-learning-badge]').waitFor();
+    let forwardStatus = 'running';
     await page.route('**/api/sessions/' + ASSISTANT_SESSION_ID + '/forwards', route => route.fulfill({
       json: { forwards: [{ id: 'from-codex', sourceId: 'learn-codex', sourceMessageId: 'prompt-codex',
-        sourceTitle: '例会材料codex', targetId: ASSISTANT_SESSION_ID, status: 'done' }] },
+        sourceTitle: '例会材料codex', targetId: ASSISTANT_SESSION_ID, status: forwardStatus }] },
     }));
     await page.goto(base + '/chat/' + ASSISTANT_SESSION_ID);
     const toolbar = page.locator('[data-assistant-tree] .assistant-toolbar');
     await toolbar.locator('[data-forward-link="origin"]').waitFor();
     assert.equal(await page.locator('[data-conversation-forwards]').count(), 1);
+    forwardStatus = 'done';
+    await toolbar.locator('[data-forward-link="origin"]').waitFor({state:'detached'});
     const draft = page.locator('t-chat-sender textarea');
     await draft.fill('保留原有草稿');
     const unchanged = calls.length;
@@ -300,9 +303,13 @@ try {
     await page.locator('[data-learning-preview]').waitFor({ state: 'hidden' });
     await expandToolbar();
     assert.ok(await toolbar.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
-    assert.equal(await toolbar.locator('[data-forward-link="origin"]').count(), 1);
+    assert.equal(await toolbar.locator('[data-forward-link="origin"]').count(), 0);
     assert.equal(unchanged, calls.length);
     await page.locator('[data-assistant-tree]').getByText('查看全部').click();
+    const history = dialog.locator('[data-forward-history]');
+    await history.getByText('转发记录').click();
+    await history.locator('[data-forward-link="origin"]').getByText('原会话：例会材料codex').waitFor();
+    await history.getByText('转发记录').click();
     await learn.getByText('查看判断与来源').click();
     const codex = learn.locator('[data-codex-review]');
     await codex.getByText('开启复盘').click();
@@ -365,17 +372,22 @@ try {
     await expandToolbar();
     await page.locator('[data-assistant-tree]').getByText('用量与授权').click();
     const routing=page.locator('[data-assistant-routing]');
-    await routing.getByLabel('按任务、能力和剩余额度自动分派').check();
+    await routing.getByRole('switch',{name:'自动分派'}).click();
     await routing.locator('[data-route-agent="codex"] input[type="checkbox"]').check();
-    await routing.getByLabel('每日总次数').fill('17');
-    assert.equal(await routing.getByText('成员权限上限').count(),0);
+    assert.equal(await routing.getByText(/每日总次数|每日上限|成员权限上限/).count(),0);
+    assert.equal(await routing.locator('[data-route-agent] input[type="number"]').count(),0);
+    await routing.getByText('剩余额度',{exact:true}).waitFor();
+    await routing.getByText('今日调用',{exact:true}).waitFor();
+    await routing.getByLabel('保留额度 (%)').fill('12');
     await routing.getByText(/主控为 Codex，当前为完全访问/).waitFor();
     await routing.getByText(/今日共调用 \d+ 次/).waitFor();
     await routing.getByText('保存设置').click();
     await routing.getByText('已保存，下次调用生效').waitFor();
-    assert.equal((await request('/api/assistant/routing')).policy.daily,17);
+    const policy=(await request('/api/assistant/routing')).policy;
+    assert.equal(policy.reserve,12);
+    assert.ok(!('daily' in policy) && !('limits' in policy));
     assert.ok(await routing.locator('.clab-feature-body').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'narrow routing dialog should fit');
-    console.log('✓ 四档权限、自动分派与每日上限');
+    console.log('✓ 四档权限、自动分派、只读调用统计与服务商额度');
     // Use the existing refresh signals to simulate new alerts without sending anything.
     let offer;
     let items = [];
@@ -504,6 +516,84 @@ try {
     await assistantRow.locator('[data-learning-badge]').waitFor();
     await assistantRow.locator('[data-assistant-preview="suggestion"]').waitFor();
     console.log('✓ 侧栏提示新建议和待处理数量，委派去重，排除无关会话，看过的建议消失，未处理项保留');
+    // The badge-only fixtures above omit the full learning and task records needed by View all.
+    await page.unroute('**/api/assistant/personal/learning');
+    await page.unroute('**/api/assistant/tasks');
+    const { saveProvider, bindProvider } = await import('../server/shared-providers.ts');
+    const service = saveProvider({name:'DeepSeek',protocol:'anthropic-messages',model:'fixture/model',
+      baseUrl:'https://fixture.example',key:'private-routing-fixture'});
+    for (const id of ['zcode', 'claude', 'workbuddy', 'opencode', 'deepseek-harness']) {
+      const a = registryGet(id);
+      agents.push({...a, status:{...a.status, availability:'ready', installed:true}});
+    }
+    for (const id of ['zcode', 'claude']) bindProvider(id,service.id,'fixture/model');
+    db.updateSession(ASSISTANT_SESSION_ID, {agent_id:'zcode', model:'fixture/model'});
+    const beforeBlocked = calls.length;
+    const blocked = await fetch(base + '/api/chat', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({sessionId:ASSISTANT_SESSION_ID, agentId:'zcode', message:'帮我处理', permissionMode:'bypassPermissions'})});
+    assert.match(await blocked.text(), /ZCode 尚未获准使用共享 API/);
+    assert.equal(calls.length,beforeBlocked);
+    await page.goto(base + '/chat/' + ASSISTANT_SESSION_ID);
+    const failure = page.locator('[data-chat-failure]').filter({hasText:'ZCode 尚未获准'});
+    await failure.waitFor();
+    await expandToolbar();
+    await toolbar.waitFor();
+    assert.equal(await toolbar.locator('[data-forward-link]').count(),0,'past forwards stay out of the toolbar after reload');
+    await failure.getByRole('button',{name:'用量与授权'}).click();
+    const zcode = routing.locator('[data-route-agent="zcode"]');
+    const check = zcode.getByRole('checkbox');
+    await zcode.getByText('主控',{exact:true}).waitFor();
+    assert.equal(await check.isEnabled(),true);
+    assert.equal(await check.isChecked(),false);
+    if (process.env.CLAB_ROUTING_PREVIEW) await routing.screenshot({path:'output/playwright/routing-light.png'});
+    await zcode.locator('.routing-name').click();
+    assert.equal(await check.isChecked(),true);
+    assert.equal(await routing.getByRole('switch',{name:'统一允许使用 API'}).isChecked(),false);
+    const unknown = routing.getByRole('switch',{name:'允许未知额度'});
+    await unknown.click();
+    await zcode.getByText(/额度未知/).waitFor();
+    await unknown.click();
+    await routing.getByText('保存设置').click();
+    await routing.getByText('已保存，下次调用生效').waitFor();
+    const saved = (await request('/api/assistant/routing')).policy;
+    assert.deepEqual(saved.apiGrants,{zcode:'shared:'+service.id});
+    assert.equal(saved.allowApi,false);
+    assert.equal(calls.length,beforeBlocked,'saving never resends a message');
+    await page.keyboard.press('Escape');
+    await failure.locator('[data-chat-failure-retry]').click();
+    await failure.waitFor({state:'detached'});
+    for(let i=0; i<60 && calls.length === beforeBlocked; i++) await delay(80);
+    assert.equal(calls.length,beforeBlocked+1);
+    assert.equal(calls.at(-1).agentId,'zcode');
+    await expandToolbar();
+    await page.locator('[data-assistant-tree]').getByText('用量与授权').click();
+    await zcode.waitFor();
+    assert.equal(await check.isChecked(),true);
+    await page.evaluate(()=>document.documentElement.classList.add('dark'));
+    if (process.env.CLAB_ROUTING_PREVIEW) await routing.screenshot({path:'output/playwright/routing-dark.png'});
+    for (const width of [390,320]) {
+      await page.setViewportSize({width,height:740});
+      assert.ok(await routing.locator('.routing-layout').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    }
+    await routing.getByText('独立复盘通道',{exact:true}).first().click();
+    const reviewer = routing.getByRole('combobox',{name:'独立复盘通道'});
+    await reviewer.press('Enter');
+    await routing.getByRole('option',{name:'Codex'}).waitFor();
+    await page.keyboard.press('Escape');
+    await zcode.scrollIntoViewIfNeeded();
+    if (process.env.CLAB_ROUTING_PREVIEW) await routing.screenshot({path:'output/playwright/routing-narrow.png'});
+    await check.press('Space');
+    assert.equal(await check.isChecked(),false);
+    await routing.getByText('保存设置').click();
+    await routing.getByText('已保存，下次调用生效').waitFor();
+    assert.equal((await request('/api/assistant/routing')).policy.apiGrants,undefined);
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({width:1260,height:800});
+    await toolbar.getByText('查看全部').click();
+    await history.getByText('转发记录').click();
+    await history.locator('[data-forward-link="origin"]').click();
+    await page.waitForURL('**/chat/learn-codex#msg-prompt-codex');
+    console.log('✓ ZCode 授权与重试，重新打开后键盘撤销，其他 API 保持关闭');
     assert.deepEqual(errors, []);
     console.log('✓ 侧栏建议、跨 Agent 来源、暂停与恢复、窄窗建议和保留草稿');
   } else await act('stop', [await task(independent)]);

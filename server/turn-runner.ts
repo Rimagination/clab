@@ -86,6 +86,7 @@ export interface TurnRunnerDeps {
   memberEfforts?: Readonly<Record<string, string>>;
   /** 权限模式，原样交给适配器 */
   permissionMode?: PermissionMode;
+  liveApproval?: SendContext['liveApproval'];
   /** 场景 id：优先级高于会话绑定的 scenario_id */
   scenarioId?: string | null;
   /** 触发这一轮的原始用户输入 —— A39 技能沉淀靠它判断「这是不是一个可复用手法」 */
@@ -360,6 +361,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       cwd: worktree || deps.cwd || process.cwd(),
       reasoningEffort: assistant ? assistant.reasoningEffort : (deps.memberEfforts?.[agentId] ?? deps.reasoningEffort) || undefined,
       permissionMode: isolatedReview || crossReadOnly ? 'plan' : deps.permissionMode || 'default',
+      liveApproval: isolatedReview || crossReadOnly || deps.researchTrial ? undefined : deps.liveApproval,
       liveWebSearch: phase === 'research-search' || phase === 'research-source-refresh' ||
         (phase === 'work' && !!deps.lookupOnline && (!allowedTools || allowedTools.includes('tools') || allowedTools.includes('search'))),
       // 群聊/工作流同样受场景白名单约束：进了群不等于放开

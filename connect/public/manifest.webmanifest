@@ -4,7 +4,7 @@
   "short_name": "Clab",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#faf9fb",
-  "theme_color": "#fafafa",
+  "background_color": "#f9fafb",
+  "theme_color": "#f9fafb",
   "icons": [{ "src": "/app-icon.png", "sizes": "512x512", "type": "image/png" }]
 }

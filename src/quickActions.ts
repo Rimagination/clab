@@ -1,5 +1,5 @@
 export type QuickAction = 'search' | 'reference' | 'file' | 'workspace' | 'worktree' | 'compare'
-  | 'dispatch' | 'transfer' | 'organize'
+  | 'dispatch' | 'transfer' | 'organize' | 'task-board' | 'chat-find' | 'chat-files'
   | 'inbox' | 'new-chat' | 'settings' | 'branch' | 'agent' | 'project' | 'model' | 'tasks';
 
 export interface QuickActionRequest {

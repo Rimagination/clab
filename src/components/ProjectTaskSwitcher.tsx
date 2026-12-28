@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react';
 import { ChevronLeft } from 'lucide-react';
 import type { ProjectTaskRunState } from '../../shared/project-task';
 import { api } from '../api';
+import { runQuickAction } from '../quickActions';
 import { CompactButton } from './CompactButton';
 import { EnumSelect } from './EnumSelect';
 
 type TaskWorkspace = { id: string; title: string; sessionId: string; status: ProjectTaskRunState };
 
-const statusLabels = { running: '执行中', review: '待审查', failed: '未完成', accepted: '已验收' } as const;
+const statusLabels = { queued: '排队中', running: '执行中', review: '待验收', failed: '未完成', accepted: '已验收' } as const;
 
 export function ProjectTaskSwitcher({ projectId, taskId, onSelect, onBack }: {
   projectId: string;
@@ -40,6 +41,7 @@ export function ProjectTaskSwitcher({ projectId, taskId, onSelect, onBack }: {
   const current = tasks.find(task => task.id === taskId);
   return <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1" data-project-task-switcher>
     <CompactButton variant="text" onClick={onBack}><ChevronLeft size={14} aria-hidden="true" />项目任务</CompactButton>
+    <CompactButton variant="text" onClick={() => runQuickAction('task-board')}>任务看板</CompactButton>
     {current && <div className="min-w-0 max-w-full">
       <EnumSelect label="切换项目任务" size="compact" value={taskId} options={tasks.map(task => ({ value: task.id, label: task.title }))}
         onChange={id => {

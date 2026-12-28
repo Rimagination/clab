@@ -3,14 +3,30 @@ import type { PermissionMode } from '../types';
 // Keep writes ordered within a conversation. Other conversations can still send immediately.
 type SavedMode = PermissionMode | undefined;
 const pending = new Map<string, Promise<SavedMode>>();
+const creating = new Map<string, Promise<boolean>>();
+
+// A draft gets its database row during the first send. Queue changes made
+// between clicking Send and receiving run_start behind that creation.
+export function trackFirstSend(id: string) {
+  let finish!: (created: boolean) => void;
+  const ready = new Promise<boolean>(resolve => { finish = resolve; });
+  creating.set(id, ready);
+  return (created: boolean) => {
+    if (creating.get(id) === ready) creating.delete(id);
+    finish(created);
+  };
+}
 
 export async function saveSessionPermission(
   id: string, previous: SavedMode, mode: PermissionMode, save: () => Promise<void>,
-  rollback: (confirmed: SavedMode) => void
+  rollback: (confirmed: SavedMode) => void, local = false
 ) {
+  const ready = creating.get(id);
+  if (local && !ready) return;
   const before = pending.get(id) ?? Promise.resolve(previous);
   const write = before.then(async confirmed => {
     try {
+      if (ready && !await ready) throw new Error('会话未创建');
       await save();
       return mode;
     } catch (error) {
@@ -20,8 +36,15 @@ export async function saveSessionPermission(
     }
   });
   pending.set(id, write);
-  await write;
-  if (pending.get(id) === write) pending.delete(id);
+  const saved = await write;
+  if (pending.get(id) !== write) return;
+  pending.delete(id);
+  return saved === mode;
+}
+
+// A reply can immediately unblock another tool in the same turn.
+export async function waitForApprovalChange(id: string) {
+  while (pending.has(id)) await pending.get(id);
 }
 
 export async function waitForSessionPermission(id: string, requested: SavedMode) {

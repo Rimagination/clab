@@ -155,7 +155,7 @@ export interface OrchestratorDeps {
   schedule?: GroupSchedule;
   teamRecovery?: import('./team-recovery.js').TeamRecovery;
   recordTask?(task: import('./team-plan.js').TeamTask, agent: string,
-    status: 'waiting' | 'running' | 'done' | 'failed' | 'stopped', result?: AgentTurnResult, issue?: string): void;
+    status: 'waiting' | 'running' | 'done' | 'failed' | 'stopped' | 'pending', result?: AgentTurnResult, issue?: string): void;
   progress?(event: import('../shared/group-progress.js').GroupProgressStep): void;
   pendingHumanReview?(): void;
   /**

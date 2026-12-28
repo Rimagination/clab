@@ -1,12 +1,16 @@
+import { reportPdf } from './lib/report-pdf.mjs';
 // node --import tsx scripts/verify-native-mobile.mjs
 // Synthetic mobile devices. Production scope checks over a private loopback HTTPS fixture.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { realpathSync } from 'node:fs';
+import { link, mkdir, rename, writeFile } from 'node:fs/promises';
 import { request as internal } from 'node:http';
 import { createServer, request } from 'node:https';
 import { join } from 'node:path';
 import { checkServerIdentity } from 'node:tls';
+import { extractText } from 'unpdf';
+import { deliveryPreviewUrl } from '../shared/delivery-preview.ts';
 import { collaborationHost } from './lib/collaboration-host.mjs';
 
 const localFetch = globalThis.fetch;
@@ -14,7 +18,8 @@ globalThis.fetch = (url, options) => {
   assert.equal(new URL(url instanceof Request ? url.url : url).hostname, '127.0.0.1');
   return localFetch(url, options);
 };
-const { admin, directory, db, port, close } = await collaborationHost();
+const { admin, directory, db, port, close, headers, local } = await collaborationHost();
+const { beginTurnFiles } = await import('../server/turn-files.ts');
 const { runHub } = await import('../server/run-hub.ts');
 const { lanCertificate } = await import('../server/remote-lan.ts');
 const root = realpathSync(directory);
@@ -47,12 +52,13 @@ async function api(path, cookie, body, status = 200) {
   assert.equal(response.statusCode, status, path);
   return { value: raw.startsWith('{') ? JSON.parse(raw) : null, headers: response.headers };
 }
-async function pair(sessionId) {
+
+async function pair(sessionId, client = 'mobile') {
   const result = await admin('/pair', sessionId ? { sessionId, workspace: true } : {});
   assert.equal(result.status, 200);
   const { url } = await result.json();
   const code = new URLSearchParams(new URL(url).hash.slice(1)).get('pair');
-  const data = await api('remote/pair', null, { code, name: 'fixture', client: 'mobile' });
+  const data = await api('remote/pair', null, { code, name: 'fixture', client });
   const set = data.headers['set-cookie'][0];
   assert.match(set, /HttpOnly/i);
   assert.match(set, /Secure/i);
@@ -95,6 +101,110 @@ try {
   db.updateSession('shared', { cwd: join(root, 'missing') });
   assert.ok((await api(detail, granted)).value.changes.every(file => file.preview === undefined));
   console.log('PASS scoped text preview, file type and length caps, other workspace and changed root denied');
+  const workspace = join(root, 'delivery');
+  await mkdir(workspace);
+  db.updateSession('shared', { cwd: workspace });
+  const allowed = await pair('shared');
+  const browser = await pair('shared', 'browser');
+  const ordinary = await pair(undefined, 'browser');
+  const report = db.createProjectTask(project.id, 'Delivery versions');
+  const path = 'remote/review/tasks/' + report.id;
+  const board = local + '/api/task-board/' + report.id + '/versions/';
+  const revision = async (id, number, status, note) => {
+    const finish = await beginTurnFiles('shared', id, workspace, undefined, true);
+    await writeFile(join(workspace, 'report.pdf'), reportPdf(number));
+    await writeFile(join(workspace, 'report.html'), '<script>bad()</script>\n<h1>' + number + '</h1>');
+    if (id !== 'one') await writeFile(join(workspace, 'summary.htm'), '<!--' + 'x'.repeat(9000) + '--><b>' + number + '</b>');
+    if (id === 'one') {
+      const img = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+      await writeFile(join(workspace, 'chart.png'), img);
+      await writeFile(join(workspace, 'big.png'), Buffer.concat([img, Buffer.alloc(4 * 1024 * 1024)]));
+      await writeFile(join(workspace, 'bad.png'), '<html>Not an image</html>');
+      await writeFile(join(workspace, '.hidden.png'), img);
+      await writeFile(join(root, 'outside.png'), img);
+      await link(join(root, 'outside.png'), join(workspace, 'linked.png'));
+    }
+    await finish();
+    db.default.prepare("INSERT INTO project_task_runs(id,task_id,agent_id,session_id,workspace,run_id,status,result,note,started_at) VALUES(?,?,'codex','shared',?,?,?,?,?,?)")
+      .run(id, report.id, workspace, id, status, 'Result ' + number, note, Date.now());
+  };
+  await revision('one', 15, 'review', null);
+  const v1 = (await api(path, allowed)).value;
+  const pdf = v1.changes.find(c => c.path === 'report.pdf');
+  const png = v1.changes.find(c => c.path === 'chart.png');
+  assert.equal(pdf.mime, 'application/pdf');
+  assert.equal(v1.changes.length, 5);
+  assert.equal(v1.run.fileCount, 5);
+  assert.equal(v1.changes.filter(c => c.limited && !c.fileId).length, 2);
+  const first = path + '/runs/one/files/';
+  const chart = await api(first + png.fileId, allowed);
+  assert.equal(chart.headers['cache-control'], 'no-store');
+  assert.equal(chart.value.mime, 'image/png');
+  assert.equal(Buffer.from(chart.value.data, 'base64').length, png.size);
+  const url = deliveryPreviewUrl(png, chart.value);
+  URL.revokeObjectURL(url);
+  assert.throws(() => deliveryPreviewUrl(png, { ...chart.value, mime: 'text/html' }));
+  assert.throws(() => deliveryPreviewUrl(png, { ...chart.value, data: chart.value.data.slice(4) }));
+  for (const device of [other, plain, granted]) {
+    const denied = (await api(path, device)).value;
+    assert.equal(denied.versions, undefined);
+    assert.ok(denied.changes.every(c => !c.fileId && !c.diff && !c.preview));
+    await api(first + pdf.fileId, device, null, 404);
+    await api(path + '?runId=one', device, null, 404);
+  }
+  await api(first + pdf.fileId, null, null, 401);
+  await api(first + '..%2Foutside.png', allowed, null, 404);
+  await api(detail + '/runs/one/files/' + pdf.fileId, allowed, null, 404);
+  await api(path + '?runId=sample', allowed, null, 404);
+  await api(path + '?runId=one&runId=two', allowed, null, 400);
+  await revision('two', 234, 'failed', 'Please use 234');
+  await revision('three', 5678, 'review', 'Please use 5678');
+  const current = (await api(path, allowed)).value;
+  assert.equal(current.previousRunId, 'two');
+  assert.equal(current.note, 'Please use 5678');
+  assert.deepEqual(current.versions.map(v => v.number), [3,2,1]);
+  const html = current.changes.find(c => c.path.endsWith('html'));
+  assert.equal(html.preview, '<script>bad()</script>\n<h1>5678</h1>');
+  assert.match(html.diff, /- <h1>234<\/h1>\n\+ <h1>5678/);
+  const minified = current.changes.find(c => c.path === 'summary.htm');
+  assert.ok(minified.limited && minified.diff.length <= 3500);
+  assert.match(minified.diff, /- .*<b>234<\/b>\n\+ .*<b>5678<\/b>/);
+  const old = (await api(path + '?runId=two', allowed)).value;
+  assert.equal(old.run.status, 'failed');
+  assert.equal(old.note, 'Please use 234');
+  assert.equal(old.previousRunId, 'one');
+  await api('remote/review', allowed, { action:'project-task-accept', taskId: report.id, runId:'one' }, 409);
+  await api('remote/review', allowed, { action:'project-task-continue', taskId: report.id, runId:'two', note:'stale' }, 409);
+  await api(path + '/runs/three/files/' + pdf.fileId, allowed, null, 404);
+  await writeFile(join(workspace, 'report.pdf'), 'REPLACED');
+  const archived = (await api(first + pdf.fileId, allowed)).value;
+  for (const [version, numeric] of [[v1, '15'], [old, '234'], [current, '5678']]) {
+    const pdfId = version.changes.find(c => c.mime === 'application/pdf').fileId;
+    const snapshot = (await api(path + '/runs/' + version.run.id + '/files/' + pdfId, allowed)).value;
+    const decoded = Uint8Array.from(Buffer.from(snapshot.data, 'base64'));
+    const { text } = await extractText(decoded, { mergePages: true });
+    assert.equal(text.trim(), numeric);
+    assert.equal(version.changes.find(c => c.path.endsWith('.html')).preview.split('\n').pop(), '<h1>' + numeric + '</h1>');
+  }
+  const fileRequest = { action: 'project-file', taskId: report.id, runId: 'one', fileId: pdf.fileId };
+  const versionRequest = { action: 'project-task', taskId: report.id, runId: 'two' };
+  assert.deepEqual((await api('remote/phone', browser, fileRequest)).value, archived);
+  assert.deepEqual((await api('remote/phone', browser, versionRequest)).value, old);
+  assert.ok((await api('remote/phone', ordinary, fileRequest)).value.error);
+  assert.ok((await api('remote/phone', ordinary, versionRequest)).value.error);
+  assert.ok((await api('remote/phone', browser, { ...fileRequest, runId: 'three' })).value.error);
+  await api('remote/phone', allowed, fileRequest, 403);
+  const desktop = await fetch(board + 'one/files/' + pdf.fileId, { headers });
+  assert.equal(desktop.status, 200);
+  assert.deepEqual(await desktop.json(), archived);
+  await rename(workspace, workspace + '-old');
+  await mkdir(workspace);
+  await api(first + pdf.fileId, allowed, null, 404);
+  await api(path + '?runId=one', allowed, null, 404);
+  assert.ok((await api('remote/phone', browser, fileRequest)).value.error);
+  await api('remote/logout', allowed, {});
+  await api(first + pdf.fileId, allowed, null, 401);
+  console.log('PASS immutable task media, size and path limits, version history, stale actions, workspace replacement and revocation');
   const stopped = [];
   for (const id of ['first', 'second']) {
     runHub.create(id);
@@ -111,6 +221,13 @@ try {
   await api(summary, other);
   db.setSessionArchived('shared', true);
   assert.deepEqual((await api(reports, other)).value.items, []);
+  await api(first + pdf.fileId, browser, null, 404);
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 31 * 24 * 60 * 60_000;
+    await api(first + pdf.fileId, browser, null, 401);
+    await api('remote/phone', browser, fileRequest, 401);
+  } finally { Date.now = now; }
   console.log('PASS exact-run emergency stop, credential isolation, logout revocation and archived report exclusion');
 } finally {
   tls.closeAllConnections();

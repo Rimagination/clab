@@ -83,6 +83,11 @@ async function capture(name, path, run) {
   }
   async function hold(duration = 1.15) {
     await wait(180);
+    // These offline sessions have no interrupted work or missing model catalogs.
+    if (await page.locator('[data-team-recovery]').count() ||
+        await page.getByText('重新读取模型', { exact: true }).count()) {
+      throw Error('Unexpected group recovery or model error in ' + name);
+    }
     await frame(duration);
   }
   async function poster(key = name) {
@@ -169,10 +174,12 @@ async function capture(name, path, run) {
     });
     if (problems.length) throw Error(problems.join('\n'));
     if (recording) {
+      // Encoding only needs the captured frames. Release the app renderer first.
+      await page.close();
       await writeFile(join(folder, 'list.txt'), frames.join('\n') + "\nfile '" + (frames.length - 1) + ".png'\n");
-      ffmpeg('-f', 'concat', '-safe', '0', '-i', join(folder, 'list.txt'),
+      ffmpeg('-f', 'concat', '-safe', '0', '-threads', '2', '-i', join(folder, 'list.txt'),
         '-vf', 'fps=25,scale=' + (mobile ? '840' : '1920') + ':-2:flags=lanczos',
-        '-c:v', 'libx264', '-threads', '4', '-preset', 'fast', '-crf', '15', '-pix_fmt', 'yuv420p',
+        '-c:v', 'libx264', '-threads', '3', '-preset', 'fast', '-rc-lookahead', '10', '-crf', '15', '-pix_fmt', 'yuv420p',
         '-movflags', '+faststart', '-an', stem + '.mp4');
       if (name === 'team') {
         ffmpeg('-i', stem + '.mp4', '-filter_complex_threads', '2', '-filter_complex',
@@ -182,8 +189,9 @@ async function capture(name, path, run) {
     }
     console.log('Rendered', name, frames.length);
   } catch (error) {
-    await page.screenshot({path: join(debug, name + '-error.png')});
-    console.error(name, error.message, problems, (await page.locator('body').innerText()).slice(-330));
+    if (!page.isClosed()) await page.screenshot({path: join(debug, name + '-error.png')}).catch(() => {});
+    const body = page.isClosed() ? '' : await page.locator('body').innerText().catch(() => '');
+    console.error(name, error.message, problems, body.slice(-330));
     process.exitCode = 1;
   } finally {
     await ctx.close();
@@ -235,19 +243,19 @@ const scenes = {
     await hold(.85);
     await click(button('智能体协作'));
     const dialog = page.getByRole('dialog', { name: '智能体协作' });
+    await button('Codex 的本群默认模型', dialog).waitFor();
     await dialog.getByRole('region', { name: '协作指令' }).filter({ hasNotText: '未设置' }).waitFor();
     await hold(.8);
     await click(dialog.locator('[data-orchestration-menu]'));
     await hold(1.55);
     await poster('modes');
-    await click(dialog.getByRole('option').filter({hasText: '任务执行'}));
+    await click(dialog.getByRole('option').filter({hasText: '自动协作'}));
     await hold(1);
-    const verify = dialog.getByRole('checkbox', { name: '强制独立验收' });
+    const verify = dialog.locator('[data-group-verification]');
     await click(verify);
+    await dialog.locator('[data-group-verification][aria-checked="true"]').waitFor();
     await hold(1.1);
     await poster();
-    await click(button('切换模式', dialog));
-    await hold(.85);
     await page.keyboard.press('Escape');
     await dialog.waitFor({state:'hidden'});
     await hold(1.6);
@@ -380,12 +388,14 @@ const scenes = {
       if (id === 'codex') await row.click();
       else await click(row);
       // Never record the loading placeholders, even on a slow render.
-      await page.locator('[data-profile-description]').waitFor();
+      // Some profiles (Gemini) show connection guidance instead of a description.
+      await page.locator('[data-agent-detail-page] h2').filter({ hasText: new RegExp(id, 'i') }).waitFor();
       await page.locator('[data-profile-fold="ident"] summary .truncate').waitFor();
       await page.locator('[data-profile-fold="cap"] summary .truncate').waitFor();
       for (const metric of ['turns', 'avg', 'week']) {
         await page.locator('[data-stat-' + metric + ']').filter({ hasText: /\d/ }).waitFor();
       }
+      await page.locator('[data-profile-actions]').scrollIntoViewIfNeeded();
       await hold(id === 'codex' ? 1.8 : 2.4);
       if (id === 'codex') await poster();
     }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CircleAlert,
   ChevronDown,
   ChevronUp,
   Eraser,
@@ -33,6 +34,8 @@ import { DetailEmptyState } from './DetailEmptyState';
 import { EnumSelect } from './EnumSelect';
 import { useTranslation } from '../i18n';
 import { CompactButton } from './CompactButton';
+import { MessagePlugin } from 'tdesign-react';
+import { lastTerminalError, workspaceQuote, workspaceQuoteLimit } from '../lib/workspace-quote';
 
 /**
  * P4：工作区面板的「终端」标签（支持多标签页、Shell 切换、终端内搜索与链接点击）。
@@ -370,7 +373,7 @@ function TerminalPane({
     const update = () => {
       const s = window.getSelection();
       setSelection(s && preRef.current?.contains(s.anchorNode) && preRef.current.contains(s.focusNode)
-        ? s.toString().slice(0, 8001) : '');
+        ? s.toString().slice(0, workspaceQuoteLimit + 1) : '');
     };
     document.addEventListener('selectionchange', update);
     return () => document.removeEventListener('selectionchange', update);
@@ -466,7 +469,7 @@ function TerminalPane({
       /* 容器还没布局好（宽度为 0）时 fit 会抛；ResizeObserver 会再调一次 */
     }
     termRef.current = term;
-    const selectionChange = term.onSelectionChange(() => setSelection(term.getSelection().slice(0, 8001)));
+    const selectionChange = term.onSelectionChange(() => setSelection(term.getSelection().slice(0, workspaceQuoteLimit + 1)));
 
     const sub = term.onData(data => sendKeys(data, sessionId));
 
@@ -547,6 +550,46 @@ function TerminalPane({
 
   const prettyOutput = useMemo(() => stripAnsi(output), [output]);
 
+  // Locate and select only. The user can refine the range before quoting.
+  const locateError = () => {
+    const term = termRef.current;
+    let found = false;
+    if (state.pty && term) {
+      const buffer = term.buffer.active;
+      const base = Math.max(0, buffer.length - 300);
+      const rows = Array.from({ length: buffer.length - base }, (_, i) => buffer.getLine(base + i)?.translateToString(true) ?? '');
+      const hit = lastTerminalError(rows);
+      if (hit) {
+        let end = base + hit.end;
+        while (end - base - hit.start < 12 && buffer.getLine(end + 1)?.isWrapped) end++;
+        term.scrollToLine(Math.max(0, base + hit.start - 2));
+        term.selectLines(base + hit.start, end);
+        setSelection(term.getSelection().slice(0, workspaceQuoteLimit + 1));
+        found = true;
+      }
+    } else if (!state.pty) {
+      const pre = preRef.current;
+      const node = pre?.firstChild;
+      const current = window.getSelection();
+      if (pre && node && current && node.nodeType === Node.TEXT_NODE) {
+        const tail = prettyOutput.slice(-64_000).split('\n').slice(-300);
+        const hit = lastTerminalError(tail);
+        if (hit) {
+          const start = prettyOutput.length - tail.slice(hit.start).join('\n').length;
+          const range = document.createRange();
+          range.setStart(node, start);
+          range.setEnd(node, start + tail.slice(hit.start, hit.end + 1).join('\n').trimEnd().length);
+          current.removeAllRanges();
+          current.addRange(range);
+          pre.scrollTop += range.getBoundingClientRect().top - pre.getBoundingClientRect().top - 24;
+          setSelection(current.toString().slice(0, workspaceQuoteLimit + 1));
+          found = true;
+        }
+      }
+    }
+    if (!found) MessagePlugin.info(en ? 'No recent errors found. Select output manually.' : '未找到最近的报错，可直接选取终端文字。');
+  };
+
   const runSearch = useCallback(
     (query: string, direction: 1 | -1 | 0 = 0) => {
       const needle = query.trim();
@@ -573,7 +616,7 @@ function TerminalPane({
         const hit = matches[nextIdx];
         term.scrollToLine(Math.max(0, hit.line - 2));
         term.select(hit.col, hit.line, hit.length);
-        setSelection(term.getSelection().slice(0, 8001));
+        setSelection(term.getSelection().slice(0, workspaceQuoteLimit + 1));
       } else {
         const lower = prettyOutput.toLowerCase();
         const target = needle.toLowerCase();
@@ -654,6 +697,12 @@ function TerminalPane({
 
         <span className="ml-auto shrink-0">{state.pty ? 'PTY 交互式可用' : '管道版 无 TTY'}</span>
 
+        {onInsert && <button type="button" data-terminal-locate-error
+          className="tc-icon-btn size-8 shrink-0" onClick={locateError}
+          title={en ? 'Select the latest error in the last 300 lines' : '在最近 300 行中选中最后一处报错'}
+          aria-label={en ? 'Locate latest error' : '定位最近报错'}>
+          <CircleAlert size={16} strokeWidth={1.75} aria-hidden="true" />
+        </button>}
         <button
           type="button"
           onClick={() => setSearchOpen(open => !open)}
@@ -715,12 +764,22 @@ function TerminalPane({
       {/* Resizing xterm clears its selection. Keep this action outside the terminal's layout flow. */}
       {onInsert && selection.trim() && <div className="tc-glass absolute bottom-10 right-2 z-10 flex max-w-full flex-wrap items-center gap-2 rounded-lg px-2 py-1 shadow-popup">
         <CompactButton variant="outline" onMouseDown={event => event.preventDefault()} onClick={() => {
-          const text = selection.slice(0, 8000).split(/\r?\n/).map(line => '> ' + line).join('\n');
-          onInsert((en ? 'Terminal output for reference only' : '终端输出，仅供参考') + '\n' + text);
+          const selected = window.getSelection();
+          const live = state.pty ? termRef.current?.getSelection() :
+            selected && preRef.current?.contains(selected.anchorNode) && preRef.current.contains(selected.focusNode)
+              ? selected.toString() : undefined;
+          if (!live?.trim() || live.slice(0, workspaceQuoteLimit + 1) !== selection) {
+            setSelection('');
+            return;
+          }
+          const quote = workspaceQuote(en ? 'Terminal output for reference only' : '终端输出，仅供参考', live, en);
+          if (!quote) return void MessagePlugin.warning(en ? 'Check sensitive content before quoting.' : '选区可能含有敏感内容，请重新选择。');
+          onInsert(quote);
           termRef.current?.clearSelection();
+          if (!state.pty) selected?.removeAllRanges();
           setSelection('');
         }}>{en ? 'Quote terminal selection' : '引用终端选区'}</CompactButton>
-        {selection.length > 8000 && <span className="text-secondary">{en ? 'First 8,000 characters' : '只引用前 8000 字符'}</span>}
+        {selection.length > workspaceQuoteLimit && <span className="text-secondary">{en ? 'First 8,000 characters' : '只引用前 8000 字符'}</span>}
       </div>}
       {searchOpen && (
         <div className="tc-term-search" data-terminal-search>

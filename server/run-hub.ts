@@ -37,6 +37,7 @@ const MAX_IDLE_MS = 30 * 60 * 1000;
 interface RunRecord {
   outputRate: LiveOutputRate;
   assistantMode?: PermissionMode;
+  autoDispatches?: Set<string>;
   events: RunEvent[];
   blocks: Block[];
   subscribers: Set<(event: RunEvent) => void>;
@@ -45,6 +46,7 @@ interface RunRecord {
   finishedAt: number | null;
   /** 这个 run 属于哪个会话。`run_start` 事件里带，收到时补上 */
   sessionId?: string;
+  messageId?: string;
   /** 这一轮是谁在跑（群聊里多棒接力时，同一会话会有多个 run） */
   agentId?: string;
   /**
@@ -97,6 +99,15 @@ class RunHub {
     }
   }
 
+  /** Claim before creating a child so simultaneous tool calls cannot launch the same task twice. */
+  claimAutoDispatch(runId: string, key: string) {
+    const run = this.runs.get(runId);
+    if (!run || run.finishedAt !== null) return 'finished';
+    const tasks = run.autoDispatches ??= new Set<string>();
+    if (tasks.has(key)) return 'duplicate';
+    tasks.add(key);
+  }
+
   observeOutput(runId: string, event: AgentEvent, now = Date.now()) {
     const meter = this.runs.get(runId)?.outputRate;
     if (!meter) return;
@@ -117,10 +128,12 @@ class RunHub {
 
     if (event.type === 'run_start') {
       run.sessionId = event.sessionId;
+      run.messageId = event.messageId;
       run.agentId = event.agentId;
     }
     if (event.type === 'run_end') {
       run.finishedAt = run.lastEventAt;
+      run.autoDispatches = undefined;
       // 收尾之后已经没有可中止的东西；留着会把路由闭包（res / session / ac）
       // 一直吊到 sweep 才回收
       run.onAbort = undefined;
@@ -191,6 +204,15 @@ class RunHub {
 
   sessionOf(runId: string) {
     return this.runs.get(runId)?.sessionId;
+  }
+
+  /** A running reply has no database row yet. Never use the replay buffer after run_end. */
+  activeReply(messageId: string) {
+    for (const run of this.runs.values()) {
+      if (run.messageId !== messageId || run.finishedAt !== null || !run.sessionId || !run.agentId) continue;
+      return { sessionId: run.sessionId, agentId: run.agentId,
+        blocks: run.blocks.filter(block => block.type === 'text') };
+    }
   }
 
   /** 注册（或替换）这一 run 的中止动作。run 已不存在就不注册，交给调用方的 404 兜底 */

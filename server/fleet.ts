@@ -6,7 +6,7 @@ import { behaviorOfKind, type PermissionOption } from '../shared/permissions.js'
 import db, { createSession, getRecentDirectories, listProjects, withTransaction } from './db.js';
 import { registry } from './agents/registry.js';
 import { loadHiddenAgentIds } from './agents/hiddenAgents.js';
-import { listPendingPermissionMeta, takePendingPermissionMeta } from './agents/permissionMeta.js';
+import { listPendingPermissionMeta, resolvePermissionOnce } from './agents/permissionMeta.js';
 import { getAssistantControlHost } from './assistant-control.js';
 import { deliverConversationTurn, postToTurnServer } from './conversation-turn.js';
 import { listResearchAttention } from './research-queue.js';
@@ -83,11 +83,10 @@ function approve(body: Record<string, unknown>, res: Response) {
     item.timestamp === body.timestamp);
   const option = current?.options.find(o => o.id === body.optionId && o.kind === body.kind);
   if (!current || !option || body.persistAgent) return res.status(409).json({ error: '审批已变更或不支持此选项。' });
-  const hit = registry.resolvePermissionAnywhere(current.requestId, {
+  const hit = resolvePermissionOnce(current.requestId, () => registry.resolvePermissionAnywhere(current.requestId, {
     behavior: behaviorOfKind(option.kind), optionId: option.id,
-  });
+  }));
   if (!hit) return res.status(409).json({ error: '审批已处理或已过期。' });
-  takePendingPermissionMeta(current.requestId);
   res.json({ success: true });
 }
 

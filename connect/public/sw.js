@@ -4,7 +4,7 @@ self.addEventListener('push', event => {
   event.waitUntil(self.registration.showNotification('Clab 有待处理事项', {
     body: '打开 Clab，查看原主机需要你处理的事项。',
     icon: '/app-icon.png',
-    tag: 'clab-attention',
+    tag: /^[a-f0-9]{32}$/.test(hostId ?? '') ? 'clab-attention-' + hostId : 'clab-attention',
     data: { hostId },
   }));
 });

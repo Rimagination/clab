@@ -25,12 +25,14 @@ import { useTheme } from '../hooks/useTheme';
 import type { Message, MessageDelivery } from '../types';
 import { conversationAgentLabel } from '../../shared/conversation-agent';
 import type { RemoteWorkspaceGrant } from '../../shared/remote-chat';
-import appLogo from '../assets/app-logo.png';
+import appLogo from '../assets/app-logo-graphite.png';
 import './remote-chat.css';
 
-function enterPhone(data: { paired?: boolean; phone?: boolean }) {
+function enterConnect(data: { paired?: boolean; phone?: boolean }) {
   const link = new URL(location.href);
-  if (!data.paired || !data.phone || link.hash || link.searchParams.has('phone') || !matchMedia('(max-width: 699px), (pointer: coarse)').matches) return false;
+  // Host capability only. Pairing fragments and explicit full-workspace links
+  // stay here, even when a previous device cookie is still present.
+  if (!data.paired || !data.phone || link.hash || link.searchParams.has('phone')) return false;
   link.searchParams.set('phone', '1');
   location.replace(link.href);
   return true;
@@ -39,6 +41,7 @@ function enterPhone(data: { paired?: boolean; phone?: boolean }) {
 export default function RemoteChatPage() {
   useTheme();
   const [paired, setPaired] = useState<boolean | null>(null);
+  const [connectAvailable, setConnectAvailable] = useState(false);
   const [workspace, setWorkspace] = useState<RemoteWorkspaceGrant>();
   const [previewPort, setPreviewPort] = useState<number>();
   const browserLink = new URLSearchParams(window.location.hash.slice(1)).get('browser') === '1';
@@ -52,7 +55,8 @@ export default function RemoteChatPage() {
       const response = await api.get('/api/remote/session', { signal });
       if (!response.ok) throw new Error('无法连接原主机，请检查主机与网络连接。');
       const data = await response.json();
-      if (enterPhone(data)) return;
+      if (enterConnect(data)) return;
+      setConnectAvailable(data.phone === true);
       setPaired(data.paired === true);
       setWorkspace(data.workspace);
       setPreviewPort(data.previewPort);
@@ -82,7 +86,8 @@ export default function RemoteChatPage() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || '配对失败。');
       window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
-      if (enterPhone(data)) return;
+      if (enterConnect(data)) return;
+      setConnectAvailable(data.phone === true);
       setCode('');
       setPaired(true);
       setWorkspace(data.workspace);
@@ -106,7 +111,7 @@ export default function RemoteChatPage() {
       </header>
       <RemotePreview port={previewPort} />
     </main>;
-    return <RemoteWorkspace workspace={workspace} onLogout={logout} />;
+    return <RemoteWorkspace workspace={workspace} onLogout={logout} connectAvailable={connectAvailable} />;
   }
 
   return (
@@ -146,8 +151,12 @@ function restoreDelivery(id: string): MessageDelivery | null {
   return null;
 }
 
-function RemoteWorkspace({ onLogout, workspace }: { onLogout: () => Promise<void>; workspace?: RemoteWorkspaceGrant }) {
+function RemoteWorkspace({ onLogout, workspace, connectAvailable }: {
+  onLogout: () => Promise<void>; workspace?: RemoteWorkspaceGrant; connectAvailable: boolean;
+}) {
   const navigate = useNavigate();
+  const openFull = (id?: string) => navigate((id ? '/remote/chat/' + encodeURIComponent(id) : '/remote') +
+    (connectAvailable ? '?phone=0' : ''));
   const routeId = matchPath('/remote/chat/:id', useLocation().pathname)?.params.id ?? null;
   const narrow = useMediaQuery('(max-width: 699px)');
   const store = useSessions();
@@ -161,7 +170,7 @@ function RemoteWorkspace({ onLogout, workspace }: { onLogout: () => Promise<void
   const [error, setError] = useState('');
   const [syncing, setSyncing] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const [developmentOpen, setDevelopmentOpen] = useState(false);
+  const [developmentOpen, setDevelopmentOpen] = useState(() => !!workspace && new URLSearchParams(location.search).get('workspace') === '1');
   const showDevelopment = developmentOpen && !!workspace;
   const groupMode = currentSession?.kind === 'group';
   const researchMode = groupMode && currentSession.orchestration === 'research';
@@ -267,10 +276,12 @@ function RemoteWorkspace({ onLogout, workspace }: { onLogout: () => Promise<void
     <main className="flex h-dvh min-h-0 flex-col bg-[var(--tc-surface-content)] text-[var(--td-text-color-primary)]" data-remote-chat>
       {routeId && <RemoteAnswerSources key={routeId} sessionId={routeId} />}
       <header className="remote-workspace-top">
-        <img src={appLogo} width={24} height={24} alt="" />
+        {connectAvailable ? <a className="remote-return" href={location.pathname + '?phone=1'} title="返回 Clab Connect" aria-label="返回 Clab Connect">
+          <ArrowLeft size={16} aria-hidden="true" /><img src={appLogo} width={24} height={24} alt="" />
+        </a> : <img src={appLogo} width={24} height={24} alt="" />}
         <span className="remote-workspace-name">Clab</span>
         <span className="remote-host-mark"><span aria-hidden="true" />原主机</span>
-        <RemoteInbox onOpen={id => { setDevelopmentOpen(false); navigate('/remote/chat/' + encodeURIComponent(id)); }} />
+        <RemoteInbox onOpen={id => { setDevelopmentOpen(false); openFull(id); }} />
         {workspace && <button type="button" className="tc-btn-secondary" aria-pressed={showDevelopment}
           onClick={() => setDevelopmentOpen(value => !value)}>
           {showDevelopment ? <MessageCircle size={14} /> : <Monitor size={14} />}
@@ -311,7 +322,7 @@ function RemoteWorkspace({ onLogout, workspace }: { onLogout: () => Promise<void
                   data-remote-running={active || undefined}
                   disabled={loading} onClick={() => {
                     setDevelopmentOpen(false);
-                    navigate(`/remote/chat/${encodeURIComponent(session.id)}`);
+                    openFull(session.id);
                   }}
                   className={`tc-list-item remote-session-item${session.id === routeId ? ' is-active' : ''}`}>
                   {session.kind === 'group' ? <GroupAvatar members={groupAvatarMembersOf(session.agentIds, registry.getAgent)} />
@@ -333,7 +344,7 @@ function RemoteWorkspace({ onLogout, workspace }: { onLogout: () => Promise<void
           {currentSession?.id === routeId && currentSession ? <>
             <div className="remote-thread-heading">
               {narrow && <button type="button" className="tc-icon-btn remote-icon-control" aria-label="会话与任务" title="会话与任务" disabled={loading}
-                onClick={() => navigate('/remote')}><ArrowLeft size={20} aria-hidden="true" /></button>}
+                onClick={() => openFull()}><ArrowLeft size={20} aria-hidden="true" /></button>}
               <h1 className="min-w-0 flex-1 truncate" title={currentSession.title}>{currentSession.title || '会话'}</h1>
               {hostBusy && !researchMode && <span role="status" className="remote-run-label">运行中</span>}
               {researchMode && <GroupCollaborationPanel key={currentSession.id} sessionId={currentSession.id} groupTitle={currentSession.title} research={researchMode} showBook={false}
@@ -395,7 +406,7 @@ function RemoteWorkspace({ onLogout, workspace }: { onLogout: () => Promise<void
           </> : routeId ? (
             <>
             {narrow && <button type="button" className="tc-icon-btn remote-icon-control m-2 self-start" aria-label="会话与任务"
-              disabled={loading} onClick={() => navigate('/remote')}><ArrowLeft size={20} aria-hidden="true" /></button>}
+              disabled={loading} onClick={() => openFull()}><ArrowLeft size={20} aria-hidden="true" /></button>}
             <p className="m-auto px-4 py-6 text-body text-[var(--td-text-color-secondary)]">
               {sessionsLoadFailed ? '暂时无法读取原主机的会话，请返回会话列表刷新。'
                 : loaded ? '原主机上找不到这条会话' : '正在打开原会话…'}

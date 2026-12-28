@@ -205,6 +205,22 @@ try {
   assert.equal(decisionLog[0].id, requestId);
   assert.equal(decisionLog[0].decision.behavior, 'deny');
   assert.equal((await get('inbox')).approvals.length, 0);
+  const otherId = randomUUID();
+  recordPendingPermissionMeta({ sessionId: 'child', requestId: otherId, agentId: 'codex', toolName, at: Date.now() });
+  runHub.publish({ type: 'permission_request', runId, seq: 3, toolName, requestId: otherId, toolUseId: 'read-2',
+    input: { path: 'app/remote-marker.txt' } });
+  await permission.waitFor({ timeout: 5000 });
+  const answeredAt = Date.now();
+  const externalReply = await fetch(base + '/api/permission-response', {
+    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requestId: otherId, behavior: 'deny' }),
+  });
+  assert.equal(externalReply.status, 200);
+  await permission.waitFor({ state: 'hidden', timeout: 2000 });
+  const syncMs = Date.now() - answeredAt;
+  assert.ok(syncMs <= 2000, 'Desktop approval remained stale beyond 2 seconds');
+  assert.deepEqual(decisionLog.map(reply => reply.id), [requestId, otherId]);
+  console.log('PASS desktop inbox picked up external approval receipt in', syncMs, 'ms');
   setDelegationLink('child', 'recipient', null);
   const asking = askCaller({ fromSessionId: 'child', question: '继续哪个版本？', waitSeconds: 20 });
   const question = (await get('inbox')).items.find(item => item.kind === 'question');
@@ -227,7 +243,7 @@ try {
   assert.deepEqual(errors, []);
   console.log('PASS reload live approval, reject once, reply to exact child question, stale and duplicate protection, zero unsolicited turns');
 
-  runHub.publish({ type: 'run_end', runId, seq: 3 });
+  runHub.publish({ type: 'run_end', runId, seq: 4 });
   runHub.publish({ type: 'run_end', runId: 'caller-running', seq: 2 });
   let marked = false, resumed = false;
   await page.route('**/api/pull-request-watches', route => route.fulfill({ json: { items: marked ? [] : [

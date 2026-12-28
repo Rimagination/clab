@@ -33,6 +33,8 @@ interface Entry {
 }
 const commands: Partial<Record<QuickAction, [string, string]>> = {
   organize: ['整理会话', 'Organize chats'],
+  'task-board': ['任务看板', 'Task board'],
+  'chat-find': ['在会话中查找', 'Find in chat'], 'chat-files': ['会话文件', 'Chat files'],
   dispatch: ['派发任务', 'Dispatch task'], transfer: ['迁移会话与工作现场', 'Transfer chat and workspace'],
   'new-chat': ['新建会话', 'New chat'], reference: ['引用其他会话', 'Quote a chat'],
   workspace: ['打开工作区', 'Open workspace'], worktree: ['新建独立工作树', 'New isolated worktree'],

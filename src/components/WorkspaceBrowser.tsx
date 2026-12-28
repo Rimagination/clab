@@ -9,6 +9,7 @@ import {
   Globe,
   RotateCw,
   Send,
+  TextQuote,
   X,
 } from 'lucide-react';
 import {
@@ -35,6 +36,8 @@ import { formatDesignPickPrompt } from '../../shared/design-mode';
 import { isOverlayVisible, subscribeOverlay } from '../overlayGuard';
 import { copyText } from '../clipboard';
 import { CompactButton } from './CompactButton';
+import { pageQuote } from '../lib/workspace-quote';
+import { useTranslation } from '../i18n';
 
 /**
  * P2：工作区面板的「浏览器」标签。
@@ -107,16 +110,20 @@ function saveLastUrl(url: string): void {
 
 export function WorkspaceBrowser({
   isolated = false,
+  sessionId,
   onCloseLastTab,
   onSendFeedback,
   onInsertFeedback,
 }: {
   isolated?: boolean;
+  sessionId?: string;
   onCloseLastTab: () => void;
   onSendFeedback?: (prompt: string) => void | Promise<unknown>;
   onInsertFeedback?: (prompt: string) => void;
 }) {
   const available = hasBrowserView();
+  const en = useTranslation().locale === 'en';
+  const quoting = useRef(false);
   const [nav, setNav] = useState<BrowserNavState>(EMPTY);
   const [input, setInput] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
@@ -314,6 +321,23 @@ export function WorkspaceBrowser({
         if (action === 'close' && nav.tabs?.length === 1 && nav.activeTab === id) onCloseLastTab();
         else void changeTab(action, id);
       }}>
+        {sessionId && onInsertFeedback && <button type="button" data-browser-quote
+          className="tc-icon-btn size-8 shrink-0 disabled:opacity-40"
+          aria-label={en ? 'Quote current page' : '引用当前网页'}
+          title={en ? 'Add title and address to draft without query or fragment' : '将标题和网址加入草稿，去掉查询参数和片段'}
+          disabled={!pageLoaded || nav.loading || nav.workspaceId !== sessionId || !!nav.localFile}
+          onClick={async event => {
+            if (quoting.current) return;
+            const button = event.currentTarget;
+            quoting.current = true;
+            try {
+              const quote = pageQuote(nav, await getNavState(), sessionId, en);
+              if (!button.isConnected || button.disabled) return;
+              if (!quote) return setNotice(en ? 'The page changed or cannot be quoted. Check it again.' : '页面已变化或无法引用，请重新核对。');
+              onInsertFeedback(quote);
+              setNotice(en ? 'Added page to draft' : '网页已加入草稿');
+            } finally { quoting.current = false; }
+          }}><TextQuote size={16} aria-hidden="true" /></button>}
         <PageRecorder key={nav.activeTab} id={nav.activeTab} disabled={!pageLoaded && !nav.localFile}/>
       </BrowserTabs>}
       {/* 工具栏 */}
@@ -573,7 +597,7 @@ export function WorkspaceBrowser({
       <div
         ref={viewportRef}
         className="min-h-0 flex-1"
-        style={{ backgroundColor: '#ffffff' }}
+        style={{ backgroundColor: 'var(--td-bg-color-container)' }}
         data-browser-viewport
       />
 

@@ -30,7 +30,8 @@ import type { AgentEvent } from './types.js';
 // 待授权元数据登记（零依赖纯模块，见该文件头部的说明）。
 // permission_request 事件经过投影器的唯一收口点在这里记下 agentId+toolName，
 // 供 POST /api/permission-response 落「该 Agent 永久」授权时取用。
-import { recordPendingPermissionMeta } from './permissionMeta.js';
+import { closeRunPermissions, recordPendingPermissionMeta } from './permissionMeta.js';
+import type { PermissionMode } from '../../shared/types.js';
 // A228：输入摘要的敏感扫描。safety 是纯函数模块（正则表 + 无 IO），
 // 不会把脱机闸门拖进网络/磁盘——符合本文件「纯逻辑」的约束。
 import { scanSensitive } from '../extensions/safety.js';
@@ -101,6 +102,7 @@ const MAX_RAW_ENTRY_BYTES = 4096;
 
 export interface RunMeta {
   runId: string;
+  permissionMode?: PermissionMode;
   sessionId: string;
   messageId: string;
   agentId: string;
@@ -527,7 +529,8 @@ export class RunProjector {
         return out;
       }
 
-      case 'permission_request':
+      case 'permission_request': {
+        const permissionMode = ev.permissionMode ?? this.meta.permissionMode;
         this.observed.add('permission');
         // 「该 Agent 永久」的落库元数据：requestId → agentId + toolName。
         // agentId 用 meta 里那一份（投影器构造时由调用方按注册表填），
@@ -536,6 +539,7 @@ export class RunProjector {
         // 事件流过这里就没了，没有第二处能拿到 input。
         recordPendingPermissionMeta({
           requestId: ev.requestId,
+          runId: this.meta.runId,
           agentId: this.meta.agentId,
           toolName: ev.toolName,
           sessionId: this.meta.sessionId,
@@ -548,6 +552,7 @@ export class RunProjector {
           this.make({
             type: 'permission_request',
             requestId: ev.requestId,
+            ...(permissionMode && { permissionMode }),
             toolUseId: ev.toolUseId,
             toolName: ev.toolName,
             input: ev.input,
@@ -564,6 +569,7 @@ export class RunProjector {
             ...(typeof ev.expiresAt === 'number' ? { expiresAt: ev.expiresAt } : {}),
           }),
         ];
+      }
 
       case 'usage':
         // 用量不是块：由调用方（/api/chat）在 done 时并入 run_end。
@@ -719,6 +725,7 @@ export class RunProjector {
     closes: RunEvent[];
     end: RunEvent;
   } {
+    if (this.observed.has('permission')) closeRunPermissions(this.meta.runId);
     const closes: RunEvent[] = [];
     closes.push(...this.closeOpen(status === 'ok' ? 'done' : 'cancelled'));
 
