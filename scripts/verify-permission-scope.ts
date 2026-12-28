@@ -485,12 +485,14 @@ section('[E] 投影器：note 落成 NoteBlock，permission_request 登记落库
   ok(!!meta, '落库元数据已登记');
   runHub.create('run-1');
   runHub.publish(reqEvents[0]);
-  eq(runHub.replay('run-1', 0)?.length, 1, '重连保留尚未答复的审批');
+  // The prior note was already received. A cursor before that note takes the snapshot path.
+  const beforeApproval = reqEvents[0].seq - 1;
+  eq(runHub.replay('run-1', beforeApproval), reqEvents, '重连保留尚未答复的审批');
   recordPendingPermissionMeta({ ...meta!, toolName: 'Other' });
   eq(meta?.agentId, 'agent-x', 'agentId 来自投影器 meta（事件流本身，不是前端回传）');
   eq(meta?.toolName, 'Bash', 'toolName 来自事件');
   eq(takePendingPermissionMeta('pr-1')?.toolName, 'Bash', 'take 取走（至多消费一次）');
-  eq(runHub.replay('run-1', 0), [], '重连不再弹出已答复的审批');
+  eq(runHub.replay('run-1', beforeApproval), [], '重连不再弹出已答复的审批');
   eq(takePendingPermissionMeta('pr-1'), undefined, '再取为空（防重复落库）');
   let deliveries = 0;
   const deliver = () => { deliveries++; return 'agent-x'; };
