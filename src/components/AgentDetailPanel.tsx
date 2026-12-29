@@ -1,3 +1,4 @@
+import { PageShell, PageScroll, PageInner, PageTitle, PageBack } from './PageShell';
 import './agent-profile.css';
 import { contactAgentId } from '../../shared/shared-providers';
 import { subscribeCredentialChanges } from '../lib/credentialEvents';
@@ -5,7 +6,6 @@ import { AssistantHandoffButton } from './AssistantHandoff';
 import { findListedModel, modelName, uniqueCatalogModels } from '../modelPresentation';
 import {
   ChevronDown,
-  ChevronLeft,
   EyeOff,
   History,
   LoaderCircle,
@@ -28,6 +28,7 @@ import { StatusDot } from './StatusDot';
 import { AgentDetailSections, kindLabel } from './AgentDetailSections';
 import { AvatarCropDialog } from './AvatarCropDialog';
 import { LoginTerminalDialog } from './LoginTerminalDialog';
+import { AgentApiAccess } from './AgentApiAccess';
 import { ModelAvatar } from './ModelAvatar';
 import { ModelSelectPopup } from './ModelSelectPopup';
 import { removeAgentLogo, uploadAgentLogo } from '../avatarApi';
@@ -97,7 +98,8 @@ interface CardModels {
 function defaultOpenFolds(agent: RegisteredAgent, setupFocus?: { section: AgentSetupSection }): OpenFolds {
   const meta = agentStatusViewOf(agent);
   const entry = agentEntryAction(agent, meta.key);
-  const conn = entry !== 'chat' || agent.status.availability !== 'ready' || Boolean(setupFocus);
+  const conn = Boolean(setupFocus) || (!(entry === 'key' && agent.apiAccess) &&
+    (entry !== 'chat' || agent.status.availability !== 'ready'));
   return { conn, ident: false, cap: false, tech: false };
 }
 
@@ -129,7 +131,6 @@ export function AgentDetailPanel({
   const avail = agent.status.availability;
   const meta = agentStatusViewOf(agent);
   const entry = agentEntryAction(agent, meta.key);
-  const qoderLoginLabel = avail === 'unknown' ? 'contacts.connectQoder' : 'contacts.authorizeCli';
   const [editingName, setEditingName] = useState(false);
   const remark = useAgentRemarks()[agent.id];
   const canChat = entry === 'chat';
@@ -473,8 +474,7 @@ export function AgentDetailPanel({
             <button
               type="button"
               onClick={() => setConfirmDelete(true)}
-              className="flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{ color: 'var(--td-text-color-secondary)' }}
+              className="tc-btn-secondary"
               data-custom-delete
             >
               <Trash2 size={14} />
@@ -514,8 +514,7 @@ export function AgentDetailPanel({
             <button
               type="button"
               onClick={() => setConfirmHide(true)}
-              className="flex min-h-8 items-center gap-1.5 rounded-lg px-3 py-1.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{ color: 'var(--td-text-color-secondary)' }}
+              className="tc-btn-secondary"
               data-hide-agent
             >
               <EyeOff size={14} />
@@ -555,14 +554,7 @@ export function AgentDetailPanel({
   );
 
   return (
-    <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-      data-agent-detail-page
-      style={{
-        backgroundColor: 'var(--tc-surface-content)',
-        borderRadius: 'var(--tc-column-radius)',
-      }}
-    >
+    <PageShell data-agent-detail-page>
       <AvatarCropDialog
         file={cropFile}
         title={`更换 ${agent.name} 的 Logo`}
@@ -583,21 +575,11 @@ export function AgentDetailPanel({
           borderBottom: '1px solid var(--tc-divider)',
         }}
       >
-        <button
-          type="button"
-          onClick={onBack}
-          title={t('contacts.detailBack')}
-          aria-label={t('contacts.detailBack')}
-          data-detail-back
-          className="tc-icon-btn h-8 w-8"
-          style={{ color: 'var(--td-text-color-secondary)' }}
-        >
-          <ChevronLeft size={20} />
-        </button>
+        <PageBack label={t('contacts.detailBack')} onClick={onBack} data-detail-back />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div ref={detailColRef} className="profile-column mx-auto w-full max-w-[800px] px-4 pb-8 sm:px-6" data-agent-detail-col>
+      <PageScroll>
+        <PageInner innerRef={detailColRef} className="profile-column pb-8" data-agent-detail-col>
           <div data-profile-hero data-setup-first={setupFirst || undefined}>
             {/* Hero：大头像（点击换 Logo）+ 名称/厂商 + 状态行 + 简介 */}
             <div className="profile-heading">
@@ -638,9 +620,7 @@ export function AgentDetailPanel({
               </div>
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
-                  <h2 className="m-0 min-w-0 text-title-lg font-semibold [overflow-wrap:anywhere]" style={{ color: 'var(--td-text-color-primary)' }}>
-                    {remark || contactName(agent)}
-                  </h2>
+                  <PageTitle className="min-w-0 [overflow-wrap:anywhere]">{remark || contactName(agent)}</PageTitle>
                   <button type="button" className="tc-icon-btn size-8 self-center" title="修改备注" aria-label="修改备注"
                     onClick={() => setEditingName(true)}><PencilLine size={14} /></button>
                   {remark && <span className="text-secondary">{contactName(agent)}</span>}
@@ -688,7 +668,7 @@ export function AgentDetailPanel({
                   data-agent-open-login
                   onClick={() => setLoginAgent(agent)}
                 >
-                  {t(agent.id === 'qoder' ? qoderLoginLabel : 'contacts.login')}
+                  {t(agent.id === 'qoder' && avail === 'unknown' ? 'contacts.connectQoder' : 'login.account')}
                 </button>
               )}
               {agent.id !== 'mimo-desktop' && entry !== 'install' && !canChat && entry !== 'key' && !(entry === 'login' && agent.login) && (
@@ -702,6 +682,7 @@ export function AgentDetailPanel({
                 </button>
               )}
 
+              {entry !== 'install' && <AgentApiAccess key={agent.id} agent={agent} onSaved={onRequestRefresh} />}
               <div className="contents">
                 {entry !== 'install' && entry !== 'key' && <button
                   type="button"
@@ -902,8 +883,8 @@ export function AgentDetailPanel({
               {foldDefs.filter(f => f.key !== 'conn' || canChat).map(renderFold)}
             </div>
           </div>
-        </div>
-      </div>
+        </PageInner>
+      </PageScroll>
 
       {modelAnchor && modelInfo && (
         <ModelSelectPopup
@@ -960,6 +941,6 @@ export function AgentDetailPanel({
       {loginAgent && (
         <LoginTerminalDialog agent={loginAgent} onClose={() => setLoginAgent(null)} onStatusChanged={onRequestRefresh} />
       )}
-    </div>
+    </PageShell>
   );
 }

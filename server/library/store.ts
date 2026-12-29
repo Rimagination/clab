@@ -108,6 +108,19 @@ CREATE TABLE IF NOT EXISTS local_usage (
 );
 CREATE TRIGGER IF NOT EXISTS purge_local_usage AFTER DELETE ON conv
 BEGIN DELETE FROM local_usage WHERE conv_key=OLD.conv_key; END;
+-- A transcript's path is never taken from a request or from message text.
+CREATE TABLE IF NOT EXISTS acp_history_pending (
+  conv_key TEXT PRIMARY KEY, scope TEXT NOT NULL, updated INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS purge_acp_history AFTER DELETE ON conv
+BEGIN DELETE FROM acp_history_pending WHERE conv_key=OLD.conv_key; END;
+CREATE TABLE IF NOT EXISTS native_transcript (
+  native_key TEXT PRIMARY KEY, conv_key TEXT NOT NULL, filename TEXT NOT NULL,
+  version TEXT NOT NULL, last_role TEXT, pending INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS transcript_conv ON native_transcript(conv_key);
+CREATE TRIGGER IF NOT EXISTS purge_native_transcript AFTER DELETE ON conv
+BEGIN DELETE FROM native_transcript WHERE conv_key=OLD.conv_key; END;
 CREATE TABLE IF NOT EXISTS deleted_conversation (
   conv_key TEXT PRIMARY KEY
 );
@@ -280,6 +293,10 @@ function open(): DatabaseSync {
   // Older imports and manual archives both used archived=1. NULL preserves both
   // entry points for those rows until the user explicitly changes their status.
   ensureColumn(db, 'conv', 'local_only', 'local_only INTEGER');
+  // Keep the listing's account stamp after replay, including resume-only hosts.
+  ensureColumn(db, 'native_transcript', 'verified', 'verified INTEGER');
+  ensureColumn(db, 'acp_history_pending', 'replay', 'replay INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'acp_history_pending', 'origin', "origin TEXT NOT NULL DEFAULT 'provider'");
   ensureColumn(db, 'conv', 'pinned', 'pinned INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'conv', 'user_title', 'user_title TEXT');
   // 2026-11-27：引文/参考文献与版本元数据（老库原地升级，不重建论文）。

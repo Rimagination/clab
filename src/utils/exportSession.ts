@@ -270,7 +270,7 @@ export async function readLibraryConversationMarkdown(key: string, resolveName?:
   const res = await api.get(`/api/library/conversations/${encodeURIComponent(key)}`);
   if (!res.ok) throw new Error(`读取本机会话失败（HTTP ${res.status}）`);
   const { conversation, messages } = await res.json();
-  const title = conversation.title || '无标题会话';
+  const title = conversation.title || '未命名会话';
   const agent = conversationAgent(conversation.agent, conversation.source);
   const date = (value: number | null) => new Date(value ?? conversation.created_at ?? 0).toISOString();
   const rows: ExportMessageRow[] = messages.flatMap((message: { seq: number; role: string; content: string; ts: number | null }) =>

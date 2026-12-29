@@ -39,6 +39,7 @@ import { modelTagKind } from '../../shared/model-tag.js';
 import { makeProvenance, type Provenance } from '../../shared/provenance.js';
 import { findAgentExecutable, resolveAnyLaunchTarget, runCapture } from './probe.js';
 import { OPENCODE_CATALOG_SNAPSHOT } from './opencodeCatalogSnapshot.js';
+import { windowSize } from '../context-budget.js';
 import { readQoderRates } from './qoder-rates.js';
 import {
   hasPiConfigFiles,
@@ -59,6 +60,7 @@ export type ModelTag = '免费' | '限时免费' | '付费';
 
 /** 一条暴露给前端的模型 */
 export interface ModelOption {
+  contextWindow?: number;
   /** 完整引用，如 `opencode/glm-5.3-flash-free` */
   modelId: string;
   /** 官方显示名 */
@@ -126,6 +128,7 @@ export interface ReasoningLevel {
  * 少一个可选字段就会让推理档位在某一环悄悄丢掉（A62 的教训）。
  */
 export interface ModelDetail {
+  contextWindow?: number;
   name?: string;
   description?: string;
   multiplier?: string;
@@ -150,7 +153,7 @@ export interface CatalogEntry extends ModelDetail {
 export interface RawProviderModel {
   name?: string;
   cost?: { input?: number; output?: number };
-  limit?: { context?: number };
+  limit?: { context?: number; input?: number };
   modalities?: { input?: string[] };
   reasoning?: boolean;
   description?: string;
@@ -683,6 +686,7 @@ export function parseCodexModels(
       id: m.slug as string,
       name: m.display_name || (m.slug as string),
       description: describeCodexModel(m),
+      contextWindow: windowSize(m.context_window),
       ...(m.supported_reasoning_levels?.length === 0 ? { supportsReasoning: false } : {}),
       reasoning: codexReasoningOf(m),
     }));
@@ -782,7 +786,10 @@ export function parsePiModels(stdout: string): CatalogEntry[] {
     if (context) bits.push(`上下文 ${context}`);
     if (maxOut) bits.push(`输出 ${maxOut}`);
     if (/^yes$/i.test((thinking ?? '').trim())) bits.push('支持思考');
-    out.push({ id, name: model, ...(bits.length ? { description: bits.join('，') } : {}),
+    const size = /^(\d+(?:\.\d+)?)([km]?)$/i.exec(context ?? '');
+    const scale = size?.[2].toLowerCase();
+    const contextWindow = size && windowSize(Number(size[1]) * (scale === 'm' ? 1000000 : scale === 'k' ? 1000 : 1));
+    out.push({ id, name: model, ...(contextWindow ? { contextWindow } : {}), ...(bits.length ? { description: bits.join('，') } : {}),
       ...(/^no$/i.test(thinking?.trim() ?? '') ? { supportsReasoning: false } : {}) });
   }
   return out;
@@ -1192,6 +1199,7 @@ async function enumerateSource(agentId: string, src: CatalogSource, probeList?: 
     detail[e.id] = {
       name: e.name,
       description: e.description,
+      contextWindow: e.contextWindow,
       ...(multiplier ? { multiplier } : {}),
       ...(e.supportsReasoning === false ? { supportsReasoning: false } : {}),
       reasoning: e.reasoning,
@@ -1420,7 +1428,7 @@ async function catalogForAgent(id: string, force = false, probeList?: string): P
   const hit = await readSource(id, probeList);
   const base = state ?? cached;
   if (!hit && base?.agents[id] && !stalePi) return base;
-  const providers = base?.providers ?? { opencode: OPENCODE_CATALOG_SNAPSHOT };
+  const providers: CatalogState['providers'] = base?.providers ?? { opencode: OPENCODE_CATALOG_SNAPSHOT };
   const refs = hit?.refs.length ? hit.refs : CATALOG_SOURCES[id].fallbackProviders.flatMap(p =>
     Object.keys(providers[p] ?? {}).map(name => p + '/' + name));
   const defaults = { ...base?.defaults };
@@ -1468,6 +1476,18 @@ export function getCachedDefaultModelForAgent(agentId: string): string | undefin
     if (declared) return declared;
   }
   return state?.defaults?.[agentId] ?? readDiskCache({ allowStale: true })?.defaults?.[agentId];
+}
+
+// Never run discovery or infer limits from a display name on the send path.
+export function cachedContextWindow(agent: string, model?: string | null) {
+  const id = model || state?.defaults?.[agent];
+  if (!id || !state?.agents[agent]?.includes(id)) return;
+  const detail = state.details?.[agent]?.[id];
+  if (detail?.contextWindow) return windowSize(detail.contextWindow);
+  if (agent !== 'opencode') return;
+  const slash = id.indexOf('/');
+  const limit = state.providers[id.slice(0, slash)]?.[id.slice(slash + 1)]?.limit;
+  return windowSize(limit?.context, limit?.input);
 }
 
 /**

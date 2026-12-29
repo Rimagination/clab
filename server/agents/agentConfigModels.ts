@@ -162,7 +162,7 @@ export function readZcodeModels(): AgentConfigModels | null {
   const models: ModelOption[] = [{
     modelId: ZCODE_NATIVE_MODEL,
     name: '跟随 ZCode 设置',
-    description: '使用 ZCode 自己当前选择的模型、账号或 API Key 设置',
+    description: '使用 ZCode 自己当前选择的模型、账号或 API 密钥设置',
     provider: 'native',
     providerName: 'ZCode',
   }];

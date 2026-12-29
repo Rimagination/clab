@@ -21,8 +21,9 @@
  * 一条接入声明 = 启动命令 + 参数模板 + 输入/输出方式：
  *   - 命令：PATH 里的名字或完整路径。进程**不经过 shell** 拉起（cli.ts 同款），
  *     所以路径带空格也安全；
- *   - 参数：一个字符串数组，支持三个占位符 —— `{prompt}`（用户输入）、
+ *   - 参数：一个字符串数组，支持占位符 —— `{prompt}`（用户输入）、
  *     `{cwd}`（会话工作目录）、`{model}`（模型名，填了才认模型参数）。
+ *     JSONL 可声明独立的 {sessionId} 参数行，仅续接时展开。
  *     没写 `{prompt}` 且不走 stdin 时，prompt 追加为最后一个参数；
  *   - 输入方式：argv（默认）或 stdin（prompt 写进标准输入后立即 EOF）；
  *   - 输出协议：`text`（整段 stdout 即回答）或 `jsonl`（每行一个 JSON 事件，
@@ -42,6 +43,7 @@ import { spawn } from 'node:child_process';
 import { dataDirPath } from '../paths.js';
 import type { AgentCapability } from './types.js';
 import type { SendContext } from './types.js';
+import { safeCliSessionId } from './session-capabilities.js';
 import type { AgentDefinition } from './definitions.js';
 import type { AgentEvent } from './types.js';
 import { findExecutable, userAgentBinDirs } from './probe.js';
@@ -71,6 +73,9 @@ const STORE_PATH = path.join(dataDirPath, 'custom-cli-agents.json');
 
 const MAX_NAME_LEN = 20;
 const MAX_COMMAND_LEN = 260;
+// A single optional line expands to argv entries only on a confirmed resume.
+// Do not infer that the argument preceding a placeholder is an option.
+const resumeArg = /^(?:(--?[a-zA-Z][\w-]*)([ =]))?\{sessionId\}$/;
 const MAX_ARGS = 64;
 const MAX_ARG_LEN = 2000;
 
@@ -140,8 +145,9 @@ export function normalizeCustomCliInput(raw: unknown): NormalizeCliResult {
   if (args.some(a => /[\r\n]/.test(a))) {
     return { ok: false, error: '参数不能包含换行（每行一个参数）' };
   }
-  if (!stdin && !args.some(a => a.includes('{prompt}'))) {
-    // 不是错误：没写占位符就追加为末位参数。这里只做形状归一。
+  const resume = args.filter(arg => arg.includes('{sessionId}'));
+  if (resume.length && (protocol !== 'jsonl' || resume.length > 1 || !resumeArg.test(resume[0]))) {
+    return { ok: false, error: '续接需要 JSONL 输出。请单独写一行 --resume {sessionId}，按实际命令替换参数名。' };
   }
   return { ok: true, value: { name, command, args, stdin, protocol, capabilities: caps } };
 }
@@ -365,11 +371,19 @@ export function trialCustomCli(
 export function buildCustomCliArgs(
   spec: Pick<CustomCliSpec, 'args' | 'stdin'>,
   prompt: string,
-  ctx: Pick<SendContext, 'cwd' | 'model'>
+  ctx: Pick<SendContext, 'cwd' | 'model' | 'resumeToken'>
 ): string[] {
   const out: string[] = [];
   let placed = false;
   for (const template of spec.args) {
+    const resume = resumeArg.exec(template);
+    if (resume) {
+      if (!ctx.resumeToken) continue;
+      if (!safeCliSessionId(ctx.resumeToken)) throw new Error('无效的原生会话编号。');
+      if (resume[2] === ' ') out.push(resume[1]);
+      out.push(resume[2] === '=' ? resume[1] + '=' + ctx.resumeToken : ctx.resumeToken);
+      continue;
+    }
     let arg = template;
     if (arg.includes('{prompt}')) {
       arg = arg.split('{prompt}').join(prompt);
@@ -454,7 +468,9 @@ export function mapCustomCliLine(obj: unknown, seq: { toolCount: number }): Agen
  */
 export function customCliSpecToDefinition(spec: CustomCliSpec): AgentDefinition {
   const jsonl = spec.protocol === 'jsonl';
+  const resumes = jsonl && spec.args.some(arg => resumeArg.test(arg));
   return {
+    localHistory: { binding: JSON.stringify([spec.command, spec.args, spec.stdin, spec.protocol]) },
     descriptor: {
       id: spec.id,
       name: spec.name,
@@ -482,12 +498,11 @@ export function customCliSpecToDefinition(spec: CustomCliSpec): AgentDefinition 
               const seq = { toolCount: 0 };
               return (obj: unknown) => mapCustomCliLine(obj, seq);
             },
-            extractResumeToken: (obj: unknown) => {
+            extractResumeToken: !resumes ? undefined : (obj: unknown) => {
               if (obj === null || typeof obj !== 'object') return null;
               const o = obj as Record<string, unknown>;
-              if (o.type === 'session' && typeof o.id === 'string') return o.id;
-              if (typeof o.sessionId === 'string' && o.type === undefined) return o.sessionId;
-              return null;
+              const id = o.type === 'session' ? o.id ?? o.sessionId : o.type === undefined ? o.sessionId : undefined;
+              return typeof id === 'string' && safeCliSessionId(id) ? id : null;
             },
           }
         : {}),

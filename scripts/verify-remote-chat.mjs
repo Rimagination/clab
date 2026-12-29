@@ -389,14 +389,14 @@ try {
   await resultA.getByRole('button', { name: '标为达标', exact: true }).click();
   await resultB.getByRole('button', { name: '标为未达标', exact: true }).click();
   await lab.getByRole('textbox', { name: '适用条件和经验' }).fill('Keep GPT on evidence review for these tasks.');
-  await lab.getByRole('button', { name: '写入群记忆' }).click();
-  await lab.getByText('已写入群记忆：组合 A').waitFor();
+  await lab.getByRole('button', { name: '追加到协作指令' }).click();
+  await lab.getByText('已追加到协作指令：组合 A').waitFor();
   const learned = db.getSession('original-research').group_memory;
   assert.match(learned, /Pilot lab memory held constant[\s\S]*2\/2 项达标[\s\S]*Keep GPT/);
   await page.reload();
   await page.getByRole('button', { name: '智能体协作', exact: true }).click();
   await lab.getByRole('button', { name: '对照结果' }).click();
-  await lab.getByText('已写入群记忆：组合 A').waitFor();
+  await lab.getByText('已追加到协作指令：组合 A').waitFor();
   await lab.getByRole('button', { name: '关闭智能体协作' }).click();
   await composer.fill('Pilot research fixture follow-up.');
   await page.getByRole('button', { name: '发送' }).click();

@@ -13,19 +13,18 @@ const DIMENSION_LABELS: Record<UsageDimension, MessageKey> = {
   model: 'insights.usage.model', modelProvider: 'insights.usage.modelProvider',
   provider: 'insights.usage.provider', agent: 'insights.usage.agent',
 };
-const SERIES_COLORS = ['#8064ce', '#358e87', '#547fc0', '#cc8052', '#b35f9d', '#82909f'];
-const LEADING_GROUPS = SERIES_COLORS.length - 1;
+const LEADING_GROUPS = 5;
 type PlotKind = 'bar' | 'line';
 type Series = { id: string; name: string; color: string; values: (number | null)[] };
 
 function groupColor(index: number) {
-  return SERIES_COLORS[Math.min(index, LEADING_GROUPS)];
+  return '--tc-chart-' + (Math.min(index, LEADING_GROUPS) + 1);
 }
 
 function selectionSeries(groups: UsageBreakdown[], metric: UsageMetric, nameOf: (group: UsageBreakdown) => string,
   other: string, bucketCount: number): Series[] {
   const withValue = groups.filter(group => group.summary.metrics[metric].value !== null);
-  const shown = withValue.length <= SERIES_COLORS.length ? withValue : withValue.slice(0, LEADING_GROUPS);
+  const shown = withValue.length <= LEADING_GROUPS + 1 ? withValue : withValue.slice(0, LEADING_GROUPS);
   const series = shown.map(group => ({
     id: group.id, name: nameOf(group), color: groupColor(groups.indexOf(group)),
     values: group.buckets.map(bucket => bucket?.[metric].value ?? null),
@@ -95,6 +94,9 @@ function UsagePlot({ starts, stepMs, series, kind, metric, format }: {
       canvas.height = Math.round(height * ratio);
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.clearRect(0, 0, width, height);
+      // Canvas cannot resolve CSS variables in fillStyle or repaint on theme changes.
+      const style = getComputedStyle(canvas);
+      const colors = series.map(item => style.getPropertyValue(item.color).trim());
       const band = width / starts.length;
       const top = 5;
       const scale = (height - top) / max;
@@ -108,16 +110,16 @@ function UsagePlot({ starts, stepMs, series, kind, metric, format }: {
             if (value == null || value <= 0) continue;
             const x = (step + .5) * band - blockWidth / 2 + (stacked ? 0 : widthPerGroup * groupIndex);
             const bar = value * scale;
-            ctx.fillStyle = item.color;
+            ctx.fillStyle = colors[groupIndex];
             ctx.fillRect(x, (stacked ? base : height) - bar, widthPerGroup, bar);
             if (stacked) base -= bar;
           }
         }
         return;
       }
-      for (const item of series) {
+      for (const [groupIndex, item] of series.entries()) {
         let continues = false;
-        ctx.strokeStyle = ctx.fillStyle = item.color;
+        ctx.strokeStyle = ctx.fillStyle = colors[groupIndex];
         ctx.lineWidth = 2;
         ctx.beginPath();
         item.values.forEach((value, step) => {
@@ -139,7 +141,9 @@ function UsagePlot({ starts, stepMs, series, kind, metric, format }: {
     }
     const observer = new ResizeObserver(([entry]) => draw(entry.contentRect.width, entry.contentRect.height));
     observer.observe(canvas);
-    return () => observer.disconnect();
+    const theme = new MutationObserver(() => draw(canvas.clientWidth, canvas.clientHeight));
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-accent-preset', 'theme-mode'] });
+    return () => { observer.disconnect(); theme.disconnect(); };
   }, [starts, series, max, kind, stacked]);
 
   return <div className="usage-chart" data-usage-plot={kind}>
@@ -166,7 +170,7 @@ function UsagePlot({ starts, stepMs, series, kind, metric, format }: {
       {index !== null && <div className="usage-chart-tooltip" style={{ left: `${(index + .5) / starts.length * 100}%` }}
         data-half={index >= starts.length / 2 ? 'end' : 'start'} aria-hidden="true">
         <strong>{dates.format(starts[index])}</strong>
-        {tooltip.length ? tooltip.map(item => <div key={item.id}><span>{item.name}</span>
+        {tooltip.length ? tooltip.map(item => <div key={item.id}><i style={{ background: 'var(' + item.color + ')' }}/><span>{item.name}</span>
           <b>{format(metric, item.value)}</b></div>) : <span>{t('insights.usage.missing')}</span>}
       </div>}
     </div>
@@ -274,7 +278,7 @@ export function UsageAnalytics({ data, dimension, selectedGroup, onDimension, on
             {metric === 'traffic' ? t('insights.usage.trafficScope')
               : isUsageAverage(metric) ? t('insights.usage.averageScope') : amount(summary.metrics[metric])}
             {series.some(item => item.id === 'other') && <span className="usage-other-key">
-              <i style={{ background: groupColor(LEADING_GROUPS) }} />{t('insights.usage.otherGroups')}</span>}
+              <i style={{ background: 'var(' + groupColor(LEADING_GROUPS) + ')' }} />{t('insights.usage.otherGroups')}</span>}
           </div>
         </div>
         <div className="usage-breakdown">
@@ -297,9 +301,9 @@ export function UsageAnalytics({ data, dimension, selectedGroup, onDimension, on
               return <li key={group.id}><button type="button" className="usage-breakdown-row" title={name}
                 onClick={() => onGroup(group.id)} disabled={data.dimension !== dimension} aria-pressed={selectedGroup === group.id}
                 aria-controls="usage-request-list" data-usage-group={group.id}>
-                <span className="usage-breakdown-label"><i style={{ background: groupColor(i) }} />
+                <span className="usage-breakdown-label"><i style={{ background: 'var(' + groupColor(i) + ')' }} />
                   <strong>{name}</strong><b>{format(metric, value)}</b></span>
-                {share !== null && <span className="usage-ratio" aria-hidden="true"><span style={{ width: `${share}%`, background: groupColor(i) }} /></span>}
+                {share !== null && <span className="usage-ratio" aria-hidden="true"><span style={{ width: `${share}%`, background: 'var(' + groupColor(i) + ')' }} /></span>}
                 {secondary.length > 0 && <span className="usage-breakdown-detail">{secondary.map(detail => <span key={detail}>{detail}</span>)}</span>}
               </button></li>;
             })}

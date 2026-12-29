@@ -10,6 +10,7 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
+import { checkSubpages } from './lib/verify-subpages.mjs';
 import { chromium } from 'playwright-core';
 
 const DIST = join(process.cwd(), 'dist');
@@ -39,10 +40,61 @@ const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
 await ctx.route('**/api/**', route => {
   const url = route.request().url();
   const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
+  if (new URL(url).pathname === '/api/agents/custom') return json({ agents: [] });
   if (/\/api\/agents/.test(url)) return json({ agents: AGENTS });
   if (/\/api\/models/.test(url)) return json({ models: [{ modelId: 'm', name: 'M' }] });
   if (/\/api\/sessions\/[^/]+$/.test(url)) return json({ messages: MESSAGES });
   if (/\/api\/sessions/.test(url)) return json({ sessions: SESSIONS });
+  const path = new URL(url).pathname;
+  if (path === '/api/attention' || path === '/api/schedules/attention') return json({ items: [] });
+  if (path === '/api/workbench/inbox') return json({ items: [], approvals: [], history: [] });
+  if (path === '/api/metrics/activity') return json({
+    days: Array.from({ length: 84 }, (_, i) => ({
+      date: new Date(Date.UTC(2026, 0, 5 + i)).toISOString().slice(0, 10),
+      userMessages: i % 6, completedRuns: i % 4, activeSessions: i % 3,
+    })),
+  });
+  if (path === '/api/metrics/quotas') return json({ groups: [] });
+  if (path === '/api/metrics/usage') return json({ requests: [], total: 0, channels: [], models: [] });
+  if (path === '/api/extensions') return json({
+    stats: { skillCount: 1, mcpCount: 1, blockedCount: 0, duplicateCount: 1, conflictCount: 0 },
+    items: [{ kind: 'mcp', name: 'demo', description: '示例服务', enabled: true, sources: [],
+      sourceCount: 0, targetCount: 0, distributable: false }, { kind: 'skill', name: 'demo', description: '示例技能', enabled: true,
+      sources: ['codex', 'claude'].map(agentId => ({ agentId, path: 'demo', contentHash: 'test', seenAt: null })),
+      sourceCount: 2, targetCount: 0, distributable: false }],
+  });
+  const detail = path.match(/^\/api\/extensions\/(skill|mcp)\/demo$/);
+  if (detail) return json({
+    item: { id: detail[1] + ':demo', revision: 1, kind: detail[1], name: 'demo', title: '示例扩展', enabled: true,
+      body: '# 示例技能', configJson: '{"command":"demo"}', description: '用于界面检查', sourceCount: 0, targetCount: 0 },
+    targets: [], sources: [],
+  });
+  if (path === '/api/library/papers/test') return json({
+    paper: { title: '示例论文', year: 2026, summary: '论文摘要', doi: '10.0000/example' }, spans: [],
+  });
+  if (path === '/api/library/conversations/demo') return json({
+    conversation: { title: '历史会话', message_count: 1, source: 'codex', source_id: 'demo' },
+    messages: [{ seq: 1, role: 'user', content: '历史消息', ts: null, author: null }],
+  });
+  if (path === '/api/library/stats') return json({ projects: [{ project_dir: 'D:/demo' }] });
+  if (path === '/api/memory/project') return json({ payload: { approved_memories: [{ text: '项目说明' }] } });
+  if (path === '/api/memory/local-agents') return json({ documents: [{ source: 'Codex', name: 'AGENTS.md', text: '项目说明' }] });
+  if (path === '/api/shared-providers') return json({ providers: [], bindings: {} });
+  if (path === '/api/remote-access/hosted') return json({ configured: false, online: false, origin: '', devices: [] });
+  if (path === '/api/remote-access/ssh-hosts') return json({ hosts: [] });
+  if (path === '/api/remote-access') return json({ enabled: false, running: false, origin: '', devices: [] });
+  if (path === '/api/im/wechat/models') {
+    const model = { agentId: 'wb', label: 'WB' };
+    return json({ default: model, options: [model], followsDefault: true });
+  }
+  if (path === '/api/im/wechat') return json({ connected: false });
+  if (path === '/api/kb/status') return json({ chunkCount: 0, sessionCount: 0, sizeBytes: 0, disabledSessions: [], policy: {} });
+  if (path === '/api/kb/tool-policy') return json({ agents: [], maxPerTurn: 3 });
+  if (path === '/api/knowledge/onenote/sections') return json({ sections: [] });
+  if (path === '/api/knowledge/feishu/status') return json({ desktop: false, state: {} });
+  if (path === '/api/knowledge/sources') return json({ sources: [] });
+  if (path === '/api/extensions/installs') return json({ installs: [] });
+  if (path === '/api/runs/active') return json({ runs: [] });
   return json({});
 });
 
@@ -124,6 +176,10 @@ const sample = () => page.evaluate(() => {
     return h >= 195 && h <= 265 && s > 0.15;
   };
   const PROPS = ['backgroundColor', 'color', 'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor'];
+  // Only data marks may use chart colors. Labels, borders and controls stay neutral.
+  const chartFill = '.cm-chart i, .cm-band > span, .cm-legend i, .usage-track > span, .usage-ratio > span, ' +
+    '.usage-breakdown-label i, .usage-other-key i, .usage-chart-tooltip i, .tc-answer-chart-bar, [data-activity-date]';
+  const chartMeter = '.quota-remaining[data-severity="normal"] .quota-meter';
   for (const el of document.querySelectorAll('body *')) {
     const cs = getComputedStyle(el);
     const label = `${el.tagName.toLowerCase()}${el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`;
@@ -131,12 +187,15 @@ const sample = () => page.evaluate(() => {
       const val = cs[prop];
       if (!val || !val.includes('rgb')) continue;
       const hit = toRgb(val).find(c => c.a > 0.02 && blueEnough(c));
+      if (hit && prop === 'backgroundColor' && el.matches(chartFill)) continue;
+      if (hit && el.matches(chartMeter + ', ' + chartMeter + ' > span')) continue;
       if (hit) blueHits.push(`${label} ${prop}=${val}`);
     }
     for (const prop of ['backgroundImage', 'boxShadow']) {
       const val = cs[prop];
       if (!val || !val.includes('rgb')) continue;
       const hit = toRgb(val).find(c => c.a > 0.02 && blueEnough(c));
+      if (hit && prop === 'backgroundImage' && el.matches('.work-activity-legend i')) continue;
       if (hit) blueHits.push(`${label} ${prop} 含蓝 ${hit.r},${hit.g},${hit.b}`);
     }
   }
@@ -344,6 +403,82 @@ const checks = [
     ];
   }),
 ];
+
+// 覆盖真实路由和样式级联。交叉检查明暗、透明模式与两档容器宽度。
+const panel = await ctx.newPage();
+try {
+  for (const [path, selector] of [
+    ['/attention', '[data-attention-inbox]'],
+    ['/extensions', '[data-ext-panel]'],
+    ['/insights', '[data-insights-detail]'],
+    ['/memory?view=govern:active', '[data-memory-detail]'],
+  ]) {
+    await panel.goto(base + path, { waitUntil: 'domcontentloaded' });
+    await panel.addStyleTag({ content: '* { transition: none !important; animation: none !important; }' });
+    const root = panel.locator(selector);
+    await root.locator('.tc-page-title').first().waitFor({ timeout: 8000 });
+    if (path === '/extensions') await root.locator('[data-ext-row]').first().waitFor({ timeout: 5000 });
+    for (const width of [1280, 460, 390]) {
+      await panel.setViewportSize({ width, height: 800 });
+      await panel.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+      for (const darkMode of [false, true]) for (const glass of [false, true]) {
+        const errors = await root.evaluate((shell, { darkMode, narrow, glass }) => {
+          const html = document.documentElement;
+          html.classList.toggle('dark', darkMode);
+          html.dataset.clabGlass = glass ? '1' : '0';
+          const probe = document.createElement('span');
+          probe.style.cssText = 'position:absolute;visibility:hidden;background:var(--tc-surface-content);' +
+            'border-radius:var(--tc-column-radius);font-size:var(--text-page);font-weight:var(--tc-fw-bold)';
+          html.append(probe);
+          const expected = getComputedStyle(probe);
+          const actual = getComputedStyle(shell);
+          const errors = [];
+          const check = (pass, message) => { if (!pass) errors.push(message); };
+          check(shell.clientWidth > 0 && shell.clientHeight > 0 && shell.matches('.tc-page-shell'), '主区不可见');
+          check(actual.backgroundColor === expected.backgroundColor, '内容背景 ' + actual.backgroundColor);
+          check(actual.borderRadius === expected.borderRadius, '栏目圆角 ' + actual.borderRadius);
+          const title = getComputedStyle(shell.querySelector('.tc-page-title'));
+          check(title.fontSize === expected.fontSize && title.fontWeight === expected.fontWeight, '标题 ' + title.fontSize);
+          for (const button of shell.querySelectorAll('button.tc-icon-btn')) {
+            check(button.title.trim() && button.getAttribute('aria-label')?.trim(), '图标按钮缺少可访问名称或悬停提示');
+          }
+          const gutter = shell.clientWidth <= 640 ? '16px' : '24px';
+          check(narrow === (shell.clientWidth <= 640), '未覆盖目标容器宽度');
+          const blocks = shell.querySelectorAll('.tc-page-inner');
+          check(blocks.length > 0, '缺少内容区');
+          for (const block of blocks) {
+            const style = getComputedStyle(block);
+            check(style.paddingLeft === gutter && style.paddingRight === gutter, '内容边距 ' + style.paddingLeft);
+            check(block.scrollWidth <= block.clientWidth + 1, '内容横向溢出');
+          }
+          if (shell.hasAttribute('data-ext-panel')) {
+            const tools = shell.querySelector('.ext-tools');
+            const card = shell.querySelector('[data-ext-row]');
+            const style = getComputedStyle(tools);
+            const bounds = tools.getBoundingClientRect();
+            const pad = narrow ? 12 : 16;
+            check(style.borderRadius === '12px' && style.borderRadius === getComputedStyle(card).borderRadius, '工具卡圆角');
+            check(style.paddingLeft === pad + 'px' && style.paddingRight === pad + 'px', '工具卡边距');
+            check(Math.abs(card.getBoundingClientRect().left - bounds.left) < 1, '工具卡与列表未对齐');
+            for (const el of tools.querySelectorAll('button, input, h1')) {
+              const rect = el.getBoundingClientRect();
+              if (rect.width) check(rect.left >= bounds.left + pad - 1 && rect.right <= bounds.right - pad + 1,
+                '工具卡控件贴边 ' + (el.getAttribute('aria-label') || el.textContent));
+            }
+          }
+          probe.remove();
+          return errors.join('，');
+        }, { darkMode, glass, narrow: width < 640 });
+        checks.push([path + ' ' + width + (darkMode ? ' 深色' : ' 浅色') + (glass ? ' 透明' : ''), errors, '']);
+      }
+    }
+    await panel.setViewportSize({ width: 1280, height: 800 });
+  }
+} finally {
+  await panel.close();
+}
+
+await checkSubpages(ctx, base, checks);
 
 let fail = 0;
 console.log('\n令牌断言：');

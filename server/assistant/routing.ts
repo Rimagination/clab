@@ -1,5 +1,7 @@
 import { assistantPermission, memberApiAllowed, memberBlock, memberBlockReason } from '../../shared/assistant-routing.js';
 import { isContinueRequest } from '../../shared/conversation-continue.js';
+import { explicitRecall } from '../context-policy.js';
+import { asksForProgress } from '../context-scheduler.js';
 import { runHub } from '../run-hub.js';
 import type { PermissionMode } from '../../shared/types.js';
 import { getSession } from '../db.js';
@@ -141,21 +143,25 @@ export function rankMembers(p: AssistantPolicy, rows: Member[], fixed: string,
 // with the controller instead of passing private chat history to a new agent.
 function needsConversation(text: string) {
   const input = text.trim();
-  if (isContinueRequest(input)) return true;
+  if (isContinueRequest(input) || explicitRecall(input) || asksForProgress(input)) return true;
   // Short replies without an independent task are not a reason to switch agents.
   if (input.length <= 80 && taskNeeds(input).length === 0) return true;
   return /刚才|刚刚|上一[轮条次步]|上面说|前面说|你说的|按你|接着|不记得|还记得|忘了|那个问题|这件事|这个问题|按原计划|之前的|继续处理|^(?:那就|请|帮我|直接)*修复一下|\b(?:previous|as discussed|that query)\b/i.test(input.slice(0, 200));
+}
+
+export function addressedMember(text: string) {
+  // Only an explicit leading address is a binding choice. Discussing an
+  // agent in the body of a question must not redirect the conversation.
+  const target=text.match(/^\s*(?:[@＠]|(?:请)?(?:交给|派给|让|使用|用)\s*)([a-z][\w-]*)(?:\s+Code\b)?(?=$|[\s,，:：]|[\u4e00-\u9fff])/i)?.[1]?.toLowerCase();
+  const named=target && registry.list().find(a=>a.id===target || a.name.toLowerCase()===target);
+  return named ? named.id : /^\s*[@＠]/.test(text) ? target : undefined;
 }
 
 export async function routeAssistant(text:string, sessionMode:string, required?:string, callerSession?:string) {
   const policy=currentPolicy();
   if (!policy?.auto) return;
   const permission=assistantPermission(sessionMode);
-  // Only an explicit leading address is a binding choice. Discussing an
-  // agent in the body of a question must not redirect the conversation.
-  const target=text.match(/^\s*(?:@|(?:请)?(?:交给|派给|让|使用|用)\s*)([a-z][\w-]*)(?:\s+Code\b)?(?=$|[\s,，:：]|[\u4e00-\u9fff])/i)?.[1]?.toLowerCase();
-  const named=target && registry.list().find(a=>a.id===target || a.name.toLowerCase()===target);
-  const addressed=named ? named.id : /^\s*@/.test(text) ? target : undefined;
+  const addressed=addressedMember(text);
   const fixed=fixedAgent();
   if (required && addressed && required!==addressed)
     return {policy,permission,fixed,choice:undefined,denied:'当前上下文需要留在原会话，无法转给指定成员'};

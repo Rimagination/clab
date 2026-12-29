@@ -250,7 +250,7 @@ export const MATRIX_STATES: readonly MatrixStateMeta[] = [
     rank: 2,
     available: false,
     tone: 'warn',
-    hint: '这份正文命中敏感内容、没有落库，所以不会注入给该 Agent；它自己目录里本来有的话仍可用',
+    hint: '正文含敏感内容，未保存。Clab 不会将它注入给该 Agent。该 Agent 仍可使用自己目录中已有的版本。',
   },
   {
     state: 'planned',

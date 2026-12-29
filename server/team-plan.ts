@@ -31,7 +31,7 @@ export interface TeamEvent {
   accepted?: boolean;
 }
 
-const capabilities = ['chat', 'code', 'tools', 'write', 'image', 'search'] as const;
+const capabilities = ['chat', 'code', 'tools', 'write', 'image', 'video', 'search'] as const;
 const key = (value: string) => value.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
 const symbol = /^[a-zA-Z0-9_-]{1,48}$/;
 const text = (value: unknown, limit: number) =>

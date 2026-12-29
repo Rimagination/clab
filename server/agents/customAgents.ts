@@ -286,7 +286,7 @@ export function customSpecToDefinition(spec: CustomAgentSpec): AgentDefinition {
     defaultModel: first,
     credential: {
       keyEnv: [keyEnv],
-      hint: '创建时填写的 API Key，可在「设置 → API 服务商」中更换',
+      hint: '创建时填写的 API 密钥，可在「设置 → API 服务商」中更换',
     },
   };
 }

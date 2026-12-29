@@ -89,7 +89,10 @@ export function SshHostsPanel() {
   return <details className="border-t border-[var(--tc-edge)] pt-2 text-body" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary data-ssh-hosts-summary className="flex min-h-8 cursor-pointer items-center py-1 font-medium">{t('sshHosts.title')}</summary>
     {open && <div className="mt-2 space-y-3">
-      <p className="text-caption text-[var(--td-text-color-secondary)]">{t('sshHosts.description')} {t('sshHosts.hint')}</p>
+      <div className="space-y-1 text-caption text-[var(--td-text-color-secondary)]">
+        <p>{t('sshHosts.description')}</p>
+        <p>{t('sshHosts.hint')}</p>
+      </div>
       {error && <p role="alert" className="whitespace-pre-wrap break-words text-caption text-[var(--td-error-color)]">{error}</p>}
       <ul className="space-y-2">
         {hosts.map(host => {

@@ -1,26 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { X } from 'lucide-react';
-import { Button } from 'tdesign-react';
+import { ArrowDown, ArrowUp, CircleAlert, CircleCheck, CornerDownLeft, ExternalLink, KeyRound, LoaderCircle, Undo2 } from 'lucide-react';
+import { CompactButton } from './CompactButton';
 import { useTranslation, type MessageKey } from '../i18n';
-import type { RegisteredAgent } from '../types';
+import { agentStatusViewOf, type RegisteredAgent } from '../types';
+import { signInStep } from '../agentSignIn';
+import { SettingDisclosure } from './SettingDisclosure';
 import { api } from '../api';
+import { useOverflowY } from '../hooks/useOverflowY';
+import { useMediaQuery } from '../hooks/useMediaQuery';
+import { AgentAvatar } from './AgentAvatar';
+import { FeatureDialog } from './FeatureDialog';
 
-/**
- * 登录代管终端（P2）。
- *
- * ## 交互模型
- *
- * 「打开登录」= 把**厂商自己的登录命令**拉起在一个可见会话里（PTY 优先）。
- * 用户在里面完成登录（浏览器跳转 / 选 Provider / 贴 Key），进程退出后
- * 服务端自动刷新本机连接状态，名册随之更新。
- *
- * ## 为什么输出是 <pre> 而不是 xterm
- *
- * 登录流九成是「读 URL → 浏览器操作 → 回车」，行式呈现足够；xterm 的完整
- * 终端仿真（颜色/光标）对这一步是超配。管道兜底版（无 TTY）时如实标注
- * 「交互菜单不可用」——不装作能点。
- */
+// Only the current action is shown by default. The original session stays
+// available under advanced details for unrecognized provider prompts.
+
+const menuActions = [['up', ArrowUp], ['down', ArrowDown], ['enter', CornerDownLeft], ['back', Undo2]] as const;
 
 interface LoginTerminalDialogProps {
   agent: RegisteredAgent;
@@ -52,19 +46,25 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
   const title = museBrowserAuth ? t('login.muse.title') : qoderBrowserAuth ? t('login.qoder.title') : t('login.terminal.title', { name: agent.name });
   const [output, setOutput] = useState('');
   const [running, setRunning] = useState(true);
-  const [pty, setPty] = useState(true);
+  const [pty, setPty] = useState<boolean>();
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [rechecking, setRechecking] = useState(false);
   const [browserAuthUrl, setBrowserAuthUrl] = useState<string>();
   const [browserFailure, setBrowserFailure] = useState<LoginState['browserFailure']>();
-  const [checkingExisting, setCheckingExisting] = useState(qoderBrowserAuth);
+  const [checkingExisting, setCheckingExisting] = useState(true);
+  const [reused, setReused] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
+  const [providerStarted, setProviderStarted] = useState(false);
   const [browserOpenFailed, setBrowserOpenFailed] = useState(false);
   const [connectionVerified, setConnectionVerified] = useState<boolean>();
-  const [retryCount, setRetryCount] = useState(0);
+  const [request, setRequest] = useState({ checkExisting: true });
+  const [uncertain, setUncertain] = useState(false);
   const [error, setError] = useState('');
   const [input, setInput] = useState('');
   const attempt = useRef('');
   const preRef = useRef<HTMLPreElement>(null);
+  const scroll = useOverflowY<HTMLDivElement>();
+  const narrow = useMediaQuery('(max-width: 380px)');
   const onStatusChangedRef = useRef(onStatusChanged);
   onStatusChangedRef.current = onStatusChanged;
 
@@ -86,6 +86,7 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
           setOutput(s.output ?? '');
           setPty(s.pty);
           setRunning(s.running);
+          if (!s.running) { setInput(''); setError(''); }
           setExitCode(s.exitCode);
           setRechecking(Boolean(s.rechecking));
           setConnectionVerified(s.connectionVerified);
@@ -117,7 +118,30 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
       if (!cancelled) timer = setTimeout(tick, 600);
     };
     // StrictMode 会立即清理第一次 effect。等它结束再发起有副作用的登录请求。
-    timer = setTimeout(() => {
+    timer = setTimeout(async () => {
+      // Qoder checks in its runner. For the others, re-probe just this agent
+      // before launching anything. Never infer access from a desktop icon.
+      if (!qoderBrowserAuth && request.checkExisting) {
+        const fresh = await api.get('/api/agents/' + encodeURIComponent(agent.id) + '?probe=1',
+          { cache: 'no-store' }).then(r => r.ok ? r.json() : null).catch(() => null);
+        if (cancelled) return;
+        const local: RegisteredAgent | undefined = fresh?.agent;
+        if (local?.id === agent.id && local.status?.availability === 'ready' && agentStatusViewOf(local).key === 'ready') {
+          setReused(true);
+          setCheckingExisting(false);
+          setConnectionVerified(true);
+          setRunning(false);
+          onStatusChangedRef.current?.();
+          return;
+        }
+        if (local?.id !== agent.id || local.status?.availability !== 'needs-auth') {
+          setUncertain(true);
+          setCheckingExisting(false);
+          setRunning(false);
+          setError(t('login.step.uncertain'));
+          return;
+        }
+      }
       startRequest = api.post('/api/agents/login-terminal/start', {
         body: JSON.stringify({ agentId: agent.id, attemptId }),
         headers: { 'Content-Type': 'application/json' },
@@ -153,179 +177,181 @@ export function LoginTerminalDialog({ agent, onClose, onStatusChanged }: LoginTe
         }) : undefined).catch(() => undefined);
       }
     };
-  }, [agent.id, qoderBrowserAuth, museBrowserAuth, retryCount, t]);
+  }, [agent.id, qoderBrowserAuth, museBrowserAuth, request, t]);
 
   // 输出自动滚底
   useEffect(() => {
     const el = preRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [output]);
+  }, [output, advanced]);
 
-  const send = async (key?: 'up' | 'down' | 'enter' | 'back' | 'provider') => {
-    if (!running || (!key && !input.trim())) return;
+  const send = async (key?: 'up' | 'down' | 'enter' | 'back' | 'provider', data = input.trim()) => {
+    if (!running || (!key && !data)) return;
     const response = await api.post('/api/agents/login-terminal/write', {
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agentId: agent.id, attemptId: attempt.current, key, data: key ? '' : input.trim() }),
+      body: JSON.stringify({ agentId: agent.id, attemptId: attempt.current, key, data: key ? '' : data }),
     }).catch(() => null);
-    if (!response?.ok) return setError('未能提交，请检查当前登录步骤。');
+    if (!response?.ok) return setError(t('login.terminal.sendFailed'));
+    if (key === 'provider') setProviderStarted(true);
     setError('');
     if (!key) setInput('');
   };
 
-  const closeLabel = t(browserAuth ? running ? 'login.browser.cancel' : 'agentDetail.close' : 'login.terminal.close');
-  const browserPhase = running
+  const closeLabel = t(running ? 'login.browser.cancel' : 'agentDetail.close');
+  const phase = running
     ? checkingExisting ? 'checkingExisting'
       : (qoderBrowserAuth || museBrowserAuth) && !browserAuthUrl ? 'preparing' : 'waiting'
     : rechecking ? 'rechecking'
-      : exitCode !== 0 ? browserFailure ?? 'incomplete'
-        : connectionVerified !== true ? 'connectionFailed' : 'done';
-  const browserStatus = t(`login.${museBrowserAuth ? 'muse' : qoderBrowserAuth ? 'qoder' : 'browser'}.${browserPhase}` as MessageKey);
-  const retry = () => {
+      : connectionVerified === true ? 'done'
+        : exitCode !== 0 ? browserFailure ?? 'incomplete' : 'connectionFailed';
+  const canRetry = !running && !rechecking && phase !== 'done';
+  const openFailed = browserAuthUrl && browserOpenFailed;
+  const step = signInStep(agent.id, output, providerStarted);
+  const inTerminal = !browserAuth && running && !checkingExisting;
+  const interactive = inTerminal && pty === true;
+  const canWrite = inTerminal && (advanced || step.kind === 'code' || step.kind === 'secret');
+  const pageUrl = browserAuthUrl || (inTerminal && step.url);
+  const code = verificationCode || (inTerminal && step.deviceCode);
+  const failed = Boolean(error || openFailed || canRetry);
+  const StatusIcon = failed ? CircleAlert : phase === 'done' ? CircleCheck : LoaderCircle;
+  const provider = museBrowserAuth ? 'muse' : qoderBrowserAuth ? 'qoder' : browserAuth ? 'browser' : 'terminal';
+  const status = error || (checkingExisting && running ? t('login.step.checking') : reused ? t('login.step.reused')
+    : inTerminal ? t(`login.step.${step.kind}`, { name: agent.name })
+    : openFailed ? t('login.qoder.browserOpenFailed')
+    : t(`login.${provider}.${phase}` as MessageKey, { name: agent.name }));
+  const retry = (checkExisting = false) => {
     setError('');
     setOutput('');
+    setInput('');
+    setPty(undefined);
     setBrowserAuthUrl(undefined);
     setVerificationCode(undefined);
     setBrowserOpenFailed(false);
     setBrowserFailure(undefined);
-    setCheckingExisting(qoderBrowserAuth);
+    setCheckingExisting(checkExisting || qoderBrowserAuth);
+    setUncertain(false);
+    setReused(false);
+    setAdvanced(false);
+    setProviderStarted(false);
     setExitCode(null);
     setRunning(true);
     setConnectionVerified(undefined);
-    setRetryCount(count => count + 1);
+    setRequest({ checkExisting });
   };
 
-  return createPortal(
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center p-4 sm:p-6"
-      style={{ backgroundColor: 'var(--tc-mask-soft)' }}
-      onMouseDown={e => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        data-login-terminal
-        className="tc-dialog flex max-h-[min(640px,100%)] w-[min(640px,100%)] flex-col overflow-hidden rounded-2xl"
-      >
-        <div
-          className="flex h-[64px] shrink-0 items-center justify-between px-5"
-          style={{ borderBottom: '1px solid var(--tc-divider)' }}
-        >
-          <div className="min-w-0">
-            <h3 className="truncate text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-              {title}
-            </h3>
-            {!browserAuth && (
-              <p className="truncate text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-                {agent.login?.note ?? '按服务商提示完成授权，Clab 会自动重新检测。'}
-                {pty ? '' : ` ${t('login.terminal.pipe')}`}
-              </p>
-            )}
-          </div>
-          <Button
-            variant="text"
-            shape="circle"
-            icon={<X />}
-            onClick={onClose}
-            aria-label={closeLabel}
-          />
+  const inputLabel = t(step.kind === 'code' ? 'login.muse.code' : step.kind === 'secret' ? 'login.step.key' : 'login.terminal.input');
+  const height = browserAuth ? (museBrowserAuth ? 264 : 216) : advanced ? 448
+    : !running && !output ? 216 : step.kind === 'menu' || code || step.kind === 'confirm' ? 348 : 264;
+  return (
+    <FeatureDialog title={title} width={browserAuth ? 424 : 480} height={height + (narrow ? 56 : 0)}
+      anchor="data-login-terminal" onClose={onClose} closeOnOverlayClick
+      heading={
+        <div className="flex min-w-0 items-center gap-3">
+          <AgentAvatar id={agent.id} name={agent.name} icon={agent.icon} src={agent.logoUrl}
+            color={agent.color} showTooltip={false} />
+          <span className="truncate text-title-lg font-semibold" title={title}>{title}</span>
         </div>
-
-        {browserAuth ? (
-          <div className="px-5 py-5 text-body" role="status" data-login-browser-status>
-            {error || (browserAuthUrl && browserOpenFailed ? t('login.qoder.browserOpenFailed') : browserStatus)}
-            {verificationCode && <div className="mt-4 font-mono text-title-lg font-semibold tracking-widest"
-              data-muse-verification-code>{verificationCode}</div>}
-            {browserAuthUrl && (
-              <a
-                href={browserAuthUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mt-3 block w-fit underline underline-offset-2"
-              >
-                {t(museBrowserAuth ? 'login.muse.openPage' : 'login.qoder.openPage')}
-              </a>
+      }>
+      <div ref={scroll.ref} data-fade={scroll.overflowing ? '1' : undefined}
+        className="clab-feature-body tc-scroll-fade flex flex-1 flex-col gap-3 text-body">
+          <div role="status" data-login-browser-status={browserAuth || undefined} data-login-step={inTerminal ? step.kind : phase}
+            data-login-terminal-error={error ? true : undefined} data-login-terminal-exited={!browserAuth && !running || undefined}
+            className="my-auto grid shrink-0 gap-3">
+            {code && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--tc-surface-raised-2)] px-4 py-3 max-[380px]:px-3">
+                <span className="inline-flex items-center gap-2 text-[var(--td-text-color-secondary)]">
+                  <KeyRound size={16} aria-hidden="true" />
+                  {t('login.muse.code')}
+                </span>
+                <span dir="ltr" data-muse-verification-code={museBrowserAuth || undefined}
+                  className="select-all font-mono text-display font-semibold leading-tight tracking-widest">
+                  {code}
+                </span>
+              </div>
             )}
-            {!qoderBrowserAuth && !running && output && (
-              <p className="mt-2 whitespace-pre-wrap text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
-                {output.trim()}
-              </p>
+            <div className="flex items-center gap-3 leading-normal [overflow-wrap:anywhere]">
+              {!code && (!inTerminal || failed || step.kind === 'browser') && (
+                <StatusIcon size={20} aria-hidden="true"
+                  className={`shrink-0${StatusIcon === LoaderCircle ? ' motion-safe:animate-spin' : ''}`}
+                  style={{ color: failed ? 'var(--tc-status-warn)' : phase === 'done'
+                    ? 'var(--tc-status-ok)' : 'var(--td-text-color-secondary)' }} />
+              )}
+              {status}
+            </div>
+            {inTerminal && step.kind === 'menu' && step.choice && (
+              <div className="whitespace-pre-line rounded-xl bg-[var(--tc-surface-raised-2)] px-4 py-3 font-medium [overflow-wrap:anywhere]">{step.choice}</div>
+            )}
+            {inTerminal && step.kind === 'confirm' && step.question && (
+              <p className="text-body [overflow-wrap:anywhere]">{step.question}</p>
             )}
           </div>
-        ) : (
-          <>
-            <pre
-              ref={preRef}
-              data-login-terminal-output
-              className="min-h-0 flex-1 overflow-y-auto px-5 py-3 font-mono text-caption whitespace-pre-wrap"
-              style={{ color: 'var(--td-text-color-secondary)' }}
-            >
-              {output || t('login.terminal.starting')}
-            </pre>
-            {error && (
-              <p className="px-5 pb-2 text-caption" style={{ color: 'var(--tc-status-danger)' }} data-login-terminal-error>
-                {error}
-              </p>
-            )}
-            {!running && exitCode !== null && (
-              <p className="px-5 pb-2 text-caption" style={{ color: 'var(--tc-status-success)' }} data-login-terminal-exited>
-                {t('login.terminal.exited', { code: String(exitCode) })}
-              </p>
-            )}
-          </>
+        {interactive && step.kind === 'provider' && (
+          <button type="button" className="tc-btn-brand self-start shrink-0" onClick={() => void send('provider')}>
+            {t(agent.id === 'pi' ? 'login.terminal.provider' : 'login.terminal.account')}
+          </button>
         )}
-
-        {!browserAuth && running && pty && (
-          <div className="flex flex-wrap items-center gap-2 px-5 pb-2" data-login-navigation>
-            {(agent.id === 'pi' || agent.id === 'codebuddy-code') && (
-              <button type="button" className="tc-btn-brand" onClick={() => void send('provider')}>
-                {agent.id === 'pi' ? '选择服务商' : '登录账号'}
-              </button>
-            )}
-            {([['up', '上一项'], ['down', '下一项'], ['enter', '确认'], ['back', '返回']] as const).map(([key, label]) => (
-              <button key={key} type="button" className="tc-btn-secondary" onClick={() => void send(key)}>{label}</button>
+        {inTerminal && step.kind === 'confirm' && step.yesNo && (
+          <div className="flex gap-2">
+            <button type="button" className="tc-btn-secondary" onClick={() => void send(undefined, 'n')}>{t('login.step.no')}</button>
+            <button type="button" className="tc-btn-brand" onClick={() => void send(undefined, 'y')}>{t('login.step.yes')}</button>
+          </div>
+        )}
+        {interactive && step.kind === 'confirm' && !step.yesNo && !advanced &&
+          <button type="button" className="tc-btn-brand self-start" onClick={() => void send('enter')}>{t('login.terminal.enter')}</button>}
+        {interactive && (step.kind === 'menu' || advanced) && (
+          <div className="flex flex-wrap items-center gap-2" data-login-navigation>
+            {menuActions.map(([key, Icon]) => (
+              <CompactButton key={key} variant={key === 'enter' ? 'base' : 'outline'}
+                theme={key === 'enter' ? 'primary' : 'default'} icon={<Icon size={14} aria-hidden="true" />}
+                onClick={() => void send(key)}>{t(`login.terminal.${key}`)}</CompactButton>
             ))}
           </div>
         )}
-        <div
-          className={`flex h-[60px] shrink-0 items-center gap-2 px-5${browserAuth ? ' justify-end' : ''}`}
-          style={{ borderTop: '1px solid var(--tc-divider)' }}
-        >
-          {!browserAuth && (
-            <>
-              <input
-                value={input}
-                onChange={e => setInput(e.target.value)}
-                onKeyDown={e => {
-                  if (e.nativeEvent.isComposing) return;
-                  if (e.key === 'Enter') void send(!input.trim() && pty ? 'enter' : undefined);
-                  if (pty && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
-                    e.preventDefault();
-                    void send(e.key === 'ArrowUp' ? 'up' : 'down');
-                  }
-                }}
-                placeholder={t('login.terminal.input')}
-                data-login-terminal-input
-                disabled={!running}
-                className="h-9 min-w-0 flex-1 rounded-lg px-3 font-mono text-body outline-none"
-                style={{ backgroundColor: 'var(--td-bg-color-component)', color: 'var(--td-text-color-primary)' }}
-              />
-              <Button variant="outline" onClick={() => void send()} disabled={!running} data-login-terminal-send>
-                {t('login.terminal.send')}
-              </Button>
-            </>
-          )}
-          {browserAuth && !running && !rechecking && connectionVerified !== true && (
-            <Button variant="base" onClick={retry}>{t('login.browser.retry')}</Button>
-          )}
-          <Button variant="outline" onClick={onClose}>
-            {closeLabel}
-          </Button>
-        </div>
+        {!browserAuth && (inTerminal || output) && (
+          <SettingDisclosure label={t('login.step.details')} open={advanced}
+            onToggle={event => setAdvanced(event.currentTarget.open)}>
+            {agent.login?.note && <p className="text-secondary mb-2">{agent.login.note}</p>}
+            {pty === false && <p className="mb-2 text-secondary">{t('login.terminal.pipe')}</p>}
+            <pre ref={preRef} data-login-terminal-output tabIndex={0}
+              aria-label={t('login.terminal.output')}
+              className="max-h-36 select-text overflow-y-auto whitespace-pre-wrap rounded-xl bg-[var(--tc-surface-raised-2)] px-4 py-3 font-mono text-secondary leading-loose [overflow-wrap:anywhere]">
+              {output || t('login.terminal.starting')}
+            </pre>
+          </SettingDisclosure>
+        )}
       </div>
-    </div>,
-    document.body
+      <div className={`clab-feature-footer flex-wrap${narrow && !canWrite ? ' flex-col-reverse [&>*]:w-full' : ''}`}>
+        {canWrite && (
+          <input value={input} onChange={e => setInput(e.target.value)} type={step.kind === 'secret' ? 'password' : 'text'}
+            onKeyDown={e => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === 'Enter') void send(!input.trim() && interactive ? 'enter' : undefined);
+              if (interactive && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
+                e.preventDefault();
+                void send(e.key === 'ArrowUp' ? 'up' : 'down');
+              }
+            }}
+            autoComplete="off" spellCheck={false} data-login-terminal-input
+            aria-label={inputLabel} placeholder={inputLabel}
+            className="tc-input h-8 min-w-0 flex-1 px-3 text-body max-[440px]:basis-full" />
+        )}
+        <button type="button" className={phase === 'done' ? 'tc-btn-brand' : 'tc-btn-secondary'} onClick={onClose}>
+          {closeLabel}
+        </button>
+        {canWrite && <button type="button" className="tc-btn-brand" onClick={() => void send()}
+          disabled={!input.trim()} data-login-terminal-send>{t('login.terminal.send')}</button>}
+        {pageUrl && (
+          <a href={pageUrl} target="_blank" rel="noopener noreferrer" className="tc-btn-brand no-underline">
+            {t(museBrowserAuth ? 'login.muse.openPage' : qoderBrowserAuth ? 'login.qoder.openPage' : 'login.step.open')}
+            <ExternalLink size={14} aria-hidden="true" />
+          </a>
+        )}
+        {reused && <button type="button" className="tc-btn-secondary" onClick={() => retry()}>{t('login.step.switch')}</button>}
+        {uncertain && <button type="button" className="tc-btn-secondary" onClick={() => retry(true)}>{t('contacts.recheckConnection')}</button>}
+        {canRetry && <button type="button" className="tc-btn-brand" onClick={() => retry()}>
+          {t(uncertain ? 'login.step.continue' : browserAuth ? 'login.browser.retry' : 'login.terminal.retry')}
+        </button>}
+      </div>
+    </FeatureDialog>
   );
 }

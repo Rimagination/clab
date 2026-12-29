@@ -1,3 +1,4 @@
+import { PageInner } from '../PageShell';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { ArrowUpRight, ChevronRight, RefreshCw, Search } from 'lucide-react';
@@ -15,7 +16,7 @@ import { subscribeCredentialChanges } from '../../lib/credentialEvents';
 
 const unavailableText: Record<QuotaUnavailable, string> = {
   'needs-login': '需要登录',
-  'api-key': 'API Key 无订阅额度',
+  'api-key': 'API 密钥无订阅额度',
   'missing-cli': '未找到运行组件',
   'no-data': '上游未提供额度',
   'no-plan': '当前连接无可用套餐',
@@ -196,7 +197,7 @@ export function QuotaPanel({ agents }: { agents: RegisteredAgent[] }) {
     setParams(search);
   };
   return (
-    <section className="quota-panel" aria-label={t('insights.usage.title')}>
+    <PageInner as="section" className="quota-panel" aria-label={t('insights.usage.title')}>
       <div className="quota-tabs" role="tablist" aria-label={t('insights.usage.title')} onKeyDown={event => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
@@ -219,7 +220,7 @@ export function QuotaPanel({ agents }: { agents: RegisteredAgent[] }) {
       <div role="tabpanel" id={`${tabId}-panel`} aria-labelledby={`${tabId}-${tab}`} data-quota-kind={tab}>
         {tab === 'performance' ? <UsagePerformancePanel agents={agents} /> : <Balances agents={agents} tab={tab} />}
       </div>
-    </section>
+    </PageInner>
   );
 }
 

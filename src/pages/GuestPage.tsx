@@ -334,7 +334,7 @@ export default function GuestPage() {
   }
 
   const toggle = (
-    <button type="button" className="tc-icon-btn guest-language text-secondary" onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}>
+    <button type="button" className="tc-btn-secondary guest-language" onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}>
       <Languages size={16} />{language === 'zh' ? 'English' : '中文'}
     </button>
   );
@@ -415,7 +415,7 @@ export default function GuestPage() {
                   <div key={index} className="guest-filename text-secondary">
                     <Paperclip size={14} /><bdi title={file.name}>{file.name}</bdi>
                     <button type="button" className="tc-icon-btn" disabled={!!busy}
-                      aria-label={t.remove + ' ' + file.name} onClick={() => editFiles(files.filter((_, i) => i !== index))}>
+                      aria-label={t.remove + ' ' + file.name} title={t.remove + ' ' + file.name} onClick={() => editFiles(files.filter((_, i) => i !== index))}>
                       <X size={14} />
                     </button>
                   </div>

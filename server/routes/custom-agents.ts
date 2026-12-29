@@ -105,7 +105,7 @@ app.post("/api/agents/custom", async (req, res) => {
     const norm = normalizeCustomInput(req.body);
     if (!norm.ok) return res.status(400).json({ error: norm.error });
     const apiKey = String((req.body as any)?.apiKey ?? "").trim();
-    if (!apiKey) return res.status(400).json({ error: "请填写 API Key" });
+    if (!apiKey) return res.status(400).json({ error: "请填写 API 密钥" });
 
     const spec = createCustomSpec(norm.value);
     const def = customSpecToDefinition(spec);
@@ -142,14 +142,14 @@ function resolveProviderKey(body: Record<string, unknown>): { key: string; error
   if (agentId.startsWith("custom-")) {
     const saved = loadCustomSpecs().find(item => item.id === agentId);
     if (!saved || saved.baseUrl !== normalizeBaseUrl(String(body.baseUrl ?? ''))) {
-      return { key: "", error: "更换接入地址后需重新填写 API Key。" };
+      return { key: "", error: "更换接入地址后需重新填写 API 密钥。" };
     }
     const stored = getRawCredentialKey(agentId);
     if (stored) return { key: stored };
     const envName = findDef(agentId)?.authEnvs?.find(n => (process.env[n] ?? "").trim());
     if (envName) return { key: process.env[envName]!.trim() };
   }
-  return { key: "", error: "请填写 API Key" };
+  return { key: "", error: "请填写 API 密钥" };
 }
 
 // 拉模型清单。没保存也能调：用户填完地址和 Key 先看有什么模型，再勾选。
@@ -199,7 +199,7 @@ app.patch("/api/agents/custom/:agentId", async (req, res) => {
     if (!norm.ok) return res.status(400).json({ error: norm.error });
     const previous = loadCustomSpecs().find(item => item.id === agentId);
     if (previous && previous.baseUrl !== norm.value.baseUrl && !String(req.body?.apiKey ?? '').trim()) {
-      return res.status(400).json({ error: "更换接入地址后需重新填写 API Key。" });
+      return res.status(400).json({ error: "更换接入地址后需重新填写 API 密钥。" });
     }
     const spec = updateCustomSpec(agentId, norm.value);
     if (!spec) return res.status(404).json({ error: "自建 Agent 不存在" });
@@ -600,6 +600,12 @@ app.post("/api/agents/:agentId/login/start", async (req, res) => {
     if (agent.kind !== "sdk") {
       return res.status(400).json({ error: "该 Agent 不支持浏览器登录流" });
     }
+    if (agentId === 'workbuddy') {
+      const fresh = await registry.probeOne(agentId, true);
+      if (fresh?.status.availability === 'ready') {
+        return res.json({ ok: true, state: 'succeeded' });
+      }
+    }
     const snapshot = startLoginFlow(agentId);
     res.json({ ok: snapshot.state !== "busy", ...snapshot });
   } catch (error: any) {
@@ -788,8 +794,8 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
           const preferred = loadPrefs().agentDefaultModels?.[agentId]?.trim();
           // 自建接入点（ep-…）不一定列在基础模型清单里。
           if (preferred && !ids.includes(preferred)) ids.unshift(preferred);
-          const note = !apiKey ? `请先配置 ${service} 的 API Key，再刷新模型。`
-            : !result || !result.ok ? '读取模型失败，请检查 API Key 和网络后重试。'
+          const note = !apiKey ? `请先配置 ${service} 的 API 密钥，再刷新模型。`
+            : !result || !result.ok ? '读取模型失败，请检查 API 密钥和网络后重试。'
             : !result.models.length ? '服务方未返回对话模型。'
             : '仅列出服务方返回的对话模型和已配置的默认模型，实际权限以调用结果为准。';
           return res.json({

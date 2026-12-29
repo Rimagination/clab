@@ -26,7 +26,7 @@
 
 import { Lexer } from 'marked';
 import { RESEARCH_CITATION_ID } from '../../shared/research-experiment';
-import { chatAudioLink, chatDocumentLink, answerFileReferences, isCodeFile, isFenceLine, isClosingFence } from '../../shared/chat-media';
+import { chatAudioLink, chatDocumentLink, answerFileReferences, localFileReferences, isCodeFile, isFenceLine, isClosingFence } from '../../shared/chat-media';
 import { chatFilePath } from '../../shared/chat-files';
 
 export interface AnswerLinkItem {
@@ -60,13 +60,17 @@ export type AnswerTableSegment = {
   note?: string;
 };
 
-import { chatImageFile, localImageReferences, manuscriptImageFile, MARKDOWN_IMAGE_LINE } from '../../shared/markdown-image';
+import { chatImageFile, manuscriptImageFile, MARKDOWN_IMAGE_LINE } from '../../shared/markdown-image';
+
+export type AnswerImageLayout = 'row' | 'inline' | 'table';
+type ImageGallery = { kind: 'image-gallery'; layout: AnswerImageLayout; title?: string;
+  images: { source: string; alt: string; note?: string }[] };
 import { chatVideoLink } from '../../shared/chat-video';
 
 export type AnswerSegment =
   | { kind: 'md'; text: string }
   | { kind: 'figure'; source: string; alt: string; caption?: string }
-  | { kind: 'image-gallery'; title?: string; images: { source: string; alt: string; note?: string }[] }
+  | ImageGallery
   | { kind: 'video'; source: string; label: string; note?: string }
   | { kind: 'audio'; source: string; label: string; note?: string }
   | { kind: 'links'; items: AnswerLinkItem[] }
@@ -477,8 +481,30 @@ export function answerImagePath(source: string, manuscript: boolean): string | n
 
 const FIGURE_CAPTION = /^\*(图\s*[\d一二三四五六七八九十]|Figure\s+\d).*\*$/i;
 
+function imageSource(source: string) {
+  return chatImageFile(source) ?? sanitizeHttpUrl(source) ?? undefined;
+}
+
+function imageTable({ header, rows }: ParsedTable): ImageGallery | undefined {
+  if (rows.length !== 1 || header.some(label => !label || /[\[\]`<>]/.test(label))) return;
+  const images: ImageGallery['images'] = [];
+  for (const [index, cell] of rows[0].entries()) {
+    const match = MARKDOWN_IMAGE_LINE.exec(cell);
+    if (!match) return;
+    const source = match[2] ?? match[3];
+    if (!imageSource(source)) return;
+    images.push({ source, alt: match[1], note: header[index].replace(/\*\*|__/g, '') });
+  }
+  return { kind: 'image-gallery', layout: 'table', images };
+}
+
+function imageRow(part?: AnswerSegment): ImageGallery['images'] | undefined {
+  if (part?.kind === 'figure' && !part.caption) return [{ source: part.source, alt: part.alt }];
+  if (part?.kind === 'image-gallery' && part.layout === 'row') return part.images;
+}
+
 function galleryLine(line: string) {
-  const links = localImageReferences(line).filter(link => link.embed);
+  const links = localFileReferences(line, imageSource).filter(link => link.embed);
   if (!links.length) return;
   const prefix = line.slice(0, links[0].from).replace(/^\s*(?:[-+*]|\d{1,3}[.)])\s+/, '').trim();
   const named = /^(.{1,120})[:：]$/.exec(prefix);
@@ -489,7 +515,8 @@ function galleryLine(line: string) {
     if (!/^[\s、,，;；。]*$/.test(gap.slice(note?.[0].length ?? 0))) onlyImages = false;
     return { source, alt, note: (note?.[1] ?? note?.[2])?.trim() };
   });
-  const segment = { kind: 'image-gallery' as const, images: onlyImages ? images : images.map(({ source, alt }) => ({ source, alt })),
+  const segment: ImageGallery = { kind: 'image-gallery', layout: onlyImages && !prefix ? 'row' : 'inline',
+    images: onlyImages ? images : images.map(({ source, alt }) => ({ source, alt })),
     title: onlyImages ? named?.[1].replace(/\*\*|__/g, '').trim() : undefined };
   if (onlyImages) return { segment };
   let text = '';
@@ -546,6 +573,16 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
   };
 
   let i = 0;
+  // Soft line breaks keep image-only lines in one paragraph. A blank line or a
+  // manuscript caption starts a separate preview with its own navigation.
+  function pushImages(segment: ImageGallery | Extract<AnswerSegment, { kind: 'figure' }>) {
+    const before = opts.imageLinks && !streaming && lines[i - 1]?.trim() && imageRow(out.at(-1));
+    const next = imageRow(segment);
+    if (before && next) {
+      before.push(...next);
+      out[out.length - 1] = { kind: 'image-gallery', layout: 'row', images: before };
+    } else out.push(segment);
+  }
   while (i < lines.length) {
     const line = lines[i];
 
@@ -614,7 +651,7 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
       const following = lines[j]?.trim();
       const caption = following && FIGURE_CAPTION.test(following) ? following.slice(1, -1) : undefined;
       flushMd();
-      out.push({ kind: 'figure', alt: figure[1], source: figure[2] ?? figure[3], caption });
+      pushImages({ kind: 'figure', alt: figure[1], source: figure[2] ?? figure[3], caption });
       i = caption ? j + 1 : i + 1;
       continue;
     }
@@ -627,6 +664,13 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
       if (!table.terminated && streaming) {
         md.push(...lines.slice(i));
         i = lines.length;
+        continue;
+      }
+      const gallery = opts.imageLinks && !streaming && imageTable(table);
+      if (gallery) {
+        flushMd();
+        out.push(gallery);
+        i = table.next;
         continue;
       }
       const presentation = tablePresentation(table.header, md);
@@ -658,7 +702,8 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
         body = '';
         for (const ref of refs) {
           const item = fileItem(ref.source, ref.file, ref.alt, ref.explicit);
-          if (opts.inlineFilesOnly) item.inlineOnly = true;
+          // Image paths and Markdown links share the inline viewer. Only ![] creates a figure.
+          if (opts.inlineFilesOnly || chatImageFile(ref.source)) item.inlineOnly = true;
           const format = isCodeFile(ref.file) ? 'code' : ref.file.split('.').at(-1)!.toLowerCase();
           const position = ref.line ? '-L' + ref.line : '';
           if (ref.line && !item.lineNumber) item.lineNumber = ref.line;
@@ -673,7 +718,7 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
     if (gallery) {
       if (gallery.text) md.push(gallery.text);
       flushMd();
-      out.push(gallery.segment);
+      pushImages(gallery.segment);
       i++;
       continue;
     }

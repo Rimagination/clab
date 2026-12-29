@@ -42,6 +42,17 @@ Function .onInit
 FunctionEnd
 Section
   !insertmacro customCheckAppRunning
+  Call ClabCreateStage
+  ReadEnvStr $0 TMP
+  ReadEnvStr $1 TEMP
+  StrCmp $0 $clabStage 0 fail
+  StrCmp $1 $clabStage 0 fail
+  ${GetParent} "$clabStage" $2
+  StrCmp $2 "$EXEDIR" 0 fail
+  StrCpy $3 "$clabStage"
+  Call ClabCleanStage
+  IfFileExists "$3\*.*" fail
+  Call ClabSaveWork
   IfFileExists "$INSTDIR.clab-work\work.txt" 0 fail
   Call ClabRestoreWork
   IfFileExists "$INSTDIR\.tmp\work.txt" 0 fail

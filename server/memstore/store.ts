@@ -25,6 +25,7 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import * as pathMod from 'node:path';
 import { dataDirPath } from '../paths.js';
+import { assignment } from './fields.js';
 
 export type MemoryType = 'fact' | 'preference' | 'decision' | 'gotcha' | 'procedure' | 'handoff';
 export type MemoryScope = 'session' | 'workspace' | 'user' | 'project' | 'org';
@@ -340,10 +341,16 @@ export function listMemories(opts: {
   q?: string;
   limit?: number;
   referencesOnly?: boolean;
+  eligibleAt?: number;
 }): MemoryRow[] {
   const dbh = memDb();
   const where = [opts.referencesOnly ? `(${IMPORTED_REFERENCE})` : VISIBLE_MEMORY];
   const args: Array<string | number> = [];
+  if (opts.eligibleAt !== undefined) {
+    where.push("status='active' AND superseded_by IS NULL AND (valid_from IS NULL OR valid_from<=?) AND (valid_to IS NULL OR valid_to>?)");
+    where.push("NOT EXISTS (SELECT 1 FROM conflict c WHERE c.status='open' AND (c.memory_id_a=memory.id OR c.memory_id_b=memory.id))");
+    args.push(opts.eligibleAt, opts.eligibleAt);
+  }
   if (opts.status && opts.status !== 'all') {
     where.push('status = ?');
     args.push(opts.status);
@@ -378,6 +385,9 @@ export function approveMemory(id: string, by: string): MemoryRow | null {
   const m = getMemory(id);
   if (!m) return null;
   if (!getEvidence(id).length) return null; // 不变式 1
+  if (m.status === 'conflicted' && memDb().prepare(
+    "SELECT 1 FROM conflict WHERE status='open' AND (memory_id_a=? OR memory_id_b=?)"
+  ).get(id, id)) return m;
   if (m.status !== 'candidate' && m.status !== 'conflicted') return m;
   memDb()
     .prepare("UPDATE memory SET status = 'active', review_by = ?, review_at = ?, review_policy = ? WHERE id = ?")
@@ -480,22 +490,35 @@ export function resolveConflict(
     | ConflictRow
     | undefined;
   if (!c || c.status !== 'open') return false;
-  const winner = keep === 'a' ? c.memory_id_a : keep === 'b' ? c.memory_id_b : null;
-  if (winner) {
-    memDb().prepare("UPDATE memory SET status = 'active' WHERE id = ?").run(winner);
-    const other = winner === c.memory_id_a ? c.memory_id_b : c.memory_id_a;
-    memDb()
-      .prepare("UPDATE memory SET status = 'rejected', valid_to = ? WHERE id = ?")
-      .run(Date.now(), other);
-  } else {
-    memDb()
-      .prepare("UPDATE memory SET status = 'active' WHERE id IN (?,?)")
-      .run(c.memory_id_a, c.memory_id_b);
+  const dbh = memDb();
+  const now = Date.now();
+  dbh.exec('SAVEPOINT resolve_memory_conflict');
+  try {
+    const changed = dbh.prepare("UPDATE conflict SET status='resolved', resolved_at=?, resolution=? WHERE id=? AND status='open'")
+      .run(now, keep, conflictId);
+    if (!changed.changes) {
+      dbh.exec('RELEASE resolve_memory_conflict');
+      return false;
+    }
+    for (const side of ['a', 'b'] as const) {
+      const id = side === 'a' ? c.memory_id_a : c.memory_id_b;
+      const row = getMemory(id);
+      // A conflict dialog may have remained open while the user expired,
+      // replaced or deleted an entry. Resolving it cannot undo that action.
+      if (!row || row.superseded_by || row.valid_to !== null ||
+          (row.status !== 'conflicted' && row.status !== 'active')) continue;
+      const pending = dbh.prepare("SELECT 1 FROM conflict WHERE status='open' AND (memory_id_a=? OR memory_id_b=?)").get(id, id);
+      const status = keep !== 'both' && keep !== side ? 'rejected' : pending ? 'conflicted' : 'active';
+      dbh.prepare("UPDATE memory SET status=?, valid_to=?, review_by=?, review_at=? WHERE id=?")
+        .run(status, status === 'rejected' ? now : null, by, now, id);
+      addVersion(id, row.claim, status, by, 'resolved conflict ' + conflictId);
+    }
+    dbh.exec('RELEASE resolve_memory_conflict');
+    return true;
+  } catch (error) {
+    dbh.exec('ROLLBACK TO resolve_memory_conflict; RELEASE resolve_memory_conflict');
+    throw error;
   }
-  memDb()
-    .prepare("UPDATE conflict SET status = 'resolved', resolved_at = ?, resolution = ? WHERE id = ?")
-    .run(Date.now(), keep, conflictId);
-  return true;
 }
 
 export function memorySummary(): {
@@ -593,10 +616,13 @@ export function findSimilarActive(
     for (let i = 0; i + 2 <= chars.length; i += 1) set.add(chars.slice(i, i + 2).join(''));
     return set;
   };
+  const field = assignment(claim);
   const target = bigrams(normalized);
   if (target.size === 0) return [];
   return rows.filter(r => {
-    if (r.normalized_claim === normalized) return false;
+    if (r.normalized_claim === normalized || r.superseded_by ||
+        r.valid_from !== null && r.valid_from > Date.now() || r.valid_to !== null && r.valid_to <= Date.now()) return false;
+    if (field && assignment(r.claim) === field) return true;
     const other = bigrams(r.normalized_claim);
     if (other.size === 0) return false;
     let inter = 0;

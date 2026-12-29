@@ -53,7 +53,7 @@ export function TeamSpace({ sessionId }: { sessionId: string }) {
             <p className="clab-setting-row__hint">{locale === 'en' ? 'Share projects, tasks and submissions. Chat and computer access remain private.'
               : '共享项目、任务与交付物。群聊内容和主机权限不会共享。'}</p>
           </div>
-          <button type="button" className="tc-icon-btn size-8" aria-label={locale === 'en' ? 'Close team space' : '关闭团队空间'}
+          <button type="button" className="tc-icon-btn size-8" aria-label={locale === 'en' ? 'Close team space' : '关闭团队空间'} title={locale === 'en' ? 'Close team space' : '关闭团队空间'}
             onClick={() => setOpen(false)}><X size={16} /></button>
         </header>
         <SpaceBoard key={sessionId} endpoint={'/api/team-spaces/' + encodeURIComponent(sessionId)} />

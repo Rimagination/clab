@@ -30,7 +30,8 @@ async function postJson(
   url: string,
   body: unknown,
   apiKey: string,
-  timeoutMs = 45_000
+  timeoutMs = 45_000,
+  localSignal?: AbortSignal
 ): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -41,7 +42,8 @@ async function postJson(
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: controller.signal,
+      signal: localSignal ? AbortSignal.any([controller.signal, localSignal]) : controller.signal,
+      ...(localSignal ? { redirect: 'error' as const } : {}),
     });
     const text = await res.text();
     if (!res.ok) {
@@ -78,7 +80,8 @@ export interface EmbeddingResult {
 /** OpenAI 兼容 embeddings；一次请求处理一批文本。 */
 export async function embedRemote(
   texts: string[],
-  cfg: RagEmbeddingConfig
+  cfg: RagEmbeddingConfig,
+  localSignal?: AbortSignal
 ): Promise<EmbeddingResult> {
   if (texts.length === 0) return { vectors: [], dimensions: 0, latencyMs: 0 };
   if (!cfg.baseUrl) throw new RagProviderError('未配置 embedding baseUrl');
@@ -89,7 +92,7 @@ export async function embedRemote(
     input: texts,
     encoding_format: 'float',
   };
-  const data = (await postJson(`${cfg.baseUrl}/embeddings`, payload, cfg.apiKey)) as {
+  const data = (await postJson(`${cfg.baseUrl}/embeddings`, payload, cfg.apiKey, undefined, localSignal)) as {
     data?: Array<{ embedding?: unknown; index?: number }>;
   };
   if (!Array.isArray(data?.data) || data.data.length !== texts.length) {
@@ -98,6 +101,9 @@ export async function embedRemote(
     );
   }
   const ordered = [...data.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  if (ordered.some((row, i) => row.index !== undefined && row.index !== i)) {
+    throw new RagProviderError('embedding 索引不连续');
+  }
   const vectors: Float32Array[] = [];
   let dimensions = 0;
   for (const row of ordered) {
@@ -105,6 +111,7 @@ export async function embedRemote(
     if (!Array.isArray(raw) || raw.length === 0) {
       throw new RagProviderError('embedding 返回空向量');
     }
+    if (dimensions && raw.length !== dimensions) throw new RagProviderError('embedding 维度不一致');
     const vec = new Float32Array(raw.length);
     let norm = 0;
     for (let i = 0; i < raw.length; i += 1) {
@@ -133,7 +140,8 @@ export interface RerankResult {
 export async function rerankRemote(
   query: string,
   documents: string[],
-  cfg: RagRerankConfig
+  cfg: RagRerankConfig,
+  localSignal?: AbortSignal
 ): Promise<RerankResult> {
   if (documents.length === 0) return { scores: [], latencyMs: 0 };
   if (!cfg.baseUrl) throw new RagProviderError('未配置 rerank baseUrl');
@@ -146,7 +154,7 @@ export async function rerankRemote(
     top_n: documents.length,
     return_documents: false,
   };
-  const data = (await postJson(`${cfg.baseUrl}/rerank`, payload, cfg.apiKey)) as {
+  const data = (await postJson(`${cfg.baseUrl}/rerank`, payload, cfg.apiKey, undefined, localSignal)) as {
     results?: Array<{ index?: number; relevance_score?: number; score?: number }>;
     data?: Array<{ index?: number; relevance_score?: number; score?: number }>;
   };

@@ -164,6 +164,7 @@ export function registerMemstoreRoutes(app: Express): void {
     try {
       const by = typeof req.body?.by === 'string' ? req.body.by : 'user';
       const m = approveMemory(req.params.id ?? '', by);
+      if (m?.status === 'conflicted') return res.status(409).json({ error: '请先处理记忆冲突。', code: 'MEMORY_CONFLICT' });
       if (!m) return res.status(400).json({ error: '无法批准（不存在或缺少证据）' });
       res.json({ ok: true, memory: m });
     } catch (err) {

@@ -21,11 +21,11 @@ const RECOVERY_HINTS: Record<string, string> = {
     '点「去登录」在应用内完成一次授权（登录态独立保存，不影响桌面端）；也可在「设置 → Agent 账号」填 CODEBUDDY_API_KEY',
   codex: '在 Codex 名片点「登录」，在浏览器中确认 OpenAI 账号。也可以填写 OPENAI_API_KEY。',
   gemini:
-    '填写 Google AI Studio API Key。使用 Google 个人账号时，请通过 Antigravity 登录。',
+    '填写 Google AI Studio API 密钥。使用 Google 个人账号时，请通过 Antigravity 登录。',
   opencode:
     '在 OpenCode 名片点「登录」，选择服务商。免费模型额度用尽时可换模型或等待重置。',
   claude:
-    '在 Claude Code 名片重新登录。使用 Claude Console 时可在名片填写 API Key。',
+    '在 Claude Code 名片重新登录。使用 Claude Console 时可在名片填写 API 密钥。',
   hermes:
     '在 Hermes 名片点「登录」，选择服务商并配置模型，然后重新检测。',
   cursor: '在 Cursor 名片点「登录」，或在「设置 → Agent 账号」填 CURSOR_API_KEY。',
@@ -46,8 +46,8 @@ const RECOVERY_HINTS: Record<string, string> = {
   kimicli:
     '在 Kimi Code 名片点「登录」，按提示确认设备码。',
   'deepseek-harness': '在 Clab 绑定共享模型，或在 DeepSeek Harness 桌面版完成账号授权后重新检测。',
-  'codebuddy-code': '在 CodeBuddy Code 名片点「登录」或配置 API Key 和服务地址。',
-  'glm-acp-agent': '在 GLM 名片中配置 Z.AI API Key，或点「登录」完成设置。',
+  'codebuddy-code': '在 CodeBuddy Code 名片点「登录」或配置 API 密钥和服务地址。',
+  'glm-acp-agent': '在 GLM 名片中配置 Z.AI API 密钥，或点「登录」完成设置。',
   'github-copilot': '在 GitHub Copilot 名片点「登录」，按提示确认设备码。',
   'devin-cli': '在 Devin 名片点「登录」，按提示完成授权。',
   'qwen-code': '在 Qwen Code 名片点「登录」，选择账号或模型服务。',
@@ -154,6 +154,7 @@ export function failureAdvice(id: string, message: string): string | undefined {
       return '该 Agent 的原生会话已不存在（可能被清理、过期或由别处重置），凭据本身没有问题。点「用新会话重试」即可保留这里的聊天记录，并让 Agent 用新会话重新回答这一条。';
     case 'network':
       if (id === 'antigravity') return '检查网络或代理设置，确认能连接 Google 后重试。';
+      if (id === 'muse-code') return '在 Muse Code 的「连接」中检查网络代理，确认能连接 Meta 登录服务和模型接口后重试。';
       return `先检查网络/代理（凭据本身可能没问题）。${hint}`;
     default:
       return `在终端复现一次看完整报错，并点「重新探测」。${hint}`;

@@ -1,4 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
+import { registry } from './agents/registry.js';
+import { controllerScope } from './assistant-session.js';
+import { assistantClabToolsAvailable } from './assistant/availability.js';
+import { currentPolicy } from './assistant/policy.js';
+import { childTasksOfRun } from './assistant/session-links.js';
+import { directScope } from './direct-member-sessions.js';
 import type { AgentEvent } from './agents/types.js';
 import { ActiveWork } from './agents/active-work.js';
 import { postToTurnServer, type TurnServer } from './conversation-turn.js';
@@ -22,16 +29,29 @@ function ensureTable() {
   )`);
 }
 
-function fingerprint(s: DbSession) {
+function controllerBinding(s: DbSession) {
+  if (s.id !== ASSISTANT_SESSION_ID) return;
+  const id = s.agent_id;
+  if (!id) return null;
+  const policy = currentPolicy();
+  const tools = policy?.delegate !== false && assistantClabToolsAvailable(id);
+  const scope = controllerScope(directScope(s, id, registry.get(id)?.kind), tools);
+  return scope ? [scope(), policy] : null;
+}
+
+function fingerprint(s: DbSession, binding = controllerBinding(s)) {
+  if (binding === null) return;
   return createHash('sha256').update(JSON.stringify([
     s.agent_id, s.sdk_session_id, s.model, s.cwd, s.permission_mode, s.sdk_thread_permission,
     s.reasoning_effort, s.scenario_id, s.system_prompt, s.project_id, s.handoff_context,
+    ...(binding ?? []),
   ])).digest('hex');
 }
 
 export function trackContinuation(runId: string, session: DbSession, messageId: string, signal: AbortSignal) {
   ensureTable();
   const work = new ActiveWork();
+  const binding = controllerBinding(session);
   let saved = false;
   let supported = true;
   let token = session.sdk_session_id;
@@ -63,10 +83,12 @@ export function trackContinuation(runId: string, session: DbSession, messageId: 
       const current = getSession(session.id);
       if (!current || current.sdk_session_id !== token || loadPrefs().resumeInterruptedRuns === false) return;
       const expected = { ...session, sdk_session_id: token,
-        sdk_thread_permission: session.agent_id === 'codex' ? (session.permission_mode || 'default') : session.sdk_thread_permission };
-      if (fingerprint(current) !== fingerprint(expected)) return;
+        sdk_thread_permission: token !== session.sdk_session_id || session.agent_id === 'codex'
+          ? (session.permission_mode || 'default') : session.sdk_thread_permission };
+      const key = fingerprint(expected, binding);
+      if (!key || fingerprint(current) !== key) return;
       sql.prepare('INSERT OR REPLACE INTO turn_continuations VALUES (?, ?, ?, ?)')
-        .run(runId, session.id, messageId, fingerprint(current));
+        .run(runId, session.id, messageId, key);
       saved = true;
     },
     close() {
@@ -82,6 +104,7 @@ export function validContinuation(row: Checkpoint) {
   const s = getSession(row.session_id);
   if (!s || s.kind !== 'direct' || s.archived_at || !s.sdk_session_id || s.paused_message_id ||
       s.handoff_context || fingerprint(s) !== row.fingerprint || loadPrefs().resumeInterruptedRuns === false) return;
+  if (s.id === ASSISTANT_SESSION_ID && childTasksOfRun(s.id, row.run_id).length) return;
   const run = getLatestSessionRun(s.id);
   if (run?.id !== row.run_id || run.status !== 'interrupted' || run.agent_id !== s.agent_id ||
       Date.now() - Date.parse(run.started_at) > 24 * 60 * 60_000) return;

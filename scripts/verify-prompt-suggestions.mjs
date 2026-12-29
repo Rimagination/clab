@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
+import { ASSISTANT_SESSION_ID as owner } from '../shared/assistant-session.ts';
 import { resolveChromePath } from './lib/chrome.mjs';
 
 process.env.CLAB_DATA_DIR = await mkdtemp(join(tmpdir(), 'clab-prompt-'));
@@ -21,7 +22,7 @@ const { loadPrefs, savePrefs } = await import('../server/preferences.ts');
 const { automaticPredictors, rankPredictors } = await import('../server/prediction-model.ts');
 assert.equal(groundedSuggestion('请查2025年北京的编制岗位', '北京的编制岗位', ''), null);
 assert.equal(groundedSuggestion('核对5人回执', '通知12人', '已提交5人'), '核对5人回执');
-const { saveProvider } = await import('../server/shared-providers.ts');
+const { saveProvider, bindProvider, providerForTurn, removeProvider } = await import('../server/shared-providers.ts');
 for (const text of [' ', 'null', '是否需要我帮你？', '点这里\n再操作', '/delete', '确认', 'a'.repeat(130), '解释\u202e文本']) {
   assert.equal(cleanSuggestion(text), null);
 }
@@ -42,6 +43,19 @@ for (const s of ['先删除旧版本', '再试一次', '把旧备份删了吧', 
   assert.equal(groundedSuggestion(s, '请保留结论', ''), null);
 }
 assert.equal(groundedSuggestion('核实是否已提交', '进展如何', ''), '核实是否已提交');
+// Resolve only, without contacting the preset. ZCode uses /v1 even when the
+// stored connection is the bare origin. A changed binding must still fail closed.
+const preset = saveProvider({ name: 'ZCode fixture', model: 'example-flash', key: 'fixture',
+  protocol: 'openai-chat-completions', baseUrl: 'https://api.deepseek.com' });
+bindProvider('zcode', preset.id, preset.model);
+const controller = new SuggestionSource(false, undefined, () => true);
+controller.shared = providerForTurn('zcode');
+assert.equal(controller.provider(false, 'zcode')?.baseUrl, preset.baseUrl + '/v1');
+saveProvider({ ...preset, key: 'fixture', baseUrl: preset.baseUrl + '/changed' }, preset.id);
+assert.equal(controller.provider(false, 'zcode'), undefined);
+bindProvider('zcode', null);
+assert.equal(controller.provider(false, 'zcode'), undefined);
+removeProvider(preset.id);
 const requests = [];
 const fallback = createServer(async (req, res) => {
   let body = '';
@@ -428,6 +442,30 @@ try {
   assert.equal(recoveryData().issues[0].outcome, 'paused');
   await textarea.press('Escape');
   await hint.waitFor({ state: 'hidden' });
+  // The assistant reloads messages on focus and on the first poll after a reply.
+  // Neither refresh may consume the live hint or request it a second time.
+  mode = 'native';
+  const { ensureAssistantSession } = await import('../server/assistant-session.ts');
+  ensureAssistantSession();
+  db.updateSession(owner, { agent_id: agent, model, permission_mode: 'default' });
+  await page.goto(base + '/chat/' + owner);
+  await textarea.waitFor();
+  const offered = offers.length;
+  await send('比较 A 和 B 的更新记录');
+  await hint.waitFor();
+  const reloaded = page.waitForResponse(res => res.request().method() === 'GET' && res.url().endsWith('/api/sessions/' + owner));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await (await reloaded).finished();
+  await page.waitForTimeout(250);
+  assert.equal(await hint.isVisible(), true);
+  assert.equal(offers.length, offered + 1);
+  await textarea.press('Tab');
+  assert.equal(await textarea.inputValue(), predicted);
+  await textarea.fill('');
+  await page.reload();
+  await textarea.waitFor();
+  assert.equal(await hint.count(), 0);
+  assert.equal(offers.length, offered + 1);
   mode = 'error';
   savePrefs({ promptSuggestionsEnabled: false });
   await page.goto(base + '/chat/' + id);

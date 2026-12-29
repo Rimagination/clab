@@ -1,16 +1,12 @@
 /**
  * 生图 API（P4-4）。
  *
- * F0-02②：从 server/index.ts 原样迁出，行为零改动。
- *
- * 生图**不走** /api/chat：那个端点的语义是「把 prompt 交给某个 Agent 的
- * 会话上下文」，而生图是一次无状态 HTTP 调用、产出的是图像而不是文本。
- * 硬塞进去要么污染 AgentEvent，要么得给 /api/chat 加一堆只有生图才用的分支。
- * 这里单开一个端点，但**复用同一套 SSE 契约**（init / done / error），
- * 前端因此能沿用已有的读流循环，只多认一个 `image` 事件。
+ * 独立的 CogView 纯文字请求和对应历史图片的重新生成共用此端点。
+ * Agent 原生生图走 /api/chat，保留对话上下文、附件和授权设置。
  */
 
 import type { Express } from 'express';
+import { hasMediaAttachments } from '../../shared/media.js';
 import { v4 as uuidv4, validate as isUuid } from 'uuid';
 import * as db from '../db.js';
 import { cacheImage, imageFilePath } from '../image-store.js';
@@ -53,7 +49,7 @@ export function registerImageRoutes(app: Express): void {
     const { apiKey, model, size } = req.body ?? {};
     if (apiKey !== undefined && apiKey !== null &&
         (typeof apiKey !== 'string' || !apiKey.trim() || apiKey.length > 4096 || /\s|[\x00-\x1f\x7f]/.test(apiKey.trim()))) {
-      return res.status(400).json({ error: 'API Key 格式无效。' });
+      return res.status(400).json({ error: 'API 密钥格式无效。' });
     }
     if (model !== undefined && !getImageProvider()?.models.includes(model)) {
       return res.status(400).json({ error: '未知的生图模型。' });
@@ -136,6 +132,9 @@ export function registerImageRoutes(app: Express): void {
     } = req.body;
 
     const text = typeof prompt === 'string' ? prompt.trim() : '';
+    if (hasMediaAttachments(text) || req.body.attachments?.length || req.body.files?.length) {
+      return res.status(400).json({ error: 'CogView 仅支持文字。请移除附件，或选择支持参考图的 Agent 使用 /生图。' });
+    }
     if (!text) {
       return res.status(400).json({ error: "生图提示词不能为空" });
     }

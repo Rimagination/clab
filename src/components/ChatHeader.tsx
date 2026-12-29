@@ -6,7 +6,7 @@ import { PanelHeader } from './PanelHeader';
 import { ClabAvatar } from './ClabAvatar';
 import { StatusDot } from './StatusDot';
 import { AgentDetailModal } from './AgentDetailModal';
-import { ScheduleDialog } from './ScheduleDialog';
+import { ScheduleManager } from './ScheduleDialog';
 import { ImReplyBinding } from './ImReplyBinding';
 import { WechatBinding } from './WechatBinding';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
@@ -281,11 +281,11 @@ export function ChatHeader({
       <AgentDetailModal open={showDetail} agent={agent} onClose={() => setShowDetail(false)} />
 
       {/* A224：定时任务管理。入口菜单已挡掉无 sessionId 的场景 */}
-      {sessionId && (
-        <ScheduleDialog
-          open={scheduleOpen}
+      {sessionId && scheduleOpen && (
+        <ScheduleManager
+          key={sessionId}
           onOpenSession={onOpenSession}
-          session={{ id: sessionId, title: sessionTitle || agent?.name || '', kind: 'direct' }}
+          scope={{ id: sessionId, title: sessionTitle || agent?.name || '', kind: 'direct' }}
           onClose={() => setScheduleOpen(false)}
         />
       )}

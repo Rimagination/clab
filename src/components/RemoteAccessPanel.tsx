@@ -313,7 +313,7 @@ function LocalRemoteAccessPanel({ sessionId }: { sessionId?: string }) {
           </label>
           <p className="tc-hint">{locale === 'en'
             ? 'The device can view, control and record this local site. Only share trusted development servers. Avoid admin panels and tunnels.'
-            : '对方可查看、操作和录制该端口的网页。仅填写可信开发服务，避开管理后台和转发端口。'}</p>
+            : '配对设备可查看、操作和录制该端口的网页。仅允许可信的开发服务，请勿填写管理后台或转发端口。'}</p>
         </div>}
         {workspace && <>
           <p className="text-caption text-[var(--td-text-color-secondary)]">{t('remoteAccess.workspaceInfo')}</p>

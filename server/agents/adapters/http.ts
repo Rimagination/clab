@@ -22,8 +22,8 @@
  *
  * 3. **上下文由上层装配**。这类接口没有 resume token，每次调用本来都是
  *    独立的一问一答。A208 起由服务端从 chat.db 取已完成的回合、按 token
- *    预算截好后经 `ctx.history` 传进来；适配器只负责翻译成各家的
- *    messages / contents 结构。适配器自己不读库，也不负责截断策略。
+ *    预算装配后经 `ctx.history` 传进来。适配器合并系统提示后复核剩余
+ *    空间，必要时沿用同一规则缩减历史，再翻译成各家的 messages / contents。
  *
  * ## 为什么不用 fetch
  *
@@ -45,9 +45,15 @@ import { AsyncQueue } from '../channel.js';
 import type { AgentDefinition, HttpSpec } from '../definitions.js';
 import { chatUrlOf } from '../../../shared/providerUrl.js';
 import { usageValue } from '../../../shared/turn-usage.js';
+import { openAiTextPrice } from '../../openai-token-price.js';
+import type { CallMeter, WindowReading } from '../../../shared/chat-meter.js';
 import { withMemoryContext } from '../../memory.js';
 import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
+import { historyBudget, httpWindow } from '../../context-budget.js';
+import { HISTORY_TOKEN_BUDGET } from '../../history.js';
+import { packContext } from '../../context-policy.js';
+import { estimateTokens } from '../../context-tokens.js';
 import { getRawCredentialKey } from '../../agent-credentials.js';
 import { sharedProviderById } from '../../shared-providers.js';
 import { activeModels } from '../../../shared/shared-providers.js';
@@ -264,6 +270,11 @@ export class HttpAdapter implements AgentProvider {
     this.spec = def.http;
   }
 
+  contextWindow(model?: string) {
+    const key = this.credential()?.key;
+    return key ? httpWindow(this.spec.baseUrl ?? this.spec.url, key, model ?? this.spec.defaultModel ?? '') : undefined;
+  }
+
   private credential() {
     if (this.spec.sharedProviderId) {
       const p = sharedProviderById(this.spec.sharedProviderId);
@@ -311,8 +322,8 @@ export class HttpAdapter implements AgentProvider {
       this.status = {
         availability: 'needs-auth',
         installed: false,
-        message: `未配置 API Key：${how}。怎么恢复：${recoveryHintFor(this.descriptor.id)}`,
-        statusSummary: '未配置 API Key',
+        message: `未配置 API 密钥：${how}。怎么恢复：${recoveryHintFor(this.descriptor.id)}`,
+        statusSummary: '未配置 API 密钥',
         statusDetail: how,
         probedAt: now,
       };
@@ -361,7 +372,7 @@ export class HttpAdapter implements AgentProvider {
 
     const credential = this.credential();
     if (!credential) {
-      yield { type: 'error', message: this.status?.message || '未配置 API Key' };
+      yield { type: 'error', message: this.status?.message || '未配置 API 密钥' };
       return;
     }
     const { key } = credential;
@@ -378,7 +389,7 @@ export class HttpAdapter implements AgentProvider {
       return;
     }
     if (!model && (this.descriptor.id === 'doubao' || this.descriptor.id === 'kimicode')) {
-      yield { type: 'error', message: '请先在输入框下方选择对话模型。若列表为空，请检查 API Key 后刷新模型。' };
+      yield { type: 'error', message: '请先在输入框下方选择对话模型。若列表为空，请检查 API 密钥后刷新模型。' };
       return;
     }
     if (ctx.promptSuggestion && model) {
@@ -403,6 +414,10 @@ export class HttpAdapter implements AgentProvider {
     const emit = (ev: AgentEvent) => queue.push(ev);
     const emitReply = ctx.isolatedReview ? emitReviewReply(emit) : emit;
     let observedModel: string | undefined;
+    let tier: string | undefined;
+    let capacity: number | undefined;
+    let parts: WindowReading['parts'];
+    let trimmed = false;
     let inputTokens: number | null = null;
     let outputTokens: number | null = null;
     let totalTokens: number | null = null;
@@ -419,6 +434,7 @@ export class HttpAdapter implements AgentProvider {
       const response = payload as { model?: unknown; modelVersion?: unknown; usage?: Usage; message?: { model?: unknown; usage?: Usage };
         usageMetadata?: { totalTokenCount?: number; candidatesTokenCount?: number; promptTokenCount?: number;
           cachedContentTokenCount?: number }; delta?: { type?: string } };
+      if ('service_tier' in response && typeof response.service_tier === 'string') tier = response.service_tier;
       const value = response.model ?? response.message?.model ?? response.modelVersion;
       if (typeof value === 'string' && value && value !== observedModel) {
         observedModel = value;
@@ -459,7 +475,13 @@ export class HttpAdapter implements AgentProvider {
       const input = inputTokens === null ? undefined : this.spec.dialect === 'anthropic'
         ? inputTokens + (cachedInputTokens ?? 0) + (cacheCreationTokens ?? 0) : inputTokens;
       const tokens = totalTokens ?? (input === undefined || generatedTokens === null ? undefined : input + generatedTokens);
-      emit({ type: 'done', durationMs: Date.now() - started, tokens, trafficBytes,
+      const price = !errMessage && this.spec.dialect === 'openai' && input !== undefined
+        ? openAiTextPrice(requestUrl, observedModel ?? model, input, cachedInputTokens, generatedTokens, tier) : undefined;
+      const meter: CallMeter | undefined = input !== undefined && !errMessage ? {
+        window: { kind: 'request', used: input, size: capacity ?? price?.size, parts },
+        trimmed: trimmed || undefined, estimateUsd: price?.estimateUsd,
+      } : undefined;
+      emit({ type: 'done', durationMs: Date.now() - started, tokens, trafficBytes, meter,
         outputTokens: reasoning ? undefined : outputTokens ?? undefined,
         tokenBreakdown: {
           input,
@@ -505,8 +527,23 @@ export class HttpAdapter implements AgentProvider {
                 ),
                 ctx.answerLanguage
               );
-        const history = ctx.isolatedReview ? [] : ctx.history ?? [];
+        let history = ctx.isolatedReview ? [] : ctx.history ?? [];
+        const size = httpWindow(this.spec.baseUrl ?? this.spec.url, key, model);
+        capacity = size;
+        if (size && history.length) {
+          // Recheck against the actual assembled system prompt, including skills.
+          const output = this.spec.dialect === 'anthropic' ? this.spec.maxTokens ?? 8192 : undefined;
+          const tokenBudget = historyBudget(HISTORY_TOKEN_BUDGET, { size, output }, ctx.prompt, systemPrompt);
+          if (history.reduce((sum, m) => sum + estimateTokens(m.content) + 5, 0) > tokenBudget) {
+            trimmed = true;
+            const lines = history.map((m, index) => ({ index, role: m.role, label: '', text: m.content }));
+            history = packContext(lines, { budget: tokenBudget, paired: true, query: ctx.prompt.slice(-800) })
+              .map(({ role, text }) => ({ role, content: text }));
+          }
+        }
 
+        parts = { system: estimateTokens(systemPrompt ?? ''), prompt: estimateTokens(ctx.prompt),
+          history: history.reduce((n, m) => n + estimateTokens(m.content), 0) };
         if (this.spec.dialect === 'openai') {
           headers.authorization = `Bearer ${key}`;
           // A208：历史在前、本轮提问在后；顺序必须保持时间正序
@@ -607,7 +644,7 @@ export class HttpAdapter implements AgentProvider {
                 const message = appendFailureAdvice(
                   this.descriptor.id,
                   code === 401 || code === 403
-                    ? `HTTP ${code}（API Key 被拒绝，需要更新凭据）：${detail}`
+                    ? `HTTP ${code}（API 密钥被拒绝，需要更新凭据）：${detail}`
                     : `HTTP ${code}：${detail}`
                 );
                 if (code === 401 || code === 403) {

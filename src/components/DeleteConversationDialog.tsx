@@ -6,6 +6,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 
 interface Props {
   endpoint?: string;
+  imported: boolean;
   title: string;
   detail: string;
   confirmText: string;
@@ -14,7 +15,7 @@ interface Props {
   onClose: () => void;
 }
 
-export function DeleteConversationDialog({ endpoint, title, detail, confirmText, agentName, onDelete, onClose }: Props) {
+export function DeleteConversationDialog({ endpoint, imported, title, detail, confirmText, agentName, onDelete, onClose }: Props) {
   const { t } = useTranslation();
   const [options, setOptions] = useState<{ agent?: string; target?: string }>();
   const [includeNative, setIncludeNative] = useState(false);
@@ -35,7 +36,8 @@ export function DeleteConversationDialog({ endpoint, title, detail, confirmText,
   const nativeTarget = includeNative ? options?.target : undefined;
   const agent = agentName(options?.agent);
   return <ConfirmDialog open title={title} danger
-    confirmText={deleting ? t('chat.actions.deleting') : nativeTarget ? t('chat.actions.deleteBoth') : confirmText}
+    confirmText={deleting ? t('chat.actions.deleting') : nativeTarget ? t('chat.actions.deleteBoth')
+      : options?.target ? t('chat.actions.deleteCopy') : confirmText}
     confirmDisabled={deleting || (!!endpoint && !options)} onCancel={() => { if (!deleting) onClose(); }}
     onConfirm={async () => {
       if (deleting) return;
@@ -45,6 +47,7 @@ export function DeleteConversationDialog({ endpoint, title, detail, confirmText,
     }}>
     <div className="grid gap-2">
       <p>{nativeTarget ? t('chat.actions.deleteNativeBody', { agent }) : detail}</p>
+      {nativeTarget && imported && <p>{t('chat.actions.cannotReimport')}</p>}
       {endpoint && !options && <p role="status">{t('chat.actions.checkingNativeDelete')}</p>}
       {options?.target && <Checkbox checked={includeNative} disabled={deleting}
         onChange={setIncludeNative}>{t('chat.actions.includeNativeDelete', { agent })}</Checkbox>}

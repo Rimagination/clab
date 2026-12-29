@@ -301,7 +301,9 @@ export function ConversationList({
     setSyncing(true);
     setSyncError(null);
     try {
-      const response = await api.post('/api/library/sync?conversations=1');
+      const params = new URLSearchParams({ conversations: '1' });
+      if (scope.project) params.set('project', scope.project);
+      const response = await api.post('/api/library/sync?' + params);
       const data = await response.json();
       if (!response.ok) throw new Error(data?.error || '导入本机会话失败');
       setArchiveRevision(value => value + 1);
@@ -668,7 +670,7 @@ export function ConversationList({
               {t(!hasActiveSessions ? 'chat.tasks.empty' : 'chat.tasks.noResults')}
             </p>
             <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {t(!hasActiveSessions ? 'chat.tasks.emptyHint' : 'chat.tasks.searchHint')}
+              {!hasActiveSessions ? t('chat.tasks.emptyHint', { action: t('chat.newSession') }) : t('chat.tasks.searchHint')}
             </p>
           </div>
         )
@@ -690,7 +692,7 @@ export function ConversationList({
                   <ChevronRight size={14} className={collapsed ? 'shrink-0' : 'shrink-0 rotate-90'} aria-hidden="true" />
                   <span className="truncate">{titleText}</span><span className="text-caption">{count}</span>
                 </button> : titleText}
-                {name && <button type="button" className="tc-icon-btn size-7" title={t('organize.editSection')}
+                {name && <button type="button" className="tc-icon-btn size-8" title={t('organize.editSection')}
                   aria-label={t('organize.editSection')} onClick={() => openOrganizer(undefined, name, showArchived)}>
                   <Ellipsis size={14} aria-hidden="true" /></button>}
               </h2>

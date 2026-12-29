@@ -22,6 +22,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { windowsUpdateDir } from '../electron/updater/apply-artifacts.js';
 
 import {
   canonicalJson,
@@ -378,7 +379,13 @@ const updaterSource = read('electron/updater/index.ts') + '\n' + read('electron/
 ok(!updaterSource.includes('CLAB_DATA_DIR'), '更新链路不读写 data/（无 CLAB_DATA_DIR）');
 ok(updaterSource.includes('isLegacyPubkeyFailure'), '主进程只在签名失败 + 旧版本时置旧版标记');
 ok(updaterSource.includes("message: '此版本需手动更新一次'"), '旧版错误文案与界面一致');
-ok(updaterSource.includes("app.getPath('temp')"), '暂存目录落在系统 temp');
+const installExe = 'D:\\应用\\Clab\\Clab.exe';
+const stage = windowsUpdateDir(installExe, 'C:\\Users\\Test\\Temp');
+ok(path.win32.dirname(stage) === 'D:\\应用' && stage !== 'D:\\应用\\Clab', '跨盘更新在安装目录旁暂存');
+ok(stage !== windowsUpdateDir(installExe, 'C:\\Users\\Other\\Temp'), '共用安装目录时区分用户');
+ok(windowsUpdateDir(installExe, 'd:\\Temp') === 'd:\\Temp\\clab-update', '同盘复用原暂存目录');
+ok(path.win32.dirname(windowsUpdateDir(installExe, 'D:\\应用\\Clab\\Temp')) === 'D:\\应用', '卸载旧版不删除暂存目录');
+ok(updaterSource.includes('windowsUpdateDir(process.execPath') && updaterSource.includes('legacyStage()'), '使用安装盘并兼容旧版健康回执');
 ok(updaterSource.includes('checkAssetUrl'), '重定向每一跳都校验域名与协议');
 ok(updaterSource.includes('ELECTRON_RUN_AS_NODE'), '交换 helper 以纯 Node 模式启动');
 ok(updaterSource.includes('timeoutMs'), '下载与清单请求都有超时');
@@ -605,7 +612,7 @@ ok(
 ok(aboutSrc.includes("appInfo?.().then"), '版本仍取自 app.getVersion() 的桥（不改口径）');
 
 const privacyKeys = ['settings.about.privacy1Title', 'settings.about.privacy2Title', 'settings.about.privacy3Title'];
-const privacyTitles = ['不收集任何信息', '只会发给你自己配置的模型服务商', '永久免费且无广告'];
+const privacyTitles = ['不采集使用数据', '模型请求与联网范围', '永久免费且无广告'];
 // i18n 后 PRIVACY 只存 key，正文落在 zh 语言包 —— 结构仍要钉住「三条、同一模板」，
 // 文案仍要逐条命中中文语言包，避免把「组件里找不到字面量」当成文案缺失。
 /* 2026-11-10 v3：页面新增了同前缀的 `const PRIVACY_ICONS`，且 PRIVACY 带类型标注。

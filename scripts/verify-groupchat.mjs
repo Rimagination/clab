@@ -318,8 +318,8 @@ check('右键菜单打开整场群聊的转发窗口', await forwardDialog.getBy
 await page.keyboard.press('Escape');
 await forwardDialog.waitFor({ state: 'hidden' });
 await page.locator('[data-conversation-item="' + GID + '"]').click({ button: 'right' });
-await page.getByRole('menuitem', { name: '永久删除', exact: true }).click();
-const deleteGroup = page.getByRole('dialog', { name: '永久删除会话' });
+await page.getByRole('menuitem', { name: '永久删除群聊', exact: true }).click();
+const deleteGroup = page.getByRole('dialog', { name: '永久删除群聊' });
 await deleteGroup.waitFor();
 check('群聊右键删除仍要求确认会话名称', (await deleteGroup.innerText()).includes(SESSION.title));
 await deleteGroup.getByRole('button', { name: '取消' }).click();
@@ -392,7 +392,10 @@ await rename.hover();
 const nameHover = await headerState();
 check('悬停群名显示编辑图标', nameHover.name !== idle.name && idle.pencil === '0' && nameHover.pencil === '1');
 await rename.press('Tab');
-check('Tab 从群名直达会话详情', await detailsButton.evaluate(el => el === document.activeElement));
+const meter = headerActions.getByRole('button', { name: '上下文与用量', exact: true });
+check('Tab 从群名进入上下文与用量', await meter.evaluate(el => el === document.activeElement));
+await meter.press('Tab');
+check('用量后是会话详情', await detailsButton.evaluate(el => el === document.activeElement));
 await rename.click();
 await groupHeaderRow.getByRole('textbox', { name: '群聊名称' }).press('Escape');
 check('点击群名仍可单独改名', await rename.isVisible() && !await settings.isVisible());
@@ -412,8 +415,9 @@ await settings.locator('[data-clear-messages]').waitFor();
 await groupSettingsButton.click();
 await settings.waitFor({ state: 'detached' });
 check('右上角设置支持键盘打开和原位收起', await settingsTrigger.getAttribute('aria-expanded') === 'false');
-check('群聊顶栏右侧只有会话详情和群聊设置', await headerActions.locator('button').count() === 2 &&
-  await headerActions.locator('button').first().getAttribute('aria-label') === '会话详情' &&
+check('群聊顶栏右侧依次为上下文与用量、会话详情和群聊设置', await headerActions.locator('button').count() === 3 &&
+  await headerActions.locator('button').first().getAttribute('aria-label') === '上下文与用量' &&
+  await headerActions.locator('button').nth(1).getAttribute('aria-label') === '会话详情' &&
   await headerActions.locator('button').last().getAttribute('aria-label') === '群聊设置' &&
   !await page.locator('[data-titlebar] [data-thread-panel-toggle]').count());
 const collaborationDialog = page.getByRole('dialog', { name: '智能体协作', exact: true });
@@ -963,7 +967,7 @@ check('重新打开群后完整保留多行公告', await page.locator('[data-gr
 await page.locator('[data-group-announcement-edit]').fill('');
 await announcement.getByRole('button', { name: '保存', exact: true }).click();
 await page.locator('[data-group-announcement-edit]').waitFor({ state: 'hidden' });
-check('清空后显示群公告入口', groupMemory === '' && (await announcement.innerText()).includes('未设置'));
+check('清空后显示协作指令入口', groupMemory === '' && (await announcement.innerText()).includes('未设置'));
 check('无控制台错误', errors.length === 0, errors.slice(0, 2).join(' | '));
 
 await page.screenshot({ path: '.render-check/group-chat.png' });
@@ -1119,14 +1123,14 @@ for (const kind of ['group', 'direct']) {
   await page.getByRole('menuitem', { name: '查看源代码' }).waitFor({ timeout: 5000 });
   check(kind + ' 右箭头只展开子菜单', !await page.locator('[data-browser-viewport]').count());
   await page.keyboard.press('Escape');
-  await fileMenu.locator('[data-menu-item="attach"]').click();
+  await fileMenu.getByRole('menuitem', { name: '添加到聊天', exact: true }).click();
   const added = page.locator('[data-attachment]').filter({ hasText: fileName });
   await added.first().waitFor({ timeout: 5000 });
   // Focus returns to the resized composer asynchronously and dismisses any already-open menu.
   await page.waitForFunction(() => document.activeElement?.localName === 't-chat-sender' || document.activeElement?.localName === 'textarea');
   await moreFiles.scrollIntoViewIfNeeded();
   await moreFiles.click();
-  await fileMenu.locator('[data-menu-item="attach"]').click();
+  await fileMenu.getByRole('menuitem', { name: '添加到聊天', exact: true }).click();
   check(kind + ' 文件只加入草稿一次', await added.count() === 1);
   // Adding the first attachment resizes the composer. Let the message column finish scrolling before opening a menu.
   await dayImage.scrollIntoViewIfNeeded();

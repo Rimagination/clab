@@ -154,7 +154,7 @@ export function parseModelsBody(raw: string, dialect: ProviderDialect): string[]
 }
 
 const REASON_TEXT: Record<VerifyReason, string> = {
-  'no-credential': '没有可用的 API Key，无法校验',
+  'no-credential': '没有可用的 API 密钥，无法校验',
   'no-readonly-endpoint': '该服务没有可校验的只读端点，无法证明凭据有效',
   'invalid-key': '服务端拒绝了这把 Key（401/403），凭据无效或已失效',
   'rate-limited': '请求被限流（429），本次无法判断凭据是否有效',

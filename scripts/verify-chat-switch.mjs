@@ -19,6 +19,7 @@ const { ASSISTANT_SESSION_ID } = await import('../shared/assistant-session.ts');
 const { estimateTokens } = await import('../server/kb/chunk.ts');
 const { historySummary, SUMMARY_TOKEN_BUDGET, HISTORY_TOKEN_BUDGET } = await import('../server/history.ts');
 
+const { historyPreamble, deltaHeader } = await import('../shared/session-context.ts');
 const ROOT = process.cwd();
 const SHOTS = process.env.CLAB_SWITCH_SHOTS ?? join(ROOT, '.tmp', 'chat-switch');
 fs.mkdirSync(SHOTS, { recursive: true });
@@ -74,9 +75,20 @@ seedMessage('leading-history', 'switch-leading', 'assistant', '连续切换前�
   db.createSessionSwitch({
     sessionId: 'switch-leading', kind, fromAgentId, fromModel, toAgentId, toModel,
     createdAt: new Date(leadingBase + (index + 1) * 1000).toISOString(),
+    ...(index === 2 ? {
+      handoffPreview: { mode: 'resume', available: 4, included: 2, clipped: 1, tokens: 90 },
+      handoffSummary: deltaHeader + historyPreamble + '\n\n用户：请核对这句说明。\n助手：' + historyPreamble,
+    } : {}),
   });
 });
 const leadingLatest = db.getSwitchesBySession('switch-leading').at(-1);
+const legacyText = [
+  '【附件交接】', '未交接 "notes.pdf"，文件不存在或无权访问', '', '旧版交接正文。',
+  '用户：如何核对结果？', '助手：### 先验证指标，再验证系统', '', '1. **指标校准**', '   - 检查样本', '   - 记录误差', '',
+  '| 项目 | 进度 |', '| --- | --- |', '| 指标 | 完成 |', '', '公式 $x^2 + y^2$。', '',
+  '```txt', '助手：**代码中的文字**', '```', '',
+  '![图片](/handoff-test/image.png)', '<img src="/handoff-test/html.png">',
+].join('\n');
 seedSession('switch-history', { agent_id: 'codex', model: 'gpt-5.4' });
 const historyAt = seconds => new Date(Date.parse('2026-01-03T00:00:00.000Z') + seconds * 1000).toISOString();
 seedMessage('history-m1', 'switch-history', 'assistant', '历史消息一。', historyAt(1), { author_agent_id: 'antigravity' });
@@ -88,6 +100,7 @@ seedMessage('history-m2', 'switch-history', 'assistant', '历史消息二。', h
 db.createSessionSwitch({
   sessionId: 'switch-history', kind: 'agent', fromAgentId: 'antigravity', fromModel: 'gemini-4-pro',
   toAgentId: 'codex', toModel: '', createdAt: historyAt(4),
+  handoffSummary: legacyText,
 });
 seedMessage('history-m3', 'switch-history', 'assistant', '历史消息三。', historyAt(5), { author_agent_id: 'codex' });
 seedSession('switch-archived', { archived_at: new Date().toISOString() });
@@ -351,6 +364,8 @@ try {
       },
     });
   });
+  const mediaRequests = [];
+  await page.route('**/handoff-test/**', route => { mediaRequests.push(route.request().url()); return route.abort(); });
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
 
@@ -431,11 +446,51 @@ try {
   check(agentAria.includes('切换 Agent') && agentAria.includes(oldAgentName) && agentAria.includes(newAgentName),
     'Agent 状态行可访问名称说明切换前后', agentAria);
   check(await agentRow.locator('[data-agent-avatar]').count() === 2, 'Agent 状态行显示两位 Agent 头像');
-  check(await agentRow.locator('button, a, [tabindex], summary').count() === 0, 'Agent 切换状态行仍为只读');
-  const handoffDetail = page.locator('[data-handoff-summary]');
-  await handoffDetail.locator('summary').click();
-  check((await handoffDetail.innerText()).includes('切换前的基础回复。'), '可展开查看实际交接内容');
-  await handoffDetail.locator('summary').click();
+  const handoffDetail = agentRow.locator('[data-handoff-summary]');
+  const tip = handoffDetail.locator('summary');
+  const stats = handoffDetail.locator('p').first();
+  const detail = handoffDetail.locator('[data-handoff-content]');
+  const formatted = handoffDetail.locator('[data-handoff-content="rich"]');
+  const original = handoffDetail.locator('[data-handoff-content="source"]');
+  const markdown = handoffDetail.getByRole('button', { name: 'Markdown', exact: true });
+  const preview = handoffDetail.getByRole('button', { name: '预览', exact: true });
+  check(await detail.count() === 0, '收起时不加载交接富文本');
+  check(await tip.count() === 1 && await tip.locator('[data-agent-avatar]').count() === 2 &&
+    await tip.locator('svg.lucide-chevron-right').count() === 1 &&
+    (await tip.getAttribute('aria-label')).includes('交接详情'), '两个头像和展开箭头都在同一可点击行内');
+  check(!/切换 Agent|Token|新会话|1 条消息/.test(await agentRow.innerText()) &&
+    !await detail.isVisible() && !await stats.isVisible(), '默认只展示切换方向，交接统计和正文收起');
+  await agentRow.screenshot({ path: join(SHOTS, 'switch-collapsed.png') });
+  const bounds = await tip.boundingBox();
+  await tip.click({ position: { x: bounds.width - 6, y: bounds.height / 2 } });
+  await stats.waitFor();
+  check(await stats.isVisible() && /新会话 · 1 条消息 · 约 [\d,]+ Token/.test(await stats.innerText()),
+    '点击行末空白区域展开续接方式、消息数和预估 Token');
+  await formatted.getByText('切换前的基础回复。', { exact: true }).first().waitFor();
+  check(await formatted.isVisible() && await preview.getAttribute('aria-pressed') === 'true' &&
+    await markdown.getAttribute('aria-pressed') === 'false', '默认选中预览，提供 Markdown 入口');
+  check(await formatted.getByText(/以下为历史记录/).count() === 0 && await handoffDetail.getByText(/预览选入|已截短|未带入/).count() === 0,
+    '预览省去固定说明和无异常时的重复统计');
+  check(await preview.evaluate(el => getComputedStyle(el).backgroundColor) !==
+    await markdown.evaluate(el => getComputedStyle(el).backgroundColor), '高亮当前视图');
+  await agentRow.screenshot({ path: join(SHOTS, 'switch-expanded.png') });
+  const storedText = db.getSwitchesBySession('switch-main').at(-1).handoffSummary;
+  const callsBeforeToggle = calls.length;
+  await markdown.click();
+  check(await original.textContent() === storedText && storedText.includes('以下为历史记录') &&
+    await markdown.getAttribute('aria-pressed') === 'true' && await preview.getAttribute('aria-pressed') === 'false',
+    'Markdown 源码逐字匹配交接快照，按钮允许返回');
+  await preview.press('Enter');
+  await formatted.waitFor();
+  check(await formatted.isVisible() && !await original.isVisible(), '键盘可切回富文本');
+  await markdown.click();
+  await tip.press('Space');
+  check(!await detail.isVisible(), '空格收起交接详情');
+  await tip.press('Enter');
+  await formatted.waitFor();
+  check(await formatted.isVisible() && calls.length === callsBeforeToggle, '重新展开默认恢复富文本，切换视图无模型调用');
+  await tip.click();
+  check(!await detail.isVisible(), '再次点击收起交接详情');
   const agentEvents = db.getSwitchesBySession('switch-main');
   check(agentEvents.length === 2 && agentEvents[1].kind === 'agent' &&
     agentEvents[1].fromAgentId === 'antigravity' && agentEvents[1].toAgentId === 'codex' &&
@@ -450,9 +505,14 @@ try {
   check(lastCall.agentId === 'codex' && lastCall.model === 'gpt-5.4',
     '切换 Agent 后自动解析并携带新 Agent 的默认模型', `${lastCall.agentId}/${lastCall.model}`);
   await page.reload();
-  await handoffDetail.locator('summary').click();
-  check(lastCall.prompt.includes((await handoffDetail.locator('div').textContent()).trim()), '刷新后可核对与实际传入一致的快照');
-  await handoffDetail.locator('summary').click();
+  await tip.waitFor();
+  check(!await stats.isVisible(), '刷新后默认收起交接详情');
+  await tip.click();
+  await formatted.waitFor();
+  await markdown.click();
+  check(await original.textContent() === storedText && lastCall.prompt.includes(storedText), '刷新后原文和实际传入快照一致');
+  check(/新会话 · 1 条消息 · 约 [\d,]+ Token/.test(await stats.innerText()), '刷新后保留切换时的上下文统计');
+  await tip.click();
   check(await switchRows().count() === 1, '自动解析与回退模型不会新增状态行');
   const orderAfter = await page.locator('[data-msg-list]').evaluate(root => Array.from(root.children).map(el => {
     if (el.matches('[data-session-switch-row]')) return `switch:${el.getAttribute('data-switch-kind')}`;
@@ -465,6 +525,28 @@ try {
     !orderAfter.includes('switch:model'),
     '连续切换折叠后的最新状态行位于后续消息之前', orderAfter.join(' > '));
   await page.screenshot({ path: join(SHOTS, 'success-light.png'), fullPage: true });
+
+  const details = page.locator('#conversation-details');
+  await page.locator('[data-thread-panel-toggle]').click();
+  const source = details.getByRole('button', { name: /最初请求.*切换后继续/ });
+  await source.waitFor();
+  check(await source.isVisible(), '会话详情提供任务要点和对应原文');
+  await source.click();
+  await details.waitFor({ state: 'hidden' });
+  check(await page.locator('[data-message-id]').filter({ hasText: '切换后继续。' }).first().isVisible(), '点选任务要点回到来源消息');
+  await page.setViewportSize({ width: 390, height: 844 });
+  check(await tip.evaluate(el => {
+    const y = [...el.querySelectorAll('[data-switch-from], [data-switch-to], svg.lucide-chevron-right')]
+      .map(node => { const rect = node.getBoundingClientRect(); return rect.y + rect.height / 2; });
+    return y.length === 3 && Math.max(...y) - Math.min(...y) < 1 && el.scrollWidth <= el.clientWidth + 1;
+  }), '390px 窄屏仍保持头像、名称与箭头同一行');
+  await tip.click();
+  await formatted.waitFor();
+  check(await handoffDetail.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '窄屏下富文本与交接信息不横向溢出');
+  await markdown.click();
+  check(await original.textContent() === storedText && await handoffDetail.evaluate(el => el.scrollWidth <= el.clientWidth + 1),
+    '窄屏下原文不横向溢出');
+  await page.setViewportSize({ width: 1280, height: 850 });
 
   await page.goto(`${base}/chat/switch-leading`);
   await switchRows().first().waitFor();
@@ -486,6 +568,14 @@ try {
     '连续切换后的最新状态行仍位于上一条消息之后', leadingOrder.join(' > '));
   check(db.getSwitchesBySession('switch-leading').length === 4, '展示折叠不删除已持久化的切换事件');
   await page.screenshot({ path: join(SHOTS, 'leading-light.png'), fullPage: true });
+  await leadingRow.locator('summary').click();
+  const resumed = leadingRow.locator('[data-handoff-content="rich"]');
+  await resumed.getByText(historyPreamble, { exact: true }).first().waitFor();
+  check(await resumed.getByText(historyPreamble, { exact: true }).count() === 1 &&
+    await resumed.getByText(/上次答复后的新增记录/).count() === 0, '预览只省去开头的固定说明，保留消息内的同文引用');
+  check((await leadingRow.locator('p').first().innerText()).includes('续接会话 · 新增 2 条消息 · 约 90 Token · 2 条未带入 · 1 条已截短'),
+    '包含省略或截短时分别显示数量，连续切换仍能查看交接');
+  await leadingRow.locator('summary').click();
   check(pageErrors.length === 0, '成功路径没有未捕获异常', pageErrors.slice(0, 2).join(' | '));
 
   await page.goto(`${base}/chat/switch-fail`);
@@ -555,6 +645,25 @@ try {
   });
   check(darkStyle.bg === 'rgba(0, 0, 0, 0)' && darkStyle.border === '0px',
     '深色主题下状态行仍无外框与底色', JSON.stringify(darkStyle));
+  const legacy = switchRows().nth(1).locator('summary');
+  check(await legacy.locator('svg.lucide-triangle-alert').isVisible() &&
+    (await legacy.getAttribute('aria-label')).includes('有附件未交接'), '收起时仍然提醒附件未交接');
+  await legacy.click();
+  const legacyRow = switchRows().nth(1);
+  const rich = legacyRow.locator('[data-handoff-content="rich"]');
+  await rich.locator('h3').first().waitFor();
+  await legacyRow.screenshot({ path: join(SHOTS, 'rich-dark.png') });
+  check(await rich.locator('h3').first().innerText() === '先验证指标，再验证系统' &&
+    await rich.locator('strong').filter({ hasText: '指标校准' }).count() === 1 &&
+    await rich.locator('ol li ul li').count() === 2, '旧记录按角色分段，支持标题、加粗与嵌套列表');
+  check(await rich.locator('table').count() === 1 && await rich.locator('math').count() > 0 &&
+    (await rich.locator('pre').innerText()).includes('助手：**代码中的文字**'), '表格、数学公式和代码块正确渲染，代码不被改写');
+  const images = await rich.locator('img').evaluateAll(nodes => nodes.map(node => node.getAttribute('src')));
+  check(images.length === 0 && mediaRequests.length === 0, '打开交接详情不请求嵌入图片', JSON.stringify({ images, mediaRequests }));
+  await legacyRow.getByRole('button', { name: 'Markdown' }).click();
+  check(await legacyRow.locator('[data-handoff-content="source"]').textContent() === legacyText,
+    '旧版 Markdown 交接原文与数据库记录逐字相同');
+  await legacy.click();
   await page.screenshot({ path: join(SHOTS, 'success-dark.png'), fullPage: true });
 
   await request(base, '/api/preferences', 'PATCH', { interfaceLanguage: 'en' });
@@ -562,13 +671,17 @@ try {
   await switchRows().first().waitFor();
   await page.waitForFunction(() => document.querySelectorAll('[data-session-switch-row]').length === 2);
   const enLabels = await switchRows().evaluateAll(rows => rows.map(row => row.innerText.trim()));
-  check(enLabels[0]?.includes('Switched model') && enLabels[0]?.includes('gemini-4-neon') && enLabels[0]?.includes('gemini-4-pro'),
+  check(enLabels[0]?.includes('Switched model') && enLabels[0]?.includes('Gemini 4 Neon') && enLabels[0]?.includes('Gemini 4 Pro'),
     '英文界面下模型状态行切换语言', enLabels[0]?.slice(0, 60));
-  check(enLabels[1]?.includes('Switched agent') && enLabels[1]?.includes(oldAgentName) && enLabels[1]?.includes(newAgentName),
-    '英文界面下 Agent 状态行切换语言', enLabels[1]?.slice(0, 60));
+  const enHandoff = await legacy.getAttribute('aria-label');
+  check(!enLabels[1]?.includes('Switched agent') && enLabels[1]?.includes(oldAgentName) && enLabels[1]?.includes(newAgentName) &&
+    enHandoff.includes('Switched agent') && enHandoff.includes('Handoff details'), '英文界面也只显示名称，可访问名称随语言切换', enLabels[1]?.slice(0, 60));
   const enAria = await switchRows().first().getAttribute('aria-label');
-  check(enAria === `Switched model: gemini-4-neon to gemini-4-pro`, '英文状态行可访问名称随语言切换', enAria);
+  check(enAria === `Switched model: Gemini 4 Neon to Gemini 4 Pro`, '英文状态行可访问名称随语言切换', enAria);
   await page.screenshot({ path: join(SHOTS, 'success-en.png'), fullPage: true });
+  await legacy.click();
+  await legacyRow.getByRole('button', { name: 'Markdown' }).click();
+  check(await legacyRow.getByRole('button', { name: 'Preview' }).isVisible(), '英文界面原文与富文本入口已本地化');
   check(pageErrors.length === 0, '完整浏览器流程没有未捕获异常', pageErrors.slice(0, 2).join(' | '));
   await context.close();
 

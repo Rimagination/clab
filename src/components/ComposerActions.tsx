@@ -3,6 +3,7 @@ import { PencilLine, Plus, Trash2 } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
 import { v4 as uuidv4 } from 'uuid';
 import type { PullRequestSummary } from '../../shared/worktree-review';
+import { memberBlock, type AssistantRoutingView } from '../../shared/assistant-routing';
 import { api } from '../api';
 import { writeDraftItem } from '../draftStorage';
 import { composerTrigger, composerUsage, readSavedDrafts, savedDraftsKey, type ComposerTrigger, type SavedDraft } from '../composerActions';
@@ -10,13 +11,16 @@ import { runQuickAction, type QuickAction } from '../quickActions';
 import { exampleTemplates, readPromptTemplates, type PromptTemplate } from '../promptTemplates';
 import { PromptTemplateEditor } from './PromptTemplateEditor';
 import { ModelAvatar } from './ModelAvatar';
+import { ComposerMemberAvatar } from './GroupComposerMenu';
 import { findSenderTextarea } from '../senderEdit';
-import type { Model, Session } from '../types';
+import type { Model, PermissionMode, RegisteredAgent, Session } from '../types';
 
 interface Options {
   enabled: boolean;
   en: boolean;
   group: boolean;
+  assistantAgents?: RegisteredAgent[];
+  permissionMode: PermissionMode;
   session?: Session;
   value: string;
   models: Model[];
@@ -58,6 +62,7 @@ const commands: [Command, string, string][] = [
 
 interface Item {
   label: string;
+  member?: RegisteredAgent;
   model?: Model;
   note?: string;
   title?: string;
@@ -73,6 +78,7 @@ interface SkillLabel {
 }
 
 type Source = {
+  routing?: AssistantRoutingView;
   skills?: SkillLabel[];
   repo?: string;
   prs?: PullRequestSummary[];
@@ -92,10 +98,11 @@ function useSource(kind: ComposerTrigger['kind'] | undefined, session: Session |
     ? '/api/sessions/' + encodeURIComponent(session.id) + '/workspace-git' : undefined;
   useEffect(() => {
     setSource({});
-    if (kind !== '$' && kind !== '#') return;
+    if (kind !== '$' && kind !== '#' && kind !== '@') return;
     const controller = new AbortController();
     const { signal } = controller;
     async function load(): Promise<Source> {
+      if (kind === '@') return { routing: await read<AssistantRoutingView>('/api/assistant/routing', signal) };
       if (kind === '$') return { skills: await read<SkillLabel[]>('/api/composer/skills', signal) };
       const info = base && await read<{ github?: string }>(base + '/status', signal);
       if (!info || !info.github) return { error: en ? 'Bind this chat to a GitHub repository first.' : '请先为当前会话绑定 GitHub 仓库。' };
@@ -106,7 +113,7 @@ function useSource(kind: ComposerTrigger['kind'] | undefined, session: Session |
       void load().then(result => {
         if (!signal.aborted) setSource(result);
       }).catch(() => {
-        if (!signal.aborted) setSource({ error: kind === '$'
+        if (!signal.aborted && kind !== '@') setSource({ error: kind === '$'
           ? en ? 'Could not load shared skills.' : '共享技能加载失败。'
           : en ? 'Could not read pull requests. Check your repository and GitHub sign-in.' : '无法读取 PR，请检查仓库和 GitHub 登录状态。' });
       });
@@ -137,7 +144,10 @@ export function useComposerActions(options: Options) {
   const menuRef = useRef<HTMLDivElement>(null);
   const trigger = enabled && !editor && active?.text === value ? active : undefined;
   const kind = trigger?.kind;
-  const source = useSource(kind, session, en);
+  // Only a leading address can dispatch a task. Ordinary @ references keep
+  // their existing menu and never need to load assistant permissions.
+  const addressing = trigger?.kind === '@' && !!options.assistantAgents && !value.slice(0, trigger.start).trim();
+  const source = useSource(kind === '@' && !addressing ? undefined : kind, session, en);
   const draftKey = savedDraftsKey(session?.id);
 
   function show(text: string, marker?: ComposerTrigger) {
@@ -236,6 +246,7 @@ export function useComposerActions(options: Options) {
   let empty = en ? 'No matches' : '没有匹配项';
   if (kind === '/') {
     for (const [command, zh, english] of commands) {
+      if (options.assistantAgents && (command === 'worktree' || (command === 'branch' && !session?.messages.length))) continue;
       if (group && ['mention', 'model', 'agent', 'file', 'workspace', 'pr', 'worktree', 'branch', 'context'].includes(command)) continue;
       if (!command.startsWith(query) && !zh.includes(query)) continue;
       const marker = command === 'mention' ? ' @' : command === 'skill' ? ' $' : command === 'pr' ? ' #' : '';
@@ -243,6 +254,17 @@ export function useComposerActions(options: Options) {
     }
   } else if (trigger?.kind === '@') {
     heading = en ? 'Reference' : '引用';
+    const view = source.routing;
+    if (addressing && view?.policy.auto && view.policy.delegate) {
+      heading = en ? 'Address or reference' : '点名或引用';
+      for (const member of options.assistantAgents ?? []) {
+        if (!matches(member.name, member.id)) continue;
+        const row = view.agents.find(agent => agent.id === member.id);
+        if (!row || memberBlock(view.policy, row, options.permissionMode)) continue;
+        items.push({ member, label: member.name, note: en ? 'This turn' : '本轮点名',
+          choose: () => insert('@' + member.id + ' ') });
+      }
+    }
     for (const action of ['file', 'reference', 'project'] as const) {
       const [, zh, english] = commands.find(command => command[0] === action)!;
       items.push({ label: en ? english : zh, note: trigger.query, choose: () => run(action, trigger.query) });
@@ -348,6 +370,7 @@ export function useComposerActions(options: Options) {
         {items.map((item, i) => <div key={i} className="flex items-center">
           <button type="button" role="option" className="group-composer-option min-w-0" title={item.title || item.label}
             aria-selected={index === i} onPointerDown={event => event.preventDefault()} onClick={item.choose}>
+            {item.member && <ComposerMemberAvatar member={item.member} size={18} />}
             {item.model && <ModelAvatar agentId={session?.agentId} id={item.model.modelId} name={item.model.name} provider={item.model.providerName} size={18} />}
             <span>{item.label}</span>
             {item.note && <small>{item.note}</small>}

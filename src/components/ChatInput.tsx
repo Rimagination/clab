@@ -43,7 +43,7 @@ import type { Session } from '../types';
 import { rememberDraftSession, saveDraftFiles } from '../draftStorage';
 import { PromptSuggestion, usePromptSuggestion } from './PromptSuggestion';
 import { Model, PermissionMode, RegisteredAgent, AgentModelSource, CliConfiguredModel } from '../types';
-import { imagePromptFromMessage } from '../imageOptions';
+import { mediaCommand, mediaProblem, supportsNativeMedia } from '../../shared/media';
 import { localFilePath } from '../workspace';
 import { isModeGap, supportLimitation } from '../scenarios';
 import { PermissionGapNotice } from './PermissionGapNotice';
@@ -75,6 +75,7 @@ interface ChatInputProps {
   statusHost?: HTMLDivElement | null;
   session?: Session;
   modelAgentId?: string;
+  mediaAgents?: RegisteredAgent[];
   groupSuggestionRunId?: string;
   skipSuggestion?: boolean;
   inputValue: string;
@@ -133,6 +134,7 @@ interface ChatInputProps {
   onReasoningEffortChange?: (value: string) => void;
   /** 群聊输入 @ 的候选成员。 */
   mentionMembers?: RegisteredAgent[];
+  assistantAgents?: RegisteredAgent[];
   groupControls?: GroupControls;
   materialOnly?: boolean;
   /**
@@ -265,6 +267,7 @@ const PERMISSION_MODE_CONFIG: Record<PermissionMode, {
 export function ChatInput({
   session,
   modelAgentId = session?.agentId,
+  mediaAgents,
   groupSuggestionRunId,
   skipSuggestion,
   inputValue,
@@ -294,6 +297,7 @@ export function ChatInput({
   statusHost,
   placeholder,
   mentionMembers,
+  assistantAgents,
   groupControls,
   materialOnly = false,
   permissionGap,
@@ -370,7 +374,11 @@ export function ChatInput({
     const textarea = findSenderTextarea();
     if (textarea) {
       textarea.focus();
-      requestAnimationFrame(() => textarea.setSelectionRange(start + value.length, start + value.length));
+      requestAnimationFrame(() => {
+        // A new edit or Select All can arrive before the sender paints this edit.
+        if (!textarea.isConnected || textarea.value !== next || textarea.selectionStart !== textarea.selectionEnd) return;
+        textarea.setSelectionRange(start + value.length, start + value.length);
+      });
     }
     return next;
   }
@@ -786,9 +794,23 @@ export function ChatInput({
    * 是否必须选中模型才能发送。
    * 只有当该 Agent 确实提供**可选**模型列表时才成立；自管模型的 Agent
    * （models 为空）与只读清单都不应因为没有 selectedModel 就被禁言。
-   * 群聊与单次生图命令都无需选择文本模型。
+   * 群聊与独立 CogView 命令无需选择文本模型。
    */
-  const modelRequired = !draftControls && !isGroup && canPickModel && imagePromptFromMessage(inputValue) === undefined;
+  const media = !isGroup && !materialOnly && mediaAgents ? mediaCommand(withAttachments(inputValue)) : undefined;
+  const mediaIssue = media && mediaProblem(media, modelAgentId || 'workbuddy', {
+    directOnly: !!assistantAgents || (media.action === 'cogview' && isLoading),
+    plan: permissionMode === 'plan',
+    externalModel: !!modelSource?.sharedProvider,
+  });
+  const preferred = media?.action === 'image' || media?.action === 'video' ? media.action : undefined;
+  const alternatives = mediaIssue === 'media.unverified' && preferred
+    ? mediaAgents?.filter(a => a.status.availability === 'ready' && supportsNativeMedia(a.id, preferred))
+      .map(a => a.name).join(' / ') : undefined;
+  const mediaHint = mediaIssue ? alternatives ? t('media.alternatives', { agents: alternatives }) : t(mediaIssue)
+    : media?.action === 'cogview' ? t('media.cogview')
+    : media?.action === 'retrieve' ? t('media.lookupHint')
+    : media ? t('media.native', { agent: mediaAgents?.find(a => a.id === modelAgentId)?.name || modelAgentId || 'WorkBuddy' }) : '';
+  const modelRequired = !draftControls && !isGroup && canPickModel && media?.action !== 'cogview';
   const modelSelected = Boolean(selectedModel) &&
     (modelSource?.sharedProvider?.automatic !== false || models.some(model => model.modelId === selectedModel)) &&
     !models.some(model => model.modelId === selectedModel && model.enabled === false);
@@ -801,6 +823,7 @@ export function ChatInput({
   const modelUnavailable = sharedModelUnavailable || canPickModel && !modelSelected;
   const quick = useComposerActions({
     enabled: !materialOnly && !compactResearch, en, group: isGroup, session, value: inputValue, models,
+    assistantAgents, permissionMode,
     attachments, maxAttachments: MAX_ATTACHMENTS, busy: !!pendingPastes || guiding || sendBlocked,
     clearAttachments, mergeAttachments, replace: replaceComposerText, openModels: toggleModelPopup,
   });
@@ -836,6 +859,10 @@ export function ChatInput({
 
   const handleSend = useCallback((e: any) => {
     if (sendBlocked || sharedModelUnavailable || pendingPastes || pausing || guiding) return;
+    if (mediaIssue) {
+      MessagePlugin.warning(mediaHint);
+      return;
+    }
     const content = e?.detail?.value || e?.detail?.message || e?.detail || e?.message || inputValue;
     const text = (typeof content === 'string' && content.trim()) || inputValue.trim();
     // A35：只挂了附件、没写正文时也要能发出去
@@ -878,7 +905,7 @@ export function ChatInput({
         return [];
       });
     }
-  }, [inputValue, modelSelected, modelRequired, onSend, attachments, materialOnly, pendingPastes, revokePreview, sendBlocked, sharedModelUnavailable, setAttachments, withAttachments, mentionedMembers, replySelections, draftExtras, pausing, guiding, runningControls, followups, clearQueuedDraft]);
+  }, [inputValue, modelSelected, modelRequired, mediaIssue, mediaHint, onSend, attachments, materialOnly, pendingPastes, revokePreview, sendBlocked, sharedModelUnavailable, setAttachments, withAttachments, mentionedMembers, replySelections, draftExtras, pausing, guiding, runningControls, followups, clearQueuedDraft]);
 
   const handleChange = (e: any) => {
     // Blur may deliver a native change or repeat the last input as focus enters a menu.
@@ -988,6 +1015,8 @@ export function ChatInput({
           }}
           onSelect={insertMention} onDone={() => setMention(undefined)} />}
         <PermissionGapNotice message={permissionGap ?? modeGap} testId="live-permission-gap" />
+        {mediaHint && <div role="status" data-media-route={media?.action}
+          className="mb-2 px-2.5 text-caption text-[var(--td-text-color-secondary)]">{mediaHint}</div>}
 
         {!pendingPastes && pasteNote && (
           <div

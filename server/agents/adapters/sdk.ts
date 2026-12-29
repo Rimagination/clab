@@ -23,7 +23,7 @@ import { withExtensionsContext } from '../../extensions/inject.js';
 import { SDK_PERMISSION_OPTIONS } from '../../../shared/permissions.js';
 import { makeProvenance, type Provenance } from '../../../shared/provenance.js';
 import { createCanUseToolBridge, SessionApprovals } from './sdkApproval.js';
-import { sdkGeneratedImages, sdkToolResults, unlinkedSdkImages } from './sdkToolResults.js';
+import { sdkGeneratedMedia, sdkToolResults, unlinkedSdkMedia } from './sdkToolResults.js';
 import {
   createStreamTextState,
   isDuplicateWholeMessage,
@@ -243,6 +243,16 @@ interface SessionSlot {
   lastUsedAt: number;
 }
 
+// WorkBuddy 0.3.304 reuses the wrapper's approval ID for the inner media tool.
+// Expose the real tool at startup for these requests. It still goes through canUseTool.
+export function directWorkbuddyMedia(ctx: SendContext, agentId?: string): boolean {
+  if (agentId !== 'workbuddy' || ctx.conversationOnly || ctx.allowedTools?.length === 0 ||
+      process.env.CODEBUDDY_DEFER_TOOL_LOADING !== undefined) return false;
+  return /生图|出图|[文图]生视频|画一?[张幅只个]|(?:生成|绘制|制作|做|创建|渲染).{0,24}(?:图|视频|短片|海报|插画|封面)/.test(ctx.prompt)
+    || /\b(?:ImageGen|VideoGen|text-to-video|image-to-video)\b/i.test(ctx.prompt)
+    || /\b(?:generate|draw|create|make|render)\b.{0,48}\b(?:images?|videos?|pictures?|illustrations?|posters?)\b/i.test(ctx.prompt);
+}
+
 /** 配置键：哪一项变了决定「热更新」还是「重建」，所以必须能按项拆。
  *  导出供验证脚本做纯函数层断言（L1）。
  *
@@ -268,6 +278,7 @@ export function configKeyOf(ctx: SendContext, agentId?: string): string {
     // 放在固定下标 4：configDiff 比较 a[4]，history / clab 任一开关变化都要判为 structural
     ctx.clabTools ? (ctx.historySearchTool ? 'history+clab' : 'clab') : ctx.historySearchTool ? 'history' : '',
     nativeEffort('workbuddy', ctx.reasoningEffort) ?? '',
+    directWorkbuddyMedia(ctx, agentId) ? 'direct-media' : '',
   ].join('\n');
 }
 
@@ -277,7 +288,7 @@ export function configDiff(oldKey: string, newKey: string): 'same' | 'mode-only'
   const a = oldKey.split('\n');
   const b = newKey.split('\n');
   // 只有 model / permissionMode 变 → 热更新；cwd / systemPrompt 变 → 重建
-  return a[0] === b[0] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] ? 'mode-only' : 'structural';
+  return a[0] === b[0] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5] && a[6] === b[6] ? 'mode-only' : 'structural';
 }
 
 /**
@@ -844,7 +855,8 @@ export class SdkAdapter implements AgentProvider {
     const existing = slot.entry;
 
     if (existing) {
-      if (ctx.chatKind === 'group' && (!ctx.resumeToken || ctx.resumeToken !== existing.cliSessionId)) {
+      if ((ctx.chatKind === 'group' || (ctx.directSession && existing.hasNativeSession)) &&
+          (!ctx.resumeToken || ctx.resumeToken !== existing.cliSessionId)) {
         this.dropEntry(slot, existing);
         return this.createEntry(slot, ctx, ctx.resumeToken ?? null);
       }
@@ -872,6 +884,14 @@ export class SdkAdapter implements AgentProvider {
     return this.createEntry(slot, ctx, ctx.resumeToken ?? null);
   }
 
+  private turnEnv(ctx: SendContext, clabMcp: boolean) {
+    return {
+      ...this.runtime.env,
+      ...(clabMcp ? clabControlChildEnv(ctx.sessionId) : {}),
+      ...(directWorkbuddyMedia(ctx, this.descriptor.id) ? { CODEBUDDY_DEFER_TOOL_LOADING: 'false' } : {}),
+    };
+  }
+
   private createEntry(slot: SessionSlot, ctx: SendContext, resumeFrom: string | null): PoolEntry {
     // A217：自定义模型在 SDK 层也挂一个内置兜底（--fallback-model）。
     // 只对 custom* 挂：内置模型再挂一个相近兜底没有意义，还会给桩 CLI 多塞
@@ -883,7 +903,7 @@ export class SdkAdapter implements AgentProvider {
       // A155：产品三要素（environment / endpoint / env）必须跟着会话走。
       // 少这三项的后果不是报错，而是**连到另一个产品**上继续跑。
       ...this.runtime,
-      ...(clabMcp ? { env: { ...this.runtime.env, ...clabControlChildEnv(ctx.sessionId) } } : {}),
+      env: this.turnEnv(ctx, !!clabMcp),
       cwd: ctx.cwd || process.cwd(),
       model: resolvedSdkModel(this.descriptor.id, ctx.model),
       effort: nativeEffort('workbuddy', ctx.reasoningEffort),
@@ -924,7 +944,7 @@ export class SdkAdapter implements AgentProvider {
     } catch (err) {
       // A group continuation contains only the delta. Do not send it into a
       // fresh, empty conversation if constructing the resume client failed.
-      if (ctx.groupMember && resumeFrom) throw err;
+      if ((ctx.groupMember || ctx.directSession) && resumeFrom) throw err;
       // resume 构造失败（构造阶段不连网，正常不该抛；防的是 SDK 升级
       // 改了签名）。退回全新会话 —— 丢上下文也比不可用强。
       resumeRequested = false;
@@ -1183,6 +1203,11 @@ export class SdkAdapter implements AgentProvider {
         const m = step.value as Record<string, unknown>;
         // CLI 回报的 session id 若与 SDK 侧不一致，以 CLI 为准
         if (m.type === 'system' && m.subtype === 'init' && !m.parent_tool_use_id && typeof m.session_id === 'string') {
+          if (ctx.resumeToken && m.session_id !== ctx.resumeToken) {
+            queue.push({ type: 'error', message: '助手返回了不同的会话编号，已停止续接。请先在原客户端核对本轮状态。' });
+            finished = 'error';
+            break;
+          }
           entry.cliSessionId = m.session_id;
         }
         const outcome = mapSdkMessage(m, ctx, queue, st);
@@ -1280,7 +1305,7 @@ export class SdkAdapter implements AgentProvider {
           // A155：回退路径同样要带产品三要素，否则关掉会话池
           // （CLAB_SDK_SESSION_POOL=0）就立刻退回「接到另一个产品」。
           ...this.runtime,
-          ...(clabMcp ? { env: { ...this.runtime.env, ...clabControlChildEnv(ctx.sessionId) } } : {}),
+          env: this.turnEnv(ctx, !!clabMcp),
           cwd: ctx.cwd || process.cwd(),
           model: resolvedSdkModel(this.descriptor.id, ctx.model),
           effort: nativeEffort('workbuddy', ctx.reasoningEffort),
@@ -1458,7 +1483,7 @@ export interface TurnState {
   stream?: StreamTextState;
   textEntries?: Map<string, { streamed: string; snapshot?: string }>;
   answer?: string;
-  generatedImages?: Map<string, ReturnType<typeof sdkGeneratedImages>[number]>;
+  generatedMedia?: Map<string, ReturnType<typeof sdkGeneratedMedia>[number]>;
 }
 
 function sdkTextEntryId(message: Record<string, unknown>): string | undefined {
@@ -1643,8 +1668,8 @@ export function mapSdkMessage(
       const i = st.openTools.indexOf(toolId);
       if (i >= 0) st.openTools.splice(i, 1);
       if (st.currentToolId === toolId) st.currentToolId = st.openTools.at(-1) ?? null;
-      for (const image of sdkGeneratedImages(result, toolId)) {
-        (st.generatedImages ??= new Map()).set(image.id, image);
+      for (const media of sdkGeneratedMedia(result, toolId)) {
+        (st.generatedMedia ??= new Map()).set(media.id, media);
       }
     }
     return 'continue';
@@ -1656,8 +1681,8 @@ export function mapSdkMessage(
       queue.push({ type: 'tool_result', toolId, content: '已完成' });
     }
     st.openTools.length = 0;
-    if (st.generatedImages) {
-      for (const image of unlinkedSdkImages(st.generatedImages.values(), st.answer ?? '')) queue.push(image);
+    if (st.generatedMedia) {
+      for (const media of unlinkedSdkMedia(st.generatedMedia.values(), st.answer ?? '')) queue.push(media);
     }
     queue.push({
       type: 'done',

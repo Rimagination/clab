@@ -1,5 +1,6 @@
 @import './kb-ui.css';
 @import './focus-contract.css';
+@import './chart-palette.css';
 
 @tailwind base;
 @tailwind components;
@@ -1609,6 +1610,79 @@ svg.t-icon {
   position: relative;
 }
 
+/* 顶层从上方 36px 头像的中线引出，嵌套层从 14px 子项图标的中线引出。 */
+[data-child-tree] {
+  --child-axis: calc(0.625rem + 18px);
+  --child-gap: 0.125rem;
+}
+
+[data-child-tree] [data-child-tree] {
+  --child-axis: calc(0.5rem + 7px);
+  --child-gap: 0px;
+}
+
+.tc-child-toggle {
+  position: relative;
+  padding-inline-start: calc(2 * var(--child-axis));
+}
+
+.tc-child-toggle::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: calc(var(--child-axis) - 0.75px);
+  inset-inline-end: calc(100% - 2 * var(--child-axis) + 0.5rem);
+  top: calc(-1 * var(--child-gap));
+  bottom: calc(50% - 0.75px);
+  border-inline-start: 1.5px solid var(--td-text-color-placeholder);
+  border-bottom: 1.5px solid var(--td-text-color-placeholder);
+  border-end-start-radius: 6px;
+  pointer-events: none;
+}
+
+.tc-child-toggle[aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
+
+.tc-child-items {
+  --child-line: 1px solid color-mix(in srgb, var(--td-text-color-placeholder) 60%, transparent);
+  margin-inline-start: calc(var(--child-axis) - 0.5px);
+}
+
+.tc-child-items > .tc-child-item {
+  display: flow-root;
+  position: relative;
+  padding-inline-start: 0.75rem;
+}
+
+/* 同级共用一条竖线，跨过展开的子树，止于最后一行的图标。 */
+.tc-child-items > .tc-child-item:not(:last-of-type)::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-inline-start: var(--child-line);
+}
+
+.tc-child-items > .tc-child-item > [data-child-row] {
+  position: relative;
+}
+
+.tc-child-items > .tc-child-item > [data-child-row]::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: -0.75rem;
+  top: 0;
+  width: 0.75rem;
+  height: 50%;
+  border-bottom: var(--child-line);
+  pointer-events: none;
+}
+
+.tc-child-items > .tc-child-item:last-of-type > [data-child-row]::before {
+  border-inline-start: var(--child-line);
+  border-end-start-radius: 6px;
+}
+
 .tc-conversation-row-actions {
   position: absolute;
   inset-block-start: 4px;
@@ -1695,12 +1769,39 @@ svg.t-icon {
     border-color var(--duration-fast) var(--ease-tencent);
 }
 
-.tc-input:focus {
+.tc-input:focus, .tc-search-field:focus-within {
   border-color: var(--tc-edge-strong);
   box-shadow: var(--tc-focus-shadow);
 }
 
-.tc-input::placeholder {
+.tc-search-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  height: 32px;
+  padding-inline: 10px 0;
+  color: var(--td-text-color-secondary);
+}
+.tc-search-field > svg { flex: none; }
+.tc-search-field > input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  color: var(--td-text-color-primary);
+  background: transparent;
+  font-size: var(--text-body);
+}
+.tc-search-field > input:last-child { padding-inline-end: 10px; }
+.tc-search-field > input::-webkit-search-cancel-button { display: none; }
+@media (pointer: coarse) {
+  .tc-search-field { height: 44px; }
+}
+
+.tc-input::placeholder, .tc-search-field > input::placeholder {
   color: var(--td-text-color-placeholder);
 }
 
@@ -1712,6 +1813,8 @@ svg.t-icon {
 
 /* 通用图标按钮：方形圆角，尺寸统一由组件控制 */
 .tc-icon-btn {
+  min-width: 32px;
+  min-height: 32px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -5523,6 +5626,35 @@ t-chat-sender .tc-chat-task-action {
   border-radius: var(--tc-column-radius);
 }
 
+/* 单栏页面只在外层绘制一次内容底色，避免透明窗口里重复叠色。 */
+.tc-page-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  container-type: inline-size;
+  border-radius: var(--tc-column-radius);
+  background-color: var(--tc-surface-content);
+  color: var(--td-text-color-primary);
+}
+.tc-page-inner {
+  width: 100%;
+  min-width: 0;
+  max-width: var(--tc-page-max, 1480px);
+  margin-inline: auto;
+  padding-inline: var(--space-6);
+}
+.tc-page-title {
+  font-size: var(--text-page);
+  font-weight: var(--tc-fw-bold);
+  line-height: var(--leading-tight);
+}
+@container (max-width: 640px) {
+  .tc-page-inner { padding-inline: var(--space-4); }
+}
+
 :root.dark [data-workspace-sidebar] {
   --tc-fill-selected: rgb(225 225 225 / 0.145);
 }
@@ -5987,7 +6119,6 @@ t-chat-sender .tc-chat-task-action {
 }
 .tc-session-status:empty { display: none; }
 .tc-session-status [data-run-watch] { margin-inline-end: auto; }
-.tc-session-status [data-live-tps] { order: 1; flex: none; margin-inline-start: auto; }
 .tc-session-status [data-quota-hint] {
   order: 2;
   margin: 0;
@@ -6000,9 +6131,6 @@ t-chat-sender .tc-chat-task-action {
 .tc-session-status:has([data-run-watch]) [data-quota-hint] { max-width: 36%; }
 @container (max-width: 560px) {
   .tc-session-status:has([data-run-watch]) [data-quota-hint] { display: none; }
-}
-@container (max-width: 400px) {
-  .tc-session-status:has([data-run-watch]) [data-live-tps] { display: none; }
 }
 
 .tc-research-summary {
@@ -6400,10 +6528,9 @@ details[open] > .tc-research-summary > svg { transform: rotate(90deg); }
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 42px;
-  margin: 0 -10px;
-  padding: 0 10px;
-  border-radius: 8px;
+  min-height: 42px;
+  padding: 0 var(--space-2);
+  border-radius: var(--td-radius-medium);
   text-decoration: none;
   color: inherit;
   transition: background-color var(--duration-fast) var(--ease-tencent);
@@ -7900,7 +8027,7 @@ details[open] > .tc-research-summary > svg { transform: rotate(90deg); }
   display: block;
   height: 100%;
   border-radius: 3px;
-  background-color: rgb(var(--color-foreground) / 0.34);
+  background-color: var(--tc-chart-1);
   min-width: 2px;
 }
 

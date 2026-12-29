@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { type AgentRuntime, type runtimeEvidence, runtimeBusy } from '../../shared/agent-runtime.js';
 import { AcpRegistryError, createAcpRegistry, resolveRegistryDistribution, resolveRegistryPlatformTarget, type AcpRegistryAgent } from './acpRegistry.js';
 import { activeRuntime, activateRuntime, runtimeRoot, runtimeSources, stableVersion, validRuntimeVersion } from './runtimeFiles.js';
-import { withSystemHttpsProxy } from './antigravityNetwork.js';
+import { withSystemHttpsProxy } from './agentNetwork.js';
 import { privateRelease } from './privateReleases.js';
 import type { AcpRegistryFetch } from './acpRegistry.js';
 import { findExecutable, isUnresolvedShim, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';

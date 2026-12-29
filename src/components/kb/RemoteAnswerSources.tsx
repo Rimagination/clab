@@ -25,7 +25,7 @@ export function RemoteAnswerSources({ sessionId }: { sessionId: string }) {
     onClick={event => { if (event.target === dialog.current) dialog.current?.close(); }} onClose={() => setRequest(undefined)}>
     <section>
       <header><h2 id="remote-answer-sources-title">{t('chat.kb.trace')}</h2>
-        <button type="button" className="tc-icon-btn" aria-label={t('chat.kb.closeTrace')} onClick={() => dialog.current?.close()}>
+        <button type="button" className="tc-icon-btn" aria-label={t('chat.kb.closeTrace')} title={t('chat.kb.closeTrace')} onClick={() => dialog.current?.close()}>
           <X size={18} aria-hidden="true" />
         </button>
       </header>

@@ -70,7 +70,7 @@ const ACTION_LABELS = [
   //    真按 32px 渲染，它会比旁边输入框高一头，反而更难看。
   '取消', '完成', '保存', '检索', '添加规则', '测试连接',
   '复制命令', '已复制', '打开项目页', '打开下载页', '打开安装页',
-  '填写 API Key', '重新检测',
+  '填写 API 密钥', '重新检测',
   // A137：分区级入口，展开后才变成表单。它一直是 24，从来没被收进清单；
   // 第二批把它升到 32（与「添加厂商」「创建 Agent」同档），现在按动作按钮管。
   '配置环境变量',
@@ -276,7 +276,7 @@ async function main() {
          *
          * 第一版夹具没带 install 字段，于是那四条全落进「本应用未收录入口」，
          * 用户圈出来的那五颗按钮（复制命令 / 打开项目页 / 打开安装页 / 打开下载页 /
-         * 填写 API Key）**一颗都没被量到** —— 而闸门照样报 16/16。
+         * 填写 API 密钥）**一颗都没被量到** —— 而闸门照样报 16/16。
          * 这是典型的「样本没收齐就宣布通过」，所以四种方式各铺一条。
          */
         agents: [
@@ -353,7 +353,7 @@ async function main() {
   await page.waitForTimeout(700);
   await page.locator('[data-settings-section="login"]').first().click();
   await page.waitForTimeout(900);
-  const addVendor = page.getByRole('button', { name: /添加厂商/ }).first();
+  const addVendor = page.getByRole('button', { name: /添加模型提供商/ }).first();
   if (await addVendor.count()) {
     await addVendor.click();
     await page.waitForTimeout(900);
@@ -637,7 +637,7 @@ async function main() {
       // **不是放宽** —— 清单仍然逐颗点名，只是点的是现存的按钮。
       // 「添加」不在此列（字段级按钮，见 ACTION_LABELS 上方说明）。
       '取消', '测试连接', '完成', '保存', '检索', '添加规则',
-      '复制命令', '打开项目页', '打开安装页', '打开下载页', '填写 API Key', '重新检测',
+      '复制命令', '打开项目页', '打开安装页', '打开下载页', '填写 API 密钥', '重新检测',
       // A137 第三批：这两个只在**展开态**才存在，是这次新开的样本。
       // 点名它们，才能防止「分组加了但面板没真展开」那种假绿。
       '刷新模型清单', '配置环境变量',

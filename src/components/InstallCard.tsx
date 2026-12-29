@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useTranslation } from '../i18n';
 import { Check, Copy, ExternalLink, KeyRound, RefreshCw } from 'lucide-react';
 import type { RegisteredAgent } from '../types';
 
@@ -76,6 +77,7 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 export function InstallCard({ agent, onReprobe, onOpenCredential, bare }: InstallCardProps) {
+  const { t } = useTranslation();
   const install = agent.install;
   const [copied, setCopied] = useState(false);
   const timer = useRef<number | null>(null);
@@ -267,7 +269,7 @@ export function InstallCard({ agent, onReprobe, onOpenCredential, bare }: Instal
               data-install-open-settings
             >
               <KeyRound size={14} />
-              填写 API Key
+              {t('contacts.fillKey')}
             </button>
           )}
 

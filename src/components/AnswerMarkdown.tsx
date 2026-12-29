@@ -29,6 +29,14 @@ const MARKDOWN_OPTIONS = {
   engine: { syntax: { mathBlock: { engine: 'katex' }, inlineMath: { engine: 'katex' }, codeBlock: { copyCode: false } } },
 };
 
+// Historical handoffs are read-only excerpts. Opening one must not load embedded media.
+const TEXT_ONLY_OPTIONS = {
+  ...MARKDOWN_OPTIONS,
+  engine: {
+    syntax: { ...MARKDOWN_OPTIONS.engine.syntax, image: false },
+  },
+};
+
 /**
  * A3：给每个片段一个**内容稳定**的 key。
  *
@@ -200,7 +208,9 @@ img { max-width: 100%; height: auto; }
  * 监听挂在 shadowRoot 上而不是按钮上：Cherry 的按钮是**hover 时重建**的，
  * 挂在按钮上的监听下一次 hover 就丢了；影子根的生命周期跟着宿主走，稳定得多。
  */
-function MarkdownSegment({ text, flushTail, answer = false }: { text: string; flushTail: boolean; answer?: boolean }) {
+function MarkdownSegment({ text, flushTail, answer = false, disableMedia = false }: {
+  text: string; flushTail: boolean; answer?: boolean; disableMedia?: boolean;
+}) {
   const { t, locale } = useTranslation();
   const refs = useKbAnswerReferences();
   const inlineRefs = answer ? refs : null;
@@ -401,7 +411,7 @@ function MarkdownSegment({ text, flushTail, answer = false }: { text: string; fl
 
   return (
     <div ref={boxRef} className="relative min-w-0 max-w-full">
-      <ChatMarkdown content={normalizeAnswerMarkdown(text)} options={MARKDOWN_OPTIONS} />
+      <ChatMarkdown content={normalizeAnswerMarkdown(text)} options={disableMedia ? TEXT_ONLY_OPTIONS : MARKDOWN_OPTIONS} />
       {flash && (
         <span
           className="tc-copy-flash"
@@ -416,10 +426,10 @@ function MarkdownSegment({ text, flushTail, answer = false }: { text: string; fl
 }
 
 /** 过程里的自然语言沿用 Markdown 排版，省去正式答案专用的证据和链接卡。 */
-export const TraceMarkdown = memo(function TraceMarkdown({ text }: { text: string }) {
+export const TraceMarkdown = memo(function TraceMarkdown({ text, disableMedia }: { text: string; disableMedia?: boolean }) {
   return (
     <div className="chat-markdown pf-process-markdown">
-      <MarkdownSegment text={text} flushTail />
+      <MarkdownSegment text={text} flushTail disableMedia={disableMedia} />
     </div>
   );
 });
@@ -601,7 +611,7 @@ function AnswerMarkdownImpl({
             return <AnswerFigure key={`${key}:${sessionId ?? archive?.key ?? ''}`} figure={seg} sessionId={sessionId}
               messageId={live ? undefined : messageId} manuscript={answer.manuscript} archive={archive} />;
           case 'image-gallery':
-            return <ChatImageGallery key={key} title={seg.title} standalone={seg.images.length === 1}
+            return <ChatImageGallery key={key} title={seg.title} layout={seg.layout} standalone={seg.images.length === 1}
               caption={seg.images.length === 1 ? seg.images[0].note : undefined} images={seg.images.map(image =>
               answerImage(image, { sessionId, messageId, manuscript: answer.manuscript, archive }))} />;
           case 'audio':

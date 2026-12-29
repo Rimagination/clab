@@ -146,6 +146,8 @@ export interface KbSearchOptions {
   topK?: number;
   maxTokens?: number;
   excludeCurrentSession?: boolean;
+  /** Bounded literal pass for chat history before optional rank fusion. */
+  lexicalOnly?: boolean;
   /** 不传则读 kb_meta 里的用户策略 */
   policy?: KbScopePolicy;
 }
@@ -463,7 +465,7 @@ export function searchKnowledge(options: KbSearchOptions): KbSearchResponse {
   rows.forEach((row, index) => candidates.set(row.id, { row, lexRank: index }));
 
   let vectorCandidatesCount = 0;
-  if (isVectorLayerEnabled() && countChunkVectors(KB_VECTOR_PROVIDER_ID) > 0) {
+  if (!options.lexicalOnly && isVectorLayerEnabled() && countChunkVectors(KB_VECTOR_PROVIDER_ID) > 0) {
     const queryVector = embedText(query);
     const vectorRows = db
       .prepare(`
@@ -541,7 +543,9 @@ export function searchKnowledge(options: KbSearchOptions): KbSearchResponse {
     const safeContent = sanitizeOutbound(row.content);
     const safeSummary = sanitizeOutbound(row.summary);
     const safeSnippet = sanitizeOutbound(
-      mode === 'fts' && row.snippet_text
+      // A trigram snippet can end immediately after the key. For a focused
+      // lookup keep the following value inside the sanitized excerpt too.
+      mode === 'fts' && !options.lexicalOnly && row.snippet_text
         ? row.snippet_text
         : makeLikeSnippet(row.content, terms)
     );

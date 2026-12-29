@@ -269,6 +269,7 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
             </label>
             <textarea
               id="add-cli-args"
+              aria-describedby="add-cli-args-help"
               value={argsText}
               onChange={e => setArgsText(e.target.value)}
               rows={3}
@@ -278,8 +279,8 @@ export function AddCustomCliDialog({ open, editingId, onClose, onSaved, onStartC
               className="tc-input w-full px-3 py-2 font-mono text-body"
               style={{ resize: 'vertical' }}
             />
-            <p className="mt-1 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
-              {t('addcli.argsHint')}
+            <p id="add-cli-args-help" className="mt-1 break-words text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
+              {t(protocol === 'jsonl' ? 'addcli.argsHint' : 'addcli.argsTip')}
             </p>
           </div>
 

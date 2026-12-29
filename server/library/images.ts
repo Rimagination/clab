@@ -76,7 +76,7 @@ export function resolveLibraryImage(conversation: LibraryConversation,
   message: Pick<LibraryMessage, 'role' | 'content' | 'segments'>, source: string, project = conversation.project_dir) {
   const image = resolveMessageImage(project, conversation.agent === 'codex' || conversation.source === 'codex', message, source,
     false, conversation.source === 'antigravity' ? id => conversation.source_id === id : undefined);
-  if (image || conversation.source !== 'qoder' || message.role !== 'user' || !project) return image;
+  if (image || !['qoder', 'qoder-cn'].includes(conversation.source) || message.role !== 'user' || !project) return image;
   // Qoder stores pasted images outside the project. Only accept an explicitly cited image
   // in this project's original thread. Do not treat the whole temp tree as a file root.
   const file = normalizeImageSource(source);
@@ -84,7 +84,7 @@ export function resolveLibraryImage(conversation: LibraryConversation,
       !citesChatImage(message.content, source)) return null;
   const projectKey = path.resolve(project).replace(/[\\/:]/g, '-');
   const folder = path.join('tmp', projectKey, 'images', conversation.source_id);
-  for (const base of [process.env.QODER_CONFIG_DIR, '.qoder', '.qoder-cn']) {
+  for (const base of conversation.source === 'qoder-cn' ? ['.qoder-cn'] : [process.env.QODER_CONFIG_DIR, '.qoder']) {
     if (!base) continue;
     const root = path.resolve(homedir(), base);
     const rel = path.join(folder, path.basename(file));

@@ -8,7 +8,7 @@ export const PROVIDER_CONTACT_DEFS: AgentDefinition[] = PROVIDERS.map(provider =
   const { id, name, keyEnv, baseUrl, models, docs, region, vendor, icon, dialect = 'openai' } = provider;
   const defaultModel = models[0];
   const host = new URL(baseUrl).host;
-  const hint = '使用该平台控制台签发的 API Key。';
+  const hint = '使用该平台控制台签发的 API 密钥。';
   return {
     descriptor: {
       id, name, kind: 'http', surface: 'http',
@@ -18,7 +18,7 @@ export const PROVIDER_CONTACT_DEFS: AgentDefinition[] = PROVIDERS.map(provider =
       region: region ?? 'any',
       regionName: region === 'cn' ? '中国站' : '标准 API',
       authScope: id,
-      authScopeName: `${name} API Key`,
+      authScopeName: `${name} API 密钥`,
       apiKeyOnly: true,
       capabilities: ['chat', 'write'],
       eventCapabilities: [],

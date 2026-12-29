@@ -187,7 +187,7 @@ export function registerAssistantTaskRoutes(app: Express) {
       ? { available: !!view.offer, offerId: view.offer?.id } : view);
   });
   app.post(learning, localManagement, (req, res) => {
-    try { res.json(changeLearning(req.body?.action, req.body?.id, req.body?.preference)); }
+    try { res.json(changeLearning(req.body?.action, req.body?.id, req.body?.preference, req.body?.expectedLabel)); }
     catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
   app.get(personal, localManagement, (req, res) => {

@@ -17,23 +17,23 @@
         Sleep 250
         Goto clabWaitForExit
       ${Else}
-        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请等待任务结束，从托盘退出 Clab 后重试。$\r$\nWait for tasks to finish, quit Clab from the tray, then retry." IDRETRY clabWaitForExit
+        ${If} $R9 == 0
+          MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Clab.exe 仍在运行。请等待任务结束，退出 Clab 后重试。$\r$\nClab.exe is running. Wait for tasks to finish, quit Clab and retry." IDRETRY clabWaitForExit
+        ${Else}
+          MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法检查 Clab 的运行状态（错误码 $R9）。请重试。$\r$\nCould not check for Clab.exe (code $R9). Please retry." IDRETRY clabWaitForExit
+        ${EndIf}
       ${EndIf}
     clabBusy:
       SetErrorLevel 32
       Quit
     clabExited:
-    !ifndef BUILD_UNINSTALLER
-      ${If} ${FileExists} "$INSTDIR\${UNINSTALL_FILENAME}"
-        Call ClabSaveWork
-      ${EndIf}
-    !endif
   !macroend
 
 !ifndef BUILD_UNINSTALLER
   !include "${BUILD_RESOURCES_DIR}\clab-shortcuts.nsh"
   Var clabUpgradeMode
   Var clabSavedWork
+  !include "${BUILD_RESOURCES_DIR}\clab-staging.nsh"
 
   ; Some older agents wrote work to .tmp relative to the installed EXE.
   ; The old uninstaller removes its entire tree. Move this directory intact
@@ -45,7 +45,7 @@
       ${If} ${Errors}
         MessageBox MB_OK|MB_ICONSTOP "无法保留 $INSTDIR\.tmp，已停止安装。$\r$\nCannot preserve .tmp. Installation stopped." /SD IDOK
         SetErrorLevel 33
-        Quit
+        Abort
       ${EndIf}
       StrCpy $clabSavedWork "$INSTDIR.clab-work"
     ${EndIf}
@@ -66,6 +66,7 @@
 
   Function .onInstFailed
     Call ClabRestoreWork
+    Call ClabCleanStage
   FunctionEnd
 
   ; initMultiUser has already resolved HKCU/HKLM and any explicit /D override.
@@ -149,6 +150,9 @@
 
   ; Runs after installApplicationFiles, registryAddInstallInfo and addDesktopLink.
   !macro customInstall
+    !ifndef CLAB_STAGING_ENABLED
+      !error "Missing Clab NSIS hooks. Apply patches/app-builder-lib with patch-package."
+    !endif
     Call ClabRestoreWork
     ${IfNot} ${isNoDesktopShortcut}
       StrCpy $R0 "$newDesktopLink"

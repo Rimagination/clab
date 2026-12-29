@@ -16,6 +16,7 @@ export interface TokenBreakdown {
 }
 
 export interface TurnUsageReport {
+  meter?: import('./chat-meter.js').CallMeter;
   durationMs?: number;
   cost?: number;
   tokens?: number;

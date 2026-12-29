@@ -15,6 +15,7 @@ import { createWechatApi, WECHAT_ORIGIN, wechatOrigin, type WechatAccount, type 
 import { chapterWatchUpdate, converseWithAssistant, type AssistantChapterRun, type AssistantMessage, type AssistantSelection } from './personal-assistant.js';
 import { currentPolicy } from './assistant/policy.js';
 import { assistantModelLabel, assistantModelOptions, loadAssistantDefault, matchAssistantModel, resolveAssistantModel, saveAssistantDefault } from './assistant-model.js';
+import { boundModelForAgent } from './model-routing.js';
 import { assistantHistory, ensureAssistantSession, importAssistantHistory, saveAssistantExchange, sessionAssistantModel, setAssistantSessionModel } from './assistant-session.js';
 import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
 import { registry } from './agents/registry.js';
@@ -117,7 +118,7 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
   }
 
   async function answerAssistant(account: Binding, session: DbSession, text: string, signal: AbortSignal) {
-    const history = assistantHistory(session.id);
+    const history = assistantHistory(session.id, false, text);
     const current = sessionAssistantModel(session);
     const command = text.normalize('NFKC').trim();
     const reset = /^(?:恢复默认模型|跟随默认模型|切回默认模型)[。.!！]?$/.test(command);
@@ -414,7 +415,7 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
       const newest = db.prepare('SELECT id FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
         .get(session.id) as { id: string } | undefined;
       res.set('Cache-Control', 'no-store').json({ revision: JSON.stringify([newest?.id, session.agent_id, session.model,
-        session.permission_mode, session.cwd, session.archived_at]) });
+        session.permission_mode, session.cwd, session.archived_at, session.paused_message_id]) });
     });
     app.put('/api/assistant/session/model', requireLocalImManagement, (req, res) => {
       const session = ensureAssistantSession();
@@ -432,6 +433,9 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
       if (!target || (agentId !== session.agent_id && target.status.availability !== 'ready')) {
         return res.status(400).json({ error: '请选择已就绪的 Agent。' });
       }
+      if (model && boundModelForAgent(agentId, model) === '') {
+        return res.status(409).json({ error: '模型已不可用，请刷新模型列表后重新选择。' });
+      }
       let switchEvent = null;
       if (agentId !== session.agent_id || model !== session.model) {
         const previousAgentId = session.agent_id ?? null;
@@ -448,8 +452,12 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
             toModel: model,
           });
         });
-        registry.getProvider(session.agent_id || '')?.resetSession?.(session.id);
-        if (agentChanged) registry.getProvider(agentId)?.resetSession?.(session.id);
+        // A model-only change can be applied to the live session, including
+        // ACP clients that support changing models but cannot reload a session.
+        if (agentChanged) {
+          registry.getProvider(session.agent_id || '')?.resetSession?.(session.id);
+          registry.getProvider(agentId)?.resetSession?.(session.id);
+        }
       }
       return res.json({ agentId, model, switchEvent, permissionMode:getSession(session.id)?.permission_mode });
     });

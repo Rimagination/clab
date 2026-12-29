@@ -44,14 +44,14 @@ html[data-clab-glass='1'] .clab-feature-modal .clab-feature-card .t-dialog__body
 .clab-feature-heading, .clab-feature-actions { display: flex; align-items: center; gap: 8px; }
 .clab-feature-heading { width: 100%; min-width: 0; justify-content: space-between; gap: 12px; }
 .clab-feature-actions { flex: none; }
-.clab-feature-heading h2 { margin: 0; font-size: 16px; line-height: 1.4; font-weight: 600; }
+.clab-feature-heading h2 { margin: 0; font-size: var(--text-title-lg); line-height: 1.4; font-weight: 600; }
 .clab-feature-heading p {
   margin: 2px 0 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--td-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--text-secondary);
   line-height: 1.4;
   font-weight: 400;
 }
@@ -65,4 +65,4 @@ html[data-clab-glass='1'] .clab-feature-modal .clab-feature-card .t-dialog__body
   padding: 10px 16px;
   border-top: 1px solid var(--tc-edge);
 }
-.clab-feature-status { margin: 0; color: var(--td-text-color-secondary); font-size: 13px; }
+.clab-feature-status { margin: 0; color: var(--td-text-color-secondary); font-size: var(--text-body); }

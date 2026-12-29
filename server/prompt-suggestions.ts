@@ -6,7 +6,7 @@ import { getLatestSessionRun, getLatestUserMessageId, getMessage, getSession, ty
 import { activeModels } from '../shared/shared-providers.js';
 import { automaticPredictors, type Candidate } from './prediction-model.js';
 import { loadPrefs } from './preferences.js';
-import { sharedProviderById, type SharedProviderWithSecret } from './shared-providers.js';
+import { boundProvider, fallbackProvider, sharedProviderById, type SharedProviderWithSecret } from './shared-providers.js';
 import { startTurnUsage, finishTurnUsage } from './turn-records.js';
 import { cleanSuggestion, cleanRecoverySuggestion, groundedSuggestion, localSuggestion, sampleHttp, sharedEndpoint, type Discussion, type Speech, type TurnIssue, type PredictionHttp, type SampleResult } from './agents/prompt-sample.js';
 import { failureEvidence, modelRejected } from '../shared/failed-turn.js';
@@ -18,8 +18,8 @@ type Sampler = (signal: AbortSignal, user: string, answer: string, discussion?: 
 
 // The SDK can reply before OR after run_end. This channel never holds the main response open.
 export class SuggestionSource {
-  constructor(readonly summarizer = false, candidates?: Candidate[]) {
-    this.candidates = this.choice === 'auto' ? candidates ?? automaticPredictors() : [];
+  constructor(readonly summarizer = false, candidates?: Candidate[], private readonly currentAllowed?: () => boolean) {
+    this.candidates = !currentAllowed && this.choice === 'auto' ? candidates ?? automaticPredictors() : [];
   }
   readonly controller = new AbortController();
   readonly signal: AbortSignal = this.controller.signal;
@@ -32,10 +32,10 @@ export class SuggestionSource {
   nativeMode?: 'claude' | 'acp';
   sample?: Sampler;
   recoverySample?: Sampler;
-  #shared?: Pick<SharedProviderWithSecret, 'id' | 'baseUrl' | 'model' | 'protocol'>;
+  #shared?: Candidate;
   set shared(provider: SharedProviderWithSecret) {
-    const { id, baseUrl, model, protocol } = provider;
-    this.#shared = { id, baseUrl, model, protocol };
+    const { id, baseUrl, model, protocol, authType } = provider;
+    this.#shared = { id, baseUrl, model, protocol, authType };
   }
   #endpoint?: PredictionHttp;
   set http(endpoint: PredictionHttp) { this.#endpoint = endpoint; }
@@ -76,7 +76,7 @@ export class SuggestionSource {
   }
 
   private get fallback(): Candidate | string | undefined {
-    if (this.choice === 'current') return;
+    if (this.currentAllowed || this.choice === 'current') return;
     if (this.choice !== 'auto') return this.blocked.has(this.choice) ? undefined : this.choice;
     return this.candidates.find(c => !this.blocked.has(c.id) && !this.blocked.has(new URL(c.baseUrl).host));
   }
@@ -88,7 +88,7 @@ export class SuggestionSource {
     return !!this.fallback || (!unavailable && !!(this.sample || this.recoverySample || this.#shared || this.#endpoint));
   }
 
-  private provider(gap: boolean) {
+  private provider(gap: boolean, agentId: string) {
     if (!gap && this.sample) return;
     const fallback = this.fallback;
     if (typeof fallback === 'string') {
@@ -102,11 +102,15 @@ export class SuggestionSource {
     // Revalidate both the destination and the specific model before sending any excerpts.
     const selected = fallback ?? this.#shared;
     if (!selected) return;
-    const provider = sharedProviderById(selected.id);
-    if (provider?.baseUrl !== selected.baseUrl || provider.protocol !== selected.protocol ||
+    // The agent may use a preset path (e.g. /v1) or a different protocol from
+    // the stored primary endpoint. Re-resolve the same route before comparing.
+    const provider = fallback ? sharedProviderById(selected.id)
+      : boundProvider(agentId) ?? (this.currentAllowed ? undefined : fallbackProvider(agentId));
+    if (provider?.id !== selected.id || provider.baseUrl !== selected.baseUrl ||
+        provider.protocol !== selected.protocol || provider.authType !== selected.authType ||
         this.blocked.has(selected.id) || this.blocked.has(new URL(selected.baseUrl).host)) return;
-    if (fallback && (provider.authType !== fallback.authType || !activeModels(provider).includes(selected.model) ||
-        provider.disabledModels?.includes(selected.model))) return;
+    if (!(provider.enabledModels ?? activeModels(provider)).includes(selected.model) ||
+        provider.disabledModels?.includes(selected.model)) return;
     return { ...provider, model: selected.model };
   }
 
@@ -114,7 +118,7 @@ export class SuggestionSource {
     const { signal } = this;
     const { agentId, sessionId, runId } = turn;
     const gap = !!turn.issues?.length;
-    const allowed = () => !signal.aborted && loadPrefs().promptSuggestionsEnabled !== false &&
+    const allowed = () => !signal.aborted && (!this.currentAllowed || this.currentAllowed()) && loadPrefs().promptSuggestionsEnabled !== false &&
       (loadPrefs().promptSuggestionProviderId ?? 'auto') === this.choice;
     if (!allowed() || (gap && !this.canPredictGap)) return null;
     const hasRoute = !!(this.fallback || this.#shared || this.#endpoint);
@@ -128,7 +132,7 @@ export class SuggestionSource {
       if (native) return native;
     }
     if (!allowed()) return null;
-    const shared = this.provider(gap);
+    const shared = this.provider(gap, agentId);
     if (!shared && this.fallback && (gap || !this.sample)) return null;
     const primary = gap ? this.recoverySample ?? this.sample : this.sample;
     const endpoint = shared ? sharedEndpoint(shared) : primary ? undefined : this.#endpoint;
@@ -257,13 +261,15 @@ export function registerPromptSuggestions(app: Express) {
     const valid = () => {
       const run = getLatestSessionRun(sessionId);
       const session = getSession(sessionId);
+      const latest = getLatestUserMessageId(sessionId);
+      const samePrompt = latest === userId || (!group && latest && getMessage(latest)?.steered_run_id === runId);
       return !source.signal.aborted && loadPrefs().promptSuggestionsEnabled !== false &&
         run?.id === (group ? group.latestRunId : runId) &&
         (run?.status === 'finished' || (gap && (!run || run.status === 'failed' || run.status === 'stopped'))) &&
-        session && !session.archived_at && getLatestUserMessageId(sessionId) === userId &&
+        session && !session.archived_at && samePrompt &&
         session.model === offer.sessionModel && (offer.paused ? session.paused_message_id === userId : !session.paused_message_id) &&
         (group ? session.kind === 'group' && session.agent_ids === group.members && session.orchestration === group.mode &&
-          session.group_reply_owner === group.owner && getLatestUserMessageId(sessionId) === userId
+          session.group_reply_owner === group.owner
           : session.kind === 'direct' && session.agent_id === offer.agentId);
     };
     const timer = setTimeout(cancel, 15_000);

@@ -7,6 +7,7 @@
  *
  * 没有专用图标的工具使用通用插件图标。
  */
+import { mediaTool } from '../../shared/media';
 import {
   SquareEqual,
   FileText,
@@ -20,6 +21,7 @@ import {
   ShieldAlert,
   MessageSquare,
   Image,
+  Video,
   type LucideIcon,
 } from 'lucide-react';
 
@@ -39,7 +41,8 @@ export function flowIcon(kind: 'thinking' | 'tool', toolName: string): LucideIco
   if (n === 'edit' || n === 'editfile' || n === 'multiedit' || n === 'str_replace_editor') return Pencil;
   if (n === 'write' || n === 'writefile' || n === 'create_file') return FilePlus;
   if (SHELL_TOOL_NAMES.has(n)) return SquareTerminal;
-  if (n === 'imagegeneration') return Image;
+  const media = mediaTool(n);
+  if (media) return media === 'image' ? Image : Video;
   if (/permission|approval|authoriz/i.test(n)) return ShieldAlert;
   return Plug;
 }

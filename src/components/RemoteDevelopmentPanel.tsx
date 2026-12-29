@@ -110,10 +110,10 @@ function RemoteFiles({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => voi
     <div className="flex min-w-0 flex-1 flex-col sm:flex-row">
       <div className="flex min-h-0 shrink-0 flex-col border-b border-[var(--tc-edge)] sm:w-44 sm:border-b-0 sm:border-r">
         <div className="flex items-center gap-1 border-b border-[var(--tc-edge)] px-2 py-1.5">
-          <button type="button" aria-label="上一级" disabled={!directory}
+          <button type="button" aria-label="上一级" title="上一级" disabled={!directory}
             className="tc-icon-btn grid size-8 shrink-0 place-items-center" onClick={() => setDirectory(directory.split('/').slice(0, -1).join('/'))}><ChevronUp size={14} /></button>
           <span className="min-w-0 flex-1 truncate text-caption" title={directory}>{directory || '项目根目录'}</span>
-          <button type="button" aria-label="刷新文件" className="tc-icon-btn grid size-8 shrink-0 place-items-center"
+          <button type="button" aria-label="刷新文件" title="刷新文件" className="tc-icon-btn grid size-8 shrink-0 place-items-center"
             onClick={() => setReload(n => n + 1)}><RefreshCw size={14} /></button>
         </div>
         <ul className="max-h-40 flex-1 overflow-y-auto px-1 py-1 text-caption sm:max-h-none">
@@ -311,9 +311,9 @@ export function RemotePreview({ port, visible = true }: { port: number; visible?
           <PageRecorder key={active} id={state.tab} image={image} disabled={!ready} />
         </BrowserTabs>
         <form className="my-2 flex items-center gap-1" onSubmit={event => { event.preventDefault(); void act('navigate', { path }); }}>
-          <button type="button" className="tc-icon-btn" aria-label="后退" onClick={() => void act('back')}><ArrowLeft size={14} /></button>
-          <button type="button" className="tc-icon-btn" aria-label="前进" onClick={() => void act('forward')}><ArrowRight size={14} /></button>
-          <button type="button" className="tc-icon-btn" aria-label="刷新网页" onClick={() => void act('reload')}><RefreshCw size={14} /></button>
+          <button type="button" className="tc-icon-btn" aria-label="后退" title="后退" onClick={() => void act('back')}><ArrowLeft size={14} /></button>
+          <button type="button" className="tc-icon-btn" aria-label="前进" title="前进" onClick={() => void act('forward')}><ArrowRight size={14} /></button>
+          <button type="button" className="tc-icon-btn" aria-label="刷新网页" title="刷新网页" onClick={() => void act('reload')}><RefreshCw size={14} /></button>
           <span className="text-caption">127.0.0.1:{port}</span>
           <input aria-label="网页路径" className="tc-input min-w-0 flex-1 px-2 py-1 text-body" maxLength={2048} value={path}
             onChange={event => setPath(event.target.value)} />

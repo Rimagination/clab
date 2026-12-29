@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import https from 'node:https';
 import type { QuotaPool, QuotaReading, QuotaWindow } from '../../shared/agent-quota.js';
-import { withSystemHttpsProxy } from './antigravityNetwork.js';
+import { withSystemHttpsProxy } from './agentNetwork.js';
 
 export function quotaJson(file: string) {
   try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }

@@ -22,6 +22,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import { proxyUrl, tunneledTls } from './adapters/http.js';
+import { rememberHttpWindows, windowSize } from '../context-budget.js';
 import {
   chatUrlOf,
   modelsUrlOf,
@@ -248,7 +249,7 @@ function explainNetworkError(err: Error): string {
 function explainStatus(status: number, raw: string, dialect: ProviderTestDialect): string {
   const detail = upstreamMessage(raw);
   const suffix = detail ? `：${detail}` : '';
-  if (status === 401) return `API Key 无效或已过期（401）${suffix}`;
+  if (status === 401) return `API 密钥无效或已过期（401）${suffix}`;
   if (status === 403) return `Key 无权访问该地址或该模型（403）${suffix}`;
   if (status === 404) {
     const hint =
@@ -263,10 +264,12 @@ function explainStatus(status: number, raw: string, dialect: ProviderTestDialect
   return `请求失败（${status}）${suffix}`;
 }
 
-export function parseModelIds(raw: string, dialect: ProviderTestDialect, chatOnly = false): string[] {
+export function parseModelIds(raw: string, dialect: ProviderTestDialect, chatOnly = false,
+  windows?: Map<string, number>): string[] {
   try {
     type Entry = { id?: string; name?: string; domain?: string; task_type?: string[];
-      modalities?: { output_modalities?: string[] } };
+      modalities?: { output_modalities?: string[] }; context_window?: number; context_length?: number;
+      inputTokenLimit?: number; max_input_tokens?: number; limit?: { context?: number; input?: number } };
     const o = JSON.parse(raw) as { data?: Entry[]; models?: Entry[] };
     const arr: Entry[] = Array.isArray(o) ? o : o.data ?? o.models ?? [];
     if (!Array.isArray(arr)) return [];
@@ -280,8 +283,14 @@ export function parseModelIds(raw: string, dialect: ProviderTestDialect, chatOnl
         if (outputs?.length && !outputs.includes('text')) return false;
         return !/(?:^|[-_.])(?:embedding|rerank|seedance|seedream|tts)(?:[-_.]|$)/i.test(m?.id ?? '');
       })
-      .map(m => (typeof m === 'string' ? String(m) : typeof m?.id === 'string' ? m.id : typeof m?.name === 'string' ? m.name : ''))
-      .map(id => (dialect === 'gemini' ? id.replace(/^models\//, '') : id).trim())
+      .map(m => {
+        const name = typeof m === 'string' ? String(m) : typeof m?.id === 'string' ? m.id : typeof m?.name === 'string' ? m.name : '';
+        const id = (dialect === 'gemini' ? name.replace(/^models\//, '') : name).trim();
+        const size = windowSize(m?.context_window, m?.context_length, m?.inputTokenLimit,
+          m?.max_input_tokens, m?.limit?.context, m?.limit?.input);
+        if (size && windows && id.length <= 256 && windows.size < 5000) windows.set(id, size);
+        return id;
+      })
       .filter(id => !!id && id.length <= 256 && !/[\u0000-\u001f\u007f]/.test(id));
     return Array.from(new Set(ids));
   } catch {
@@ -302,7 +311,7 @@ export async function listProviderModels(
   const baseUrl = normalizeBaseUrl(input.baseUrl);
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (!baseUrl) return { ok: false, models: [], error: '请填写 API 地址' };
-  if (!input.apiKey) return { ok: false, models: [], error: '请填写 API Key' };
+  if (!input.apiKey) return { ok: false, models: [], error: '请填写 API 密钥' };
 
   let res: RawResponse;
   try {
@@ -318,7 +327,8 @@ export async function listProviderModels(
   }
 
   if (res.status >= 200 && res.status < 300) {
-    const models = new Set(parseModelIds(res.body, input.dialect, input.chatOnly));
+    const windows = new Map<string, number>();
+    const models = new Set(parseModelIds(res.body, input.dialect, input.chatOnly, windows));
     // Bounded cursor pagination. Never follow a remote next URL with credentials.
     const seen = new Set<string>();
     const until = Date.now() + timeoutMs;
@@ -334,9 +344,10 @@ export async function listProviderModels(
         res = await rawRequest('GET', next.href, authHeaders(input.dialect, input.apiKey, input.authType),
           undefined, Math.max(1, until - Date.now()));
         if (res.status < 200 || res.status >= 300) break;
-        for (const model of parseModelIds(res.body, input.dialect, input.chatOnly)) models.add(model);
+        for (const model of parseModelIds(res.body, input.dialect, input.chatOnly, windows)) models.add(model);
       } catch { break; }
     }
+    rememberHttpWindows(baseUrl, input.apiKey, windows);
     return { ok: true, models: [...models] };
   }
   if (res.status === 404 || res.status === 405 || res.status === 501) {
@@ -373,7 +384,7 @@ export async function testProvider(input: ProviderTestInput): Promise<ProviderTe
       baseUrl,
       chatUrl,
       models,
-      steps: [{ step: 'models', ok: false, detail: '请先填写 API Key', latencyMs: 0 }],
+      steps: [{ step: 'models', ok: false, detail: '请先填写 API 密钥', latencyMs: 0 }],
     };
   }
 

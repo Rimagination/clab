@@ -401,7 +401,7 @@ function probeCodex(home: string): AgentAccountProbe | null {
       plans: [],
       source: '~/.codex/auth.json',
       provenance: localProvenance('~/.codex/auth.json', undefined, 30 * STALE_MS),
-      note: '~/.codex/auth.json 里的 id_token 解不开（可能已过期或用了 API Key 模式），读不到账号信息。',
+      note: '~/.codex/auth.json 里的 id_token 解不开（可能已过期或用了 API 密钥模式），读不到账号信息。',
       modelSelectable: agentAcceptsModel('codex'),
       modelNote: '本应用可以把选中的模型传给 codex（--model）。',
     };

@@ -96,7 +96,7 @@ function ImageServiceForm() {
           void save();
         }}>
           <div className="space-y-2">
-            <label htmlFor="image-api-key" className="text-body font-medium">{saved.provider} API Key</label>
+            <label htmlFor="image-api-key" className="text-body font-medium">{saved.provider} {t('service.apiKeyMethod')}</label>
             <input id="image-api-key" className="tc-input block w-full px-3 py-2 text-body" type="password"
               autoComplete="off" spellCheck={false} value={apiKey} disabled={saving}
               onChange={event => { setApiKey(event.target.value); setSavedNotice(false); }} />

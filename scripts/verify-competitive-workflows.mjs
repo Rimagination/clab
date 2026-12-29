@@ -166,7 +166,10 @@ async function verifyScheduleUi(page, sessionId) {
   const clock = dialog.locator('[data-schedule-time]');
   const mode = dialog.locator('[data-schedule-mode]');
   const done = dialog.getByRole('button', { name: '完成', exact: true });
-  await dialog.getByRole('button', { name: '模板', exact: true }).click();
+  assert.equal(await dialog.getByRole('button', { name: '模板', exact: true }).count(), 0);
+  await dialog.locator('[data-schedule-create]').click();
+  await dialog.getByRole('button', { name: '使用模板', exact: true }).click();
+  assert.equal(await dialog.locator('[data-schedule-template]').count(), 6);
   await dialog.locator('[data-schedule-template="summary"]').click();
   assert.equal(await dialog.locator('[data-schedule-name]').inputValue(), '项目日报');
   assert.match(await dialog.locator('[data-schedule-prompt]').inputValue(), /过去 24 小时/);
@@ -274,6 +277,42 @@ async function verifyScheduleUi(page, sessionId) {
   const result = page.locator(`[data-message-id="${triggered.messageId}"]`);
   await result.getByText('已处理测试消息', { exact: true }).waitFor();
   console.log(`PASS schedule UI: created, edited, restored after reload, fired once ${triggered.startedAt - runAt} ms after the target time, and opened the saved result`);
+
+  const device = { id: 'test-remote', name: '项目工作站 SSH' };
+  await page.route('**/api/ssh-schedules/hosts', route => route.fulfill({ json: { hosts: [device] } }));
+  await page.route('**/api/ssh-schedules/hosts/test-remote**', route => route.fulfill({
+    json: { tasks: [], supportsScheduleModes: true, sessions: [{ id: 'remote', title: '远程工作', kind: 'direct' }] },
+  }));
+  await page.locator('[data-chat-more] summary').click();
+  await page.locator('[data-chat-schedule]').click();
+  await dialog.locator('[data-schedule-empty]').waitFor();
+  assert.equal(await dialog.locator('[data-schedule-host], [data-schedule-template]').count(), 0);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+
+  await page.goto(origin + '/settings');
+  const search = page.locator('.settings-find input');
+  await search.fill('定时任务');
+  await search.press('Enter');
+  const settings = page.locator('[data-settings-panel="schedules"]');
+  const savedRow = settings.locator(`[data-schedule-row="${task.id}"]`);
+  await savedRow.waitFor();
+  assert.equal(await dialog.count(), 0);
+  const host = settings.locator('[data-schedule-host]');
+  await pickEnum(host, device.id);
+  await settings.locator('[data-schedule-empty]').waitFor();
+  assert.equal(await savedRow.count(), 0);
+  await settings.locator('[data-schedule-create]').click();
+  await settings.getByText(/任务在「项目工作站 SSH」上运行/).waitFor();
+  assert.equal(await host.count(), 0);
+  await pickEnum(settings.locator('[data-schedule-source]'), 'remote');
+  await settings.getByRole('button', { name: '取消', exact: true }).click();
+  await pickEnum(host, '');
+  await savedRow.waitFor();
+  await settings.getByRole('button', { name: '最近运行' }).click();
+  await settings.locator(`[data-schedule-run="${triggered.id}"]`).getByRole('button', { name: '查看结果' }).click();
+  await page.waitForURL(url => url.pathname === '/chat/' + triggered.sessionId && url.hash === '#msg-' + triggered.messageId);
+  console.log('PASS schedule settings: scoped chat, search, local/SSH isolation and result navigation');
 }
 
 let browser;

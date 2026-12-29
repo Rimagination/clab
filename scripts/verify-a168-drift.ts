@@ -361,6 +361,44 @@ ok(
   '源文件内容就是最后一次写的那份（我们从不写回源文件）'
 );
 
+section('12b 审阅只处理已确认的那份副本');
+const conflict = d10.entries.find(e => e.name === 'alpha')!.review!;
+ok(!drift.resolveDrift('remove', conflict).ok, '不能用未找到来源的移除操作删除冲突项');
+const kept = drift.resolveDrift('keep', conflict);
+ok(kept.ok && !kept.report.entries.some(e => e.name === 'alpha'), '保留冲突副本后当前版本不再提醒');
+ok(importer.importByName('skill', 'alpha').outcome === 'unchanged' &&
+  store.findItem('skill', 'alpha')?.body === '# 又改了一次', '重新导入同一版本仍保留本地编辑');
+writeSkill('claude', 'alpha', '# alpha v5');
+ok(!drift.resolveDrift('keep', conflict).ok && drift.scanDrift().entries.some(e => e.name === 'alpha' && e.state === 'conflict'),
+  '来源再次更新会重新提示，旧决定不适用');
+
+const betaReview = betaGone!.review!;
+ok(betaReview.previousAgents.includes('gemini'), '未找到来源时仍能说明原客户端');
+store.updateLocal('skill', 'beta', { body: '刚编辑的副本' });
+ok(!drift.resolveDrift('remove', betaReview).ok, '过期审阅不能移除刚编辑的副本');
+const modified = drift.scanDrift().entries.find(e => e.name === 'beta')!.review!;
+ok(modified.locallyModified && drift.resolveDrift('keep', modified).ok &&
+  !drift.scanDrift().entries.some(e => e.name === 'beta') && store.findItem('skill', 'beta')?.body === '刚编辑的副本',
+  '保留未找到来源的技能后，复扫不再提示且编辑仍在');
+writeSkill('gemini', 'beta', '# beta v1');
+importer.importByName('skill', 'beta');
+fs.unlinkSync(path.join(BETA_DIR, 'SKILL.md'));
+ok(drift.scanDrift().entries.some(e => e.name === 'beta' && e.state === 'gone'), '重新导入后再次失去来源会提示');
+
+const configBefore = fs.readFileSync(QODER_MCP, 'utf8');
+writeQoderMcp({});
+const missingMcp = drift.scanDrift().entries.find(e => e.name === 'memory')!.review!;
+fs.writeFileSync(QODER_MCP, configBefore);
+ok(!drift.resolveDrift('remove', missingMcp).ok && !!store.findItem('mcp', 'memory'), '配置已恢复时拒绝移除 MCP');
+writeQoderMcp({});
+const removedMcp = drift.resolveDrift('remove', missingMcp);
+ok(removedMcp.ok && !removedMcp.report.entries.some(e => e.name === 'memory') &&
+  !store.findItem('mcp', 'memory') && !store.listSources(missingMcp.itemId).length &&
+  !store.listTargets(missingMcp.itemId).length && !!store.findItem('mcp', 'filesystem'),
+  '只移除选中 MCP 的 Clab 副本、来源与挂载记录，立即更新清单');
+ok(!drift.resolveDrift('remove', missingMcp).ok && !Object.keys(JSON.parse(fs.readFileSync(QODER_MCP, 'utf8')).mcpServers).length,
+  '重复提交失效，客户端配置不变');
+
 section('13 批量处理弹窗与助理交接');
 
 const dialogSrc = stripComments(
@@ -398,7 +436,7 @@ ok(
 );
 ok(
   /data-ext-drift-open/.test(dialogSrc) && !/data-ext-drift-apply="/.test(dialogSrc),
-  '决策项只提供「查看」，没有一键应用'
+  '决策项可查看，不参与一键应用'
 );
 ok(/副本已更新/.test(dialogSrc), '副本变化单独标为「副本已更新」');
 ok(
@@ -406,8 +444,9 @@ ok(
   '只有 updated 且 copyOnly 才显示副本标签'
 );
 ok(
-  /冲突不会覆盖你的编辑/.test(dialogSrc) && /也不会自动删除/.test(dialogSrc),
-  '弹窗写明冲突不覆盖、gone 不自动删除'
+  /data-ext-drift-keep/.test(dialogSrc) && /gone && review && <Popconfirm/.test(dialogSrc) &&
+    /data-ext-drift-remove/.test(dialogSrc) && /稍后处理/.test(dialogSrc),
+  '可保留副本，只有缺失项能确认移除，仍有决策时提供稍后处理'
 );
 ok(/data-ext-drift-handoff/.test(dialogSrc) && /交给助理处理/.test(dialogSrc), '弹窗提供交给助理处理');
 ok(

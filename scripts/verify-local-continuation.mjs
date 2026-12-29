@@ -62,6 +62,10 @@ assert.notEqual(cross.sessionId, native.sessionId);
 assert.equal(db.getSession(cross.sessionId).sdk_session_id, null);
 assert.match(db.getSession(cross.sessionId).handoff_context, /remember maple/);
 assert.equal(db.getSwitchesBySession(cross.sessionId).length, 1);
+const preview = db.getSwitchesBySession(cross.sessionId)[0].handoffPreview;
+assert.equal(preview.mode,'history');
+assert.equal(preview.available,2);
+assert(preview.tokens > 0 && preview.tokens <= 1600);
 const broken = seed('qoder', randomUUID(), join(root, 'missing'));
 const missing = previewContinuation(broken);
 assert(missing.missingCwd);
@@ -87,6 +91,21 @@ setPolicy('write');
 assert(!previewContinuation(codexKey).native);
 assert.throws(() => prepareContinuation(codexKey, { ...options(readOnly), permissionMode: 'plan' }));
 setPolicy('read', 'enabled');
+assert(!previewContinuation(codexKey).native);
+state.exec('ALTER TABLE threads ADD COLUMN cwd TEXT');
+const managed = (...extra) => state.prepare('UPDATE threads SET cwd=?,sandbox_policy=? WHERE id=?').run(root, JSON.stringify({
+  type: 'managed', network: 'restricted', file_system: { type: 'restricted', entries: [
+    { access: 'read', path: { type: 'special', value: { kind: 'root' } } }, ...extra,
+  ] },
+}), codexId);
+managed({ access:'read', path:{ type:'special',value:{kind:'tmpdir'} } },
+  { access:'read', path:{type:'path',path:root} });
+assert.equal(previewContinuation(codexKey).nativePermission,'plan');
+state.prepare('UPDATE threads SET cwd=?').run(tmpdir());
+assert(!previewContinuation(codexKey).native);
+managed({ access:'write', path:{ type:'path',path:root } });
+assert(!previewContinuation(codexKey).native);
+managed({ access:'read', path:{ type:'special',value:{kind:'unknown'} } });
 assert(!previewContinuation(codexKey).native);
 state.close();
 

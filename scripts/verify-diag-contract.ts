@@ -17,6 +17,7 @@
 import './lib/temp-data-dir.js';
 
 import assert from 'node:assert';
+import { isMissingApiKey } from '../shared/diagnostics.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -104,6 +105,13 @@ function contracts(mutate?: (src: string, file: string) => string): void {
           `${f} 仍在手抄 AgentAvailability 联合（应改为 re-export ProbeAvailability）`
         );
       }
+    });
+  }
+  if (!probe) {
+    check('新旧密钥提示都能识别为未配置', () => {
+      for (const message of ['未配置 API 密钥', 'API 密钥未配置', '缺少 API Key', 'Missing API key'])
+        assert.ok(isMissingApiKey(message), message);
+      assert.ok(!isMissingApiKey('API 密钥无效或已过期'));
     });
   }
   if (!probe || probe === 'no-order') {

@@ -119,16 +119,16 @@ export function ChatFollowupList({ followups, disabled, running, group, paused, 
                 title={guideHint} aria-label={guideLabel} onClick={() => guide(item)}>
                 <CornerDownRight size={14} aria-hidden="true" />{guideLabel}
               </button>}
-              {!compact && <button type="button" className="tc-icon-btn size-7" disabled={saving || sending || !!edit}
+              {!compact && <button type="button" className="tc-icon-btn size-8" disabled={saving || sending || !!edit}
                 title={editLabel} aria-label={editLabel} onClick={beginEdit}>
                 <PencilLine size={14} aria-hidden="true" />
               </button>}
-              <button type="button" className="tc-icon-btn size-7" disabled={saving || sending}
+              <button type="button" className="tc-icon-btn size-8" disabled={saving || sending}
                 title={t('chat.input.removeGuidance')} aria-label={t('chat.input.removeGuidance')}
                 onClick={() => void mutate({ action: 'remove', ...item })}>
                 <Trash2 size={14} aria-hidden="true" />
               </button>
-              {compact && <button type="button" className="tc-icon-btn size-7" title={moreLabel} aria-label={moreLabel}
+              {compact && <button type="button" className="tc-icon-btn size-8" title={moreLabel} aria-label={moreLabel}
                 aria-haspopup="menu" aria-expanded={menu?.id === item.id} disabled={sending}
                 onClick={event => {
                   const anchor = event.currentTarget;

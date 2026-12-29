@@ -357,7 +357,7 @@ async function main() {
     for (const [field, body] of [
       ['名称', { baseUrl: mock.base, model: 'm', apiKey: 'k' }],
       ['模型名', { name: 'n', baseUrl: mock.base, apiKey: 'k' }],
-      ['API Key', { name: 'n', baseUrl: mock.base, model: 'm' }],
+      ['API 密钥', { name: 'n', baseUrl: mock.base, model: 'm' }],
     ]) {
       const r = await fetch(`${base}/api/agents/custom`, {
         method: 'POST',

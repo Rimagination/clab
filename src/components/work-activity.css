@@ -1,6 +1,6 @@
 .work-activity {
   --activity-base: var(--td-bg-color-component);
-  --activity-peak: var(--tc-accent-nav, color-mix(in oklab, var(--tc-ink) 84%, var(--activity-base)));
+  --activity-peak: var(--tc-chart-1);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
@@ -53,7 +53,7 @@
 
 .work-activity > .work-activity-stats dd {
   margin: var(--space-1) 0 0;
-  font-size: var(--text-display);
+  font-size: var(--text-page);
   line-height: var(--leading-tight);
 }
 

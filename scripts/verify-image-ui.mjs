@@ -20,6 +20,7 @@
  *
  * 运行：node scripts/verify-image-ui.mjs（需先 npm run build）
  */
+import './lib/test-temp-root.cjs';
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
 import { extname, join } from 'node:path';
@@ -46,6 +47,7 @@ const PNG = Buffer.from(
 );
 
 const AGENTS = [
+  { id: 'qoder', name: 'Qoder', kind: 'cli', icon: 'qoder', color: '#25737c', description: 'Qoder', capabilities: ['chat', 'image', 'video'], status: { availability: 'ready' } },
   { id: 'hermes', name: 'Hermes', kind: 'acp', icon: 'hermes', color: '#5F5E5A', description: 'ACP Agent', capabilities: ['chat', 'image'], status: { availability: 'ready', version: '0.21.6' } },
   { id: 'workbuddy', name: 'WorkBuddy', vendor: '腾讯', kind: 'sdk', icon: 'workbuddy', color: '#0EC8A9', description: '通用助手', capabilities: ['chat', 'tools'], status: { availability: 'ready', version: '2.4.1' } },
 ];
@@ -296,12 +298,15 @@ async function submit(draft, endpoint) {
   ]);
   await page.locator('[data-send-ready]').waitFor();
 }
-const missingKeyDraft = '/生图 海上的日落';
+await input.fill('/视频 旋转的茶壶');
+await page.locator('[data-media-route="video"]').getByText(/Qoder/).waitFor();
+ok(!imagePrompt && !textPrompt, '未验证的视频能力优先提示切换到已就绪的 Agent');
+const missingKeyDraft = '/cogview 海上的日落';
 await submit(missingKeyDraft, '/api/image');
 ok(imagePrompt === '海上的日落', '命令只把图像描述发给生图接口');
 ok(await input.inputValue() === missingKeyDraft, '缺少密钥时保留完整草稿');
 imageOutcome = 'failed';
-const failingDraft = '/image 远山与灯塔';
+const failingDraft = '/cogview 远山与灯塔';
 await submit(failingDraft, '/api/image');
 ok(await input.inputValue() === failingDraft, '生成中途失败保留完整草稿');
 imageOutcome = 'success';
@@ -318,13 +323,35 @@ await submit(textDraft, '/api/chat');
 ok(textPrompt === textDraft && await input.inputValue() === textDraft, '普通消息仍走对话接口，发送被拒时恢复草稿');
 await shot('image-chat');
 
+SESSIONS[0].agent_id = 'qoder';
+MESSAGES.push(
+  { id: 'u-video', session_id: 'img1', role: 'user', content: '/视频 茶壶', created_at: NOW },
+  { id: 'a-video', session_id: 'img1', role: 'assistant', content: '提交成功', author_agent_id: 'qoder',
+    created_at: NOW, blocks: [{ type: 'tool', id: 'v', toolId: 'v', name: 'VideoGen', status: 'completed',
+      output: 'Video generation submitted! Video ID: video_teapot' }] },
+);
+await page.reload({ waitUntil: 'networkidle' });
+const card = page.locator('[data-video-task="video_teapot"]');
+await card.waitFor();
+await input.fill('保留的草稿');
+await Promise.all([
+  page.waitForResponse(response => new URL(response.url()).pathname === '/api/chat'),
+  card.getByRole('button', { name: '查询并取回' }).click(),
+]);
+ok(textPrompt === '/取回视频 video_teapot' && await input.inputValue() === '保留的草稿', '刷新后只查询原视频任务并保留草稿');
+for (const command of ['/生图 天青色茶壶', '/video 旋转的茶壶']) {
+  await submit(command, '/api/chat');
+  ok(textPrompt === command && imagePrompt === '远山与灯塔', command + ' 走 Agent 对话，未触发智谱接口');
+}
+
 console.log('\n[7] 设置页配置');
 await page.goto(base + '/settings?section=login');
 await page.locator('[data-image-service]').waitFor();
 ok(await page.locator('[data-settings-section="image"]').count() === 0, '生图不占一级导航');
 ok(!await page.locator('[data-image-service]').evaluate(el => el.open), '默认折叠图像服务');
-await page.locator('.settings-find input').fill('生图');
-await page.locator('.settings-find input').press('Enter');
+const findSettings = page.getByRole('combobox', { name: '搜索设置' });
+await findSettings.fill('生图');
+await findSettings.press('Enter');
 await page.locator('[data-image-service] #image-api-key').waitFor();
 ok(await page.locator('[data-image-service]').evaluate(el => el.open), '搜索能直达智谱图像服务');
 ok(loginChecks === 0, '打开生图配置不触发 WorkBuddy CLI 登录探测');

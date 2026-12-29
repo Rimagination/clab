@@ -11,6 +11,7 @@ import type { VendorComponentId } from './vendorComponents.js';
 import { CLAUDE_SDK_INSTALL_HINT, CLAUDE_SDK_PACKAGE } from './claudeSdkLocator.js';
 import { CLAUDE_STDIO_APPROVAL_ARGS } from './adapters/claude-control.js';
 import type { ScenarioTool } from '../../shared/scenarios.js';
+import { nativeMedia } from '../../shared/media.js';
 import type { EventSource } from '../../shared/blocks.js';
 import { restrictsDangerousTools } from '../../shared/scenarios.js';
 import { mcpArgsFor, skillArgsFor } from '../extensions/distribute.js';
@@ -348,6 +349,19 @@ export interface SdkSpec {
 /** 一个 Agent 的完整定义 */
 export interface AgentDefinition {
   descriptor: AgentDescriptor;
+  /** Local transcript format. Unspecified agents inherit structured sessions
+   * and archive handoff. Custom registrations never supply filesystem paths. */
+  localHistory?: {
+    id?: RegExp;
+    format?: 'dedicated' | 'json' | 'gemini' | 'copilot' | 'kimi' | 'hermes' | 'cursor' | 'opencode' | 'grok' | 'qwen' | 'muse';
+    roots?: string[];
+    /** Gateway sends explicitly addressed to a previously listed thread. */
+    targeted?: boolean;
+    /** Distinguish different user-configured binaries and argument templates. */
+    binding?: string;
+    /** XDG application directory of an OpenCode-compatible SQLite store. */
+    openCodeStore?: string;
+  };
   /** kind === 'cli' 时必填 */
   cli?: CliSpec;
   /** kind === 'http' 时必填 */
@@ -641,6 +655,12 @@ function makeQoderCliArgs(agentId: 'qoder' | 'qoder-cn') {
       // built-in toolset and MCP, and terminate the variadic flag explicitly.
       args.push('--strict-mcp-config', '--tools', 'Read', 'Glob', 'Grep', '--', prompt);
       return args;
+    }
+    if (ctx.mediaAction && agentId === 'qoder') {
+      // Keep billable submission tools out of status-only requests.
+      const tools = ctx.mediaAction === 'retrieve' ? ['VideoGenRetrieve']
+        : ctx.mediaAction === 'video' ? ['VideoGen', 'VideoGenRetrieve'] : ['ImageGen'];
+      return [...args, '--strict-mcp-config', '--tools', ...tools, '--', prompt];
     }
     /* P2：把 OPC 库里从**别的** Agent 共享过来的 MCP 服务指给 qoder。
        零写入 —— 文件生成在 `data/extensions/mcp-<agentId>.json`，只经启动参数传入。
@@ -1560,9 +1580,15 @@ export function createGrokMapper(): (obj: unknown) => AgentEvent | AgentEvent[] 
   };
 }
 
+export function validGeminiSessionId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
+}
+
+const localUuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const RAW_DEFS: AgentDefinition[] = [
   // ---------- 首批就绪 ----------
   {
+    localHistory: { format: 'dedicated', id: localUuid },
     descriptor: {
       id: 'workbuddy',
       name: 'WorkBuddy',
@@ -1588,7 +1614,7 @@ const RAW_DEFS: AgentDefinition[] = [
       regionName: '国内版',
       authScope: 'tencent-cloud-cn',
       authScopeName: '腾讯云账号',
-      capabilities: ['chat', 'code', 'write', 'tools', 'search', 'image'],
+      capabilities: ['chat', 'code', 'write', 'tools', 'search', ...nativeMedia.workbuddy],
       eventCapabilities: ['thinking', 'tool', 'usage', 'cost', 'permission'],
       description: '全能型主控 Agent，可读写文件、执行命令、联网检索，适合担任群聊的调度中枢',
       icon: 'workbuddy',
@@ -1623,10 +1649,11 @@ const RAW_DEFS: AgentDefinition[] = [
      */
     credential: {
       keyEnv: ['CODEBUDDY_API_KEY'],
-      hint: '应用内登录态独立保存（不与桌面端共用）；也可填腾讯云 API Key（写入 CODEBUDDY_API_KEY）',
+      hint: '应用内登录态独立保存（不与桌面端共用）；也可填腾讯云 API 密钥（写入 CODEBUDDY_API_KEY）',
     },
   },
   {
+    localHistory: { format: 'dedicated', id: localUuid },
     descriptor: {
       id: 'codex',
       name: 'Codex',
@@ -1641,7 +1668,7 @@ const RAW_DEFS: AgentDefinition[] = [
       regionName: '国际站',
       authScope: 'openai',
       authScopeName: 'OpenAI 账号',
-      capabilities: ['chat', 'code', 'tools'],
+      capabilities: ['chat', 'code', 'tools', ...nativeMedia.codex],
       // codex 的 reasoning 只有摘要，没有原始思维链 —— 必须如实标注，
       // 否则 UI 会把它当「完整思考过程」展示
       eventCapabilities: ['thinking_summary', 'tool', 'tool_output', 'usage'],
@@ -1736,6 +1763,7 @@ const RAW_DEFS: AgentDefinition[] = [
     authFiles: ['.codex/auth.json'],
   },
   {
+    localHistory: { format: 'gemini', id: localUuid, roots: ['.gemini/tmp'] },
     descriptor: {
       id: 'gemini',
       name: 'Gemini',
@@ -1747,7 +1775,7 @@ const RAW_DEFS: AgentDefinition[] = [
       region: 'intl',
       regionName: '国际站',
       authScope: 'google-ai-studio',
-      authScopeName: 'Google AI Studio API Key',
+      authScopeName: 'Google AI Studio API 密钥',
       apiKeyOnly: true,
       capabilities: ['chat', 'code', 'write', 'search'],
       eventCapabilities: ['tool', 'usage'],
@@ -1755,7 +1783,7 @@ const RAW_DEFS: AgentDefinition[] = [
       icon: 'gemini',
       color: '#3C3489',
       command: 'gemini',
-      installHint: 'npm i -g @google/gemini-cli，安装后填写 Google AI Studio API Key',
+      installHint: 'npm i -g @google/gemini-cli，安装后填写 Google AI Studio API 密钥',
     },
     cli: {
       bin: 'gemini',
@@ -1771,8 +1799,8 @@ const RAW_DEFS: AgentDefinition[] = [
           geminiApproval(ctx.permissionMode),
         ];
         // Only an exact session UUID is stable across new chats in this project.
-        if (ctx.groupMember && ctx.resumeToken) {
-          if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(ctx.resumeToken)) {
+        if (ctx.resumeToken) {
+          if (!validGeminiSessionId(ctx.resumeToken)) {
             throw new Error('Gemini 会话编号无效，已停止续接。');
           }
           args.push('--resume', ctx.resumeToken);
@@ -1783,7 +1811,7 @@ const RAW_DEFS: AgentDefinition[] = [
       parse: 'jsonl',
       extractResumeToken: (obj) => {
         const o = obj as { type?: string; session_id?: unknown };
-        return o.type === 'init' && typeof o.session_id === 'string' ? o.session_id : null;
+        return o?.type === 'init' && validGeminiSessionId(o.session_id) ? o.session_id : null;
       },
       /**
        * gemini-cli 的 stream-json 行：
@@ -1850,10 +1878,11 @@ const RAW_DEFS: AgentDefinition[] = [
     credential: {
       keyEnv: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
       baseUrlEnv: 'GOOGLE_GEMINI_BASE_URL',
-      hint: '在 Google AI Studio 创建 API Key。使用 Google 个人账号时，请选择 Antigravity。',
+      hint: '在 Google AI Studio 创建 API 密钥。使用 Google 个人账号时，请选择 Antigravity。',
     },
   },
   {
+    localHistory: { format: 'opencode', openCodeStore: 'opencode', id: /^ses_[a-z0-9]{8,100}$/i },
     descriptor: {
       id: 'opencode',
       name: 'OpenCode',
@@ -1875,7 +1904,7 @@ const RAW_DEFS: AgentDefinition[] = [
       icon: 'opencode',
       color: '#085041',
       command: 'opencode',
-      installHint: 'npm i -g opencode-ai，并配置至少一个 provider 的 API Key',
+      installHint: 'npm i -g opencode-ai，并配置至少一个 provider 的 API 密钥',
     },
     // A158：**不接** `@opencode-ai/sdk`（1.19.5 与已装 opencode 2.0.25 不兼容：
     // 启动横幅不同导致 createOpencodeServer 永远超时；API 挂在 /api/* 且要
@@ -1981,6 +2010,7 @@ cli: {
 
   // ---------- 待接入 ----------
   {
+    localHistory: { format: 'dedicated', id: localUuid },
     descriptor: {
       id: 'claude',
       name: 'Claude Code',
@@ -1992,7 +2022,7 @@ cli: {
       region: 'intl',
       regionName: '国际站',
       authScope: 'anthropic-console',
-      authScopeName: 'Claude Console API Key',
+      authScopeName: 'Claude Console API 密钥',
       apiKeyOnly: true,
       capabilities: ['chat', 'code', 'write', 'tools'],
       description: 'Anthropic 官方编码 Agent，长文本与代码理解见长',
@@ -2006,7 +2036,7 @@ cli: {
       // 若日后再遇到同样症状（claude --version 报 native binary not installed），
       // 修复命令：在 node_modules/@anthropic-ai/claude-code 下
       // npm i @anthropic-ai/claude-code-win32-x64@<版本> --no-save && node install.cjs
-      installHint: '安装 Claude 运行组件并填写 Claude Console API Key',
+      installHint: '安装 Claude 运行组件并填写 Claude Console API 密钥',
     },
     /**
      * A156：改走官方 `@anthropic-ai/claude-agent-sdk`（自带平台二进制）。
@@ -2075,10 +2105,11 @@ cli: {
       keyEnv: ['ANTHROPIC_API_KEY'],
       baseUrlEnv: 'ANTHROPIC_BASE_URL',
       injectEnv: false,
-      hint: '可填写 Claude Console API Key，或填写同一供应商的 API Key 与 Anthropic 兼容地址。',
+      hint: '可填写 Claude Console API 密钥，或填写同一供应商的 API 密钥与 Anthropic 兼容地址。',
     },
   },
   {
+    localHistory: { format: 'hermes', roots: ['.hermes/sessions'] },
     descriptor: {
       id: 'hermes',
       name: 'Hermes',
@@ -2119,6 +2150,7 @@ cli: {
     //   剔除 NODE_OPTIONS（继承的 Node 选项会干扰 exe-as-node）。
     // cli.js 在 app.asar 内：路径作为**参数**传给 exe（Electron 自己的 fs
     // 垫片读得到），不是从 asar 里 spawn 二进制 —— 不踩 §19 的 ENOENT 坑。
+    localHistory: { format: 'dedicated', id: /^(?:session-)?[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i },
     descriptor: {
       id: 'deepseek-harness',
       name: 'DeepSeek Harness',
@@ -2171,6 +2203,7 @@ cli: {
     authFiles: ['.dsh/settings.yaml.imported', '.dsh/profiles/desktop/cordis.yml'],
   },
   {
+    localHistory: { format: 'cursor', roots: ['.cursor/chats', '.cursor/projects'] },
     descriptor: {
       id: 'cursor',
       name: 'Cursor',
@@ -2260,6 +2293,7 @@ cli: {
     authFiles: ['.cursor/agent-cli-state.json', '.cursor/cli-config.json'],
   },
   {
+    localHistory: { format: 'dedicated', id: localUuid },
     descriptor: {
       id: 'qoder',
       name: 'Qoder',
@@ -2276,7 +2310,7 @@ cli: {
       regionName: '国际版',
       authScope: 'qoder.com',
       authScopeName: 'Qoder 账号',
-      capabilities: ['chat', 'code', 'write', 'tools'],
+      capabilities: ['chat', 'code', 'write', 'tools', ...nativeMedia.qoder],
       // A76 之后事件粒度变了：SDK 通道能给出 thinking / tool / usage，
       // 文本通道给不出。这里按**能力上限**标（名册用它判断要不要画折叠条），
       // 实际走 CLI 回退时前端收到的事件自然更少，不会画出空卡片。
@@ -2362,6 +2396,7 @@ cli: {
      * qoderclicn 1.2.6 在隔离配置下验证过参数解析，账号、配置和历史独立。
      * https://docs.qoder.cn/cli/cli-reference
      */
+    localHistory: { format: 'dedicated', id: localUuid },
     descriptor: {
       id: 'qoder-cn',
       name: 'Qoder CN',
@@ -2443,7 +2478,7 @@ cli: {
       // 模型名这一栏容易踩坑：方舟的「模型」既可以是模型名，也可以是你在
       // 控制台创建的**推理接入点 ID**（ep-xxxx）。用接入点才能带上你自己
       // 调的并发与计费配置，所以优先引导用户填 ep-。
-      installHint: '配置火山方舟 API Key 后刷新模型，选择当前账号的对话模型。',
+      installHint: '配置火山方舟 API 密钥后刷新模型，选择当前账号的对话模型。',
     },
     http: {
       dialect: 'openai',
@@ -2457,10 +2492,11 @@ cli: {
       keyEnv: ['ARK_API_KEY', 'DOUBAO_API_KEY'],
       // A105：同 Kimi —— 豆包桌面 App 的登录态与方舟 API Key 是两套东西，
       // 用户装了 App、登了号，看到「未登录」只会更困惑。
-      hint: '在火山方舟控制台创建 API Key，配置后刷新模型。豆包桌面 App 的登录状态不通用。',
+      hint: '在火山方舟控制台创建 API 密钥，配置后刷新模型。豆包桌面 App 的登录状态不通用。',
     },
   },
   {
+    localHistory: { format: 'dedicated', id: /^sess[a-z0-9_-]{8,100}$/i },
     descriptor: {
       id: 'zcode',
       name: 'ZCode',
@@ -2558,7 +2594,7 @@ cli: {
       region: 'cn',
       regionName: '中国站',
       authScope: 'kimi-open-platform',
-      authScopeName: 'Kimi 开放平台 API Key',
+      authScopeName: 'Kimi 开放平台 API 密钥',
       // 同上：没有工具循环，不标 code / tools。
       capabilities: ['chat', 'write'],
       // 理由同 doubao：`[]` 表示「确实没有过程能力」，不是「没声明」
@@ -2567,7 +2603,7 @@ cli: {
       icon: 'kimicode',
       color: '#26215C',
       command: 'Moonshot API',
-      installHint: '配置 Moonshot 开放平台 API Key 后刷新模型，选择当前账号的对话模型。',
+      installHint: '配置 Moonshot 开放平台 API 密钥后刷新模型，选择当前账号的对话模型。',
     },
     http: {
       dialect: 'openai',
@@ -2582,12 +2618,13 @@ cli: {
       // 仍显示未登录 —— 官方 FAQ 明确「开放平台 API Key 与 Kimi Code Key 不
       // 通用」，桌面 App 的登录态更不是 Key。不写这一句，用户会反复去登录
       // 一个本来就登录着的 App，然后认定应用坏了。
-      hint: 'Moonshot 开放平台申请 API Key（账户状态需正常）；注意与 Kimi 桌面 App / Kimi Code CLI 的登录态不通用',
+      hint: 'Moonshot 开放平台申请 API 密钥（账户状态需正常）；注意与 Kimi 桌面 App / Kimi Code CLI 的登录态不通用',
     },
   },
 
   // ---------- A65：本机已装 / 已能无头调用的三个 CLI ----------
   {
+    localHistory: { format: 'dedicated', id: localUuid },
     descriptor: {
       id: 'pi',
       name: 'Pi',
@@ -2610,7 +2647,7 @@ cli: {
       color: '#3F3F46',
       command: 'pi',
       installHint:
-        'npm i -g @earendil-works/pi-coding-agent，然后在交互模式用 /login 或设置 provider 的 API Key（如 DEEPSEEK_API_KEY）',
+        'npm i -g @earendil-works/pi-coding-agent，然后在交互模式用 /login 或设置 provider 的 API 密钥（如 DEEPSEEK_API_KEY）',
     },
     login: {
       command: 'pi', args: ['--no-session'], ptyRequired: true,
@@ -2691,6 +2728,7 @@ cli: {
     authFiles: ['.pi/agent/auth.json'],
   },
   {
+    localHistory: { format: 'dedicated', id: localUuid },
     descriptor: {
       id: 'antigravity',
       name: 'Antigravity CLI',
@@ -2703,7 +2741,7 @@ cli: {
       regionName: '国际站',
       authScope: 'google',
       authScopeName: 'Google 账号',
-      capabilities: ['chat', 'code', 'write', 'tools'],
+      capabilities: ['chat', 'code', 'write', 'tools', ...nativeMedia.antigravity],
       eventCapabilities: ['thinking', 'tool', 'tool_output', 'usage', 'permission'],
       description: '通过 Google 官方 ACP 接入 Antigravity。支持流式对话、工具审批和会话续接。',
       icon: 'antigravity',
@@ -2736,6 +2774,7 @@ cli: {
     extraPaths: ['%LOCALAPPDATA%\\agy\\bin', '~/.local/bin'],
   },
   {
+    localHistory: { format: 'kimi', roots: ['.kimi/sessions', '.kimi-code/sessions'] },
     descriptor: {
       id: 'kimicli',
       name: 'Kimi Code CLI',
@@ -2913,6 +2952,7 @@ cli: {
   },
   // ---------- 2026-12 补齐：对齐 OPC 生态调研中已确证的国产/国际 Agent ----------
   {
+    localHistory: { openCodeStore: 'deveco', roots: ['.deveco/sessions', '.deveco/chats', '.local/share/deveco/sessions'] },
     descriptor: {
       id: 'deveco',
       name: 'DevEco Code',
@@ -2966,6 +3006,7 @@ cli: {
     defaultModel: 'deveco/GLM-5.3',
   },
   {
+    localHistory: { format: 'grok', roots: ['.grok/sessions', '.grok/chats'] },
     descriptor: {
       id: 'grok-build',
       name: 'Grok Build',
@@ -3026,6 +3067,7 @@ cli: {
     authFiles: ['.grok/auth.json'],
   },
   {
+    localHistory: { roots: ['.devin/sessions', 'AppData/Roaming/devin/sessions', '.config/devin/sessions'] },
     descriptor: {
       id: 'devin-cli',
       name: 'Devin CLI',
@@ -3060,6 +3102,7 @@ cli: {
     },
   },
   {
+    localHistory: { roots: ['.codebuddy/projects', '.codebuddy/sessions'] },
     descriptor: {
       id: 'codebuddy-code',
       name: 'CodeBuddy Code',
@@ -3084,7 +3127,7 @@ cli: {
     },
     login: {
       command: 'codebuddy', ptyRequired: true,
-      note: '确认专用空目录后，按提示选择账号。也可在 Clab 填写 API Key。',
+      note: '确认专用空目录后，按提示选择账号。也可在 Clab 填写 API 密钥。',
       checkedAt: '2026-12-27', checkedFrom: 'CodeBuddy Code 2.192.0 首次运行引导',
     },
     acp: { args: ['--acp'], probeSession: true },
@@ -3099,6 +3142,7 @@ cli: {
     probeBudgetMs: 45_000,
   },
   {
+    localHistory: { targeted: true, id: /^ses_[\w-]{1,128}$/ },
     descriptor: {
       id: 'mimo-desktop',
       name: 'MiMo',
@@ -3120,6 +3164,7 @@ cli: {
     },
   },
   {
+    localHistory: { openCodeStore: 'mimocode', roots: ['.mimocode/sessions', '.mimo/sessions', '.mimo/projects'] },
     descriptor: {
       id: 'mimo-code',
       name: 'MiMo Code',
@@ -3156,6 +3201,7 @@ cli: {
     probeBudgetMs: 45_000,
   },
   {
+    localHistory: { roots: ['.minimax/sessions', '.minimax-code/sessions', '.minimax/projects'] },
     descriptor: {
       id: 'minimax-code',
       name: 'MiniMax Code',
@@ -3194,6 +3240,7 @@ cli: {
     probeBudgetMs: 45_000,
   },
   {
+    localHistory: { roots: ['.config/glm-acp-agent/sessions', '.glm/sessions', '.glm/projects'] },
     descriptor: {
       id: 'glm-acp-agent',
       name: 'GLM Agent',
@@ -3219,7 +3266,7 @@ cli: {
     credential: {
       keyEnv: ['Z_AI_API_KEY'],
       baseUrlEnv: 'ACP_GLM_BASE_URL',
-      hint: '填写 Z.ai GLM Coding Plan 的 API Key（写入 Z_AI_API_KEY）；也可在终端运行 glm-acp-agent --setup',
+      hint: '填写 Z.ai GLM Coding Plan 的 API 密钥（写入 Z_AI_API_KEY）；也可在终端运行 glm-acp-agent --setup',
     },
     authFiles: ['.config/glm-acp-agent/credentials.json'],
     extraPaths: ['%APPDATA%\\npm'],
@@ -3235,6 +3282,7 @@ cli: {
     probeBudgetMs: 45_000,
   },
   {
+    localHistory: { format: 'muse', roots: ['.config/muse/sessions', '.local/share/muse/sessions', '.muse/sessions', '.muse/projects'] },
     descriptor: {
       id: 'muse-code',
       name: 'Muse Code',
@@ -3385,7 +3433,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     command: 'npm i -g @google/gemini-cli',
     url: 'https://github.com/google-gemini/gemini-cli',
     requires: 'node',
-    note: '装完后填写 Google AI Studio API Key。使用 Google 个人账号时，请选择 Antigravity。',
+    note: '装完后填写 Google AI Studio API 密钥。使用 Google 个人账号时，请选择 Antigravity。',
     checkedAt: CHECKED,
     checkedFrom: 'npm registry 实查 @google/gemini-cli@0.65.0，homepage 指向该仓库',
   },
@@ -3395,7 +3443,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     command: 'npm i -g opencode-ai',
     url: 'https://opencode.ai',
     requires: 'node',
-    note: '装完至少配置一个 provider 的 API Key',
+    note: '装完至少配置一个 provider 的 API 密钥',
     checkedAt: CHECKED,
     checkedFrom: 'npm registry 实查 opencode-ai@1.19.3（无 homepage 字段，站点另测 200）',
   },
@@ -3405,7 +3453,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
     command: 'npm i -g @earendil-works/pi-coding-agent',
     url: 'https://github.com/earendil-works/pi',
     requires: 'node',
-    note: '装完在交互模式用 /login，或设置 provider 的 API Key',
+    note: '装完在交互模式用 /login，或设置 provider 的 API 密钥',
     checkedAt: CHECKED,
     checkedFrom: 'npm registry 实查 @earendil-works/pi-coding-agent@1.4.0',
   },
@@ -3577,6 +3625,7 @@ const INSTALL_INFO: Record<string, AgentInstall> = {
  */
 const NATIVE_CONTACT_DEFS: AgentDefinition[] = [
   {
+    localHistory: { format: 'copilot', roots: ['.copilot/session-state'] },
     descriptor: {
       id: 'github-copilot', name: 'GitHub Copilot CLI', vendor: 'GitHub', kind: 'acp',
       family: 'github-copilot', familyName: 'GitHub Copilot', surface: 'acp',
@@ -3598,6 +3647,7 @@ const NATIVE_CONTACT_DEFS: AgentDefinition[] = [
     },
   },
   {
+    localHistory: { format: 'qwen', roots: ['.qwen/projects'] },
     descriptor: {
       id: 'qwen-code', name: 'Qwen Code', vendor: 'Alibaba', kind: 'acp',
       family: 'qwen', familyName: '通义千问', surface: 'acp',

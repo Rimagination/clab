@@ -9,16 +9,21 @@
  */
 
 import fs from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
 import { v4 as uuidv4, validate as isUuid } from 'uuid';
 import * as db from '../db.js';
+import { groupHistory } from '../child-records.js';
+import { sessionTaskState } from '../session-task-state.js';
+import { sessionHighlights } from '../handoff-attachments.js';
+import { groupTranscriptRows } from '../group-member-sessions.js';
+import { codexHandoff } from '../codex-handoff.js';
 import { getOrCreateProject, getSessionProject } from '../db.js';
 import { projectIdForCwd } from '../project-ownership.js';
 import { registry } from '../agents/registry.js';
 import type { PermissionMode } from '../agents/types.js';
-import { restoreSdkImages } from '../agents/adapters/sdkToolResults.js';
+import { restoreSdkMedia } from '../agents/adapters/sdkToolResults.js';
 import { runHub, isSessionWorkActive } from '../run-hub.js';
 import { gitWriting, sessionMoving, updateLiveApprovals } from '../workspace-activity.js';
 import { isolateSession } from '../worktree-review.js';
@@ -37,17 +42,19 @@ import { validateDirectory } from '../workspaceDir.js';
 import { dismissedCount, dismiss, restoreAllDismissed } from '../dismissed-dirs.js';
 import { dataDirPath } from '../paths.js';
 import { ensureAssistantSession } from '../assistant-session.js';
+import { assistantModelRows } from '../assistant-memory.js';
+import { completedHistoryRows } from '../history.js';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
 import { ensureStarterGroup } from '../starter-group.js';
 import { chatVideoMime } from '../../shared/chat-video.js';
 import { LIBRARY_FILE_PREFIX, answerFileReferences, chatAudioMime, chatProseLines, citesChatDocument, documentExtension, localFileReferences } from '../../shared/chat-media.js';
 import { getConversation } from '../library/store.js';
 import { localDraftId } from '../library/continuation.js';
-import { chatFileEndpoints, chatFileTarget, chatFilePath, type ChatFileTarget } from '../../shared/chat-files.js';
+import { chatFileEndpoints, chatFileTarget, chatFilePath, type ChatFileTarget, type DeliveryWindow } from '../../shared/chat-files.js';
 import { VIDEO_PREVIEW_PATH, validVideoId } from '../../shared/video-preview.js';
 import { videoPreview } from '../video-preview.js';
 import { citesChatImage } from '../../shared/markdown-image.js';
-import { FS_ERROR_TEXT, listDir, readFileInside, resolveInside, type FsErrorCode } from '../fs.js';
+import { FS_ERROR_TEXT, imageMimeOf, listDir, MAX_IMAGE_BYTES, readFileInside, resolveInside, type FsErrorCode } from '../fs.js';
 import { resolveLibraryImage, resolveMessageImage } from '../library/images.js';
 import { resolveAntigravityFile } from '../library/antigravity-file.js';
 import { readOfficePreview } from '../office-preview.js';
@@ -99,34 +106,35 @@ function replyCitesFile(texts: string[], blocks: unknown, target: ChatFileTarget
     : citesChatDocument(text, target.source, target.resolve, target.kind === 'audio' || target.kind === 'video'));
 }
 
-// A projectless assistant may deliver a new image to the desktop. The path
-// alone is not a grant. Both this reply and the successful turn that created
-// the file must cite it, even when another member later repeats the link.
-function desktopDelivery(message: db.DbMessage, target: ChatFileTarget) {
+// Temp is a delivery location, never a workspace. Both this reply and the
+// successful turn that created the file must cite it in the same conversation.
+function deliveredFile(message: db.DbMessage, target: ChatFileTarget, projectless: boolean) {
   const { file } = target;
-  if (message.role !== 'assistant' || target.kind !== 'image' || !path.isAbsolute(file) ||
-      !/\.(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(file)) return null;
+  if (message.role !== 'assistant' || !path.isAbsolute(file)) return null;
   const home = homedir();
-  const relative = path.relative(home, file);
+  const desktop = projectless && target.kind === 'image' && /\.(?:png|jpe?g|gif|webp|bmp|avif)$/i.test(file)
+    && path.relative(home, file).split(path.sep)[0] === 'Desktop';
+  const root = desktop ? home : tmpdir();
+  if (!path.isAbsolute(root) || path.parse(root).root === root) return null;
+  const relative = path.relative(root, file);
   const parts = relative.split(path.sep);
-  if (parts[0] !== 'Desktop' || parts.some(part => !part || part.startsWith('.'))) return null;
+  if (path.isAbsolute(relative) || parts.some(part => !part || part.startsWith('.'))) return null;
 
-  const checked = resolveInside(home, relative);
+  const checked = resolveInside(root, relative);
   if ('error' in checked || path.relative(path.join(checked.rootReal, relative), checked.abs)) return null;
   const stat = fs.statSync(checked.abs, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.nlink !== 1 || !stat.birthtimeMs) return null;
-  const turns = db.default.prepare(`SELECT m.content, m.blocks FROM turn_usage u
+  const turns = db.default.prepare(`SELECT m.content, m.blocks, u.started, u.ended FROM turn_usage u
     JOIN messages m ON m.session_id=u.session_id AND m.id=u.message_id
     WHERE u.session_id=? AND m.role='assistant' AND m.created_at<=? AND u.status='ok'
       AND u.started<=? AND u.ended>=?`).all(message.session_id, message.created_at,
-    Math.floor(stat.birthtimeMs), Math.floor(Math.max(stat.birthtimeMs, stat.mtimeMs))) as Pick<db.DbMessage, 'content' | 'blocks'>[];
-  if (!turns.some(turn => {
+    Math.floor(stat.birthtimeMs), Math.floor(Math.max(stat.birthtimeMs, stat.mtimeMs))) as (Pick<db.DbMessage, 'content' | 'blocks'> & DeliveryWindow)[];
+  const turn = turns.find(turn => {
     const blocks = parseJsonColumn(turn.blocks);
     return replyCitesFile(replyTexts(turn.content, blocks), blocks, target);
-  })) return null;
-  const image = readFileInside(home, relative);
-  if ('error' in image || image.kind !== 'image' || image.abs !== checked.abs) return null;
-  return image;
+  });
+  if (!turn) return null;
+  return { abs: checked.abs, size: stat.size, delivery: { started: turn.started, ended: turn.ended } };
 }
 
 // A reply may link the main deliverable but only name its accompanying screenshots.
@@ -164,7 +172,7 @@ function chatFileLocation(root: string | null, abs: string, message: Pick<db.DbM
 function chatMessageBlocks(message: db.DbMessage, session: db.DbSession): unknown {
   const blocks = parseJsonColumn(message.blocks);
   return message.role === 'assistant' && (message.author_agent_id ?? session.agent_id) === 'workbuddy'
-    ? restoreSdkImages(blocks, message.content)
+    ? restoreSdkMedia(blocks, message.content)
     : blocks;
 }
 
@@ -202,7 +210,7 @@ function fileContext(messageId: string, file?: string) {
         .get(session.id, 'antigravity:' + id);
   } : undefined;
   return { message, root: messageFileRoot(message, session, file), blocks: saved ? chatMessageBlocks(saved, session) : live?.blocks,
-    live: !!live, desktopMessage: session.cwd ? undefined : saved,
+    live: !!live, saved, projectless: !session.cwd,
     codex: author === 'codex', ownsAntigravityThread, archive: null };
 }
 
@@ -314,6 +322,35 @@ export function registerSessionRoutes(app: Express): void {
     res.sendStatus(204);
   });
 
+  app.get('/api/sessions/:sessionId/task-highlights', (req, res) => {
+    const { sessionId } = req.params;
+    if (res.locals.device) return res.sendStatus(403);
+    const session = db.getSession(sessionId);
+    if (!session) return res.sendStatus(404);
+    const rows = groupTranscriptRows(sessionId);
+    const visible = sessionId === ASSISTANT_SESSION_ID ? completedHistoryRows(assistantModelRows(rows, session.title))
+      : session.kind === 'group' ? groupHistory(sessionId, rows) : rows;
+    const facts = sessionTaskState(sessionId, visible, session.kind === 'group');
+    res.set('Cache-Control', 'no-store').json({
+      items: sessionHighlights(visible),
+      state: facts.filter(fact => !fact.supersededBy).slice(-100),
+    });
+  });
+
+  app.get('/api/sessions/:sessionId/codex-sync', (req, res) => {
+    if (res.locals.device) return res.sendStatus(403);
+    res.set('Cache-Control', 'no-store').json(codexHandoff(req.params.sessionId) ?? {});
+  });
+
+  app.post('/api/sessions/:sessionId/codex-sync/ack', (req, res) => {
+    if (res.locals.device) return res.sendStatus(403);
+    const { sessionId } = req.params;
+    const receipt = req.body?.receipt;
+    if (typeof receipt !== 'string' || !receipt) return res.sendStatus(400);
+    if (isRunning(sessionId) || !codexHandoff(sessionId, receipt)) return res.sendStatus(409);
+    res.set('Cache-Control', 'no-store').json(codexHandoff(sessionId) ?? {});
+  });
+
   app.get('/api/sessions/:sessionId/preview', (req, res) => {
     res.set('Cache-Control', 'no-store').json(db.getSessionPreview(req.params.sessionId) ?? { text: '' });
   });
@@ -357,12 +394,12 @@ export function registerSessionRoutes(app: Express): void {
       //   · 前端算不了：它不知道**别的窗口/别的标签页**是不是正在跑这一轮。
       //     只凭「最后一条是 user」就报中断，会在正常执行中误报。
       //
-      // 判定只有一条：最后一条消息是 user，且这个会话当前没有活跃 run。
+      // 已送达的引导显示在回复之后，仍属于同一轮，不是新的待回复消息。
       // 于是「正常等待回复」不会被误判（有活跃 run），「应用被关掉」必然命中。
       //
       // 措辞上刻意说「没有产出回复」而不是「被中断」：用户手动中止、进程崩溃、
       // 应用被强关，在这里留下的痕迹完全一样，硬要区分就是在编。
-      const lastMessage = messages[messages.length - 1];
+      const lastMessage = messages.findLast(message => !message.steered_run_id);
       const hasActiveRun = runHub.activeRuns().some(r => r.sessionId === sessionId);
       const dangling =
         !session.paused_message_id && !hasActiveRun && lastMessage?.role === "user"
@@ -618,11 +655,11 @@ export function registerSessionRoutes(app: Express): void {
       }
       if (groupMemory !== undefined) {
         if (typeof groupMemory !== 'string' || groupMemory.length > GROUP_MEMORY_LIMIT) {
-          return res.status(400).json({ error: `群公告最多 ${GROUP_MEMORY_LIMIT} 个字符` });
+          return res.status(400).json({ error: `协作指令最多 ${GROUP_MEMORY_LIMIT} 个字符` });
         }
         const session = db.getSession(sessionId);
         if (!session) return res.status(404).json({ error: '会话不存在' });
-        if (session.kind !== 'group') return res.status(400).json({ error: '只有群聊可以设置群公告' });
+        if (session.kind !== 'group') return res.status(400).json({ error: '只有群聊可以设置协作指令' });
         updates.group_memory = groupMemory.trim() ? groupMemory : null;
       }
       /**
@@ -631,13 +668,22 @@ export function registerSessionRoutes(app: Express): void {
        * 前端只在一个场景下用它：通讯录「发消息」建出来的空壳会话（或清空过
        * 记录、消息数归零的会话）落在新建页，用户改主意点了另一张 Agent 卡片。
        *
-       * 这里**不检查消息数** —— 「能不能换」是产品策略，由前端按「会话是否
-       * 为空」决定；后端只负责如实执行。真要在这里拦，就得为一个本可以
-       * 单向收敛的规则在两层各写一遍，将来只会漂移。
+       * 已有消息必须走 handoff，防止原生会话编号随普通 PATCH 转给另一位 Agent。
        * 群聊也不会走到这里：前端的新建页对群聊根本不渲染（成员由 agentIds
        * 管，改 agent_id 不改变任何实际行为，只会留下一条对不上的记录）。
        */
-      if (typeof agentId === 'string' && agentId) updates.agent_id = agentId;
+      if (typeof agentId === 'string' && agentId) {
+        const current = db.getSession(sessionId);
+        if (current?.kind === 'direct' && current.agent_id && current.agent_id !== agentId) {
+          if (isSessionWorkActive(sessionId) || db.getLatestUserMessageId(sessionId)) {
+            return res.status(409).json({ error: '请通过切换 Agent 交接当前会话。' });
+          }
+          updates.sdk_session_id = null;
+          updates.sdk_thread_permission = null;
+          updates.handoff_context = null;
+        }
+        updates.agent_id = agentId;
+      }
       // 群聊头部可以随时改编排模式与成员，这里一并支持
       if (typeof orchestration === 'string') {
         const mode = parseOrchestrationMode(orchestration);
@@ -693,7 +739,13 @@ export function registerSessionRoutes(app: Express): void {
       // 置顶开关（消息列表右键菜单）。只认布尔，避免 "false" 字符串被当成真
       if (typeof pinned === 'boolean') updates.pinned = pinned ? 1 : 0;
 
+      const before = updates.cwd !== undefined || updates.permission_mode !== undefined ||
+        updates.system_prompt !== undefined || updates.scenario_id !== undefined ? db.getSession(sessionId) : undefined;
       const success = db.updateSession(sessionId, updates);
+      if (before?.kind === 'direct' && before.agent_id && before.sdk_session_id && !isSessionWorkActive(sessionId) &&
+          !db.getSession(sessionId)?.sdk_session_id) {
+        void registry.getProvider(before.agent_id)?.resetSession?.(sessionId);
+      }
 
       if (!success) {
         return res.status(404).json({ error: "会话不存在" });
@@ -935,10 +987,13 @@ export function registerSessionRoutes(app: Express): void {
       return false;
     }) : (message.role === 'assistant' || !!context.archive) && replyCitesFile(texts, blocks, target);
     const dir = root && message.role === 'assistant' ? messageFileDirectory(root, texts, file) : root;
+    const delivery = () => context.saved && cited ? deliveredFile(context.saved, target, context.projectless) : null;
     if (kind === 'image') {
-      const image = context.archive ? resolveLibraryImage(context.archive, message, source, dir)
-        : resolveMessageImage(dir, context.codex, message, source, cited, context.ownsAntigravityThread)
-          ?? (context.desktopMessage && cited ? desktopDelivery(context.desktopMessage, target) : null);
+      const normal = context.archive ? resolveLibraryImage(context.archive, message, source, dir)
+        : resolveMessageImage(dir, context.codex, message, source, cited, context.ownsAntigravityThread);
+      const delivered = normal ? null : delivery();
+      const image = normal ?? (delivered && delivered.size <= MAX_IMAGE_BYTES
+        ? { abs: delivered.abs, mime: imageMimeOf(delivered.abs) } : null);
       if (!image?.mime) return res.sendStatus(404);
       if (req.query.locate === '1') return res.set('Cache-Control', 'no-store').json(chatFileLocation(root, image.abs, message));
       res.set({
@@ -956,7 +1011,8 @@ export function registerSessionRoutes(app: Express): void {
     if (/^[A-Za-z]:\//.test(file) && !path.isAbsolute(file)) return res.sendStatus(403);
     const nativeFile = message.role === 'assistant' && context.ownsAntigravityThread
       ? resolveAntigravityFile(file, context.ownsAntigravityThread) : null;
-    const resolved = nativeFile ?? (dir && resolveInside(dir, path.isAbsolute(file) ? path.relative(dir, file) : file));
+    const normal = nativeFile ?? (dir && resolveInside(dir, path.isAbsolute(file) ? path.relative(dir, file) : file));
+    const resolved = normal && 'error' in normal ? delivery() ?? normal : normal;
     if (!resolved) return res.sendStatus(404);
     if ('error' in resolved) return res.sendStatus(FS_STATUS[resolved.error]);
     const stat = fs.statSync(resolved.abs, { throwIfNoEntry: false });
@@ -966,7 +1022,9 @@ export function registerSessionRoutes(app: Express): void {
 
     if (document && stat.size > 64 * 1024 * 1024) return res.sendStatus(413);
     if (req.query.locate === '1') {
-      return res.set('Cache-Control', 'no-store').json(chatFileLocation(root, resolved.abs, message));
+      const location = chatFileLocation(root, resolved.abs, message);
+      return res.set('Cache-Control', 'no-store').json('delivery' in resolved && /\.html?$/i.test(file)
+        ? { ...location, delivery: resolved.delivery } : location);
     }
     // Express handles byte ranges so the player can start and seek without loading the entire file.
     res.set({

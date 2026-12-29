@@ -41,7 +41,7 @@ function FontRow({ role, font, onChange }: {
             if (isFontName(next)) onChange({ size, family: next });
           }} />
         <div className="settings-font-size">
-          <button type="button" aria-label={t('settings.type.decrease', { name: sizeLabel })}
+          <button type="button" className="tc-icon-btn size-8" title={t('settings.type.decrease', { name: sizeLabel })} aria-label={t('settings.type.decrease', { name: sizeLabel })}
             disabled={size <= min} onClick={() => changeSize(size - 1)}><Minus size={14} /></button>
           <input type="number" min={min} max={max} step={1} value={sizeDraft ?? size}
             aria-label={sizeLabel} onChange={e => {
@@ -53,7 +53,7 @@ function FontRow({ role, font, onChange }: {
               if (e.key === 'Enter') e.currentTarget.blur();
             }} />
           <span>px</span>
-          <button type="button" aria-label={t('settings.type.increase', { name: sizeLabel })}
+          <button type="button" className="tc-icon-btn size-8" title={t('settings.type.increase', { name: sizeLabel })} aria-label={t('settings.type.increase', { name: sizeLabel })}
             disabled={size >= max} onClick={() => changeSize(size + 1)}><Plus size={14} /></button>
         </div>
         {custom && <input className="settings-font-name" type="text" maxLength={80}

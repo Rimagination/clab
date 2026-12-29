@@ -252,12 +252,12 @@ function bundledBinary(): string | null {
   return target.command;
 }
 
-const CLAUDE_KEY_REQUIRED = `未配置 API Key。${recoveryHintFor('claude')}`;
+const CLAUDE_KEY_REQUIRED = `未配置 API 密钥。${recoveryHintFor('claude')}`;
 
 function claudeKeyStatus(): Pick<AgentStatus, 'availability' | 'message' | 'statusSummary' | 'statusDetail'> {
   const configured = claudeProfileEnv(process.env);
   return (configured.ANTHROPIC_API_KEY?.trim() || (configured.ANTHROPIC_BASE_URL && configured.ANTHROPIC_AUTH_TOKEN?.trim()))
-    ? { availability: 'ready', message: '已配置 Claude API Key（未校验）', statusSummary: '已配置 Claude API Key', statusDetail: '未校验' }
+    ? { availability: 'ready', message: '已配置 Claude API 密钥（未校验）', statusSummary: '已配置 Claude API 密钥', statusDetail: '未校验' }
     : { availability: 'needs-auth', message: CLAUDE_KEY_REQUIRED };
 }
 
@@ -364,8 +364,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
       availability: gateway ? (gatewayCredential ? 'ready' : 'needs-auth') :
         loggedIn || hasKey ? 'ready' : loggedIn === false ? 'needs-auth' : 'unknown',
       statusSummary: `复用本机 Claude Code${status.version ? ' v' + status.version : ''}`,
-      message: gateway ? (gatewayCredential ? 'Claude Code CLI 使用已配置的网关，连接时验证' : '未配置 API Key，请填写当前网关的密钥') :
-        loggedIn ? 'Claude Code CLI 检测到本机登录，发送时验证' : hasKey ? '已配置 Claude API Key' :
+      message: gateway ? (gatewayCredential ? 'Claude Code CLI 使用已配置的网关，连接时验证' : '未配置 API 密钥，请填写当前网关的密钥') :
+        loggedIn ? 'Claude Code CLI 检测到本机登录，发送时验证' : hasKey ? '已配置 Claude API 密钥' :
         loggedIn === false ? 'Claude Code CLI 待登录' : 'Claude Code CLI 的登录状态待确认',
     };
   }
@@ -466,7 +466,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
   private async *sendWithProfile(ctx: SendContext, configured: NodeJS.ProcessEnv,
     applyProfile: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv): AsyncIterable<AgentEvent> {
     if (configured.ANTHROPIC_BASE_URL && !configured.ANTHROPIC_API_KEY && !configured.ANTHROPIC_AUTH_TOKEN) {
-      yield { type: 'error', message: '未配置 API Key，请填写当前 Claude Code 网关的密钥。' };
+      yield { type: 'error', message: '未配置 API 密钥，请填写当前 Claude Code 网关的密钥。' };
       return;
     }
     if (this.localCli && await this.resolveLocalCli()) {
@@ -573,6 +573,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
 
         const streamState = createStreamTextState();
         let doneSent = false;
+        let compacted = false;
+        let lastInput: number | undefined;
+        let lastModel: string | undefined;
         for await (const msg of q) {
           if (msg.type === 'prompt_suggestion') {
             ctx.promptSuggestion?.publish(msg.suggestion);
@@ -580,6 +583,16 @@ export class ClaudeSdkAdapter implements AgentProvider {
             continue;
           }
           if (doneSent) continue;
+          if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
+            compacted = true;
+            lastInput = undefined;
+          }
+          if (msg.type === 'assistant' && !msg.parent_tool_use_id) {
+            const last = msg.message?.usage;
+            lastModel = msg.message?.model;
+            lastInput = last && typeof last.input_tokens === 'number'
+              ? last.input_tokens + (last.cache_read_input_tokens ?? 0) + (last.cache_creation_input_tokens ?? 0) : undefined;
+          }
           // P5 修2：首个内容事件到达 → 撤看门狗
           if (msg.type === 'assistant' || msg.type === 'stream_event') waitNote.markContent();
           const mapped = mapClaudeSdkMessage(msg, ctx, queue, streamState);
@@ -591,6 +604,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
               result?: string;
               duration_ms?: number;
               total_cost_usd?: number;
+              modelUsage?: Record<string, { contextWindow?: number }>;
               usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number | null;
                 cache_creation_input_tokens?: number | null };
             };
@@ -616,6 +630,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
               ...(tokens > 0 ? { tokens } : {}),
               ...(cost != null ? { cost } : {}),
               outputTokens: r.usage?.output_tokens,
+              meter: { compacted: compacted || undefined, window: lastInput === undefined ? undefined : {
+                kind: 'request', used: lastInput, size: lastModel ? r.modelUsage?.[lastModel]?.contextWindow : undefined,
+              } },
               tokenBreakdown: {
                 input: totalInput,
                 generated: r.usage?.output_tokens,

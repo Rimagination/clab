@@ -9,8 +9,7 @@
  *
  * ## 三条不可退让的约束
  *
- * 1. **绝不写用户数据目录**。下载与标记落在系统 temp 下的
- *    `clab-update/`，`data/`（会话库、图片缓存）一个字节都不碰。
+ * 1. 下载与标记暂存到安装盘，避开安装目录和会话数据目录。
  * 2. 差分仅替换固定应用包与 .unpacked 目录。全量升级只启动签名清单指定的安装程序。
  * 3. **fail closed**：网络、验签、摘要、写盘任一失败都停在 error 态，
  *    没有「跳过校验继续装」的分支。
@@ -41,22 +40,28 @@ import {
   manifestUrl,
   releasesPageUrl,
 } from './config.js';
-import { clearApplyArtifacts, sweepStagedFiles } from './apply-artifacts.js';
+import { clearApplyArtifacts, sweepStagedFiles, windowsUpdateDir } from './apply-artifacts.js';
 import { decideBootOutcome, isDismissableError } from './boot-outcome.js';
 import { windowsVersion, updateVersion } from '../../shared/windows-version.mjs';
 import { createElapsed, roundMs } from './clock.js';
 import { SWAP_HELPER_SOURCE } from './swap-helper-source.js';
 
-/** 下载/暂存目录：系统 temp，绝不写进 data/ */
 function stagingDir(): string {
   const override = process.env.CLAB_UPDATE_STAGING_DIR?.trim();
   if (override) return override;
-  return join(app.getPath('temp'), 'clab-update');
+  return windowsUpdateDir(process.execPath, app.getPath('temp'));
 }
 
 function ensureStagingDir(): string {
   const dir = stagingDir();
-  mkdirSync(dir, { recursive: true });
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    if (['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+      throw new Error(`无法创建更新目录 ${dir}。请检查写入权限或手动下载完整安装包。`);
+    }
+    throw error;
+  }
   return dir;
 }
 
@@ -111,12 +116,20 @@ function healthPath(): string {
   return join(stagingDir(), 'health.json');
 }
 
-function readMarker(): ApplyMarker | null {
+function readMarker(file = markerPath()): ApplyMarker | null {
   try {
-    return JSON.parse(readFileSync(markerPath(), 'utf8')) as ApplyMarker;
+    return JSON.parse(readFileSync(file, 'utf8')) as ApplyMarker;
   } catch {
     return null;
   }
+}
+
+// A helper started by an older release still expects health.json in its own
+// directory. Never redirect new downloads to that legacy location.
+function legacyStage(): string | undefined {
+  if (process.env.CLAB_UPDATE_STAGING_DIR?.trim()) return;
+  const old = join(app.getPath('temp'), 'clab-update');
+  if (old !== stagingDir()) return old;
 }
 
 function writeMarker(patch: ApplyMarker): void {
@@ -214,6 +227,13 @@ class UpdateController {
    * 再展示，也不该让一个永久失败记录留在 temp 里。判定见 `boot-outcome.ts`。
    */
   private reportBootOutcome(): void {
+    const legacy = legacyStage();
+    if (legacy) {
+      const old = readMarker(join(legacy, 'apply-state.json'));
+      if (decideBootOutcome(old, this.state.currentVersion, this.state.currentBuild).kind === 'resolved') {
+        clearApplyArtifacts({ stagingDir: legacy });
+      }
+    }
     const marker = readMarker();
     const outcome = decideBootOutcome(marker, this.state.currentVersion, this.state.currentBuild);
     if (outcome.kind === 'none' || outcome.kind === 'in-progress') return;
@@ -411,7 +431,9 @@ class UpdateController {
         stagedVersion: this.pending.version,
       });
     } catch (e) {
-      if (e instanceof UpdateFailed) this.fail(e.code, e.message);
+      if ((e as NodeJS.ErrnoException)?.code === 'ENOSPC') {
+        this.fail('io', `更新目录 ${stagingDir()} 所在磁盘空间不足。请释放空间后重试。`);
+      } else if (e instanceof UpdateFailed) this.fail(e.code, e.message);
       else this.fail('io', `下载失败：${e instanceof Error ? e.message : String(e)}`);
     }
     return this.getState();
@@ -596,7 +618,11 @@ class UpdateController {
    * 只在存在待确认标记时写 —— 正常启动不该在 temp 里留一个文件。
    */
   confirmHealthy(): void {
-    const marker = readMarker();
+    if (!this.state.supported) return;
+    const legacy = legacyStage();
+    const current = readMarker();
+    const oldDir = current?.state === 'unconfirmed' ? undefined : legacy;
+    const marker = oldDir ? readMarker(join(oldDir, 'apply-state.json')) : current;
     // 只有 helper 真正换过文件（unconfirmed）才写健康文件。`pending` 只是
     // 「请求了替换」，helper 可能还没起来 —— 此时标记健康会误导 helper，
     // 也会把已下载好的暂存 asar 一并清掉。
@@ -606,13 +632,13 @@ class UpdateController {
     if (typeof version !== 'string' || windowsVersion(version) !== this.state.currentVersion ||
         (marker.build !== undefined && marker.build !== this.state.currentBuild)) return;
     try {
-      ensureStagingDir();
+      if (!oldDir) ensureStagingDir();
       writeFileSync(
-        healthPath(),
+        oldDir ? join(oldDir, 'health.json') : healthPath(),
         JSON.stringify({ version, build: this.state.currentBuild, nonce: marker.nonce, at: new Date().toISOString() }, null, 2)
       );
       // For a build-aware job only the waiting helper owns the backup.
-      if (!marker.nonce) {
+      if (!marker.nonce && !oldDir) {
         writeMarker({ state: 'confirmed', version });
         this.clearApplyResidue({ keepHealth: true });
       }

@@ -850,7 +850,7 @@ function registerIpc() {
     if (rejectUntrustedIpc(_e, 'clab:create-workspace')) return null;
     if (!mainWindow || mainWindow.isDestroyed()) return null;
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
-      title: '选择新工作区放在哪里',
+      title: '选择新工作文件夹的存放位置',
       buttonLabel: '在这里新建',
       // createDirectory 只在 macOS 生效（给对话框加「新建文件夹」按钮）；
       // Windows 的目录选择框本来就自带「新建文件夹」，不需要它。

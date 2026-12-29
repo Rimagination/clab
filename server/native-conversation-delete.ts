@@ -37,23 +37,31 @@ export function sessionNativeIdentity(session: DbSession) {
 }
 
 export function libraryNativeIdentity(key: string): Identity | undefined {
+  const source = librarySourceIdentity(key);
+  return source && identity(source.agent, source.id, source.cwd);
+}
+
+// Readable source IDs and deletable IDs have different requirements. Adding
+// a new history transport must never grant a new deletion operation.
+export function librarySourceIdentity(key: string): Identity | undefined {
   const row = getConversationMeta(key);
   if (!row || row.source === 'own') return;
-  if (row.source !== 'chatmem') return identity(row.source, row.source_id, row.project_dir);
+  if (row.source !== 'chatmem') return { agent: row.source, id: row.source_id, cwd: row.project_dir || undefined };
   const archive = openChatmemDatabase();
   if (!archive) return;
   try {
     const source = archive.prepare(`SELECT source_agent, source_conversation_id FROM conversations
       WHERE conversation_id=?`).get(row.source_id);
     if (typeof source?.source_agent === 'string' && typeof source.source_conversation_id === 'string') {
-      return identity(source.source_agent, source.source_conversation_id, row.project_dir);
+      return { agent: source.source_agent, id: source.source_conversation_id, cwd: row.project_dir || undefined };
     }
   } catch { /* An older archive may not contain a native session identifier. */ }
   finally { archive.close(); }
 }
 
 function linkedSessions(target: Identity): string[] {
-  const rows = db.prepare('SELECT id FROM sessions WHERE agent_id=? AND sdk_session_id=?').all(target.agent, target.id);
+  const rows = db.prepare('SELECT id FROM sessions WHERE agent_id=? AND sdk_session_id=? UNION SELECT session_id FROM group_member_sessions WHERE agent_id=? AND token=?')
+    .all(target.agent, target.id, target.agent, target.id);
   return rows.flatMap(row => typeof row.id === 'string' ? [row.id] : []);
 }
 
@@ -77,10 +85,10 @@ async function binaryFor(agent: string): Promise<string | null> {
 }
 
 async function resolvePlan(target?: Identity): Promise<DeletePlan> {
-  if (!target) throw new NativeDeletionError('没有可核对的 Agent 原生会话 ID。');
+  if (!target) throw new NativeDeletionError('没有可核对的 Agent 中的原会话 ID。');
   if (!supported.has(target.agent)) throw new NativeDeletionError('此 Agent 当前没有可按会话 ID 安全调用的删除接口。');
   const { agent, id, cwd } = target;
-  if (linkedSessions(target).some(isBusy)) throw new NativeDeletionError('请先停止正在使用这条原生会话的任务。');
+  if (linkedSessions(target).some(isBusy)) throw new NativeDeletionError('请先停止正在使用这条原会话的任务。');
 
   if (agent === 'claude') {
     const sdk = await loadClaudeSdk().catch(() => undefined);
@@ -94,7 +102,7 @@ async function resolvePlan(target?: Identity): Promise<DeletePlan> {
         await sdk.deleteSession(id, settings);
         if (await sdk.getSessionInfo(id, settings)) throw new Error('session still present');
       }
-      catch { throw new NativeDeletionError('Claude Code 未能删除这条本机会话。请确认会话仍存在，且未被使用。'); }
+      catch { throw new NativeDeletionError('Claude Code 未能删除这条原会话。请确认会话仍存在，且未被使用。'); }
     } };
   }
 
@@ -104,7 +112,7 @@ async function resolvePlan(target?: Identity): Promise<DeletePlan> {
   const run = (args: string[], project?: string) => runCapture(program, args, { cwd: project, timeoutMs: 15000 });
   const check = (result: Awaited<ReturnType<typeof run>>) => {
     if (result.timedOut || result.code !== 0 || /unknown (?:command|option)|(?:session|thread)[^\r\n]*not found|invalid (?:session|option)|no session|failed to delete|cannot delete|unable to delete/i.test(result.stderr)) {
-      throw new NativeDeletionError('Agent 未确认原生会话已删除。请检查 Agent 版本和会话状态。');
+      throw new NativeDeletionError('Agent 未确认原会话已删除。请检查 Agent 版本和会话状态。');
     }
   };
 
@@ -158,7 +166,7 @@ function removeImportedCopies(target: Identity) {
 }
 
 export async function deleteNativeConversation(target: Identity | undefined, confirmed: string | undefined, verify: () => Identity | undefined) {
-  if (!target || confirmed !== `${target.agent}:${target.id}`) throw new NativeDeletionError('原生会话已变更，请重新确认。');
+  if (!target || confirmed !== `${target.agent}:${target.id}`) throw new NativeDeletionError('原会话已变更，请重新确认。');
   const plan = await resolvePlan(target);
   const key = `${plan.agent}:${plan.id}`;
   const sessionIds = linkedSessions(plan);
@@ -171,11 +179,12 @@ export async function deleteNativeConversation(target: Identity | undefined, con
     for (const id of sessionIds) await registry.getProvider(plan.agent)?.resetSession?.(id);
     await plan.remove();
     try {
+      db.prepare('DELETE FROM group_member_sessions WHERE agent_id=? AND token=?').run(plan.agent, plan.id);
       db.prepare('UPDATE sessions SET sdk_session_id=NULL, sdk_thread_permission=NULL WHERE agent_id=? AND sdk_session_id=?').run(plan.agent, plan.id);
       return removeImportedCopies(plan);
     } catch (error) {
       console.error('[Native Session Deletion] Could not update Clab records:', error);
-      throw new NativeDeletionError('Agent 已删除原生会话，Clab 副本清理失败。可以单独删除 Clab 副本。', 500);
+      throw new NativeDeletionError('Agent 已删除原会话，Clab 副本清理失败。可以单独删除 Clab 副本。', 500);
     }
   } finally {
     for (const id of sessionIds) sessionIdsDeleting.delete(id);

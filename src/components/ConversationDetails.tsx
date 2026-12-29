@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ArrowUpRight, CalendarClock, ChevronRight, FileText, GitBranch, MessageSquare,
   MessagesSquare, Search, UserRound, type LucideIcon } from 'lucide-react';
+import type { TaskHighlight } from '../../shared/session-context';
 import { childAttention } from '../../shared/child-chats';
 import type { GitWorkspaceOverview } from '../../shared/worktree-review';
 import { planAnswer } from '../answer/renderPlan';
 import { api } from '../api';
+import { MessagePlugin } from 'tdesign-react';
+import { copyText } from '../clipboard';
+import { CompactButton } from './CompactButton';
 import { composerUsage } from '../composerActions';
 import { useTranslation } from '../i18n';
 import type { Session } from '../types';
@@ -57,6 +61,75 @@ function Section({ label, children }: { label: string; children: ReactNode }) {
     <h3 className="px-2 pb-0.5 pt-1 text-secondary font-medium text-[var(--td-text-color-secondary)]">{label}</h3>
     {children}
   </div>;
+}
+
+type CodexBatch = { count?: number; text?: string; more?: boolean; receipt?: string };
+
+function CodexHandoff({ url, en }: { url: string; en: boolean }) {
+  const preview = useDetailsData<CodexBatch>(url);
+  const [updated, setUpdated] = useState<CodexBatch>();
+  const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const { count, text, receipt, more } = updated ?? preview ?? {};
+  if (count === undefined) return null;
+  async function copy() {
+    if (!text) return;
+    if (await copyText(text)) {
+      setCopied(true);
+      MessagePlugin.success(en ? 'Copied. Paste it in the original Codex chat.' : '已复制，请粘贴到原 Codex 会话。');
+    } else MessagePlugin.warning(en ? 'Copy failed' : '复制失败');
+  }
+  async function confirm() {
+    if (!receipt || busy) return;
+    setBusy(true);
+    try {
+      const response = await api.post(url + '/ack', {
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ receipt }),
+      });
+      if (!response.ok) throw Error();
+      setUpdated(await response.json());
+      setCopied(false);
+    } catch {
+      MessagePlugin.warning(en ? 'Reopen details when the chat is idle and try again.' : '请在会话空闲时重新打开详情再试。');
+    } finally { setBusy(false); }
+  }
+  return <Section label={en ? 'Codex branch' : 'Codex 分支'}>
+    <div className="px-2 pb-1 text-secondary text-[var(--td-text-color-secondary)]">
+      <p>{en ? 'New replies from the original chat are read on your next Codex turn.' : '下次向 Codex 提问时，自动补入原会话的新问答。'}</p>
+      {text ? <details className="mt-1" key={receipt}>
+        <summary className="cursor-pointer text-[var(--td-text-color-primary)]">
+          {en ? 'Preview handoff · ' + count + ' turn(s)' : '预览交接内容 · ' + count + ' 轮'}
+          {more && (en ? ' (more pending)' : '（还有后续）')}
+        </summary>
+        <pre className="my-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-all font-sans select-text">{text}</pre>
+        <p>{en ? 'Paste into the original chat, then mark as shared. Nothing is sent automatically.' :
+          '请粘贴到原会话，发送后再标记已交接。Clab 不会自动发送。'}</p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <CompactButton theme="default" variant="outline" disabled={busy} onClick={copy}>
+            {copied ? (en ? 'Copy again' : '再次复制') : (en ? 'Copy updates' : '复制增量')}
+          </CompactButton>
+          <CompactButton theme="default" variant="text" loading={busy} onClick={confirm}>
+            {en ? 'Mark as shared' : '标记已交接'}
+          </CompactButton>
+        </div>
+      </details> : <p>{en ? 'No updates to share.' : '暂无待交接的新问答。'}</p>}
+    </div>
+  </Section>;
+}
+
+function TaskHighlights({ session, en, jump }: {
+  session: Session; en: boolean; jump: (id: string) => () => void;
+}) {
+  const data = useDetailsData<{ items: TaskHighlight[] }>('/api/sessions/' + encodeURIComponent(session.id) + '/task-highlights');
+  const items = data?.items?.filter(item => session.messages.some(m => m.id === item.messageId && !m.note));
+  if (!items?.length) return null;
+  const labels = en ? { goal: 'Initial request', correction: 'Latest change', constraint: 'Requirement',
+    decision: 'User choice', progress: 'Progress report' } :
+    { goal: '最初请求', correction: '最近更正', constraint: '用户要求', decision: '用户选择', progress: '进度记录' };
+  return <Section label={en ? 'Task highlights' : '任务要点'}>
+    {items.map(item => <Row key={item.messageId} jump icon={item.kind === 'progress' ? MessageSquare : UserRound}
+      label={labels[item.kind]} hint={item.text} title={item.text} onClick={jump(item.messageId)} />)}
+  </Section>;
 }
 
 export function recentFiles(messages: Session['messages'], limit = 5) {
@@ -141,6 +214,9 @@ export function ConversationDetails({ session, childHub, onMessage, onSchedules,
         hint={[git.managed && (en ? 'Worktree' : '独立工作树'), changes, git.conflicted ? (en ? 'Conflicts' : '有冲突')
           : git.stagedFiles.length > 0 && (en ? git.stagedFiles.length + ' staged' : '已暂存 ' + git.stagedFiles.length)].filter(Boolean).join(en ? ', ' : '，')}
         title={en ? `Review Git changes in ${cwd}` : `查看 Git 改动（${cwd}）`} warning={git.conflicted} onClick={go(onGit)} />}
+      {!isLocal && <CodexHandoff key={id} url={'/api/sessions/' + id + '/codex-sync'} en={en} />}
+      {!isLocal && messages.length > 1 &&
+        <TaskHighlights key={id + ':task'} session={session} en={en} jump={jump} />}
       {!!files.length && <Section label={en ? 'Recent files in replies' : '近期回复中的文件'}>
         {files.map(([path, messageId]) => <Row key={path} icon={FileText} label={path.split(/[\\/]/).pop() || path}
           title={en ? `Go to reply (${path})` : `跳到原回复（${path}）`} jump onClick={jump(messageId)} />)}

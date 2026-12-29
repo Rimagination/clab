@@ -8,7 +8,7 @@ import { bundledBinary as claudeSdkBinary } from './adapters/claude-sdk.js';
 import { claudeProfileEnv } from './claudeCredentials.js';
 import { expandPath, findAgentExecutable, findExecutable, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
 import { resolveVendorComponentBinary } from './vendorComponents.js';
-import { antigravityNetworkEnv, googleLoginUnreachable, withSystemHttpsProxy } from './antigravityNetwork.js';
+import { agentNetworkEnv, googleLoginUnreachable, withSystemHttpsProxy } from './agentNetwork.js';
 import { quotaHttpFailure, quotaJson, quotaNumber, quotaRequest, quotaResult, quotaTime, quotaWindow } from './quota-utils.js';
 
 const claudeProbeFlags = [
@@ -275,7 +275,7 @@ export async function readAntigravityQuota(binaryPath?: string, passive = false)
     ?? findExecutable('agy', [expandPath('%LOCALAPPDATA%\\agy\\bin'), expandPath('~/.local/bin'), ...userAgentBinDirs()]);
   if (!binary) return { state: 'missing-cli', detail: '需要能运行的 Antigravity CLI 或已下载的 Clab 运行组件。' };
   const target = resolveAnyLaunchTarget(binary);
-  const env = await antigravityNetworkEnv({ ...process.env, ...target.env });
+  const env = await agentNetworkEnv('antigravity', { ...process.env, ...target.env });
   const help = await runCapture(target, ['usage', '--help'], { cwd: tmpdir(), env, timeoutMs: 3000 });
   const json = /\busage \[flags\]/i.test(help.stdout + help.stderr) && /--json\b/.test(help.stdout + help.stderr);
   if (!json && passive) return {state:'no-data'};

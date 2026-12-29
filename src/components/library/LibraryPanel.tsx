@@ -1,3 +1,5 @@
+import { SearchField } from '../SearchField';
+import { PageShell, PageBack, PageInner, PageTitle, PageScroll } from '../PageShell';
 import { EnumSelect } from '../EnumSelect';
 /**
  * 知识检索与资料浏览，以及聊天页使用的历史会话阅读区。
@@ -6,13 +8,11 @@ import { EnumSelect } from '../EnumSelect';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   SquareMenu,
-  ArrowLeft,
   ChevronDown,
   ChevronRight,
   ExternalLink,
   Paperclip,
   RefreshCw,
-  Search,
   Settings2,
   Wrench,
 } from 'lucide-react';
@@ -521,15 +521,7 @@ export function LibraryListPanel({
       data-library-panel
     >
       <div className="flex items-center gap-1 px-2.5 pt-2.5">
-        <button
-          type="button"
-          onClick={onBack}
-          title={backLabel ?? t('chat.history.back')}
-          aria-label={backLabel ?? t('chat.history.back')}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]"
-        >
-          <ArrowLeft size={16} aria-hidden="true" />
-        </button>
+        <PageBack onClick={onBack} label={backLabel ?? t('chat.history.back')} />
         {mode === 'manage' && (
           <>
             <button
@@ -537,7 +529,7 @@ export function LibraryListPanel({
               onClick={() => setRagOpen(true)}
               title="神经检索模型设置（embedding / cross-encoder）"
               aria-label="检索设置"
-              className="ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--tc-hover-chrome)]"
+              className="tc-icon-btn ml-auto shrink-0"
             >
               <Settings2 className="h-4 w-4" style={{ color: 'var(--td-text-color-secondary)' }} />
             </button>
@@ -546,7 +538,7 @@ export function LibraryListPanel({
               onClick={() => void handleSync()}
               disabled={syncing}
               title="刷新资料" aria-label="刷新资料"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--tc-hover-chrome)] disabled:opacity-50"
+              className="tc-icon-btn shrink-0 disabled:opacity-50"
             >
               <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} style={{ color: 'var(--td-text-color-secondary)' }} />
             </button>
@@ -581,22 +573,15 @@ export function LibraryListPanel({
       )}
 
       <div className="relative px-3 pt-2">
-        <div className="tc-sidebar-search flex items-center gap-2 pl-2.5 pr-1">
-          <Search className="h-4 w-4 shrink-0" style={{ color: 'var(--td-text-color-placeholder)' }} />
-          <input
-            value={q}
-            aria-label={mode === 'query' ? '知识检索' : '搜索历史'}
-            onChange={e => { setQ(e.target.value); }}
-            placeholder={
+        <SearchField className="tc-sidebar-search" value={q} onChange={setQ}
+          label={mode === 'query' ? '知识检索' : '搜索历史'}
+          placeholder={
               mode === 'query'
                 ? '问知识库：论文 / 会话 / 记忆…'
                 : source === 'evidence'
                   ? '问一个问题，检索句子级证据…'
                   : '搜索论文标题…'
-            }
-            className="h-9 min-w-0 flex-1 bg-transparent text-body-lg leading-[22px] outline-none"
-            style={{ color: 'var(--td-text-color-primary)' }}
-          />
+          }>
           {showConversationFilters && (
             <ConversationFilters
               scope={{ agent, project }}
@@ -605,7 +590,7 @@ export function LibraryListPanel({
               projects={projectOptions.map(item => item.project_dir)}
             />
           )}
-        </div>
+        </SearchField>
       </div>
 
       {mode === 'manage' && (
@@ -1581,27 +1566,18 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
   );
 
   return (
-    <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-      style={localChat ? undefined : { backgroundColor: 'var(--tc-surface-content)', borderRadius: 'var(--tc-column-radius)' }}
-      data-library-detail
-    >
+    <PageShell embedded={!!localChat} data-library-detail>
       {localChat ? (
         <ChatHeader {...localChat} onBack={onBack} detailsAction={turnMenu}
           sessionTitle={conv ? historyTitle(conv.title, isApp) : undefined}
           fallbackTitle={conv ? conversationAgentLabel(conversationAgent(conv.agent, conv.source)) : '会话'} />
       ) : (
-        <header className="relative z-30 flex shrink-0 items-center gap-2 px-4 py-2.5 sm:px-5">
-          {onBack && (
-            <button type="button" onClick={onBack} aria-label={backLabel} title={backLabel}
-              className="grid size-8 shrink-0 place-items-center rounded-md text-[var(--td-text-color-secondary)] hover:bg-[var(--tc-hover-chrome)]">
-              <ArrowLeft size={16} aria-hidden="true" />
-            </button>
-          )}
+        <PageInner as="header" className="relative z-30 flex shrink-0 items-center gap-2 py-2.5">
+          {onBack && <PageBack label={backLabel} onClick={onBack} />}
           <div className="min-w-0 flex-1">
-            <h2 title={conv ? historyTitle(conv.title, isApp) : undefined} className="truncate text-body-lg font-semibold text-[var(--td-text-color-primary)]">
+            <PageTitle title={conv ? historyTitle(conv.title, isApp) : undefined} className="truncate">
               {conv ? historyTitle(conv.title, isApp) : '会话'}
-            </h2>
+            </PageTitle>
             {conv && (
               <div className="mt-0.5 truncate text-caption text-[var(--td-text-color-secondary)]" title={conv.project_dir ?? undefined}>
                 {[conversationAgentLabel(conversationAgent(conv.agent, conv.source)), baseName(conv.project_dir), `${conv.message_count} 条消息`,
@@ -1615,21 +1591,17 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
             <button
               type="button"
               onClick={() => onOpenChat(conv.source_id)}
-              className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{
-                backgroundColor: 'var(--tc-surface-chrome)',
-                color: 'var(--td-text-color-secondary)',
-              }}
+              className="tc-btn-secondary shrink-0"
             >
               <ExternalLink size={14} />
               在聊天中打开
             </button>
           )}
-        </header>
+        </PageInner>
       )}
 
       {error && pageRequest.before === undefined && (
-        <div role="alert" className="flex items-center gap-2 px-4 py-2 text-caption" style={{ color: 'var(--td-color-error)' }}>
+        <div role="alert" className="flex items-center gap-2 px-4 py-2 text-secondary" style={{ color: 'var(--td-color-error)' }}>
           {error}
           <button type="button" className="underline" onClick={() => requestPage({ ...pageRequest })}>重试</button>
         </div>
@@ -1727,7 +1699,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
         )}
       </div>
       {detailAgentId && <AgentDetailModal open agent={getAgent(detailAgentId)} onClose={() => setDetailAgentId(undefined)} />}
-    </div>
+    </PageShell>
   );
 }
 
@@ -1879,21 +1851,11 @@ function PaperDetailView({
   };
 
   return (
-    <div
-      className="flex h-full min-h-0 flex-col overflow-hidden"
-      style={{ backgroundColor: 'var(--tc-surface-content)', borderRadius: 'var(--tc-column-radius)' }}
-      data-paper-detail
-    >
-      <div className="flex items-center gap-2 border-b px-4 py-3" style={{ borderColor: 'var(--tc-divider)' }}>
-        {onBack && (
-          <button type="button" onClick={onBack} className="inline-flex h-8 items-center text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
-            ← 返回
-          </button>
-        )}
+    <PageShell data-paper-detail>
+      <PageInner as="header" className="flex shrink-0 items-center gap-2 border-b py-3" style={{ borderColor: 'var(--tc-divider)' }}>
+        {onBack && <PageBack label="返回" onClick={onBack} />}
         <div className="min-w-0 flex-1">
-          <div className="truncate text-body-lg font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
-            {paper?.title || '（论文）'}
-          </div>
+          <PageTitle className="truncate" title={paper?.title ?? undefined}>{paper?.title || '论文'}</PageTitle>
           <div className="mt-0.5 flex flex-wrap items-center gap-2 text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
             {paper?.year ? <span>{paper.year}</span> : null}
             {paper?.doi ? <span className="truncate">DOI: {paper.doi}</span> : null}
@@ -1902,15 +1864,16 @@ function PaperDetailView({
             {citations.length > 0 && <span>{citations.length} 处正文引文</span>}
           </div>
         </div>
-      </div>
+      </PageInner>
 
       {error && (
-        <div className="px-4 py-2 text-caption" style={{ color: 'var(--td-color-error)' }}>
+        <div className="px-4 py-2 text-secondary" style={{ color: 'var(--td-color-error)' }}>
           {error}
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+      <PageScroll>
+        <PageInner className="py-3">
         {loading ? (
           <div className="py-8 text-center text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
             载入中…
@@ -1918,7 +1881,7 @@ function PaperDetailView({
         ) : (
           <>
             {paper?.summary && (
-              <div className="mb-3 rounded-lg px-3 py-2 text-caption" style={{ backgroundColor: 'var(--tc-surface-chrome)', color: 'var(--td-text-color-secondary)' }}>
+              <div className="tc-card mb-3 px-3 py-2 text-body leading-relaxed">
                 {paper.summary}
               </div>
             )}
@@ -1964,7 +1927,7 @@ function PaperDetailView({
                 )}
               </div>
             )}
-            <div className="mb-2 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
+            <div className="mb-2 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
               证据句子属于论文库，用于检索与引用，不会写入记忆。
             </div>
             {spans.map(sp => (
@@ -2029,7 +1992,7 @@ function PaperDetailView({
                         </span>
                         <div className="min-w-0 flex-1">
                           <div
-                            className="text-caption leading-relaxed"
+                            className="text-body leading-relaxed"
                             style={{ color: 'var(--td-text-color-secondary)' }}
                           >
                             {r.raw}
@@ -2070,7 +2033,8 @@ function PaperDetailView({
             )}
           </>
         )}
-      </div>
-    </div>
+        </PageInner>
+      </PageScroll>
+    </PageShell>
   );
 }

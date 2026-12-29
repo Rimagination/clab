@@ -343,8 +343,14 @@ async function serverRoundTrip(): Promise<void> {
   await checkAsync('A223 端到端：自定义 CLI 经 CliAdapter 产出 text 事件', async () => {
     const provider = registry.getProvider(spec.id);
     assert.ok(provider, '注册后必须能取到 Provider');
+    // Unverified custom executables cannot enforce normal tool permissions.
+    const ctx = { sessionId: 'verify-a223', prompt: '你好', cwd: os.tmpdir() };
+    const refused = [];
+    for await (const ev of provider.send(ctx)) refused.push(ev);
+    assert.ok(refused.some(ev => ev.type === 'error' && ev.message.includes('无法执行')) &&
+      !refused.some(ev => ev.type === 'text'), '普通请求须拦截无权限保障的自建 CLI');
     const events: Array<{ type: string; content?: string }> = [];
-    for await (const ev of provider.send({ sessionId: 'verify-a223', prompt: '你好', cwd: os.tmpdir() })) {
+    for await (const ev of provider.send({ ...ctx, conversationOnly: true })) {
       events.push(ev as never);
       if (events.length > 20) break;
     }

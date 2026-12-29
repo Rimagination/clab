@@ -242,11 +242,36 @@ try {
     await treeButton(root).waitFor();
     assert.equal(await treeButton(root).getAttribute('aria-expanded'),'false');
     await treeButton(root).locator('[data-child-unread="1"]').waitFor();
+    const checkBranch = async (id, expanded) => {
+      const layout = await treeButton(id).evaluate(button => {
+        const parent = button.parentElement.previousElementSibling;
+        const icon = parent.querySelector('.activity-avatar, [aria-haspopup="menu"] > svg').getBoundingClientRect();
+        const toggle = button.getBoundingClientRect();
+        const corner = getComputedStyle(button, '::before');
+        const arrow = button.querySelector(':scope > svg');
+        return {
+          offset: toggle.left + parseFloat(corner.left) - (icon.left + icon.width / 2),
+          gap: toggle.top + parseFloat(corner.top) - parent.getBoundingClientRect().bottom,
+          right: toggle.right - arrow.getBoundingClientRect().right,
+          rotated: getComputedStyle(arrow).transform !== 'none',
+        };
+      });
+      assert.ok(Math.abs(layout.offset) < 2 && Math.abs(layout.gap) < 2, 'branch connects to the parent icon above');
+      assert.ok(layout.right >= 0 && layout.right <= 16, 'disclosure arrow remains on the right');
+      assert.equal(layout.rotated, expanded);
+    };
+    await checkBranch(root, false);
     assert.equal(await page.locator('[data-conversation-item="first"]').count(),0);
     await treeButton(root).click();
     await treeButton('first').locator('[data-child-unread="1"]').waitFor();
+    await checkBranch(root, true);
+    await checkBranch('first', false);
     await treeButton('first').click();
     await row('nested').locator('[data-child-unread="1"]').waitFor();
+    assert.match(await treeButton('first').innerText(), /2 个子对话/);
+    const titleX = id => row(id).locator('.truncate').first().evaluate(el => el.getBoundingClientRect().left);
+    assert.equal(await titleX('nested'), await titleX('sibling'), 'siblings use the same indentation');
+    assert.ok(await titleX('nested') > await titleX('first'), 'descendants start inside their parent');
     await row('sibling').click({button:'right',position:{x:190,y:20}});
     assert.equal(await dialog.count(),0);
     for(const key of ['rename','pin','unread','project','section','forward','fork','share','copy','new-window','archive','delete'])
@@ -290,6 +315,7 @@ try {
     assert.equal(await row('nested').locator('[data-child-unread]').count(),0);
     const search=page.locator('[data-conversation-panel] .tc-sidebar-search input');
     await search.fill('生成初稿');
+    assert.match(await page.locator('[data-child-matches] h2').innerText(), /^\d+ 个子对话$/);
     await page.locator('[data-child-matches] [data-child-row="'+b.id+'"] > button').click();
     await dialog.locator('[data-child-compare]').click();
     assert.equal(await dialog.locator('[data-child-entry]').count(),2);

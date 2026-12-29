@@ -329,7 +329,7 @@ try {
   await card.getByText('已答复').waitFor();
   await review.getByText('已读', { exact: true }).waitFor();
   await checkFit();
-  await tab('清空历史').click();
+  await tab('清空提醒历史').click();
   const popup = page.locator('.t-popconfirm:visible');
   await popup.waitFor();
   const rect = await popup.boundingBox();
@@ -344,8 +344,8 @@ try {
   await confirm('删除');
   await run('fixture-2').waitFor({ state: 'hidden' });
   await run('fixture-3').waitFor();
-  await tab('清空历史').click();
-  await confirm('清空历史');
+  await tab('清空提醒历史').click();
+  await confirm('清空提醒历史');
   await inbox.getByText('暂无历史记录').waitFor();
   assert.ok((await get('inbox')).history.every(entry => entry.state === 'deleted' && !entry.title));
   runs.unshift({ ...runs[0], run: { ...runs[0].run, id: 'next-run', startedAt: Date.now() } });

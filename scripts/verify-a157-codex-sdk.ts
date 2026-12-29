@@ -24,13 +24,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { findDef, createCodexLineageMapper } from '../server/agents/definitions.js';
 import { createProvider } from '../server/agents/adapters/index.js';
-import { CodexSdkAdapter, bundledBinary, createCodexBinaryResolver } from '../server/agents/adapters/codex-sdk.js';
+import { codexExecEvents, CodexSdkAdapter, bundledBinary, createCodexBinaryResolver } from '../server/agents/adapters/codex-sdk.js';
 import { CodexWorkerPool } from '../server/agents/adapters/codex-worker.js';
+import { CodexImages } from '../server/agents/adapters/codex-images.js';
 import { SdkAdapter } from '../server/agents/adapters/sdk.js';
 import { codexSandboxFor } from '../server/agents/permissions.js';
 import { resolveModelForAgent, PLATFORM_DEFAULT_MODEL } from '../server/model-routing.js';
 import type { ExecResult } from '../server/agents/probe.js';
-import type { AgentEvent } from '../server/agents/types.js';
+import type { AgentEvent, SendContext } from '../server/agents/types.js';
 import { availabilityLabelOf } from '../src/types.js';
 
 const ROOT = process.cwd();
@@ -227,8 +228,22 @@ console.log('\n[3] Windows 运行组件发现与状态标签');
 // The fixture only completes the original turn after receiving a matching steer.
 {
   const cwd = process.env.CLAB_DATA_DIR!;
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const images = new CodexImages();
+  const captured: AgentEvent[] = [];
+  for (const [id, status, result] of [['1', 'failed', png], ['2', 'completed', 'https://example.org/image.png'],
+    ['3', 'completed', png], ['4', 'completed', png]]) {
+    images.collect({ id, type: 'image_generation', result, status });
+  }
+  await images.deliver(e => captured.push(e));
+  ok(captured.length === 2 && captured[0].type === 'note' && captured[1].type === 'artifact' &&
+    captured[1].uri === `/api/images/${captured[1].name}` &&
+    fs.readFileSync(path.join(cwd, 'images', captured[1].name)).toString('base64') === png &&
+    !JSON.stringify(captured).includes(png), 'SDK 只交付有效图片，拒绝远程地址，重复图像只保留一次',
+    captured.map(e => e.type).join(','));
   fs.writeFileSync(path.join(cwd, 'app-server'), `
-    const lines = require('node:readline').createInterface({input:process.stdin});
+    import {createInterface} from 'node:readline';
+    const lines = createInterface({input:process.stdin});
     const send = frame => console.log(JSON.stringify({jsonrpc:'2.0', ...frame}));
     let started = false;
     lines.on('line', line => {
@@ -243,22 +258,94 @@ console.log('\n[3] Windows 运行组件发现与状态标签');
       } else if (method === 'turn/steer' && started && params.threadId === 'test-thread' &&
                  params.expectedTurnId === 'test-turn' && params.input[0].text === '包括其他错误') {
         send({id,result:{turnId:'test-turn'}});
+        const item = {type:'imageGeneration',id:'ig',status:'completed',result:'${png}'};
+        for (const method of ['item/started','item/completed','item/completed']) {
+          send({method,params:{threadId:'test-thread',turnId:'test-turn',item}});
+        }
         send({method:'turn/completed',params:{threadId:'test-thread',turn:{id:'test-turn',status:'completed'}}});
       } else process.exit(2);
     });
   `);
   const workers = new CodexWorkerPool();
   const steering: import('../server/agents/types.js').ActiveSteering = {};
+  const seen: AgentEvent[] = [];
   let sent: Promise<void> | undefined;
   try {
     const result = await workers.run(process.execPath, {
       cwd, sessionId: 'steer', chatKind: 'direct', permissionMode: 'plan', prompt: '继续找', steering,
     }, '继续找', AbortSignal.timeout(8000), event => {
+      seen.push(event);
       if (event.type === 'text') sent = steering.submit?.('包括其他错误');
     });
     await sent;
-    ok(!!sent && result?.turnId === 'test-turn' && !steering.submit, '运行中向原线程和原轮次引导，完成后移除接收器');
+    ok(!!sent && result !== 'writer-busy' && result?.turnId === 'test-turn' && !steering.submit, '运行中向原线程和原轮次引导，完成后移除接收器');
+    ok(seen.some(e => e.type === 'tool' && e.name === 'ImageGeneration') &&
+      seen.filter(e => e.type === 'artifact' && e.mediaType === 'image/png').length === 1 &&
+      !JSON.stringify(seen).includes(png), 'app-server 原生生图在回合完成前交付一次，不在事件中携带图片正文');
   } finally { workers.dispose(); }
+}
+
+// Two clients must never submit into the same native thread. The protocol
+// fixture rejects resume, then offers an unfinished and a completed turn.
+{
+  const cwd = process.env.CLAB_DATA_DIR!;
+  fs.writeFileSync(path.join(cwd, 'app-server'), `
+    import {createInterface} from 'node:readline';
+    const send = frame => console.log(JSON.stringify({jsonrpc:'2.0', ...frame}));
+    createInterface({input:process.stdin}).on('line', line => {
+      const {id,method,params:p} = JSON.parse(line);
+      if (method === 'initialize') send({id,result:{}});
+      else if (method === 'initialized') return;
+      else if (method === 'thread/resume') send({id,error:{code:-32600,
+        message:'thread '+p.threadId+' already has an active writer'}});
+      else if (method === 'thread/turns/list' && p.sortDirection === 'desc')
+        send({id,result:{data:[{id:'active',status:'inProgress'},{id:'saved',status:'completed'}]}});
+      else if (method === 'thread/fork' && p.lastTurnId==='saved' && p.approvalPolicy==='never' &&
+               p.cwd===process.cwd() && p.sandbox==='read-only' && p.model==='test-model')
+        send({id,result:{thread:{id:'branch',forkedFromId:p.threadId==='wrong'?'other':p.threadId,ephemeral:false},
+          cwd:p.cwd,model:p.model,approvalPolicy:p.approvalPolicy,sandbox:{type:p.threadId==='unsafe'?'dangerFullAccess':'readOnly'}}});
+      else if (method==='turn/start' && p.threadId==='branch' && p.input[0].text==='delta') {
+        send({id,result:{turn:{id:'new-turn'}}});
+        send({method:'turn/completed',params:{threadId:'branch',turn:{id:'new-turn',status:'completed'}}});
+      } else process.exit(2);
+    });
+  `);
+  const pool = new CodexWorkerPool();
+  try {
+    for (const id of ['direct', 'group', 'wrong', 'unsafe']) {
+      const events: AgentEvent[] = [];
+      const result = await pool.run(process.execPath, {
+        cwd, sessionId: id, prompt:'delta', resumeToken:id, permissionMode:'plan', model:'test-model',
+        ...(id === 'group' ? {chatKind:'group',groupMember:{fullPrompt:'history'}} :
+          {chatKind:'direct',directSession:{fullPrompt:()=>'history'}})
+      }, 'delta', AbortSignal.timeout(8000), e => events.push(e));
+      const init = events.filter(e => e.type==='init');
+      ok(id==='wrong'||id==='unsafe' ? result==='writer-busy' && !events.length :
+        result && result!=='writer-busy' && result.turnId==='new-turn' && init.length===1 &&
+        init[0].resumeToken==='branch' && events.some(e=>e.type==='note'), '写入冲突分支校验 '+id);
+    }
+  } finally { pool.dispose(); }
+
+  for (const mode of ['direct','group','strict','after','different','timeout']) {
+    const conflict = new Error(mode==='timeout' ? 'timeout' : 'Codex Exec exited with code 1: failed to initialize thread persistence: thread-store conflict: thread ' +
+      (mode==='different'?'other':'origin') + ' already has an active writer');
+    const attempts: string[]=[];
+    const ctx: SendContext={sessionId:mode, prompt:'delta',resumeToken:'origin',requireNativeResume:mode==='strict',
+      ...(mode==='group'?{groupMember:{fullPrompt:'history'}}:{directSession:{fullPrompt:()=>'history'}})};
+    const events = codexExecEvents(ctx, AbortSignal.timeout(5000), async input => (async function* () {
+      attempts.push((input.resumeToken||'fresh')+'/'+input.prompt);
+      if(input.resumeToken){
+        if(mode==='after') yield {type:'thread.started' as const,thread_id:'origin'};
+        throw conflict;
+      }
+      yield {type:'thread.started' as const,thread_id:'new'};
+    })(),false,()=>{});
+    let rejected=false;
+    try { for await(const _ of events) { /* consume to completion */ } } catch { rejected=true; }
+    const recover = mode==='direct' || mode==='group';
+    ok(rejected!==recover && attempts.join(',')===(recover?'origin/delta,fresh/history':'origin/delta'),
+      'SDK 只在提交前恢复并补齐历史 '+mode);
+  }
 }
 
 // ───────────────────── [4] 实跑（可选） ─────────────────────

@@ -1,6 +1,7 @@
+import { SearchField } from './SearchField';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Tag } from 'tdesign-react';
-import { Check, ChevronDown, Search } from 'lucide-react';
+import { Check, ChevronDown } from 'lucide-react';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
 import { agentEntryAction, agentStatusViewOf, type RegisteredAgent } from '../types';
 import { AgentAvatar } from './AgentAvatar';
@@ -92,11 +93,8 @@ export function AgentCredentialSettings({
     <div className="space-y-2" data-agent-credentials>
       <div className="settings-accounts-tools pb-1" data-agent-credentials-title>
         <h3 className="tc-section-title">{t('settings.login.agentCredentials')}</h3>
-        <label className="settings-find">
-          <Search size={16} aria-hidden="true" />
-          <input type="search" placeholder={t('settings.findAgent')} aria-label={t('settings.findAgent')}
-            value={filter} onChange={event=>setFilter(event.target.value)} />
-        </label>
+        <SearchField className="settings-find" type="search" label={t('settings.findAgent')}
+          value={filter} onChange={setFilter} />
       </div>
       {loading && <p className="text-xs text-[var(--td-text-color-placeholder)]">{t('settings.credential.loading')}</p>}
       {error && <p className="text-xs text-[var(--td-error-color)]">{t('settings.credential.loadFailed', { error })}</p>}

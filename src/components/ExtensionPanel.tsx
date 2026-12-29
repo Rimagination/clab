@@ -1,5 +1,7 @@
+import { SearchField } from './SearchField';
+import { PageShell, PageInner, PageTitle, PageScroll } from './PageShell';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Download, RefreshCw, Search, ShieldAlert, Pencil, ArrowLeftRight, BookOpen, ChevronRight, Star, X, Link2 } from 'lucide-react';
+import { AlertCircle, Download, RefreshCw, ShieldAlert, Pencil, ArrowLeftRight, BookOpen, ChevronRight, Star, Link2 } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
 import { api } from '../api';
 import { FeatureDialog } from './FeatureDialog';
@@ -12,7 +14,6 @@ import { CompactButton } from './CompactButton';
 import { EasyRagPanel } from './EasyRagPanel';
 import { EnumSelect } from './EnumSelect';
 import { bootPref, pushPrefs } from '../prefs';
-import { useOverflowY } from '../hooks/useOverflowY';
 import './extension-library.css';
 import { InfoHint, type InfoHintItem } from './InfoHint';
 import {
@@ -165,8 +166,7 @@ export function ExtensionPanel({
   const [manager, setManager] = useState(false);
   const [sharedSkills, setSharedSkills] = useState<string[]>([]);
   const linkPending = useRef(false);
-  const { ref, el, overflowing } = useOverflowY<HTMLDivElement>();
-  const pluginScroll = useOverflowY<HTMLDivElement>();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const [agentFilter, setAgentFilter] = useState('');
   /**
    * 差异检测（A168 / P4）。面板挂载时才轮询，切走就停 —— 见 `useExtensionDrift`。
@@ -294,7 +294,7 @@ export function ExtensionPanel({
     (!query || [p.id, p.title, p.description].some(v => v.toLowerCase().includes(query)) || p.skills.some(matches)));
   const preview = view === 'all' && !filtered && packages.length > 3;
 
-  useEffect(() => { el?.scrollTo(0, 0); }, [el, view, keyword, agentFilter, status, pair, side]);
+  useEffect(() => { scrollRef.current?.scrollTo(0, 0); }, [view, keyword, agentFilter, status, pair, side]);
 
   function favorite(key: string, name: string) {
     const saved = starred.has(key);
@@ -381,7 +381,7 @@ export function ExtensionPanel({
     const sources = sourceNames([it]).join('、');
     const name = displayName(it);
     return (
-      <article key={key} className="ext-card" data-ext-row={key} data-disabled={it.enabled ? undefined : '1'}>
+      <article key={key} className="tc-card tc-card--lg tc-card--interactive ext-card" data-ext-row={key} data-disabled={it.enabled ? undefined : '1'}>
         <button type="button" className="ext-open" onClick={() => onSelect(it.kind, it.name)}>
           <ExtensionLogoTile item={it} />
           <span className="ext-title" title={it.name}>{name}</span>
@@ -442,29 +442,25 @@ export function ExtensionPanel({
 
   const noResults = !packages.length && (view === 'plugin' || !results.length);
   return (
-    <div className="ext-library" data-ext-panel>
-      <div className="ext-scroll tc-scroll-fade" ref={ref} data-fade={overflowing ? '1' : undefined}>
-        <div className="ext-body">
-          <div className="ext-tools">
+    <PageShell className="ext-library" data-ext-panel>
+      <PageScroll scrollRef={scrollRef} className="ext-scroll">
+        <PageInner className="ext-body">
+          <div className="tc-card tc-card--lg ext-tools">
             <header className="ext-header">
               <div className="ext-heading">
-                <h1>扩展</h1>
+                <PageTitle>扩展</PageTitle>
                 {stats && <InfoHint label="扩展统计说明" title="扩展统计" items={statHintItems} />}
               </div>
               <div className="ext-actions">
-                <div className="ext-search">
-                  <Search size={16} />
-                  <input aria-label="搜索扩展" placeholder="搜索名称、用途或来源" value={keyword}
-                    onChange={e => setKeyword(e.target.value)} data-ext-search />
-                  {keyword && <button className="tc-icon-btn" aria-label="清空搜索" onClick={() => setKeyword('')}><X size={14} /></button>}
-                </div>
+                <SearchField className="ext-search" label="搜索扩展" placeholder="搜索名称、用途或来源"
+                  value={keyword} onChange={setKeyword} data-ext-search />
                 <button className="tc-icon-btn" aria-label="重新读取列表" title="刷新列表和本机变化"
                   onClick={handleRefresh} disabled={loading || importing} data-ext-refresh>
                   <RefreshCw size={16} className={loading ? 'animate-spin' : undefined} />
                 </button>
                 <button type="button" className="tc-btn-secondary shrink-0" data-ext-updates
                   disabled={loading || importing || !!linking} onClick={() => setManager(true)}>更新</button>
-                <button className="tc-btn-brand flex h-8 items-center gap-1.5 rounded-lg px-3 text-secondary"
+                <button className="tc-btn-brand flex items-center gap-1.5"
                   title="从本机 Agent 导入技能和 MCP" onClick={onImport} disabled={loading || importing} data-ext-import>
                   <Download size={15} />{importing ? '导入中' : '导入'}
                 </button>
@@ -527,7 +523,10 @@ export function ExtensionPanel({
             <div className="ext-change" data-ext-drift data-ext-drift-total={driftCounts.total}>
               <AlertCircle size={15} />
               <span data-ext-drift-summary>{driftCounts.total} 处变化</span>
-              <span data-ext-drift-breakdown>可直接同步 {safeCount} 条{decisionCount > 0 && '，需要你决定 ' + decisionCount + ' 条'}</span>
+              <span data-ext-drift-breakdown>{[
+                safeCount > 0 && `可直接同步 ${safeCount} 条`,
+                decisionCount > 0 && `需要你决定 ${decisionCount} 条`,
+              ].filter(Boolean).join('，')}</span>
               <button className="ext-link" onClick={() => setDriftOpen(true)} data-ext-drift-toggle>
                 审阅<ChevronRight size={14} />
               </button>
@@ -542,7 +541,7 @@ export function ExtensionPanel({
               </div>
               <div className="ext-grid">
                 {(preview ? packages.slice(0, 3) : packages).map(p => (
-                  <article key={p.id} className="ext-card ext-package">
+                  <article key={p.id} className="tc-card tc-card--lg tc-card--interactive ext-card ext-package">
                     <button className="ext-open" data-ext-plugin={p.id} onClick={() => setPluginId(p.id)}>
                       {p.id === 'easyrag'
                         ? <span className="ext-tile" data-tone="green"><BookOpen size={21} /></span>
@@ -580,8 +579,8 @@ export function ExtensionPanel({
               {group('skill', skills, !filtered)}
             </>}
           </div>
-        </div>
-      </div>
+        </PageInner>
+      </PageScroll>
       {batch && <SkillSyncDialog batch={batch} onClose={() => setBatch(null)} onRefresh={refreshAfterSync} />}
       {manager && <SkillManagerDialog agents={agents} onClose={() => setManager(false)} onRefresh={handleRefresh} />}
       {activePlugin && !detailOpen && (
@@ -590,12 +589,12 @@ export function ExtensionPanel({
             '来自 ' + sourceNames(activePlugin.skills).join('、') + '。打开技能查看详情和可用助手'}
           onClose={() => setPluginId('')}>
           <div className="ext-library">
-            <div className="ext-scroll tc-scroll-fade" ref={pluginScroll.ref} data-fade={pluginScroll.overflowing ? '1' : undefined}>
-              <div className="ext-body">
+            <PageScroll className="ext-scroll">
+              <PageInner className="ext-body">
                 {activePlugin.id === 'easyrag' && <EasyRagPanel />}
                 {group('skill', activePlugin.skills, false)}
-              </div>
-            </div>
+              </PageInner>
+            </PageScroll>
           </div>
         </FeatureDialog>
       )}
@@ -604,6 +603,12 @@ export function ExtensionPanel({
           report={drift.report}
           applying={drift.applying}
           error={drift.error}
+          sourceLabel={sourceLabel}
+          onResolve={async (action, review) => {
+            const ok = await drift.resolve(action, review);
+            onRefresh();
+            return ok;
+          }}
           onApply={applyDrift}
           onClose={() => setDriftOpen(false)}
           onOpenEntry={(kind, name) => {
@@ -616,7 +621,7 @@ export function ExtensionPanel({
           }}
         />
       )}
-    </div>
+    </PageShell>
   );
 }
 

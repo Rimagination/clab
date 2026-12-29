@@ -1,5 +1,6 @@
 import { measuredTps } from '../shared/output-speed.js';
 import type { Express } from 'express';
+import { summarizeChat, type MeterRow } from './chat-meter.js';
 import db, { getSession, type DbMessage } from './db.js';
 import { captureTurnWorkspace, readTurnChange, revertTurnChange, revertTurnEdits, setTurnReviewMark, turnChangeEditorTarget, turnEditSummary, turnFiles, turnWorkspaceForMessage } from './turn-files.js';
 import { readFormulaEvidence } from '../shared/formula-review.js';
@@ -50,16 +51,19 @@ db.exec(`
 `);
 
 /** 交接仅带当前会话仍可见的改动路径和验证结论，不带补丁、原始命令参数或输出。 */
-export function handoffEvidence(sessionId: string) {
+export function handoffEvidence(sessionId: string, sinceReply?: string) {
+  // A returning member already saw changes through its last saved reply.
+  const after = sinceReply && db.prepare('SELECT rowid, created_at FROM messages WHERE session_id=? AND id=?')
+    .get(sessionId, sinceReply);
   const paths = db.prepare(`SELECT c.path FROM turn_file_changes c
     JOIN turn_usage u USING(session_id, round_id)
     JOIN messages m ON m.session_id=u.session_id AND m.id=u.message_id
-    WHERE c.session_id=? AND c.reverted_at IS NULL
-    GROUP BY c.path ORDER BY MAX(u.started) DESC, c.path LIMIT 20`).all(sessionId);
+    WHERE c.session_id=? AND c.reverted_at IS NULL AND m.rowid > ?
+    GROUP BY c.path ORDER BY MAX(u.started) DESC, c.path LIMIT 20`).all(sessionId, after ? after.rowid : 0);
   const checks = db.prepare(`SELECT COALESCE(NULLIF(label, ''), kind) AS name, status FROM verifications v
-    WHERE session_id=? AND (EXISTS (SELECT 1 FROM messages m WHERE m.session_id=v.session_id AND m.id=v.message_id)
-      OR (message_id IS NULL AND created_at >= (SELECT MIN(created_at) FROM messages WHERE session_id=v.session_id)))
-    ORDER BY created_at DESC LIMIT 6`).all(sessionId);
+    WHERE session_id=? AND (EXISTS (SELECT 1 FROM messages m WHERE m.session_id=v.session_id AND m.id=v.message_id AND m.rowid > ?)
+      OR (message_id IS NULL AND created_at >= (SELECT MIN(created_at) FROM messages WHERE session_id=v.session_id) AND created_at > ?))
+    ORDER BY created_at DESC LIMIT 6`).all(sessionId, after ? after.rowid : 0, after ? after.created_at : '');
   return {
     paths: paths.map(row => String(row.path)),
     checks: checks.map(row => `${row.name} (${row.status})`),
@@ -68,7 +72,7 @@ export function handoffEvidence(sessionId: string) {
 
 ensureUsageColumns('turn_usage', {
   provider_receipt: 'TEXT', first_text_ms: 'REAL', text_span_ms: 'REAL', output_tokens: 'INTEGER', cost_usd: 'REAL', traffic_bytes: 'INTEGER',
-  input_tokens: 'INTEGER', generated_tokens: 'INTEGER', cached_input_tokens: 'INTEGER',
+  input_tokens: 'INTEGER', generated_tokens: 'INTEGER', cached_input_tokens: 'INTEGER', call_meter: 'TEXT',
   tokens_omitted: 'INTEGER NOT NULL DEFAULT 0', qoder_credits: 'REAL', qoder_session_credits: 'REAL', phase: 'TEXT',
 });
 ensureUsageColumns('group_turn_timing', { routing_notes: 'TEXT' });
@@ -215,14 +219,14 @@ export function finishTurnUsage(id: string, status: string, usage?: TurnUsageRep
     const tokens = usageValue(usage?.tokens);
     db.prepare(`UPDATE turn_usage SET status=?, ended=?, duration_ms=?, tokens=?, provider_receipt=?,
       first_text_ms=?, text_span_ms=?, output_tokens=?, cost_usd=?, input_tokens=?, generated_tokens=?, cached_input_tokens=?,
-      tokens_omitted=?, qoder_credits=?, qoder_session_credits=?, traffic_bytes=?
+      tokens_omitted=?, qoder_credits=?, qoder_session_credits=?, traffic_bytes=?, call_meter=?
       WHERE id=? AND ended IS NULL`)
       .run(status, Date.now(), usageValue(usage?.durationMs), tokens, receipt ? JSON.stringify(receipt) : null,
         usageValue(timing?.firstTextMs), usageValue(usage?.textSpanMs) ?? usageValue(timing?.textSpanMs),
         usageValue(usage?.outputTokens), usageValue(usage?.cost), usageValue(usage?.tokenBreakdown?.input),
         usageValue(usage?.tokenBreakdown?.generated), usageValue(usage?.tokenBreakdown?.cachedInput),
         status === 'ok' && tokens === null && usage?.tokensOmitted ? 1 : 0, usageValue(usage?.qoderCredits),
-        usageValue(usage?.qoderSessionCredits), usageValue(usage?.trafficBytes), id);
+        usageValue(usage?.qoderSessionCredits), usageValue(usage?.trafficBytes), usage?.meter ? JSON.stringify(usage.meter) : null, id);
   } catch { /* Usage history must not interrupt a run. */ }
   return measuredTps(status, usageValue(usage?.outputTokens), usageValue(usage?.textSpanMs) ?? usageValue(timing?.textSpanMs));
 }
@@ -341,6 +345,14 @@ export function registerTurnRecordRoutes(app: Express) {
     } catch {
       res.status(409).json({ error: '未能撤销全部改动，请重新核对文件。' });
     }
+  });
+  app.get(base + '/meter', (req, res) => {
+    const id = req.params.sessionId;
+    if (!getSession(id)) return res.sendStatus(404);
+    const rows = db.prepare(`SELECT agent_id, model, provider_receipt, status, phase, tokens, tokens_omitted,
+      input_tokens, generated_tokens, cached_input_tokens, cost_usd, qoder_credits, output_tokens, text_span_ms,
+      call_meter FROM turn_usage WHERE session_id=? AND ended IS NOT NULL ORDER BY ended, rowid`).iterate(id);
+    res.set('Cache-Control', 'no-store').json(summarizeChat(rows as unknown as Iterable<MeterRow>));
   });
   app.get(base + '/usage', (req, res) => {
     const session = getSession(req.params.sessionId);

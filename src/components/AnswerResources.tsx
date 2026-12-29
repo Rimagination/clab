@@ -135,7 +135,7 @@ export function AnswerLinkCards({ items, messageId, fileLinks }: {
   const inline = [];
   for (const item of items.map(resourceInfo)) {
     const index = item.fileIndex;
-    if (fileLinks && index != null && (item.inlineOnly || (item.kind === 'image' && item.linkedFile))) {
+    if (fileLinks && index != null && item.inlineOnly) {
       inline.push(<ResourceCard key={item.url} item={item} messageId={messageId} fileLinks={fileLinks} />);
     } else resources.push(item);
   }

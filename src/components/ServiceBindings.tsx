@@ -20,11 +20,11 @@ type Props = {
   cancel: () => void;
 };
 
-function requiredProtocol(a: SharedAgent) {
+function requiredProtocol(a: SharedAgent, keyLabel: string) {
   if (a === 'codex') return 'OpenAI Responses';
   if (a === 'opencode') return 'OpenAI Chat Completions';
   if (a === 'claude') return 'Anthropic Messages';
-  return 'Chat Completions / Responses / Messages' + (a === 'deepseek-harness' ? ' (API Key)' : '');
+  return 'Chat Completions / Responses / Messages' + (a === 'deepseek-harness' ? ' (' + keyLabel + ')' : '');
 }
 
 export function AgentSources({ state, save }: Pick<Props, 'state' | 'save'>) {
@@ -43,7 +43,7 @@ export function AgentSources({ state, save }: Pick<Props, 'state' | 'save'>) {
         return <div key={a} className="ms-inline ms-source-row" data-agent-source={a}>
           <AgentAvatar id={a} name={names[a]} tileSize={22} />
           <div className="ms-grow">{names[a]}<span className="ms-sub ms-clip" title={hint}>{hint}</span></div>
-          <EnumSelect showHints label={names[a] + ' · ' + t('service.sources')} value={value}
+          <EnumSelect showHints label={names[a] + ' ' + t('service.sources')} value={value}
             onChange={next => {
               if (next !== value) save([{ agent: a, providerId: next === 'native' || next === 'auto' ? null : next, nativeOnly: next === 'native' }]);
             }}
@@ -54,7 +54,7 @@ export function AgentSources({ state, save }: Pick<Props, 'state' | 'save'>) {
                 const models = activeModels(p);
                 const supported = compatible(a, p);
                 return { value: p.id, label: p.name, disabled: !supported || !models.length,
-                  hint: !supported ? t('service.requires', { protocol: requiredProtocol(a) })
+                  hint: !supported ? t('service.requires', { protocol: requiredProtocol(a, t('service.apiKeyMethod')) })
                     : models.length ? models.join(', ') : t('service.noneActive') };
               }),
             ]} />
@@ -128,7 +128,7 @@ export function ServiceBindings({ state, provider, save, cancel }: Props & { pro
       </div>)}
       {excluded.map(a => <div className="ms-choice" data-incompatible-agent={a} key={a} data-available="false">
         <AgentAvatar id={a} name={names[a]} tileSize={22} />
-        <span className="ms-grow">{names[a]}<span className="ms-sub">{t('service.requires', { protocol: requiredProtocol(a) })}</span></span>
+        <span className="ms-grow">{names[a]}<span className="ms-sub">{t('service.requires', { protocol: requiredProtocol(a, t('service.apiKeyMethod')) })}</span></span>
         <input type="checkbox" disabled aria-label={names[a]} />
       </div>)}
     </div>

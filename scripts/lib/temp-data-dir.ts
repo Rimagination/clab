@@ -12,6 +12,7 @@
  *
  * 退出时自动清理（Windows 上连接可能没释放，删不掉就忽略）。
  */
+import './test-temp-root.cjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

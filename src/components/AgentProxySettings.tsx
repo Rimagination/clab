@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { ANTIGRAVITY_PROXY_API, DEFAULT_ANTIGRAVITY_PROXY, type AntigravityProxySettings as ProxySettings,
-  type AntigravityProxyTestResult } from '../../shared/antigravity-proxy';
+import { agentProxyApi, DEFAULT_AGENT_PROXY, type AgentProxySettings as ProxySettings,
+  type AgentProxyTestResult, type ProxyAgentId } from '../../shared/agent-proxy';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
 import { EnumSelect } from './EnumSelect';
@@ -10,6 +10,11 @@ const messages = {
   connected: 'agentProxy.connected',
   'proxy-unreachable': 'agentProxy.proxyUnreachable',
   'google-unreachable': 'agentProxy.googleUnreachable',
+  'meta-login-unreachable': 'agentProxy.metaLoginUnreachable',
+  'meta-portal-unreachable': 'agentProxy.metaPortalUnreachable',
+  'meta-access-denied': 'agentProxy.metaAccessDenied',
+  'meta-region-unavailable': 'agentProxy.metaRegionUnavailable',
+  'meta-api-unreachable': 'agentProxy.metaApiUnreachable',
   'test-unavailable': 'agentProxy.testUnavailable',
   'invalid-address': 'agentProxy.invalidAddress',
   'invalid-bypass': 'agentProxy.invalidBypass',
@@ -17,19 +22,20 @@ const messages = {
   'save-failed': 'agentProxy.saveFailed',
 } as const;
 
-export function AntigravityProxySettings() {
+export function AgentProxySettings({ agentId }: { agentId: ProxyAgentId }) {
   const { t } = useTranslation();
   const id = useId();
-  const [draft, setDraft] = useState<ProxySettings>({ ...DEFAULT_ANTIGRAVITY_PROXY });
+  const endpoint = agentProxyApi(agentId);
+  const [draft, setDraft] = useState<ProxySettings>({ ...DEFAULT_AGENT_PROXY });
   const [loaded, setLoaded] = useState(false);
   const [testing, setTesting] = useState(false);
   const [message, setMessage] = useState<keyof typeof messages>();
-  const saved = useRef<ProxySettings>({ ...DEFAULT_ANTIGRAVITY_PROXY });
+  const saved = useRef<ProxySettings>({ ...DEFAULT_AGENT_PROXY });
   const writes = useRef(Promise.resolve(true));
 
   useEffect(() => {
     const controller = new AbortController();
-    void api.get(ANTIGRAVITY_PROXY_API, { signal: controller.signal }).then(async response => {
+    void api.get(endpoint, { signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error();
       const settings = await response.json() as ProxySettings;
       if (controller.signal.aborted) return;
@@ -40,7 +46,7 @@ export function AntigravityProxySettings() {
       if (!controller.signal.aborted) setMessage('load-failed');
     });
     return () => controller.abort();
-  }, []);
+  }, [endpoint]);
 
   const save = (next: ProxySettings) => {
     const request = writes.current.then(async () => {
@@ -49,7 +55,7 @@ export function AntigravityProxySettings() {
         : { ...saved.current, mode: next.mode };
       if (settings.mode === 'custom' && !settings.address) return false;
       if (settings.mode === saved.current.mode && settings.address === saved.current.address && settings.bypass === saved.current.bypass) return true;
-      const response = await api.put(ANTIGRAVITY_PROXY_API, {
+      const response = await api.put(endpoint, {
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings),
       });
       const result = await response.json();
@@ -77,11 +83,11 @@ export function AntigravityProxySettings() {
     setMessage(undefined);
     try {
       if (!await save(draft)) return;
-      const response = await api.post(`${ANTIGRAVITY_PROXY_API}/test`, {
+      const response = await api.post(`${endpoint}/test`, {
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: saved.current.address }),
       });
       if (!response.ok) throw new Error();
-      const { result } = await response.json() as { result: AntigravityProxyTestResult };
+      const { result } = await response.json() as { result: AgentProxyTestResult };
       setMessage(result);
     } catch {
       setMessage('test-unavailable');
@@ -91,7 +97,7 @@ export function AntigravityProxySettings() {
   };
 
   return (
-    <div className="flex flex-wrap gap-x-3 gap-y-2 px-4 py-3" data-antigravity-proxy>
+    <div className="flex flex-wrap gap-x-3 gap-y-2 px-4 py-3" data-agent-proxy={agentId}>
       <span id={`${id}-label`} className="w-[76px] shrink-0 pt-1.5 text-body text-[var(--td-text-color-secondary)]">
         {t('agentProxy.label')}
       </span>
@@ -132,7 +138,7 @@ export function AntigravityProxySettings() {
           </SettingDisclosure>
         </>}
         {message && <p role="status" className="text-secondary" style={{ color: message === 'connected' ? 'var(--tc-status-ok)' : 'var(--td-error-color)' }}>
-          {t(messages[message])}
+          {t(message === 'connected' && agentId === 'muse-code' ? 'agentProxy.metaConnected' : messages[message])}
         </p>}
       </div>
     </div>

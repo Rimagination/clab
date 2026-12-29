@@ -3,8 +3,9 @@ import { CompactButton } from './CompactButton';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlarmClock, ArrowUpRight, BookOpen, Bug, CalendarClock, ChartNoAxesCombined, CheckCircle2, ChevronDown,
   ChevronRight, CircleAlert, Clock3, Ellipsis, FileText, Folder, History, LayoutGrid, ListChecks,
-  MessageSquare, MessageSquarePlus, PauseCircle, Play, Plus, RefreshCw, ScrollText, Server, X } from 'lucide-react';
+  MessageSquare, MessageSquarePlus, Monitor, PauseCircle, Play, Plus, RefreshCw, ScrollText, Server, X } from 'lucide-react';
 import { useOverflowY } from '../hooks/useOverflowY';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 import { ScheduleWeek, scheduleLabel } from './ScheduleWeek';
 import './schedule.css';
 import { Popconfirm, Switch } from 'tdesign-react';
@@ -12,28 +13,18 @@ import { FeatureDialog } from './FeatureDialog';
 import { EnumSelect } from './EnumSelect';
 import { useTranslation, type MessageKey } from '../i18n';
 import { api } from '../api';
+import type { Session } from '../types';
 import { MAX_SCHEDULE_STEPS, SSH_SCHEDULE_API, type ScheduleMode, type ScheduleOptions, type ScheduleRun, type ScheduleTiming } from '../../shared/schedule';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 
-/**
- * 定时任务管理对话框（A224）。
- *
- * ## 入口在哪里
- *
- * 单聊 = 头部「⋯」菜单；群聊 = 群设置面板。两处打开的是**同一个**对话框，
- * 管理的是同一个会话的任务 —— 排班挂在会话上，不在入口上。
- *
- * 同一份表单用于创建和编辑，预览与执行共用服务端调度规则。
- */
-
-interface ScheduleDialogProps {
-  open: boolean;
-  session: { id: string; title: string; kind: 'direct' | 'group' } | null;
-  group?: { id: string; title: string; kind: 'group' };
-  sessions?: Array<{ id: string; title: string; kind?: string }>;
+interface ScheduleManagerProps {
+  scope: 'all' | 'settings' | { id: string; title: string; kind: 'direct' | 'group' };
+  sessions?: Session[];
   onOpenSession: (id: string, messageId?: string) => void;
   onClose: () => void;
 }
+
+type ScheduleHost = { id: string; name: string };
 
 export interface ScheduleTaskView extends ScheduleOptions {
   id: string;
@@ -74,8 +65,37 @@ function fmtTime(ms?: number, timeZone?: string): string {
 const defaultCron: string = '0 9 * * 1-5';
 const clientTimeZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-export function ScheduleDialog({ open, session: fixedSession, group, sessions, onOpenSession, onClose }: ScheduleDialogProps) {
+// Only the two global entry points may switch devices. Remount on a switch so a
+// late response from one device cannot populate another device's list or form.
+export function ScheduleManager(props: ScheduleManagerProps) {
+  const [hosts, setHosts] = useState<ScheduleHost[]>([]);
+  const [host, setHost] = useState<ScheduleHost>();
+  const [view, setView] = useState<'plans' | 'recent'>('plans');
+  const { scope } = props;
+  const global = typeof scope === 'string';
+  useEffect(() => {
+    if (!global) return;
+    const controller = new AbortController();
+    void api.get(`${SSH_SCHEDULE_API}/hosts`, { signal: controller.signal }).then(async reply => {
+      if (!reply.ok) return;
+      const data = await reply.json();
+      if (!controller.signal.aborted && Array.isArray(data.hosts)) setHosts(data.hosts);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [global]);
+
+  return <SchedulePanel key={global ? host?.id ?? 'local' : scope.id} {...props}
+    view={view} setView={setView} hosts={hosts} host={global ? host : undefined}
+    onHostChange={id => setHost(hosts.find(item => item.id === id))} />;
+}
+
+function SchedulePanel({ scope, sessions, onOpenSession, onClose, hosts, host, onHostChange, view, setView }: ScheduleManagerProps & {
+  hosts: ScheduleHost[]; host?: ScheduleHost; onHostChange: (id: string) => void;
+  view: 'plans' | 'recent'; setView: (next: 'plans' | 'recent') => void;
+}) {
   const { t, locale } = useTranslation();
+  const narrowSettings = useMediaQuery('(max-width: 735px)') && scope === 'settings';
+  const hostId = host?.id ?? '';
   const [tasks, setTasks] = useState<ScheduleTaskView[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
@@ -83,7 +103,6 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
   const [name, setName] = useState('');
   const [mode, setMode] = useState<ScheduleMode>('thread');
   const [notifyOnFailureOnly, setNotifyOnFailureOnly] = useState(false);
-  const [view, setView] = useState<'plans' | 'recent' | 'templates'>('plans');
   const [choosingTemplate, setChoosingTemplate] = useState(false);
   const editor = creating && !choosingTemplate;
   const [supportsModes, setSupportsModes] = useState(false);
@@ -105,17 +124,17 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
   const [saving, setSaving] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState('');
   const [catchUp, setCatchUp] = useState(false);
-  const [hosts, setHosts] = useState<Array<{ id: string; name: string }>>([]);
-  const [hostId, setHostId] = useState('');
   const [hostSessions, setHostSessions] = useState<Array<{ id: string; title: string; cwd: string; kind?: string }>>([]);
   const [loadingTargets, setLoadingTargets] = useState(false);
-  const [showGroup, setShowGroup] = useState(!!group);
-  const session = hostId ? null : showGroup && group ? group : fixedSession;
+  const [showGroup, setShowGroup] = useState(true);
+  const group = typeof scope === 'object' && scope.kind === 'group';
+  const session = typeof scope === 'object' && (!group || showGroup) ? scope : null;
   const targetSessionId = session?.id ?? selectedSessionId;
   const base = hostId ? `${SSH_SCHEDULE_API}/hosts/${encodeURIComponent(hostId)}` : '/api/schedules';
   const scheduleUrl = session ? `${base}?sessionId=${encodeURIComponent(session.id)}` : base;
   const defaultTimeZone = hostId && !editingId ? clientTimeZone : serverZone;
-  const targetSessions = hostId ? hostSessions : sessions;
+  const targetSessions = useMemo(() => hostId ? hostSessions : sessions?.filter(s => !s.isLocal && !s.archivedAt),
+    [hostId, hostSessions, sessions]);
   const targetKind = session?.kind ?? tasks.find(item => item.id === editingId)?.sessionKind
     ?? targetSessions?.find(item => item.id === targetSessionId)?.kind;
   const allowStandalone = supportsModes && targetSessionId !== ASSISTANT_SESSION_ID && targetKind !== 'group';
@@ -150,58 +169,39 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
   }, [scheduleUrl, t]);
 
   useEffect(() => {
-    if (!open) return;
     setTasks([]);
+    setError('');
     setSupportsModes(false);
     setServerZone(undefined);
     setPanel(undefined);
     void load();
     return () => request.current?.abort();
-  }, [open, load]);
+  }, [load]);
 
   useEffect(() => {
-    if (!open) return;
-    const controller = new AbortController();
-    void api.get(`${SSH_SCHEDULE_API}/hosts`, { signal: controller.signal }).then(async reply => {
-      if (reply.ok && !controller.signal.aborted) setHosts((await reply.json()).hosts ?? []);
-    }).catch(() => {});
-    return () => controller.abort();
-  }, [open]);
-
-  useEffect(() => {
-    setHostSessions([]);
-    setLoadingTargets(false);
-    if (!open || !hostId) return;
+    if (!hostId) return;
     const controller = new AbortController();
     setLoadingTargets(true);
     void api.get(`${base}/targets`, { signal: controller.signal }).then(async reply => {
       const data = await reply.json();
       if (controller.signal.aborted) return;
-      if (!reply.ok) throw new Error(data.error || '无法读取主机会话。');
+      if (!reply.ok) throw new Error(data.error || t('sched.targetsError'));
       setHostSessions(data.sessions ?? []);
     }).catch(cause => { if (!controller.signal.aborted) setError(cause.message); })
       .finally(() => { if (!controller.signal.aborted) setLoadingTargets(false); });
     return () => controller.abort();
-  }, [base, hostId, open]);
-
-  function selectHost(id: string) {
-    setHostId(id);
-    setSelectedSessionId('');
-    setError('');
-    setPreview([]);
-    setPreviewError('');
-  }
+  }, [base, hostId, t]);
 
   useEffect(() => { if (scroll) scroll.scrollTop = 0; }, [scroll, editor, view, scheduleUrl]);
 
   useEffect(() => {
-    if (!open || !panel) return;
+    if (!panel) return;
     function outside(event: PointerEvent) {
       if (!(event.target instanceof Node) || !toolbar.current?.contains(event.target)) setPanel(undefined);
     }
     document.addEventListener('pointerdown', outside);
     return () => document.removeEventListener('pointerdown', outside);
-  }, [open, panel]);
+  }, [panel]);
 
   function openForm(task?: ScheduleTaskView) {
     const timing = task?.timing ?? { kind: 'cron', cron: task?.cron ?? defaultCron };
@@ -237,14 +237,14 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
 
   const running = tasks.some(task => task.runtime.running);
   useEffect(() => {
-    if (!open || creating) return;
+    if (creating) return;
     const timer = setInterval(() => { if (!document.hidden && !request.current) void load(true); }, running ? 1200 : 15000);
     return () => clearInterval(timer);
-  }, [open, creating, running, load]);
+  }, [creating, running, load]);
 
   // 表达式预览：300ms 防抖，选完就能看到下一次是几点
   useEffect(() => {
-    if (!open || !creating) return;
+    if (!editor) return;
     const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
@@ -266,7 +266,7 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
       controller.abort();
       clearTimeout(timer);
     };
-  }, [open, creating, timing, base]);
+  }, [editor, timing, base]);
 
   const save = async () => {
     if (!canSave) return;
@@ -343,8 +343,6 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
     return '';
   }, [creating, kind, cron, t]);
 
-  if (!open) return null;
-
   const timingError = cronError || previewError;
   const canSave = editor && !saving && !!targetSessionId && !!prompt.trim() && !steps.some(step => !step.trim())
     && !timingError && (kind !== 'once' || !!dateTime) && (kind !== 'interval' || Number(interval) > 0);
@@ -413,14 +411,14 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
     return <li key={task.id} className="schedule-plan" data-schedule-row={task.id}>
       <div className="schedule-plan-row">
         <div className="schedule-plan-icon"><Icon size={20} /></div>
-        <button type="button" className="schedule-plan-title" title={task.prompt} onClick={() => openForm(task)}>
+        <div className="schedule-plan-title" title={task.prompt}>
           <strong>{taskTitle}</strong>
           <span className="schedule-meta">
             <span>{repeat}{when?.kind !== 'interval' && when?.timeZone && when.timeZone !== clientTimeZone && ' ' + when.timeZone}</span>
             <span>{t(task.mode === 'standalone' ? 'sched.standalone' : 'sched.thread')}</span>
             {!session && <span>{target?.title ?? t('sched.missingSession')}</span>}
           </span>
-        </button>
+        </div>
         <div className="schedule-next">
           {task.runtime.running ? t('sched.running') : finished ? t(`sched.result.${finished}` as MessageKey)
             : !task.enabled ? t('sched.paused') : task.nextRunAt && <>
@@ -446,20 +444,14 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
     </li>;
   }
 
-  const showTemplates = choosingTemplate || view === 'templates' || (view === 'plans' && !tasks.length && !loading && !error);
   const templateGallery = <section className="schedule-gallery">
-    <div className="schedule-intro">
-      <AlarmClock size={20} aria-hidden="true" />
-      <h3>{t('sched.templateTitle')}</h3>
-      <p>{t('sched.templateInfo')}</p>
-    </div>
+    <p>{t('sched.templateInfo')}</p>
     <div className="schedule-examples">
       {templates.map(({ key, Icon, cron: preset }) => <button type="button" key={key}
-        className="tc-card tc-card--interactive" data-schedule-template={key}
+        data-schedule-template={key}
         onClick={() => {
-          if (!creating) openForm();
           setChoosingTemplate(false);
-          if (!creating || !name.trim()) setName(t(`sched.${key}.title`));
+          if (!name.trim()) setName(t(`sched.${key}.title`));
           setPrompt(t(`sched.${key}.prompt`));
           setKind('cron');
           setCron(preset);
@@ -468,16 +460,23 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
           setPreviewError('');
         }}>
         <Icon size={20} aria-hidden="true" />
-        <strong>{t(`sched.${key}.title`)}</strong>
-        <span>{t(`sched.${key}.text`)}</span>
+        <span><strong>{t(`sched.${key}.title`)}</strong>{t(`sched.${key}.text`)}</span>
+        <span>{scheduleLabel(preset, locale)}</span>
       </button>)}
     </div>
   </section>;
 
-  const hostChoice = hosts.length > 0 && <EnumSelect label={t('sched.host')} size="compact" value={hostId}
-    disabled={!!editingId && creating || saving} onChange={selectHost} triggerAttrs={{ 'data-schedule-host': '' }}
-    options={[{ value: '', label: t('sched.here'), Icon: Server },
-      ...hosts.map(host => ({ value: host.id, label: host.name + ' (SSH)', Icon: Server }))]} />;
+  const views = <div className="schedule-views" role="group" aria-label={t('sched.title')}>
+    {(['plans', 'recent'] as const).map(key => <button type="button" key={key} aria-pressed={view === key}
+      onClick={() => setView(key)}>{t(`sched.${key}`)}</button>)}
+  </div>;
+  const hostChoice = typeof scope === 'string' && hosts.length > 0 && <div className="schedule-host">
+    <span>{t('sched.host')}</span>
+    <EnumSelect label={t('sched.host')} size="compact" value={hostId} showHints
+      onChange={onHostChange} triggerAttrs={{ 'data-schedule-host': '' }}
+      options={[{ value: '', label: t('sched.here'), hint: t('sched.localHint'), Icon: Monitor },
+        ...hosts.map(host => ({ value: host.id, label: host.name, hint: t('sched.remoteHint'), Icon: Server }))]} />
+  </div>;
 
   const editorActions = <>
     {editingId ? <Popconfirm placement="bottom-right" content={t('sched.deleteConfirm')}
@@ -487,33 +486,24 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
       onClick={() => { setPanel(undefined); setChoosingTemplate(true); }}>{t('sched.useTemplate')}</CompactButton>}
   </>;
 
-  const title = t(editor ? (editingId ? 'sched.editTitle' : 'sched.new') : 'sched.title');
-  return <FeatureDialog
-    title={title}
-    heading={editor && supportsModes && <input className="schedule-name" maxLength={80} aria-label={t('sched.name')}
-      value={name} placeholder={t('sched.nameHint')} onChange={event => setName(event.target.value)} data-schedule-name />}
-    subtitle={editor ? undefined : session?.title}
-    anchor="data-schedule-dialog" width={864} height={editor ? 460 : 656}
-    onClose={onClose} closeOnEscape={!panel}
-    actions={editor ? editorActions : choosingTemplate
-      ? <CompactButton variant="text" onClick={() => setChoosingTemplate(false)}>{t('sched.cancel')}</CompactButton>
+  const title = t(choosingTemplate ? 'sched.templateTitle' : editor ? (editingId ? 'sched.editTitle' : 'sched.new') : 'sched.title');
+  const heading = editor && supportsModes && <input className="schedule-name" maxLength={80} aria-label={t('sched.name')}
+    value={name} placeholder={t('sched.nameHint')} onChange={event => setName(event.target.value)} data-schedule-name />;
+  const actions = editor ? editorActions : choosingTemplate
+      ? <CompactButton variant="text" onClick={() => setChoosingTemplate(false)}>{t('sched.backToEditor')}</CompactButton>
       : <>
         <button type="button" className="tc-icon-btn size-8" title={t('sched.refresh')} aria-label={t('sched.refresh')}
           aria-busy={loading} disabled={loading} onClick={() => { setError(''); void load(); }}>
           <RefreshCw size={16} aria-hidden="true" />
         </button>
-        <button type="button" className="tc-btn-brand" disabled={loading && !tasks.length} onClick={() => openForm()} data-schedule-create>
+        <button type="button" className="tc-btn-brand" disabled={loading || (!!error && !tasks.length)} onClick={() => openForm()} data-schedule-create>
           <Plus size={16} aria-hidden="true" />{t('sched.newShort')}
         </button>
-      </>}
-  >
-    {!editor ? <div className="schedule-content">
-      {!choosingTemplate && <div className="schedule-toolbar">
-        <div className="schedule-views" role="group" aria-label={t('sched.title')}>
-          {(['plans', 'recent', 'templates'] as const).map(key => <button type="button" key={key} aria-pressed={view === key}
-            onClick={() => setView(key)}>{t(`sched.${key}`)}</button>)}
-        </div>
-        {group && !hostId && <div className="schedule-views" role="group" aria-label={t('sched.scope')}>
+      </>;
+  const content = !editor ? <div className="schedule-content">
+      {!choosingTemplate && (!narrowSettings || hostChoice) && <div className="schedule-toolbar">
+        {!narrowSettings && views}
+        {group && <div className="schedule-views" role="group" aria-label={t('sched.scope')}>
           <button type="button" aria-pressed={showGroup} onClick={() => setShowGroup(true)}>{t('sched.groupTasks')}</button>
           <button type="button" aria-pressed={!showGroup} onClick={() => setShowGroup(false)}>{t('sched.allTasks')}</button>
         </div>}
@@ -521,12 +511,18 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
       </div>}
       <div className="clab-feature-body schedule-body tc-scroll-fade" ref={scrollRef} data-fade={overflowing ? '1' : undefined}>
         {error && <p role="alert" className="schedule-error" data-schedule-error>{error}</p>}
-        {showTemplates ? templateGallery : view === 'recent' ?
+        {choosingTemplate ? templateGallery : view === 'recent' ?
           <ul data-schedule-recent className="list-none">
-            {!recentRuns.length && <li className="schedule-placeholder"><History size={20} />{t(loading ? 'sched.loading' : 'sched.noRuns')}</li>}
+            {!error && !recentRuns.length && <li className="schedule-placeholder"><History size={20} />{t(loading ? 'sched.loading' : 'sched.noRuns')}</li>}
             {recentRuns.map(({ task, run }) => renderRun(task, run, true))}
           </ul> : <ul className="list-none">
-            {!tasks.length && loading && <li className="schedule-placeholder">{t('sched.loading')}</li>}
+            {!error && !tasks.length && <li className="schedule-placeholder" data-schedule-empty>
+              {loading ? t('sched.loading') : <>
+                <CalendarClock size={20} aria-hidden="true" />
+                <h3>{t('sched.empty')}</h3>
+                <p>{t('sched.emptyHint')}</p>
+              </>}
+            </li>}
             {tasks.map(renderTask)}
           </ul>}
       </div>
@@ -565,9 +561,11 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
       {error && <p role="alert" className="schedule-error" data-schedule-error>{error}</p>}
       {hostId && !loadingTargets && !hostSessions.length && <p className="schedule-error">{t('sched.noTargets')}</p>}
       {!panel && timingError && <p role="alert" className="schedule-error">{timingError}</p>}
+      <p className="schedule-device-note">{host
+        ? t('sched.remoteNote', { name: host.name })
+        : t('sched.localNote')}</p>
       <div className="schedule-footer" ref={toolbar}>
         <div className="schedule-controls">
-          {hostChoice}
           {allowStandalone && <EnumSelect<ScheduleMode> label={t('sched.mode')} size="compact" align="start"
             value={effectiveMode} onChange={setMode} showHints triggerAttrs={{ 'data-schedule-mode': '' }}
             options={[
@@ -578,7 +576,8 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
             <Folder size={16} /><span>{session?.title ?? targetSessions?.find(s => s.id === targetSessionId)?.title ?? t('sched.missingSession')}</span>
           </span> : <EnumSelect label={targetLabel} size="compact" value={selectedSessionId} disabled={loadingTargets}
             align="start" onChange={setSelectedSessionId} showHints triggerAttrs={{ 'data-schedule-source': '' }}
-            options={[{ value: '', label: loadingTargets ? t('sched.loading') : t('sched.selectSession'), Icon: Folder },
+            options={[{ value: '', label: loadingTargets ? t('sched.loading')
+              : t(effectiveMode === 'standalone' ? 'sched.selectSource' : 'sched.selectSession'), Icon: Folder },
               ...(targetSessions ?? []).map(entry => ({ value: entry.id, label: entry.title, Icon: Folder }))]} />}
           <button type="button" className="schedule-timing" data-schedule-time title={timeLabel} aria-label={t('sched.clock')}
             aria-expanded={panel === 'time'} aria-controls={fieldsId}
@@ -649,10 +648,25 @@ export function ScheduleDialog({ open, session: fixedSession, group, sessions, o
                 setPanel(undefined);
                 requestAnimationFrame(() => scroll?.querySelector<HTMLTextAreaElement>('[data-schedule-step-editor]:last-child textarea')?.focus());
               }}>{t('sched.addStep')}</CompactButton>}
-            <p className="schedule-preview">{t('sched.footnote')}</p>
           </>}
         </section>}
       </div>
-    </form>}
+    </form>;
+
+  if (scope === 'settings') return <section className="schedule-settings" data-settings-panel="schedules"
+    aria-labelledby="settings-heading">
+    <header className="settings-heading">
+      <h2 id="settings-heading" className={heading || (narrowSettings && !creating) ? 'sr-only' : undefined}>{title}</h2>
+      {narrowSettings && !creating && views}
+      {heading}
+      <div className="clab-feature-actions">{actions}</div>
+    </header>
+    {content}
+  </section>;
+
+  return <FeatureDialog title={title} heading={heading} actions={actions} subtitle={creating ? undefined : session?.title}
+    anchor="data-schedule-dialog" width={864} height={editor ? 460 : 656}
+    onClose={onClose} closeOnEscape={!panel}>
+    {content}
   </FeatureDialog>;
 }

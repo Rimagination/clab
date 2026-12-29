@@ -1,6 +1,7 @@
+import { PageShell, PageTitle, PageScroll, PageInner, PageBack } from './PageShell';
 import { useEffect, useMemo, useState } from 'react';
 import {
-  ChevronLeft, ChevronRight, Save, RotateCw, Trash2, Copy, ShieldAlert,
+  ChevronRight, Save, RotateCw, Trash2, Copy, ShieldAlert,
   Info, Pencil, FolderOpen, Check, Undo2,
 } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
@@ -404,46 +405,21 @@ export function ExtensionDetail({
   const isMcp = item.kind === 'mcp';
 
   return (
-    <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-      style={{
-        backgroundColor: 'var(--tc-surface-content)',
-        borderRadius: 'var(--tc-column-radius)',
-      }}
-      data-ext-detail={`${item.kind}:${item.name}`}
-    >
-      {/* 头部：与列表栏同高（dense 60px），两块底边线连成一条 */}
-      <header
-        className="flex shrink-0 items-center gap-3 px-5"
+    <PageShell data-ext-detail={`${item.kind}:${item.name}`}>
+      <PageInner as="header"
+        className="flex shrink-0 items-center gap-3"
         style={{
           minHeight: 'var(--panel-header-height-dense)',
           borderBottom: '1px solid var(--tc-divider)',
         }}
       >
-        {onBack && (
-          <button
-            type="button"
-            onClick={onBack}
-            title="返回扩展列表"
-            aria-label="返回扩展列表"
-            className="-ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-[var(--tc-hover-chrome)]"
-            style={{ color: 'var(--td-text-color-secondary)' }}
-            data-ext-back
-          >
-            <ChevronLeft size={16} />
-          </button>
-        )}
+        {onBack && <PageBack label="返回扩展列表" onClick={onBack} data-ext-back />}
         <ExtensionLogoTile item={item} />
 
         <div className="flex min-w-0 flex-1 flex-col">
-          <h1
-            className="truncate text-title-lg font-semibold"
-            style={{ color: 'var(--td-text-color-primary)' }}
-            title={item.name}
-            data-ext-title
-          >
+          <PageTitle className="truncate" title={item.name} data-ext-title>
             {item.title || item.name}
-          </h1>
+          </PageTitle>
           <p
             className="truncate text-caption"
             style={{ color: 'var(--td-text-color-secondary)' }}
@@ -461,17 +437,17 @@ export function ExtensionDetail({
             onClick={() => void refreshFromSource()}
             disabled={refreshing}
             title="重新读一遍源文件，按判定表决定是否更新"
-            className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-body transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:opacity-60"
-            style={{ color: 'var(--td-text-color-secondary)', border: '1px solid var(--tc-edge-strong)' }}
+            className="tc-btn-secondary shrink-0"
             data-ext-refresh-source
           >
             <RotateCw size={14} className={refreshing ? 'animate-spin' : undefined} />
             重新导入
           </button>
         </div>
-      </header>
+      </PageInner>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4" data-ext-detail-body>
+      <PageScroll data-ext-detail-body>
+        <PageInner className="py-4">
         {/* 状态条：只在「有话说」时出现。三条互斥的话 ——
             敏感内容拦截 / 本地改过 / 冲突。 */}
         {item.blocked && (
@@ -479,7 +455,7 @@ export function ExtensionDetail({
             tone="warn"
             icon={<ShieldAlert size={14} />}
             attr="data-ext-blocked-banner"
-            title="正文含敏感内容，没有落库"
+            title="正文含敏感内容，未保存"
             text={item.blockedReason ?? '正文包含疑似密钥或本机用户路径，Clab 暂未保存。'}
           />
         )}
@@ -494,8 +470,7 @@ export function ExtensionDetail({
               <button
                 type="button"
                 onClick={() => void acceptSource()}
-                className="inline-flex h-8 shrink-0 items-center rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                style={{ color: 'var(--td-brand-color)', border: '1px solid var(--tc-edge-strong)' }}
+                className="tc-btn-secondary shrink-0"
                 data-ext-accept-source
               >
                 用源的覆盖
@@ -569,7 +544,7 @@ export function ExtensionDetail({
                     type="button"
                     aria-pressed={active}
                     onClick={() => setMatrixFilter(key)}
-                    className="inline-flex h-8 items-center rounded-full px-3 text-secondary transition-colors"
+                    className="inline-flex min-h-8 items-center rounded-full px-3 text-secondary transition-colors"
                     style={{
                       color: active ? 'var(--td-text-color-primary)' : 'var(--td-text-color-secondary)',
                       backgroundColor: active ? 'var(--tc-fill-selected)' : 'var(--td-bg-color-component)',
@@ -624,7 +599,7 @@ export function ExtensionDetail({
                         }}
                       />
                       <span
-                        className="text-caption font-semibold"
+                        className="text-secondary font-semibold"
                         style={{ color: 'var(--td-text-color-primary)' }}
                       >
                         {meta.label}
@@ -767,8 +742,7 @@ export function ExtensionDetail({
                   else MessagePlugin.warning('复制失败');
                 }}
                 title="复制全部来源路径"
-                className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)]"
-                style={{ color: 'var(--td-text-color-secondary)' }}
+                className="tc-btn-secondary shrink-0"
                 data-ext-copy-paths
               >
                 <Copy size={14} />
@@ -803,8 +777,7 @@ export function ExtensionDetail({
                   type="button"
                   onClick={() => void revertNormalize()}
                   disabled={norm.applying}
-                  className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-50"
-                  style={{ color: 'var(--td-text-color-secondary)', border: '1px solid var(--tc-edge-strong)' }}
+                  className="tc-btn-secondary shrink-0"
                   data-ext-revert-normalize
                 >
                   <Undo2 size={14} />
@@ -815,8 +788,7 @@ export function ExtensionDetail({
                   type="button"
                   onClick={() => void applyNormalize()}
                   disabled={picked.size === 0 || norm.applying}
-                  className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-50"
-                  style={{ color: 'var(--td-brand-color)', border: '1px solid var(--tc-edge-strong)' }}
+                  className="tc-btn-secondary shrink-0"
                   data-ext-apply-normalize
                 >
                   <Check size={14} />
@@ -827,7 +799,7 @@ export function ExtensionDetail({
           >
             {item.bodyOriginal != null ? (
               <>
-                <p className="text-caption leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
+                <p className="text-secondary leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
                   已归一化。正文里现在是 <code>{'{{SKILL_DIR}}'}</code> /{' '}
                   <code>{'{{SKILLS_ROOT}}'}</code> 这类占位符 ——
                   <strong>分发时会替换成目标 Agent 的实际路径</strong>，替换本身属于 P3。
@@ -923,8 +895,7 @@ export function ExtensionDetail({
                 type="button"
                 onClick={() => void save()}
                 disabled={!dirty || saving}
-                className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] disabled:cursor-not-allowed disabled:opacity-50"
-                style={{ color: 'var(--td-brand-color)', border: '1px solid var(--tc-edge-strong)' }}
+                className="tc-btn-brand shrink-0"
                 data-ext-save
               >
                 <Save size={14} />
@@ -982,7 +953,7 @@ export function ExtensionDetail({
             onChange={e => setDraft(e.target.value)}
             spellCheck={false}
             placeholder={isMcp ? '{\n  "command": "npx",\n  "args": []\n}' : '（这份技能没有正文）'}
-            className="tc-input min-h-[240px] w-full resize-y px-3 py-2 font-mono text-caption leading-6"
+            className="tc-input min-h-[240px] w-full resize-y px-3 py-2 font-mono text-body leading-6"
             style={{ color: 'var(--td-text-color-primary)' }}
             data-ext-editor-input
           />
@@ -1001,8 +972,7 @@ export function ExtensionDetail({
             <button
               type="button"
               onClick={() => setConfirmDelete(true)}
-              className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-body transition-colors hover:bg-[var(--tc-hover-chrome)]"
-              style={{ color: 'var(--td-error-color)', border: '1px solid var(--tc-edge-strong)' }}
+              className="tc-btn-secondary shrink-0" style={{ color: 'var(--td-error-color)' }}
               data-ext-delete
             >
               <Trash2 size={14} />
@@ -1010,7 +980,8 @@ export function ExtensionDetail({
             </button>
           </div>
         </Section>
-      </div>
+        </PageInner>
+      </PageScroll>
 
       {manage && <SkillManagerDialog key={item.name} name={item.name} agents={agents ?? []}
         onClose={() => setManage(false)} onRefresh={() => { onReload(); onSaved(); }} />}
@@ -1034,7 +1005,7 @@ export function ExtensionDetail({
           当前有 {item.sourceCount} 个来源指向它 —— 下次点「导入」会重新读回来。
         </p>
       </ConfirmDialog>
-    </div>
+    </PageShell>
   );
 }
 
@@ -1042,16 +1013,9 @@ export function ExtensionDetail({
 
 function Shell({ children, dataAttr }: { children: React.ReactNode; dataAttr?: string }) {
   return (
-    <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-2"
-      style={{
-        backgroundColor: 'var(--tc-surface-content)',
-        borderRadius: 'var(--tc-column-radius)',
-      }}
-      {...(dataAttr ? { [dataAttr]: '' } : {})}
-    >
+    <PageShell className="items-center justify-center gap-2" {...(dataAttr ? { [dataAttr]: '' } : {})}>
       {children}
-    </div>
+    </PageShell>
   );
 }
 
@@ -1073,14 +1037,14 @@ function Section({
 }) {
   return (
     <section className="mb-5" {...(attr ? { [attr]: '' } : {})}>
-      <div className="mb-2 flex items-center gap-2">
-        <div className="flex min-w-0 flex-1 items-baseline gap-2">
-          <h2 className="text-body-lg font-semibold" style={{ color: 'var(--td-text-color-primary)' }}>
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-1">
+          <h2 className="tc-section-title shrink-0">
             {title}
           </h2>
           {subtitle && (
             <span
-              className="min-w-0 truncate text-caption"
+              className="min-w-0 break-words text-secondary"
               style={{ color: 'var(--td-text-color-secondary)' }}
               {...(subtitleAttr ? { [subtitleAttr]: '' } : {})}
             >
@@ -1166,8 +1130,7 @@ function SourceRow({ source }: { source: ExtensionSourceRef }) {
           onClick={() => revealInFolder(source.path)}
           title="在文件夹中显示"
           aria-label="在文件夹中显示"
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-[var(--tc-hover-chrome)]"
-          style={{ color: 'var(--td-text-color-secondary)' }}
+          className="tc-icon-btn shrink-0"
           data-ext-reveal
         >
           <FolderOpen size={14} />

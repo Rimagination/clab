@@ -112,19 +112,19 @@ export function TaskDelivery({ taskId, run, runs, onVersion, revision }: {
       <p className="select-text whitespace-pre-wrap">{result.split(/(\[来源[：:][^\]\r\n]+\])/gu).map((part, i) =>
         detail?.sources.some(s => s.citation === part) ? <button key={i} className="task-board-link" onClick={() => setSource(part)}>{part}</button> : part)}</p>
       {!!detail?.sources.length && <div className="task-board-note">
-        <strong>原始材料 · 本轮执行前</strong>
+        <strong>本轮执行前的原始材料</strong>
         <div className="flex flex-wrap gap-x-2">{detail.sources.map(s => <button key={s.citation} className="task-board-link" onClick={() => setSource(s.citation)}>{s.citation}</button>)}</div>
         {reference && <><span>{reference.citation}</span><pre>{reference.excerpt ?? '未匹配到允许留存的原文，请到原工作区核实。'}</pre></>}
       </div>}
     </div>}
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <strong>本轮交付物{delivery ? ` · ${delivery.total}` : ''}</strong>
+      <strong>本轮交付物{delivery ? `（${delivery.total}）` : ''}</strong>
       {previous >= 0 && <CompactButton variant="text" onClick={() => onVersion(runs[previous].id)}>查看第 {runs.length - previous} 轮原件</CompactButton>}
     </div>
     {delivery && selected ? <>
       <div className="task-board-files">
         {delivery.changes.map(change => <button key={change.path} aria-pressed={selected.path === change.path}
-          onClick={() => setFile(change.path)}>{mobileChangeLabel[change.kind]} · {change.path}</button>)}
+          onClick={() => setFile(change.path)}>{mobileChangeLabel[change.kind]} {change.path}</button>)}
       </div>
       {delivery.total > delivery.changes.length && <p className="task-board-muted">仅展示前 {delivery.changes.length} 项，可打开原会话核查其余文件。</p>}
       <FilePreview key={selected.path} change={selected} path={path} />
@@ -132,7 +132,7 @@ export function TaskDelivery({ taskId, run, runs, onVersion, revision }: {
     <strong>工具执行记录</strong>
     {detail && (!detail.tools.length ? <span className="task-board-muted">未记录工具调用，需人工核验上述答复。</span> :
       <div className="grid min-w-0 gap-1">{detail.tools.map((tool, i) => <details key={i}>
-        <summary>{tool.name} · {status[tool.status] ?? tool.status} {tool.source === 'native' || tool.source === 'structured_cli' ? '' : '（来源待核实）'}</summary>
+        <summary>{tool.name} {status[tool.status] ?? tool.status} {tool.source === 'native' || tool.source === 'structured_cli' ? '' : '（来源待核实）'}</summary>
         {tool.command && <pre>{tool.command}</pre>}
         <pre>{tool.output || '无输出记录'}</pre>
       </details>)}<p className="task-board-muted">最近 60 条调用，每条显示末尾 1800 字。完整记录请打开原会话。</p></div>)}

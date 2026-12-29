@@ -135,7 +135,7 @@ function FileResults({ sessionId, messages, writable, onLocate, onClose }: Props
             <summary className="cursor-pointer py-1">{en ? `Mentioned in ${group.length} replies` : `共 ${group.length} 条回复引用`}</summary>
             {group.map((row, index) => <div key={row.item.id}>
               <CompactButton variant="text" onClick={() => onLocate(row.item.id)}>
-                {index === 0 ? en ? 'Latest' : '最近一次' : en ? 'Earlier' : '更早'} · {origin(row)}
+                {index === 0 ? en ? 'Latest' : '最近一次' : en ? 'Earlier' : '更早'} {origin(row)}
               </CompactButton>
             </div>)}
           </details>}
@@ -159,7 +159,7 @@ export function ConversationFiles(props: Props) {
   const [revision, refresh] = useState(0);
   const label = en ? 'Refresh files' : '刷新文件';
   return <FeatureDialog title={en ? 'Chat files' : '会话文件'} anchor="data-conversation-files"
-    subtitle={en ? 'Files referenced by replies · Opens current content' : '按回复整理，打开的是文件当前内容'}
+    subtitle={en ? 'Open the current version of files referenced in replies' : '按回复整理，打开的是文件当前内容'}
     width={620} height={580} onClose={props.onClose}
     actions={<button type="button" className="tc-icon-btn size-8" title={label} aria-label={label} onClick={() => refresh(n => n + 1)}>
       <RefreshCw size={16} aria-hidden="true" /></button>}>

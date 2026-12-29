@@ -6,7 +6,7 @@ import { copyFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { isCodeFile } from '../shared/chat-media.js';
-import { chatFileTarget } from '../shared/chat-files.js';
+import { chatFileTarget, type DeliveryWindow } from '../shared/chat-files.js';
 import { previewReferences, readPreviewAssets, type PreviewAssets } from './chat-preview-assets.js';
 
 // Enable relative URL resolution only. Each preview has its own host and session.
@@ -178,9 +178,9 @@ export async function handleChatFile(owner: BrowserWindow, origin: string, heade
       url.searchParams.set('locate', '1');
       const location = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15000) });
       if (!location.ok) return false;
-      const { path } = await location.json() as { path: string };
+      const { path, delivery } = await location.json() as { path: string; delivery?: DeliveryWindow };
       if (typeof path !== 'string' || !isAbsolute(path)) return false;
-      doc.assets = await readPreviewAssets(dirname(path), refs);
+      doc.assets = await readPreviewAssets(dirname(path), refs, delivery);
     }
   }
   if (action === 'image-tab' && image && openInPanel) return openInPanel({ ...doc, key: randomUUID() });

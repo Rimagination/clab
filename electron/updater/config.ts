@@ -10,7 +10,7 @@
  *   · `CLAB_UPDATE_MANIFEST_URL`  —— 完整清单地址（仍强制 HTTPS）
  *   · `CLAB_UPDATE_PUBLIC_KEY`    —— 验签公钥（base64 SPKI）
  *   · `CLAB_UPDATE_CHECK_DELAY_MS` / `CLAB_UPDATE_CHECK_INTERVAL_MS` —— 检查节奏
- *   · `CLAB_UPDATE_STAGING_DIR`   —— 下载暂存目录（默认系统 temp）
+ *   · `CLAB_UPDATE_STAGING_DIR`   —— 下载暂存目录（默认在安装盘）
  */
 
 import { UPDATE_MANIFEST_URL, UPDATE_REPO_SLUG } from '../../shared/update.js';

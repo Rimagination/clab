@@ -45,8 +45,14 @@ const mkAgent = (id, name, availability) => ({
 
 const AGENTS = [
   mkAgent('a1', 'WorkBuddy', 'ready'),
-  mkAgent('a2', 'Hermes', 'ready'),
+  { ...mkAgent('a2', 'Hermes', 'ready'), diagnostic: { class: 'ok', source: 'canary' } },
   mkAgent('a3', 'Gemini', 'needs-auth'),
+  { ...mkAgent('a4', 'Claude API', 'needs-setup'), kind: 'http' },
+  { ...mkAgent('a5', 'Cerebras Inference', 'ready'), kind: 'http', diagnostic: { class: 'auth_missing', source: 'runtime' } },
+  { ...mkAgent('a6', 'Image', 'ready'), capabilities: ['image'] },
+  { ...mkAgent('mimo-desktop', 'MiMo', 'ready'), status: { availability: 'ready', groupReady: false } },
+  mkAgent('a7', 'Unreachable', 'unreachable'),
+  mkAgent('a8', 'Missing', 'not-installed'),
 ];
 
 /** 长到一定会在 1440 宽下被截断的路径 —— 复制功能的意义就建立在「看不全」上 */
@@ -200,7 +206,7 @@ console.log('\n[2] 发起群聊：搜出空时给「清除搜索」，且只在�
   ok(await page.locator('[data-new-group-clear-search]').count() === 0,
     '没搜索时不出现「清除搜索」（否定式）');
 
-  await page.locator('[data-new-group-search]').fill('zzz-不存在');
+  await page.locator('[data-new-group-search]').fill('Claude API');
   await page.waitForTimeout(300);
   const text = await page.locator('[data-new-group-dialog]').innerText();
   ok(/没有匹配的 AGENT/.test(text), '搜出空时给出空态文案');
@@ -233,16 +239,59 @@ console.log('\n[3] 回归：这一站本来就达标的部分');
   const rowH = await page.locator('[data-new-group-agent]').first().evaluate(el => el.getBoundingClientRect().height);
   ok(rowH >= 44, '成员行仍是整行可点（≥44px）', `${rowH}px`);
 
-  const bad = await page.locator('[data-new-group-agent="a3"]').innerText();
-  ok(/未登录/.test(bad), '不可用成员仍带状态词（原因没丢）', JSON.stringify(bad.replace(/\n/g, ' | ')));
+  const rows = await page.locator('[data-new-group-agent]').evaluateAll(els => els.map(el => el.dataset.newGroupAgent));
+  ok(rows.join() === 'a2,a1', '仅列出支持群聊的可用和已验证成员', rows.join());
+  ok(await page.getByRole('button', { name: /^AGENT\s*2$/ }).count() === 1, '人数只统计可选成员');
 
   const submitBox = await page.locator('[data-new-group-submit]').boundingBox();
   ok(submitBox && submitBox.y + submitBox.height <= 900, '底部操作区仍完整可见');
   await ctx.close();
 }
 
-// ══════════ [4] 源码契约：口径不能靠运行时偶然 ══════════
-console.log('\n[4] 源码契约');
+console.log('\n[4] 名册刷新与暂无可选成员');
+{
+  const agents = [...AGENTS];
+  const { ctx, page } = await newPage({ agents });
+  await openNewGroup(page);
+  const dialog = page.locator('[data-new-group-dialog]');
+  const refresh = () => page.evaluate(() => window.dispatchEvent(new Event('clab:agent-runtime-settled')));
+  await dialog.locator('[data-new-group-agent="a1"]').click();
+  await dialog.locator('[data-new-group-agent="a2"]').click();
+  await dialog.locator('[data-new-group-search]').fill('Hermes');
+  ok(await dialog.locator('[data-new-group-selected]').count() === 2, '搜索不改变已选成员');
+  agents[0] = mkAgent('a1', 'WorkBuddy', 'needs-auth');
+  await refresh();
+  await dialog.locator('[data-new-group-selected="a1"]').waitFor({ state: 'detached' });
+  ok(await dialog.locator('[data-group-reply-owner]').getByText('Hermes').isVisible(), '失效的协调人退出已选名单，其余成员保留');
+  await dialog.locator('[data-new-group-search]').fill('');
+  await page.setViewportSize({ width: 900, height: 700 });
+  agents[1] = mkAgent('a2', 'Hermes', 'needs-setup');
+  await refresh();
+  await dialog.getByText('暂无可加入群聊的 Agent').waitFor();
+  ok(await dialog.locator('[data-new-group-submit]').isDisabled() && await dialog.locator('[data-new-group-selected]').count() === 0,
+    '最后一名成员失效后不能建群');
+  ok(await dialog.getByRole('button', { name: '打开通讯录' }).isVisible() &&
+    await dialog.getByRole('button', { name: '打开设置' }).isVisible(), '空名单引导前往通讯录或设置');
+  await dialog.locator('[data-existing-groups-toggle]').click();
+  ok(await dialog.locator('[data-existing-group="s-g1"]').isVisible(), '没有可选成员也能查看已有群');
+  agents[0] = AGENTS[0];
+  await refresh();
+  await dialog.locator('[data-new-group-agent="a1"]').waitFor();
+  ok(await dialog.locator('[data-new-group-submit]').isDisabled(), '恢复可用后重新列出，不自动勾选');
+  agents[0] = mkAgent('a1', 'WorkBuddy', 'needs-auth');
+  await refresh();
+  await dialog.getByRole('button', { name: '打开通讯录' }).click();
+  await page.waitForURL(base + '/contacts');
+  ok(!await dialog.isVisible(), '可从空名单直接打开通讯录');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openNewGroup(page);
+  await dialog.getByRole('button', { name: '打开设置' }).click();
+  await page.waitForURL(base + '/settings?section=providers&sources=1');
+  ok(!await dialog.isVisible(), '可从空名单直接打开模型服务设置');
+  await ctx.close();
+}
+
+console.log('\n[5] 源码契约');
 {
   const { readFile: rf } = await import('node:fs/promises');
   const group = await rf(join(ROOT, 'src/components/NewGroupDialog.tsx'), 'utf8');

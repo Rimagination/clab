@@ -8,6 +8,7 @@
  * 任一调用失败都会自动回退本地 n-gram + 特征重排，不会把检索打挂。
  */
 
+import { useTranslation } from '../../i18n';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { Brain, RefreshCw, X } from 'lucide-react';
@@ -71,6 +72,7 @@ function pct(done: number, total: number): string {
 }
 
 export function RagSettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { t } = useTranslation();
   const [config, setConfig] = useState<RagConfigView>(EMPTY_CONFIG);
   const [status, setStatus] = useState<RagStatus | null>(null);
   const [test, setTest] = useState<TestResult | null>(null);
@@ -265,7 +267,7 @@ export function RagSettingsDialog({ open, onClose }: { open: boolean; onClose: (
                   style={inputStyle}
                 />
               </Field>
-              <Field label="API Key">
+              <Field label={t('service.apiKeyMethod')}>
                 <input
                   value={config.embedding.apiKey}
                   onChange={e => patchEmb({ apiKey: e.target.value })}
@@ -316,7 +318,7 @@ export function RagSettingsDialog({ open, onClose }: { open: boolean; onClose: (
                   style={inputStyle}
                 />
               </Field>
-              <Field label="API Key">
+              <Field label={t('service.apiKeyMethod')}>
                 <input
                   value={config.rerank.apiKey}
                   onChange={e => patchRr({ apiKey: e.target.value })}

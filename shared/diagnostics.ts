@@ -210,7 +210,7 @@ export function isAcpSessionTimeout(message: string): boolean {
  * `wasReady` 由调用方从上一份状态取，这里不做任何猜测。
  */
 export function isMissingApiKey(message: string): boolean {
-  return /\b(?:no|missing)\s+(?:an?\s+)?api[ _-]?key\b|\bapi[ _-]?key\b.{0,12}\b(?:not set|not configured)\b|(?:未配置|缺少)\s*API\s*Key|API\s*Key\s*未配置/i.test(message);
+  return /\b(?:no|missing)\s+(?:an?\s+)?api[ _-]?key\b|\bapi[ _-]?key\b.{0,12}\b(?:not set|not configured)\b|(?:未配置|缺少)\s*API\s*(?:Key|密钥)|API\s*(?:Key|密钥)\s*未配置/i.test(message);
 }
 
 export function authDiagnosticFor(wasReady: boolean, message = ''): 'auth_missing' | 'auth_expired' {

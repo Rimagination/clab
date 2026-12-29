@@ -96,12 +96,14 @@ try {
     await page.getByText('Delete only fixture', { exact: true }).first().click({ button: 'right' });
     await page.getByText('永久删除', { exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '永久删除会话' });
-    const native = dialog.getByRole('checkbox', { name: /同时删除.*本机会话/ });
+    const native = dialog.getByRole('checkbox', { name: /同时删除.*中的原会话/ });
     assert.equal(await native.isChecked(), false);
-    await dialog.getByText(/同时删除.*本机会话/).click();
+    await dialog.getByRole('button', { name: '仅删除 Clab 副本', exact: true }).waitFor();
+    await dialog.getByText(/同时删除.*中的原会话/).click();
     assert.equal(await native.isChecked(), true);
+    assert.match(await dialog.innerText(), /无法恢复.*子对话/);
     const response = page.waitForResponse(res => res.url().endsWith(nativeSession(direct)) && res.request().method() === 'DELETE');
-    await dialog.getByRole('button', { name: '删除两处记录' }).click();
+    await dialog.getByRole('button', { name: '删除副本和原会话' }).click();
     assert.equal((await response).status(), 200, await (await response).text());
     await dialog.waitFor({ state: 'hidden' });
   } else {

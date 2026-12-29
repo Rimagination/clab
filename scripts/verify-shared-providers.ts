@@ -475,6 +475,11 @@ try {
   const tokenBreakdown = { input: 10, generated: 32, cachedInput: 8 };
   assert.deepEqual(readCodexTurnMetadata(id, started, false, started + 2000), { turnId: 'resumed', receipt, tokens: 42, tokenBreakdown, text: { tokens: 28, durationMs: 700 } });
   assert.equal(readCodexTurnMetadata(id, started, false, started + 2100), undefined);
+  writeRecords([...records.slice(0, -1), event(1455, { type: 'context_compacted', turn_id: 'resumed' }),
+    event(1460, { type: 'token_count', turn_id: 'resumed', info: { model_context_window: 200000,
+      last_token_usage: { input_tokens: 7654 }, total_token_usage: { total_tokens: 999999 } } }), records.at(-1)!]);
+  assert.deepEqual(readCodexTurnMetadata(id, started, false, started + 2000)?.meter,
+    { compacted: true, window: { kind: 'request', used: 7654, size: 200000 } });
   writeRecords([...records.slice(0, -1), event(1499, item('unmeasured', 1450, 1450, 2)), records.at(-1)!]);
   assert.deepEqual(readCodexTurnMetadata(id, started, false, started + 2000), { turnId: 'resumed', receipt, tokens: 42, tokenBreakdown });
   assert.deepEqual(readCodexTurnMetadata(id, started, false, started + 1499), { receipt });

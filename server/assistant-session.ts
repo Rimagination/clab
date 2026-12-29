@@ -4,11 +4,17 @@ import path from 'node:path';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../shared/assistant-session.js';
 import type { AssistantModel } from '../shared/wechat.js';
 import { loadAssistantDefault } from './assistant-model.js';
-import { assistantModelRows } from './assistant-memory.js';
+import { assistantModelRows, confirmedPreferences } from './assistant-memory.js';
+import { assistantClabToolsAvailable } from './assistant/availability.js';
+import { currentPolicy } from './assistant/policy.js';
+import { directCursor, directScope, forgetDirectMember } from './direct-member-sessions.js';
+import { digest, groupTranscriptRows, memberCheckpoint } from './group-member-sessions.js';
+import { assembleHistory, isFailedAssistantRow } from './history.js';
+import { withoutAttachmentPaths } from './handoff-attachments.js';
 import { registry } from './agents/registry.js';
 import { getCachedDefaultModelForAgent } from './agents/modelCatalog.js';
 import { findDef } from './agents/definitions.js';
-import { createMessage, createMessages, createSession, getMessage, getMessagesBySession, getSession, updateSession, type DbSession, type DbMessageInput } from './db.js';
+import { createMessage, createMessages, createSession, getMessage, getSession, updateSession, type DbSession, type DbMessageInput } from './db.js';
 import { dataDirPath } from './paths.js';
 
 export function assistantWorkspace(): string {
@@ -41,10 +47,40 @@ export function sessionAssistantModel(session: DbSession): AssistantModel {
   return { agentId: session.agent_id || 'codex', model: session.model || undefined };
 }
 
+// Inactive controllers can still hold a previous private preference in their
+// native transcript. Bind the checkpoint to the current set, never store its text.
+export function controllerScope(scope: ReturnType<typeof directScope>, tools: boolean) {
+  if (!scope) return;
+  try {
+    const personal = digest(confirmedPreferences());
+    return (fallback?: string | null) => digest(['controller', scope(fallback), tools, personal]);
+  } catch {
+    return;
+  }
+}
+
 export function setAssistantSessionModel(session: DbSession, choice: AssistantModel): void {
   if (session.agent_id === choice.agentId && session.model === (choice.model ?? '')) return;
+  if (session.agent_id === choice.agentId) {
+    updateSession(session.id, { model: choice.model ?? '', reasoning_effort: null });
+    return;
+  }
+  const target = choice.agentId;
+  const saved = memberCheckpoint(session.id, target);
+  let token: string | null = null;
+  if (saved) {
+    const rows = groupTranscriptRows(session.id);
+    const tools = currentPolicy()?.delegate !== false && assistantClabToolsAvailable(target);
+    const scope = controllerScope(directScope(session, target, registry.get(target)?.kind), tools);
+    const cursor = directCursor(saved, scope, target, rows);
+    if (cursor && !rows.slice(cursor.next).some(row =>
+      row.role === 'assistant' && row.author_agent_id === target && isFailedAssistantRow(row))) {
+      token = cursor.token;
+    } else forgetDirectMember(session.id, target);
+  }
   updateSession(session.id, { agent_id: choice.agentId, model: choice.model ?? '',
-    sdk_session_id: null, sdk_thread_permission: null, reasoning_effort: null, handoff_context: null });
+    sdk_session_id: token, sdk_thread_permission: token ? session.permission_mode : null,
+    reasoning_effort: null, handoff_context: null });
 }
 
 type AssistantText = { role: 'user' | 'assistant'; text: string };
@@ -58,11 +94,11 @@ export function importAssistantHistory(session: DbSession, key: string, history:
   if (messages.length) createMessages(messages);
 }
 
-export function assistantHistory(sessionId: string, omitCurrent = false): AssistantText[] {
-  const rows = getMessagesBySession(sessionId);
+export function assistantHistory(sessionId: string, omitCurrent = false, query = ''): AssistantText[] {
+  const rows = groupTranscriptRows(sessionId);
   if (omitCurrent) rows.pop();
-  return assistantModelRows(rows, getSession(sessionId)?.title ?? '').filter(message => message.content.trim()).slice(-12)
-    .map(({ role, content }) => ({ role, text: content.slice(0, 2400) }));
+  const visible = withoutAttachmentPaths(assistantModelRows(rows, getSession(sessionId)?.title ?? ''));
+  return assembleHistory(visible, { query, maxRounds: 6 }).messages.map(({ role, content }) => ({ role, text: content }));
 }
 
 export function saveAssistantExchange(session: DbSession, text: string, response: string | (() => string),

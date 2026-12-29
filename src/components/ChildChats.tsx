@@ -154,6 +154,10 @@ function ChildRow({node,hub,depth,flat}:{node:ChildNode;hub:SidebarHub;depth:num
     {!flat && depth<40 && <ChildBranches parent={node.id} hub={hub} depth={depth+1}/>}
   </>;
 }
+function childCountLabel(count: number, en: boolean) {
+  return en ? `${count} ${count === 1 ? 'subchat' : 'subchats'}` : `${count} 个子对话`;
+}
+
 export function ChildBranches({parent,hub,depth=0}:{parent:string;hub:SidebarHub;depth?:number}) {
   const en=useTranslation().locale==='en';
   const list=hub.children.get(parent);
@@ -163,17 +167,23 @@ export function ChildBranches({parent,hub,depth=0}:{parent:string;hub:SidebarHub
   const attention=hub.attention.get(parent);
   const working=hub.working.get(parent);
   return <div className="mb-1 min-w-0" data-child-tree={parent}>
-    <button type="button" className="flex min-h-8 w-full flex-wrap items-center gap-1.5 rounded-md px-2 text-secondary hover:bg-[var(--tc-fill-hover)]"
+    <button type="button" className="tc-child-toggle flex min-h-8 w-full items-center gap-1.5 rounded-md pr-2.5 text-left text-secondary hover:bg-[var(--tc-fill-hover)]"
       onClick={()=>hub.toggle(parent)} aria-expanded={expanded}>
-      <ChevronRight size={14} className={expanded?'rotate-90':''} aria-hidden="true"/>
-      {en?'Subchats':'子对话'} {list.length}
-      {!expanded && <ChildUnread count={hub.unread.totals.get(parent)} />}
-      {!!working && <span className="text-[var(--td-text-color-secondary)]">{working} {en?'running':'执行中'}</span>}
-      {!!attention && <span className="text-[var(--td-warning-color)]">{attention} {en?'need attention':'待处理'}</span>}
-      {hub.offline && <span>{en?'Offline':'刷新失败'}</span>}
+      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+        <span className="whitespace-nowrap">{childCountLabel(list.length, en)}</span>
+        {!expanded && <ChildUnread count={hub.unread.totals.get(parent)} />}
+        {!!working && <span className="text-[var(--td-text-color-secondary)]">{working} {en?'running':'执行中'}</span>}
+        {!!attention && <span className="text-[var(--td-warning-color)]">{attention} {en?'need attention':'待处理'}</span>}
+        {hub.offline && <span>{en?'Offline':'刷新失败'}</span>}
+      </span>
+      <ChevronRight size={16} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true"/>
     </button>
-    {expanded && <div className={depth<4?'ml-3 border-l border-[var(--tc-edge)] pl-1':''}>
-      {list.slice(0,limit).map(node=><ChildRow key={node.id} node={node} depth={depth} hub={hub}/>)}
+    {expanded && <div className={depth<4?'tc-child-items':''}>
+      {list.slice(0,limit).map(node=>
+        <div key={node.id} className="tc-child-item">
+          <ChildRow node={node} depth={depth} hub={hub}/>
+        </div>
+      )}
       {list.length>limit && <CompactButton variant="text" onClick={()=>setLimit(limit+24)}>{en?'Show more':'查看更多'}</CompactButton>}
     </div>}
   </div>;
@@ -191,7 +201,7 @@ export function ChildMatches({hub,items}:{hub:SidebarHub;items:ChildNode[]}) {
   const [limit,setLimit]=useState(12);
   if (!items.length) return null;
   return <div data-child-matches="">
-    <h2 className="tc-task-section">{en?'Subchats':'子对话'} {items.length}</h2>
+    <h2 className="tc-task-section">{childCountLabel(items.length, en)}</h2>
     {items.slice(0,limit).map(node=><ChildRow key={node.id} node={node} depth={0} hub={hub} flat/>)}
     {items.length>limit && <CompactButton variant="text" onClick={()=>setLimit(limit+24)}>{en?'Show more':'查看更多'}</CompactButton>}
   </div>;

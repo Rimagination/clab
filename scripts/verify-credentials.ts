@@ -121,7 +121,7 @@ console.log('\nClaude Code 使用 Console API Key');
       events.push(ev);
     }
     const terminal = events.filter(ev => ev.type !== 'init');
-    ok(terminal.length === 1 && terminal[0].type === 'error' && terminal[0].message.includes('API Key'),
+    ok(terminal.length === 1 && terminal[0].type === 'error' && terminal[0].message.includes('API 密钥'),
       '仅有 OAuth 时，发送在启动 SDK 前被拦截并提示填写 Key');
     saveCredential('claude', { key: 'fixture-console-key', baseUrl: 'https://fixture.invalid' });
     eq(claudeProfileEnv({}).ANTHROPIC_API_KEY, 'fixture-console-key', 'Clab 保存的 Key 注入 Claude 子进程');

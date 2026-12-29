@@ -125,11 +125,26 @@ async function main(): Promise<void> {
   msg('b-1', sB.id, 'user', '项目乙独有主题：向量检索预算评估。');
   msg('g-1', sGroup.id, 'assistant', '群聊独有暗号：群组秘钥XYZ。', 'qoder');
 
+  msg('old-alpha', sHistory.id, 'assistant', 'AlphaQueue 默认值为 16。');
+  msg('old-beta', sGroup.id, 'assistant', 'BetaPool 默认值为 48。', 'claude');
+  msg('old-collision', sHistory.id, 'assistant', 'ITEM-42 负责人是陈默。');
+  msg('private-beta', sB.id, 'assistant', 'BetaPool 默认值为 96382。');
+  msg('current-beta', sA.id, 'assistant', 'BetaPool 默认值为 97531。');
+
   /* ═══════════ 1. 建索引 ═══════════ */
   section('索引与显式历史检索');
   ok('单独问候跳过历史注入', ['你好', '您好！', 'Hello 👋'].every(query => inject.buildKbInjection(sA.id, query) === null));
   kb.bootKnowledgeBase({ backfill: false });
   kb.backfillRecent(90);
+
+  const comparison = inject.buildKbInjection(sA.id, '对比 AlphaQueue 和 BetaPool 的默认值？');
+  const snippets = comparison?.citations.map(c => c.snippet).join(' ') ?? '';
+  ok('按缺失对象找回分散在两个会话的原文', /AlphaQueue 默认值为 16/.test(snippets) && /BetaPool 默认值为 48/.test(snippets), snippets);
+  ok('补查仍排除本会话和其他工作区', !/96382|97531/.test(snippets));
+  ok('精确编号不能命中更长的编号', inject.buildKbInjection(sA.id, 'ITEM-4 的负责人是谁？')?.count === 0);
+  ok('精确查找跳过向量扫描', search.searchKnowledge({
+    sessionId: sA.id, query: 'ITEM-42', lexicalOnly: true,
+  }).retrieval === 'bm25');
 
   const hit = inject.buildKbInjection(sA.id, '并发写冲突');
   ok('有历史命中时返回片段', Boolean(hit), JSON.stringify(hit?.count));

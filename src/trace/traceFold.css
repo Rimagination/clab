@@ -136,7 +136,7 @@
   min-height: 32px;
   padding: 0 10px 0 0;
   border-radius: 8px;
-  font-size: 13px;
+  font-size: var(--text-body);
   color: var(--td-text-color-secondary);
   max-width: 100%;
 }
@@ -169,7 +169,7 @@
 
 .tc-trace .tcv2-hint {
   flex-shrink: 0;
-  font-size: 12px;
+  font-size: var(--text-secondary);
   color: var(--td-text-color-placeholder);
   font-variant-numeric: tabular-nums;
 }
@@ -257,7 +257,7 @@
 
 .tc-trace .tcv2-verb {
   flex-shrink: 0;
-  font-size: 13px;
+  font-size: var(--text-body);
   font-weight: 500;
   color: var(--td-text-color-secondary);
 }
@@ -269,18 +269,18 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: 13px;
+  font-size: var(--text-body);
   color: var(--td-text-color-secondary);
 }
 
 .tc-trace .tcv2-line.mono {
   font-family: var(--font-mono, Consolas, 'Courier New', monospace);
-  font-size: 12.5px;
+  font-size: var(--text-body);
 }
 
 .tc-trace .tcv2-chip {
   flex-shrink: 0;
-  font-size: 12px;
+  font-size: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   color: var(--td-text-color-placeholder);
 }
@@ -385,7 +385,7 @@
 
 .tc-trace .tcv2-gh .tcv2-line {
   flex: 1;
-  font-size: 12.5px;
+  font-size: var(--text-body);
 }
 
 .tc-trace .tcv2-gbody {
@@ -419,7 +419,7 @@
   align-items: baseline;
   gap: 8px;
   margin: 6px 0 4px;
-  font-size: 11px;
+  font-size: var(--text-caption);
   letter-spacing: 0.05em;
   color: var(--td-text-color-placeholder);
 }
@@ -440,7 +440,7 @@
 .tc-trace .tcv2-pre {
   margin: 0;
   font-family: var(--font-mono, Consolas, 'Courier New', monospace);
-  font-size: 12px;
+  font-size: var(--text-secondary);
   line-height: 1.6;
   color: var(--td-text-color-secondary);
   white-space: pre-wrap;
@@ -454,7 +454,7 @@
 
 .tc-trace .tcv2-think-full {
   font-family: inherit;
-  font-size: 13px;
+  font-size: var(--text-body);
   color: var(--td-text-color-secondary);
   text-align: justify;
   text-justify: inter-ideograph;
@@ -470,7 +470,7 @@
   overflow-y: auto;
   margin: 0;
   font-family: var(--font-mono, Consolas, 'Courier New', monospace);
-  font-size: 12px;
+  font-size: var(--text-secondary);
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -485,7 +485,7 @@
   margin: 0;
   padding: 7px 10px 7px 0;
   color: var(--td-text-color-secondary);
-  font-size: 14px;
+  font-size: var(--text-body-lg);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   text-align: justify;
@@ -519,12 +519,12 @@
 
 /* v2：来源徽章并入 12px 辅档（旧口径继承 14px 会把行内字号打散） */
 .tc-trace .tc-trace-src {
-  font-size: 12px;
+  font-size: var(--text-secondary);
   line-height: 1.55;
 }
 
 /* v2：行内 diff 角标与 pin 归入 13px 主档（旧口径继承壳的 14px 会把行内字号打散） */
 .tc-trace .tcv2-rowhead .tc-diff,
 .tc-trace .tcv2-rowhead .tc-trace-pin {
-  font-size: 13px;
+  font-size: var(--text-body);
 }

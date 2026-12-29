@@ -127,9 +127,9 @@ function NativeDialog({ item, close }: { item: NativeActivity; close: () => void
             if (!await link(id).catch(() => false)) MessagePlugin.warning(en ? 'Check the installed Codex app.' : '无法打开 Codex，请检查桌面应用。');
           }}>{en ? 'Open in Codex' : '在 Codex 中打开'}</button>}
           <button type="button" className="tc-btn-secondary h-8 px-3" onClick={async () => {
-            if (await copyText(id)) MessagePlugin.success(en ? 'Session ID copied' : '已复制会话编号');
+            if (await copyText(id)) MessagePlugin.success(en ? 'Original session ID copied' : '已复制原会话 ID');
             else MessagePlugin.warning(en ? 'Copy failed' : '复制失败');
-          }}>{en ? 'Copy session ID' : '复制会话编号'}</button>
+          }}>{en ? 'Copy original session ID' : '复制原会话 ID'}</button>
         </div>
         {!action && !error && <p role="status">{en ? 'Checking this session…' : '正在核对原会话…'}</p>}
         {action?.kind === 'readonly' && <p>{en

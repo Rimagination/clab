@@ -7,7 +7,8 @@ import { AgentRuntimeSetup } from './AgentRuntimeSetup';
 import { AgentCredentialEditor } from './AgentCredentialEditor';
 import { CompactButton } from './CompactButton';
 import { GroupAgentCheck } from './GroupAgentCheck';
-import { AntigravityProxySettings } from './AntigravityProxySettings';
+import { supportsAgentProxy } from '../../shared/agent-proxy';
+import { AgentProxySettings } from './AgentProxySettings';
 import { InfoHint } from './InfoHint';
 import { describeProvenance, asProvenance } from '../../shared/provenance';
 import { subscribeCredentialChanges } from '../lib/credentialEvents';
@@ -100,6 +101,11 @@ export function AgentDetailSections({
     .filter((c): c is { key: typeof c.key; meta: NonNullable<typeof c.meta> } => !!c.meta);
 
   const view = agentStatusViewOf(agent);
+  const mediaNote = agent.id === 'qoder' ? t('media.qoder')
+    : agent.id === 'workbuddy' ? t('media.workbuddy')
+    : agent.id === 'hermes' ? t('media.hermes')
+    : agent.id === 'muse-code' || agent.id === 'qoder-cn' ? t('media.unconfirmed')
+    : agent.capabilities.includes('image') ? t('media.imageOnly') : undefined;
   const entry = agentEntryAction(agent, view.key);
   /** 状态文案统一走 token 层：主行只有结论，解释性文字只在必要时出现 */
   const runtime = useRuntime(agent.id);
@@ -280,7 +286,7 @@ export function AgentDetailSections({
         grouped={grouped}
         flat={flat}
         groupKey="connection"
-        title={agent.id === 'antigravity' ? t('agentProxy.connection') : '基本信息'}
+        title={supportsAgentProxy(agent.id) ? t('agentProxy.connection') : '基本信息'}
         className="mt-6 first:mt-0"
         sectionProps={{ 'data-agent-connection': true, tabIndex: -1 }}
       >
@@ -304,7 +310,8 @@ export function AgentDetailSections({
               </div>
             </div>
           )}
-          {agent.id === 'antigravity' && <AntigravityProxySettings />}
+          {supportsAgentProxy(agent.id) && <AgentProxySettings key={agent.id} agentId={agent.id} />}
+          {mediaNote && <DetailRow label={t('media.title')} value={<span data-media-capabilities>{mediaNote}</span>} />}
           {agent.status.desktopSignedIn && view.key !== 'cli-auth-required' && (
             <DetailRow label={t('agentDetail.desktopApp')} value={t('agentDetail.desktopSignedIn')} />
           )}
@@ -881,7 +888,7 @@ export function AgentDetailSections({
               <DetailRow label={t('agentDetail.detectedDesktopApps')} value={
                 <ul className="m-0 list-none space-y-2 p-0" role="list" data-agent-desktop-apps>
                   {agent.status.desktopInstallations.map(({name,path}) =>
-                    <li className="break-all text-secondary" key={path}>{name} · {path}</li>)}
+                    <li className="break-all text-secondary" key={path}>{name} {path}</li>)}
                 </ul>
               } />
             ) : null}

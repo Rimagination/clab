@@ -17,7 +17,7 @@ import type { Express } from 'express';
 import { usesOriginalThread } from '../../shared/local-continuation.js';
 import { checkDesktopWriters } from '../agents/antigravity-desktop-thread.js';
 import { getAllSessions } from '../db.js';
-import { ContinuationError, linkedConversationKeys, localDraftId, prepareContinuation, previewContinuation } from '../library/continuation.js';
+import { ContinuationError, linkedConversationKeys, localDraftId, continueSelectedHistory, previewContinuation } from '../library/continuation.js';
 import {
   getConversation,
   getConversationMeta,
@@ -29,6 +29,7 @@ import {
   searchLibrary,
   updateLibraryConversation,
 } from '../library/store.js';
+import { indexConnectedHistories, loadSelectedHistory } from '../library/connected-history.js';
 import { runImportAll } from '../library/importers.js';
 import { waitForUsageImport } from '../library/usage-bootstrap.js';
 import { resolveLibraryImage } from '../library/images.js';
@@ -67,7 +68,8 @@ export function registerLibraryRoutes(app: Express): void {
     try {
       await waitForUsageImport();
       const summary = await runImportAll(req.query.conversations === '1');
-      res.json({ ok: true, summary, stats: libraryStats() });
+      const connected = await indexConnectedHistories(typeof req.query.project === 'string' ? req.query.project : undefined);
+      res.json({ ok: true, summary: { ...summary, results: [...summary.results, ...connected] }, stats: libraryStats() });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -119,7 +121,7 @@ export function registerLibraryRoutes(app: Express): void {
     res.set('Cache-Control', 'no-store').json(getConversationPreview(req.params.key) ?? { text: '' });
   });
 
-  app.get('/api/library/conversations/:key', (req, res) => {
+  app.get('/api/library/conversations/:key', async (req, res) => {
     try {
       const count = req.query.limit;
       const before = req.query.before;
@@ -135,6 +137,7 @@ export function registerLibraryRoutes(app: Express): void {
       ) {
         return res.status(400).json({ error: '无效的消息分页参数' });
       }
+      await loadSelectedHistory(req.params.key);
       const { conv, messages, page } = getConversation(req.params.key ?? '', limit === undefined ? undefined : {
         limit,
         before: before === undefined ? undefined : Number(before),
@@ -153,14 +156,18 @@ export function registerLibraryRoutes(app: Express): void {
     return res.status(500).json({ error: '无法打开本机会话，请重新尝试。' });
   }
 
-  app.get('/api/library/conversations/:key/continue', (req, res) => {
-    try { res.set('Cache-Control', 'no-store').json(previewContinuation(req.params.key)); }
+  app.get('/api/library/conversations/:key/continue', async (req, res) => {
+    try {
+      await loadSelectedHistory(req.params.key);
+      res.set('Cache-Control', 'no-store').json(previewContinuation(req.params.key));
+    }
     catch (err) { continuationError(res, err); }
   });
 
   app.post('/api/library/conversations/:key/continue', async (req, res) => {
     try {
       const body = req.body ?? {};
+      await loadSelectedHistory(req.params.key);
       if (req.params.key.startsWith('antigravity:')) {
         // Don't create a local chat or consume the draft if the desktop is already open.
         // The send path rechecks under the lock, and prepare revalidates the revision.
@@ -170,7 +177,7 @@ export function registerLibraryRoutes(app: Express): void {
           catch (err) { throw new ContinuationError((err as Error).message); }
         }
       }
-      res.json(prepareContinuation(req.params.key, body));
+      res.json(await continueSelectedHistory(req.params.key, body));
     }
     catch (err) { continuationError(res, err); }
   });

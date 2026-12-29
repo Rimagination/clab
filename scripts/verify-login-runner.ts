@@ -13,6 +13,8 @@
  */
 
 import './lib/temp-data-dir.js';
+import { signInStep } from '../src/agentSignIn.js';
+import { loadAgentProxySettings, saveAgentProxySettings } from '../server/agents/agentNetwork.js';
 
 import assert from 'node:assert';
 import fs from 'node:fs';
@@ -74,6 +76,18 @@ const MUTATIONS: Record<string, { file: string; apply: (src: string) => string }
 
 function contracts(mutate?: (src: string, file: string) => string): void {
   const S = (rel: string) => repoSource(rel, mutate ? (src) => mutate(src, rel) : undefined);
+  check('登录引导只呈现当前操作，浏览器地址必须来自对应服务商', () => {
+    const menu = 'Choose provider\n│ ● Account A\n│ ○ Account B';
+    assert.equal(signInStep('opencode', menu, false).choice, 'Account A');
+    assert.equal(signInStep('opencode', menu + '\nEnter API key:', false).kind, 'secret');
+    assert.equal(signInStep('pi', '', false).kind, 'provider');
+    assert.equal(signInStep('claude', 'Continue? [y/n]', false).yesNo, true);
+    assert.equal(signInStep('codex', 'https://auth.openai.com.example.org/', false).url, undefined);
+    assert.equal(signInStep('codex', 'https://user@auth.openai.com/', false).url, undefined);
+    const code = signInStep('antigravity', 'https://accounts.google.com/login\nPaste authorization code:', false);
+    assert.equal(code.kind, 'code');
+    assert.equal(code.url, 'https://accounts.google.com/login');
+  });
 
   check('opencode 的登录命令已核实（command + 溯源字段齐全）', () => {
     const src = S('server/agents/definitions.ts');
@@ -168,6 +182,8 @@ async function serverRoundTrip(): Promise<void> {
     assert.ok('started' in r && r.started, `应启动：${JSON.stringify(r)}`);
     const st = await waitState(s => !s.running && !s.rechecking && s.exitCode === 0, 8000);
     assert.equal(st.exitCode, 0, `登录进程应正常退出，实际 ${st.exitCode}`);
+    assert.equal(st.connectionVerified, true, '终端登录也要把复检结果交给公共弹窗');
+    assert.doesNotMatch(st.output, /正在自动复检/, '检测结束后终端里不能留下等待提示');
     const info = registry.get(spec.id);
     assert.equal(info?.status.availability, 'ready');
     assert.notEqual(info?.status.probedAt, previous);
@@ -184,8 +200,11 @@ async function serverRoundTrip(): Promise<void> {
     assert.equal(writeLogin('text', 'other', 'active'), false);
     assert.equal(writeLogin('first\nsecond', spec.id, 'active'), false);
     assert.equal(writeLogin('', spec.id, 'active', 'provider'), false);
+    stopLogin(spec.id, 'old');
+    assert.equal(getLoginState().running, true, '旧弹窗关闭不影响新登录');
     assert.equal(writeLogin('choice', spec.id, 'active'), true);
-    stopLogin();
+    // 短命令会自行退出。等待它完成复检，避免 Windows 收尾进程与下一条用例争用终端。
+    await waitState(s => !s.running && !s.rechecking, 8000);
   });
 
   await checkAsync('浏览器登录：ACP 授权完成后复检，并在复检完成前保持等待状态', async () => {
@@ -226,12 +245,14 @@ async function serverRoundTrip(): Promise<void> {
   await checkAsync('Muse：核对授权域名和显示码，分段提示触发浏览器启动，退出清除代码', async () => {
     const muse = findDef('muse-code')!;
     const original = muse.login!;
+    const previous = loadAgentProxySettings('muse-code');
     assert.deepEqual(original.args, ['login']);
     const fixture = (host: string, code: string) => {
       // The Windows PTY puts a cursor-position escape (not a newline) after the code.
       const prompt = 'Open this page to sign in:\r\nhttps://' + host +
         '/oauth/device/?code=TEST-CODE\r\nconfirm this code matches:\r\n  ' + code + '\x1b[6;1H';
       muse.login = { ...original, command: node, args: ['-e',
+        'if(process.env.HTTPS_PROXY!=="http://127.0.0.1:17322"||!process.env.NO_PROXY?.includes("localhost"))process.exit(44);' +
         'process.stdout.write(' + JSON.stringify(prompt) + ');' +
         'setTimeout(()=>process.stdout.write("Press Enter to open it in your browser:"),80);' +
         'process.stdin.once("data",()=>setTimeout(()=>process.exit(42),400));' +
@@ -240,6 +261,7 @@ async function serverRoundTrip(): Promise<void> {
       startLogin('muse-code');
     };
     try {
+      saveAgentProxySettings('muse-code', { mode: 'custom', address: 'http://127.0.0.1:17322', bypass: '' });
       fixture('auth.meta.com', 'TEST-CODE');
       const waiting = await waitState(s => !!s.verificationCode, 4000);
       assert.equal(waiting.verificationCode, 'TEST-CODE');
@@ -258,6 +280,7 @@ async function serverRoundTrip(): Promise<void> {
       }
     } finally {
       stopLogin('muse-code');
+      saveAgentProxySettings('muse-code', previous);
       muse.login = original;
     }
   });

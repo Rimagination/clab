@@ -38,14 +38,9 @@ export const DEFAULT_IMAGE_SIZE: ImageSizeOption = '1024x1024';
  * 模型放在默认位，会让新用户第一次点生图就撞上「余额不足」。
  */
 export const IMAGE_MODELS: Array<{ id: string; name: string; note?: string }> = [
-  { id: 'cogview-3-flash', name: 'CogView-3-Flash', note: '免费（带水印）' },
+  { id: 'cogview-3-flash', name: 'CogView-3-Flash', note: '带水印，额度以智谱账号为准' },
   { id: 'cogview-4', name: 'CogView-4', note: '更高质量，需资源包' },
   { id: 'cogview-3-plus', name: 'CogView-3-Plus', note: '需资源包' },
 ];
 
 export const DEFAULT_IMAGE_MODEL = 'cogview-3-flash';
-
-export function imagePromptFromMessage(text: string): string | undefined {
-  const match = /^\s*\/(?:生图|image)(?=\s|$)\s*/iu.exec(text);
-  return match ? text.slice(match[0].length).trim() : undefined;
-}

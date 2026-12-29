@@ -436,7 +436,7 @@ try {
   await pane.locator('[data-browser-close-tab]').click();
   await pane.waitFor({ state: 'hidden' });
   await history.locator('[data-format="MD"] .tc-icon-btn').click();
-  await page.getByRole('menuitem', { name: '添加到对话框' }).click();
+  await page.getByRole('menuitem', { name: '添加到聊天' }).click();
   await page.locator('[data-local-composer] [data-attachment$="report.md"]').waitFor();
   assert.deepEqual(errors, []);
   console.log('PASS local rich text, original file references, inline HTML preview and per-message isolation');

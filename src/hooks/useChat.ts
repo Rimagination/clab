@@ -23,7 +23,7 @@ import {
 } from '../../shared/blocks';
 import { decideModelEcho } from '../../shared/model-effective';
 import { isContinueRequest } from '../../shared/conversation-continue';
-import { imagePromptFromMessage } from '../imageOptions';
+import { mediaCommand, mediaProblem } from '../../shared/media';
 // A210：首字分段。服务端给 t0/t1/t2，前端只补 t3 与 UI 揭示延迟。
 import {
   buildTimingSummary,
@@ -480,12 +480,14 @@ export function useChat(options: UseChatOptions) {
         return false;
       }
     }
-    const imagePrompt = editTurn || regen || newChatOptions?.resumePausedMessageId || watching || newChatOptions?.queueItemId
-      ? undefined : imagePromptFromMessage(messageContent);
-    if (imagePrompt === '') {
-      MessagePlugin.warning('请在 /生图 后输入图像描述。');
+    const media = newChatOptions?.resumePausedMessageId || watching || newChatOptions?.generateImage
+      ? undefined : mediaCommand(messageContent);
+    const problem = media && mediaProblem(media, currentSession?.agentId || newChatOptions?.agentId || 'workbuddy');
+    if (problem || (media?.action === 'cogview' && (editTurn || regen || newChatOptions?.queueItemId))) {
+      MessagePlugin.warning(t(problem || 'media.directOnly'));
       return false;
     }
+    const imagePrompt = media?.action === 'cogview' ? media.prompt : undefined;
     /* A142：只拦「这个会话」自己。以前是 `|| isLoading`，全局一个布尔，
        于是别的会话在跑 = 谁都发不出去，而且按钮还是停止键（点了停错人）。
        同一会话仍然要拦：CLI 一个进程同时只跑一个 prompt，并发两轮会把上一轮
@@ -497,7 +499,7 @@ export function useChat(options: UseChatOptions) {
        让他先点停止再发，等于把一次意图拆成两次操作。被打断的那轮照旧
        落库（部分产出保留），新指令成为下一轮。 */
     const busy = currentSessionId ? turnsRef.current.get(currentSessionId) : undefined;
-    if ((editTurn || regen) && busy) return false;
+    if ((editTurn || regen || media?.action === 'retrieve') && busy) return false;
     if (watching && (busy || !currentSessionId || currentSession?.isLocal)) return false;
     if (busy?.pause || (busy && !busy.stopped && newChatOptions?.resumePausedMessageId)) return false;
     // `stopped` 的不算忙：用户按了停止之后 Map 里那条要等 finally 才摘掉，

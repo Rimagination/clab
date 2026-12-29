@@ -102,6 +102,7 @@ try {
     await page.getByRole('group',{name:'会话列表',exact:true}).getByRole('button',{name:'本机会话'}).click();
     await page.locator('[data-external-activity]').getByRole('button',{name:'跟进'}).click();
     const dialog = page.locator('[data-native-followup]');
+    await dialog.getByRole('button', {name:'复制原会话 ID'}).waitFor();
     await dialog.locator('textarea').fill(text);
     assert.equal(sent.length,0);
     await dialog.getByRole('button',{name:'加入 Codex 队列'}).click();

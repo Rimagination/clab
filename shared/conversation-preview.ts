@@ -71,7 +71,7 @@ export function conversationExcerpt(content?: string | null): string {
   return turnPreviewText(text, 240);
 }
 
-export function historyTitle(title: string | null | undefined, live = false, fallback = '无标题会话'): string {
+export function historyTitle(title: string | null | undefined, live = false, fallback = '未命名会话'): string {
   if (!title) return fallback;
   if (live) return title;
   if (isContextTitle(title)) {

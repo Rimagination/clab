@@ -129,7 +129,7 @@ function Lab({sessionId}: {sessionId:string}) {
           {value:'',label:'查看历史评测',disabled:true},...home.history.map(h => ({value:h.id,label:h.title + ' / ' + status[h.state] + ' / ' + new Date(h.created).toLocaleString()})),
         ]} />}
         {unavailable ? <div className="space-y-2">
-          {agents.length < 2 && <p className="group-form-hint">{agents.length ? '本群只有一名在线成员支持隔离审阅。' : '本群暂无支持隔离审阅的在线成员。'}评测需要两名这样的成员，分别使用不同厂商的模型。普通分工不受影响。</p>}
+      {agents.length < 2 && <p className="group-form-hint">{agents.length ? '本群仅一名在线成员支持隔离审阅。' : '本群暂无支持隔离审阅的在线成员。'}评测需要两名支持隔离审阅的在线成员，分别使用不同厂商的模型。普通分工不受影响。</p>}
           {home.limits.calls < 4 && <p className="group-form-hint">每组评测至少需要 4 次调用。请在本群「智能体协作 → 高级设置 → 运行预算与调度」检查每轮调用上限。</p>}
         </div> : !choosingMembers ? <>
           <p ref={stepTitle} tabIndex={-1} className="font-medium">评测任务</p>
@@ -139,7 +139,7 @@ function Lab({sessionId}: {sessionId:string}) {
                 onChange={s => { setSample(s); setTask(s === '' ? empty : samples[Number(s)]); }} />
             </div>
             <label className="group-form-field">任务名
-              <input className={input} value={task.title} maxLength={100} placeholder="为这次评测命名"
+              <input className={input} value={task.title} maxLength={100} placeholder="输入评测名称"
                 onChange={e => setTask({...task,title:e.target.value})} /></label>
           </div>
           <label className="group-form-field">任务要求
@@ -147,7 +147,7 @@ function Lab({sessionId}: {sessionId:string}) {
               onChange={e => setTask({...task,task:e.target.value})} /></label>
           <div className="group-form-grid">
             <label className="group-form-field">授权材料
-              <textarea className={input} rows={4} value={task.material} maxLength={18000} placeholder="仅填写可发给模型的材料"
+              <textarea className={input} rows={4} value={task.material} maxLength={18000} placeholder="仅填写允许发送给模型的材料"
                 onChange={e => setTask({...task,material:e.target.value})} /></label>
             <label className="group-form-field">盲评参考（仅评分人可见）
               <textarea className={input} rows={4} value={task.rubric} maxLength={3000} placeholder="填写评分标准或参考答案"

@@ -28,6 +28,8 @@ import type { RemoteWorkspaceGrant } from '../../shared/remote-chat';
 import appLogo from '../assets/app-logo-graphite.png';
 import './remote-chat.css';
 
+const sessionTitle = (title?: string | null) => title || '未命名会话';
+
 function enterConnect(data: { paired?: boolean; phone?: boolean }) {
   const link = new URL(location.href);
   // Host capability only. Pairing fragments and explicit full-workspace links
@@ -287,7 +289,7 @@ function RemoteWorkspace({ onLogout, workspace, connectAvailable }: {
           {showDevelopment ? <MessageCircle size={14} /> : <Monitor size={14} />}
           {showDevelopment ? '返回聊天' : '开发工作区'}
         </button>}
-        <button type="button" aria-label="断开设备" onClick={() => void onLogout().catch(() => setError('无法断开，请重试。'))}
+        <button type="button" aria-label="断开设备" title="断开设备" onClick={() => void onLogout().catch(() => setError('无法断开，请重试。'))}
           className="tc-icon-btn remote-icon-control ml-auto" disabled={loading}>
           <Unplug size={16} aria-hidden="true" />
         </button>
@@ -305,7 +307,7 @@ function RemoteWorkspace({ onLogout, workspace, connectAvailable }: {
             <label className="tc-input remote-search"><Search size={15} aria-hidden="true" />
               <input aria-label="搜索原主机会话" placeholder="搜索会话" value={search} onChange={event => setSearch(event.target.value)} />
             </label>
-            <button type="button" aria-label="刷新会话" className="tc-icon-btn remote-icon-control"
+            <button type="button" aria-label="刷新会话" title="刷新会话" className="tc-icon-btn remote-icon-control"
               disabled={loading || syncing} onClick={() => void refresh(true)}><RefreshCw size={15} /></button>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto">
@@ -327,7 +329,7 @@ function RemoteWorkspace({ onLogout, workspace, connectAvailable }: {
                   className={`tc-list-item remote-session-item${session.id === routeId ? ' is-active' : ''}`}>
                   {session.kind === 'group' ? <GroupAvatar members={groupAvatarMembersOf(session.agentIds, registry.getAgent)} />
                     : <AgentAvatar id={session.agentId ?? ''} name={rowName} icon={rowAgent?.icon ?? session.agentId} src={rowAgent?.logoUrl} />}
-                  <span className="min-w-0 flex-1 truncate">{session.title || '无标题会话'}</span>
+                  <span className="min-w-0 flex-1 truncate">{sessionTitle(session.title)}</span>
                   {active && <span className="remote-run-label">运行中</span>}
                   <ChevronRight size={15} className="remote-item-chevron" aria-hidden="true" />
                 </button>
@@ -345,23 +347,23 @@ function RemoteWorkspace({ onLogout, workspace, connectAvailable }: {
             <div className="remote-thread-heading">
               {narrow && <button type="button" className="tc-icon-btn remote-icon-control" aria-label="会话与任务" title="会话与任务" disabled={loading}
                 onClick={() => openFull()}><ArrowLeft size={20} aria-hidden="true" /></button>}
-              <h1 className="min-w-0 flex-1 truncate" title={currentSession.title}>{currentSession.title || '会话'}</h1>
+              <h1 className="min-w-0 flex-1 truncate" title={sessionTitle(currentSession.title)}>{sessionTitle(currentSession.title)}</h1>
               {hostBusy && !researchMode && <span role="status" className="remote-run-label">运行中</span>}
               {researchMode && <GroupCollaborationPanel key={currentSession.id} sessionId={currentSession.id} groupTitle={currentSession.title} research={researchMode} showBook={false}
                 onMemoryChange={groupMemory => updateSession(currentSession.id, { groupMemory })} />}
-              {narrow && <button type="button" aria-label="刷新会话" disabled={loading || syncing}
+              {narrow && <button type="button" aria-label="刷新会话" title="刷新会话" disabled={loading || syncing}
                 className="tc-icon-btn remote-icon-control"
                 onClick={() => void refresh()}><RefreshCw size={15} /></button>}
             </div>
             {historyFailed && <SessionHistoryError key={routeId} onRetry={refresh} />}
             <details key={currentSession.id} className="remote-thread-location">
               <summary><Monitor size={13} aria-hidden="true" />会话位置：原主机<ChevronRight size={13} aria-hidden="true" /></summary>
-              <p className="mt-2">聊天记录保存在原主机的 Clab「{currentSession.title || '未命名会话'}」。</p>
+              <p className="mt-2">聊天记录保存在原主机的 Clab「{sessionTitle(currentSession.title)}」。</p>
               <p className="mt-1 break-all">工作文件夹　{currentSession.cwd || (groupMode ? '未绑定，可在电脑的群聊设置中选择。' : '未绑定')}</p>
             </details>
             {groupMode && currentSession.groupMemory && (
               <details className="shrink-0 border-b border-[var(--tc-edge)] px-4 py-2 text-caption">
-                <summary className="cursor-pointer">群公告</summary>
+                <summary className="cursor-pointer">协作指令</summary>
                 <p className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap break-words">{currentSession.groupMemory}</p>
               </details>
             )}
@@ -405,7 +407,7 @@ function RemoteWorkspace({ onLogout, workspace, connectAvailable }: {
             </form>
           </> : routeId ? (
             <>
-            {narrow && <button type="button" className="tc-icon-btn remote-icon-control m-2 self-start" aria-label="会话与任务"
+            {narrow && <button type="button" className="tc-icon-btn remote-icon-control m-2 self-start" aria-label="会话与任务" title="会话与任务"
               disabled={loading} onClick={() => openFull()}><ArrowLeft size={20} aria-hidden="true" /></button>}
             <p className="m-auto px-4 py-6 text-body text-[var(--td-text-color-secondary)]">
               {sessionsLoadFailed ? '暂时无法读取原主机的会话，请返回会话列表刷新。'

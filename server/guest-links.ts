@@ -137,7 +137,7 @@ export function registerGuestLinks(app: Express, origin: () => string | undefine
     if (!base || !shareable(session) || ![15, 60, 1440].includes(minutes) ||
         typeof history !== 'boolean' || typeof allowRequests !== 'boolean' || sessionMoving(sessionId)) return blocked(res);
     if (allowRequests && !['default','plan'].includes(session.permission_mode || 'default'))
-      return res.status(409).json({ error: '请先切回默认或计划模式，或改为只读分享。' });
+      return res.status(409).json({ error: '请先将会话权限切回「默认模式」或「只读」，或改为只读分享。' });
     const existing = [...shares.values()].find(s => s.sessionId === sessionId && find(s.id));
     if (existing?.id !== replace || (!existing && shares.size >= 20)) return blocked(res);
     if (existing) revoke(existing);

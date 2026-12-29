@@ -172,23 +172,30 @@ export function rememberAssistantMemory(claim: string, source: string, save = tr
 }
 
 export function asksForAssistantMemory(text: string): boolean {
-  return /还记得|记得我|让你记|记过|记住的|记下的|记住了什么|记下了什么|有哪些.{0,6}记忆|已保存.*记忆|回忆一下|我的.{0,12}偏好/u.test(text);
+  // “还记得刚才的编号吗” refers to the transcript, even with no saved preferences.
+  return /让你记(?:住|下)|记过|记住的|记下的|记住了什么|记下了什么|有哪些.{0,6}记忆|已保存.*记忆|私有记忆|我的.{0,12}偏好|(?:记得|回忆一下).{0,16}(?:偏好|习惯|称呼|叫我|我的名字)/u.test(text);
 }
 
+// Older versions answered these ambiguous questions from private memory alone.
+// An old reply may quote a since-deleted value even when the prompt did not.
+const possiblePreferenceRecall = /还记得|记得我|让你记|回忆一下/u;
+
 /** Local preference exchanges are visible in chat, but only current records belong in model context. */
-export function assistantModelRows<T extends { role: string; content: string }>(rows: T[], name: string): T[] {
+export function assistantModelRows<T extends { role: string; content: string | null; steered_run_id?: string | null }>(rows: T[], name: string): T[] {
   let skipReply = false;
   return rows.filter((row, index) => {
     if (row.role === 'user') {
-      const text = row.content.trim();
+      const text = row.content?.trim() ?? '';
       const reply = rows[index + 1];
-      skipReply = assistantMemoryCommand(text, name) !== undefined || asksForAssistantMemory(text) ||
-        (reply?.role === 'assistant' && /(?:已更新助理私有记忆。|已保存到助理私有记忆。|这条偏好已在使用。|重新生成不会修改已保存的偏好。)$/u.test(reply.content.trim())) ||
+      skipReply = assistantMemoryCommand(text, name) !== undefined || asksForAssistantMemory(text) || possiblePreferenceRecall.test(text) ||
+        (reply?.role === 'assistant' && /(?:已更新助理私有记忆。|已保存到助理私有记忆。|这条偏好已在使用。|重新生成不会修改已保存的偏好。)$/u.test(reply.content?.trim() ?? '')) ||
         /^(?:[^\n，,:：]{1,40}[，,:：\s]+)?(?:(?:请你?|麻烦你?|帮我|替我)\s*)*(?:忘掉|忘记|不再使用|把)(?:这条)?(?:偏好|记忆)/u.test(text);
       return !skipReply;
     }
     if (row.role !== 'assistant') return true;
-    return !skipReply;
+    // Standalone reminders and inbox notices are not replies to the preceding
+    // user prompt. Pairing backwards would otherwise replace the real answer.
+    return !skipReply && rows[index - 1]?.role === 'user' && !rows[index - 1].steered_run_id;
   });
 }
 
@@ -217,7 +224,7 @@ function topicWords(text: string): string[] {
 /** Resolve confirmed preferences once for a direct assistant turn. Both model
  * inputs and the local preview must see the same subset of each record. */
 export function assistantPreferencePlan(query: string) {
-  const asking = asksForAssistantMemory(query);
+  const asking = asksForAssistantMemory(query) || possiblePreferenceRecall.test(query);
   const text = query.slice(0, 1200);
   const hints = keywords(text);
   const topics = new Set(topicWords(text));

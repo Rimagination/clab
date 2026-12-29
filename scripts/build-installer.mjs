@@ -89,6 +89,9 @@ function mirrorsFromNpmrc() {
 
 const env = { ...process.env };
 if (isWinTarget) {
+  // Nsis7z silently skips ARM64-filtered streams (e.g. node-pty's bundled
+  // ConPTY). Keep the embedded archive readable by the NSIS decoder.
+  env.ELECTRON_BUILDER_7Z_FILTER ??= 'BCJ';
   const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
   const version = windowsVersion(pkg.version);
   if (version !== pkg.version) {

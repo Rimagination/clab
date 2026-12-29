@@ -10,7 +10,7 @@
  *   [1] 群聊设置面板：点「⋯」从右侧滑出、宽度/位置、Esc 关闭
  *   [2] 群内昵称和列表备注的编辑与持久化
  *   [3] 列表置顶和群通知四档
- *   [4] 删除聊天记录 / 右键删除群聊：都过确认框，且真的生效
+ *   [4] 清空群消息 / 右键删除群聊：都过确认框，且真的生效
  *   [5] 点头像 → Agent 详情弹窗（群聊头部成员位 + 消息流头像两条入口）
  *   [6] 液态玻璃：面板与弹窗都半透明 + backdrop-filter 真的生效，
  *       且 alpha 没有低到读不出字
@@ -253,7 +253,7 @@ ok(await panel.getByRole('region', { name: '群聊成员' }).isVisible() &&
   await panel.locator('[data-settings-invite-toggle]').isVisible(), '群聊成员区和邀请入口可见');
 ok(await page.locator('[data-group-mode-link]').isVisible() &&
   !await panel.getByText('消息怎么分派').count(), '分工统一从输入框的协作方式入口管理');
-for (const label of ['更多工具', '群资料', '删除聊天记录']) {
+for (const label of ['更多工具', '群资料', '清空群消息']) {
   ok((await panel.getByText(label, { exact: true }).count()) >= 1, `面板含「${label}」`);
 }
 ok(!await panel.locator('[data-group-nickname]').isVisible(), '群资料默认折叠');
@@ -294,7 +294,7 @@ ok((await panel.locator('[data-group-remark]').count()) === 0, '备注只在会�
     scheduleInScroll: !!(el.querySelector('#group-settings')?.querySelector('[data-group-schedule]')),
   }));
   ok(shape.settingsTab, '面板显示群聊设置页签');
-  ok(shape.clearInScroll, '「删除聊天记录」在滚动内容里');
+  ok(shape.clearInScroll, '「清空群消息」在滚动内容里');
   ok(shape.scheduleInScroll, '「本群定时任务」在更多工具里');
   await panel.getByRole('button', { name: '更多工具' }).click();
 
@@ -302,7 +302,7 @@ ok((await panel.locator('[data-group-remark]').count()) === 0, '备注只在会�
     const style = getComputedStyle(button);
     return style.borderTopColor !== style.color;
   });
-  ok(neutral, '删除聊天记录使用中性描边');
+  ok(neutral, '清空群消息使用中性描边');
 }
 
 // 再点一次「⋯」即收起 —— 用户明确要求「不必去点空白处」
@@ -365,16 +365,16 @@ await page.locator('[data-chat-more]').click();
 await panel.waitFor();
 ok(await panel.locator('[data-notify-trigger]').count() === 0, '群设置不再显示消息提醒档位');
 
-// ============= [4] 删除聊天记录 / 右键删除群聊 ==============
-console.log('\n[4] 删除聊天记录 / 右键删除群聊（都过确认框）');
+// ============= [4] 清空群消息 / 右键删除群聊 ==============
+console.log('\n[4] 清空群消息 / 右键删除群聊（都过确认框）');
 await panel.locator('[data-clear-messages]').click();
 await page.waitForTimeout(250);
 {
   const dialog = page.locator('[data-confirm-dialog]');
-  ok((await dialog.count()) === 1, '删除聊天记录弹确认框', `count=${await dialog.count()}`);
+  ok((await dialog.count()) === 1, '清空群消息弹确认框', `count=${await dialog.count()}`);
   ok((await dialog.getByText('不可恢复', { exact: false }).count()) >= 1, '确认框说明后果');
   await shot('verify-p7-clear-confirm');
-  await dialog.getByRole('button', { name: '删除', exact: true }).click();
+  await dialog.getByRole('button', { name: '清空消息', exact: true }).click();
   await page.waitForTimeout(500);
   ok((await page.getByText('拉个群').count()) === 0, '确认后消息真的清空');
   ok((await page.locator('[data-group-settings]').getAttribute('data-open')) === 'true', '面板仍然开着（不必反复打开）');
@@ -385,11 +385,11 @@ await page.reload({ waitUntil: 'networkidle' });
 await page.locator('[data-conversation-item="g1"]').click({ button: 'right' });
 await page.locator('[data-menu-item="delete"]').click();
 {
-  const dialog = page.getByRole('dialog', { name: '永久删除会话' });
+  const dialog = page.getByRole('dialog', { name: '永久删除群聊' });
   await dialog.waitFor();
   ok(await dialog.isVisible(), '右键删除群聊弹确认框');
   await shot('verify-p7-delete-confirm');
-  await dialog.getByRole('button', { name: '永久删除', exact: true }).click();
+  await dialog.getByRole('button', { name: '永久删除群聊', exact: true }).click();
   await page.waitForTimeout(600);
   ok(!page.url().endsWith('/chat/g1'), '确认后退出了群聊会话页', page.url());
 }

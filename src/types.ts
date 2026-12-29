@@ -299,6 +299,7 @@ export interface SessionSwitch {
   toAgentId: string | null;
   toModel: string;
   handoffSummary?: string;
+  handoffPreview?: import('../shared/session-context').HandoffPreview;
   createdAt: string;
 }
 
@@ -530,7 +531,7 @@ export interface PermissionResponse {
 export type AgentKind = 'sdk' | 'cli' | 'acp' | 'mcp' | 'http' | 'mock';
 
 /** 能力标签，即 Agent 资料页上的「擅长领域」 */
-export type AgentCapability = 'chat' | 'code' | 'write' | 'tools' | 'image' | 'search';
+export type AgentCapability = 'chat' | 'code' | 'write' | 'tools' | 'image' | 'video' | 'search';
 
 /**
  * 过程能力（A111）：这个 Agent 能把「执行过程」暴露到什么粒度。
@@ -572,6 +573,8 @@ export type AgentAvailability = ProbeAvailability;
 export interface AgentStatus {
   catalogRevision?: number;
   availability: AgentAvailability;
+  /** 单聊和群聊分别配置时，单独报告群聊目标是否可用。 */
+  groupReady?: boolean;
   installed: boolean;
   binaryPath?: string;
   sdkMissing?: true;
@@ -744,6 +747,7 @@ export interface RegisteredAgent {
   authScope?: string;
   authScopeName?: string;
   apiKeyOnly?: boolean;
+  apiAccess?: { customEndpoint: boolean };
   /** 运行时请求打到的主机（由后端从 backendHosts 派生）；本地子进程类为空 */
   endpointHosts?: string[];
   /** 同族的其他条目（后端派生）；用于资料页说清「是不是一回事」 */
@@ -885,6 +889,7 @@ export const CAPABILITY_META: Record<AgentCapability, { label: string; color: st
   write: { label: '写作', color: 'var(--tc-cap-write)' },
   tools: { label: '工具调用', color: 'var(--tc-cap-tools)' },
   image: { label: '生图', color: 'var(--tc-cap-image)' },
+  video: { label: '生成视频', color: 'var(--tc-cap-image)' },
   search: { label: '联网检索', color: 'var(--tc-cap-search)' },
 };
 
@@ -1396,6 +1401,7 @@ export const EXT_NORMALIZE_RULE_LABEL: Record<ExtensionNormalizeRule, string> = 
 export type ExtensionDriftState = 'new' | 'updated' | 'conflict' | 'gone';
 
 export interface ExtensionDriftEntry {
+  review?: import('../shared/extension-review').ExtensionReview;
   kind: ExtensionKind;
   name: string;
   title: string | null;
@@ -1433,7 +1439,7 @@ export const EXT_DRIFT_LABEL: Record<ExtensionDriftState, string> = {
   new: '新发现',
   updated: '源已更新',
   conflict: '有冲突',
-  gone: '源已消失',
+  gone: '未找到来源',
 };
 
 /**

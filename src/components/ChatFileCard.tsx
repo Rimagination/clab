@@ -51,7 +51,7 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player, shel
   item: Resource; messageId?: string; compact?: boolean; inlineRef?: Ref<InlineFileLink>;
   player?: { note?: string };
 }) {
-  const { t, locale } = useTranslation();
+  const { t } = useTranslation();
   const [state, setState] = useState<'ready' | 'opening' | 'saving' | 'failed'>('ready');
   const [menu, setMenu] = useState<{ x: number; y: number; more?: boolean; line?: number }>();
   const imageMenu = useAttachmentMenu();
@@ -213,7 +213,7 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player, shel
     }
     items.push(
       { key: 'save', label: t('chat.answer.saveFile'), icon: <Save size={15} />, onSelect: () => void run('save') },
-      { key: 'attach', label: t('chat.answer.attach'), icon: <Plus size={15} />, onSelect: () => void run('attach') },
+      { key: 'attach', label: t('chat.answer.addToChat'), icon: <Plus size={15} />, onSelect: () => void run('attach') },
     );
     if (bridge?.openInEditor && (!code || editors.some(e => e.id !== 'system'))) items.push({
       key: 'openWith', label: t('chat.answer.openWith'), icon: <Command size={15} />,
@@ -244,7 +244,7 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player, shel
   return (
     <>
       {player ? <div className="contents" onContextMenu={context}>{renderPlayer()}</div>
-        : inlineRef && (item.inlineOnly || (image && item.linkedFile)) ? null : compact ? <button type="button" className="tc-round-file" title={name} data-group-result={name}
+        : inlineRef && item.inlineOnly ? null : compact ? <button type="button" className="tc-round-file" title={name} data-group-result={name}
         onContextMenu={context}
         disabled={busy || !messageId} onClick={() => openCard()} aria-busy={busy}>
         <Icon size={15} aria-hidden="true" /><span className="truncate">{state === 'ready' ? name : status}</span>
@@ -263,7 +263,7 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player, shel
         </span>
       </button>
       {shelf?.writable && <CompactButton variant="text" disabled={busy} onClick={() => void run('attach')}>
-        <Plus size={14} aria-hidden="true" />{locale === 'en' ? 'Add to draft' : '加入草稿'}
+        <Plus size={14} aria-hidden="true" />{t('chat.answer.addToChat')}
       </CompactButton>}
       <button type="button" className="tc-icon-btn" title={t('chat.moreActions')} aria-label={t('chat.moreActions')}
         aria-haspopup="menu" aria-expanded={!!menu} disabled={busy || !messageId}

@@ -1,3 +1,4 @@
+import { PageShell, PageInner, PageTitle, PageScroll } from './PageShell';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { CircleAlert, Clock3, GitPullRequest, Inbox, CirclePause, MessageCircleQuestion, MessagesSquare, MessageSquare,
   ChevronRight, ArrowDown, ArrowUp, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-react';
@@ -8,7 +9,6 @@ import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
 import { refreshFleet } from '../fleet';
-import { useOverflowY } from '../hooks/useOverflowY';
 import { CompactButton } from './CompactButton';
 import { AssistantHandoffButton, scheduleFailure } from './AssistantHandoff';
 import { WorkActivityMap } from './WorkActivityMap';
@@ -209,7 +209,7 @@ export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions
   const [error, setError] = useState('');
   const pending = useRef(false);
   const clearIds = useRef<string[]>([]);
-  const { ref, overflowing, el } = useOverflowY<HTMLDivElement>();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const ready = work.ready && items !== undefined;
   const titleOf = (row: InboxRow) => row.type === 'approval' && !row.host ? sessionTitle(row.item.sessionId) : row.title;
   const term = search?.trim().toLocaleLowerCase();
@@ -280,14 +280,14 @@ export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions
   function changeTab(next: boolean) {
     setJump(undefined); select('');
     setHistory(next); setSearch(undefined); setError('');
-    el?.scrollTo(0, 0);
+    scrollRef.current?.scrollTo(0, 0);
   }
-  return <section data-attention-inbox className="inbox-panel flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg bg-[var(--tc-surface-content)]">
-    <div className="inbox-column shrink-0">
+  return <PageShell as="section" data-attention-inbox className="inbox-panel">
+    <PageInner className="shrink-0">
       <header className="inbox-header">
         <div className="inbox-intro">
-          <h1 className="text-display font-semibold">{!ready && !work.count && !guestCount ? t('attention.loading') :
-            work.count + guestCount ? t('attention.summary', { count: work.count + guestCount }) : t('attention.empty')}</h1>
+          <PageTitle>{!ready && !work.count && !guestCount ? t('attention.loading') :
+            work.count + guestCount ? t('attention.summary', { count: work.count + guestCount }) : t('attention.empty')}</PageTitle>
           {handled > 0 && <button type="button" className="text-body text-[var(--td-text-color-secondary)]"
             onClick={() => changeTab(true)}>{t('attention.handledToday', { count: handled })}</button>}
         </div>
@@ -345,9 +345,9 @@ export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions
       </div>}
       {work.offline && <p role="status" className="py-1 text-secondary">{locale === 'en' ? 'Some tasks could not be refreshed.' : '部分提醒暂时无法刷新。'}</p>}
       {error && <p className="inbox-error text-body text-[var(--tc-status-danger)]" role="alert">{error}</p>}
-    </div>
-    <div className="tc-scroll-fade min-h-0 flex-1 overflow-y-auto" ref={ref} data-fade={overflowing ? '1' : undefined}>
-      <div className="inbox-column pt-2">
+    </PageInner>
+    <PageScroll scrollRef={scrollRef}>
+      <PageInner className="pt-2">
         {!history && !term && <GuestNotice title={sessionTitle} pendingOnly />}
         {issues.map((issue, i) => <p key={i} className="inbox-error py-2 text-secondary" role="status">{issue}</p>)}
         {visible.length > 0 ? <ul className="min-w-0 list-none">
@@ -365,7 +365,7 @@ export function AttentionInbox({ items, sessionTitle, guestCount = 0, ...actions
           })}
         </ul> : term || history ? <p className="py-6 text-body text-[var(--td-text-color-secondary)]" role="status">
           {term ? t('attention.noMatches') : t('attention.emptyHistory')}</p> : ready && !issues.length && <WorkActivityMap />}
-      </div>
-    </div>
-  </section>;
+      </PageInner>
+    </PageScroll>
+  </PageShell>;
 }

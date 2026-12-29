@@ -52,6 +52,7 @@ import {
   Trash2,
   FolderSearch,
   Image as ImageIcon,
+  Video,
   Zap,
   ChevronRight,
   type LucideIcon,
@@ -89,6 +90,8 @@ const VERB_KEY: Record<string, MessageKey> = {
   '查看': 'chat.trace.verb.view',
   '使用技能': 'chat.trace.verb.skill',
   '生成图像': 'chat.trace.verb.image',
+  '生成视频': 'chat.trace.verb.video',
+  '查询视频结果': 'chat.trace.verb.retrieve',
   '调用': 'chat.trace.verb.call',
   '深度思考': 'chat.trace.verb.thinking',
 };
@@ -150,7 +153,11 @@ function iconOf(toolName: string): LucideIcon {
     case 'ls':
       return FolderSearch;
     case 'imagegen':
+    case 'imagegeneration':
       return ImageIcon;
+    case 'videogen':
+    case 'videogenretrieve':
+      return Video;
     case 'task':
       return Zap;
     default:

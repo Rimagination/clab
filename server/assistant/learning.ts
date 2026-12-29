@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { splitChatAttachments } from '../../shared/pasted-image.js';
-import type { LearnedPattern, PersonalLearning } from '../../shared/personal-agent.js';
+import { isLearningDiscussion, type LearnedPattern, type PersonalLearning } from '../../shared/personal-agent.js';
 import { eligible, settings } from './learning-access.js';
 import { controlReview, enqueueReview, includeReview, requestReview } from './review.js';
 import { configureNative } from './review-native.js';
@@ -24,7 +24,7 @@ export function observeTurn(session: string, message: string, agent: string, tex
     const row = db.prepare("SELECT 1 FROM messages m JOIN sessions s ON m.session_id=s.id WHERE m.id=? AND s.id=? " +
       "AND m.role='user' AND m.author_agent_id IS NULL AND s.kind='direct' AND s.archived_at IS NULL").get(message, session);
     if (!row || !eligible()(session, agent)) return;
-    if (text.trim().endsWith(draftSuffix)) return;
+    if (text.trim().endsWith(draftSuffix) || isLearningDiscussion(text)) return;
     if (answer) enqueueReview(message, answer, agent, started);
     if (!observe(text)) return true;
     db.prepare('INSERT OR IGNORE INTO assistant_observations VALUES(?,?,?,?)').run(message, agent, started, '{}');
@@ -197,7 +197,7 @@ export function learningContext(request = '') {
   return habits.length || observations.length ? { habits, observations } : undefined;
 }
 
-export function changeLearning(action: string, id?: string, preference?: unknown): PersonalLearning {
+export function changeLearning(action: string, id?: string, preference?: unknown, expectedLabel?: string): PersonalLearning {
   const now = Date.now();
   if (action === 'enableNative' || action === 'disableNative') {
     if (action === 'enableNative') {
@@ -227,7 +227,8 @@ export function changeLearning(action: string, id?: string, preference?: unknown
     });
   } else if (action === 'forget' || action === 'correct') {
     const item = learningSnapshot(now).patterns.find(p => p.id === id);
-    if (!item) throw new Error('这条判断已更新，请刷新后再试。');
+    if (!item || (expectedLabel !== undefined && item.label !== expectedLabel))
+      throw new Error('这条判断已更新，请刷新后再试。');
     if (action === 'correct') saveLearningCorrection(preference);
     if (item.origin) db.prepare('DELETE FROM assistant_review_notes WHERE id=?').run(item.id);
     else db.prepare('INSERT OR REPLACE INTO assistant_forgotten VALUES(?,?)').run(item.id, now);

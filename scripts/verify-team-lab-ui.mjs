@@ -8,6 +8,11 @@ const { registry } = await import('../server/agents/registry.ts');
 const id = 'lab-ui';
 const now = new Date().toISOString();
 const calls = [];
+// The test host skips discovery. Expose the three configured group candidates in its roster.
+const listAgents = registry.list.bind(registry);
+registry.list = () => listAgents().map(agent => ['codex','gemini','pi'].includes(agent.id)
+  ? { ...agent, status: { availability: 'ready', installed: true, probedAt: now }, diagnostic: { class: 'ok', source: 'probe', at: now } }
+  : agent);
 registry.supportsIsolatedReview = () => true;
 registry.stream = async function* (agent,ctx) {
   calls.push(agent);
@@ -185,7 +190,7 @@ try {
   const effortButton = composer.locator('[data-model-effort]');
   assert.equal(await effortButton.count(),0);
   await ownerChip.click();
-  await page.locator('[data-coordinator-options] button').filter({hasText:'Codex'}).click();
+  await page.locator('[data-coordinator-options]').getByRole('button',{name:'Codex',exact:true}).click();
   await ownerModel.getByText('GPT-5.4').waitFor();
   assert.equal(db.getSession(session.id).group_reply_owner,'codex');
   assert.equal(await effortButton.innerText(),'中');

@@ -35,7 +35,8 @@ import { findDef } from './definitions.js';
 import { JsonRpcStdio, resolveAcpBin } from './adapters/acp.js';
 import { findAgentExecutable, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget } from './probe.js';
 import { registry } from './registry.js';
-import { antigravityNetworkEnv } from './antigravityNetwork.js';
+import { supportsAgentProxy } from '../../shared/agent-proxy.js';
+import { agentNetworkEnv } from './agentNetwork.js';
 
 const OUTPUT_TAIL_BYTES = 64 * 1024;
 
@@ -89,8 +90,9 @@ function setState(patch: Partial<LoginRunnerState>): void {
 }
 
 export function getLoginState(): LoginRunnerState {
-  // Qoder 只需要浏览器交互，进程输出包含一次性授权地址。
-  return state.agentId === 'qoder' || state.agentId === 'muse-code' ? { ...state, output: '' } : state;
+  // 浏览器授权不回传含一次性地址的日志。行式终端按完整输出去掉跨数据块的控制序列。
+  if (state.agentId === 'qoder' || state.agentId === 'muse-code') return { ...state, output: '' };
+  return { ...state, output: stripVTControlCharacters(state.output) };
 }
 
 export function subscribeLoginOutput(cb: (chunk: string) => void): () => void {
@@ -209,24 +211,16 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
     }
     setState({ running: false, exitCode: code, rechecking: recheck, checkingExisting: false, browserAuthUrl: undefined, verificationCode: undefined });
     current = null;
-    if (!acpMethodId) {
-      append(`\r\n[进程已退出（退出码 ${code ?? '未知'}）${recheck ? '，正在自动复检…' : ''}]\r\n`);
-    }
+    // 退出和复检结果由弹窗按实时状态显示，终端只保留服务商的输出。
     if (!recheck) return;
     void registry.probeOne(agentId, true)
       .then(info => {
         if (!isCurrent()) return;
-        const status = info?.status.availability;
-        if (qoderCli || museCli || acpMethodId) setState({ connectionVerified: status === 'ready' });
-        if (status === 'ready') {
-          if (!acpMethodId) append('[可以回到 Clab 发消息]\r\n');
-        } else if (status === 'needs-auth') {
-          append('此 CLI 仍要求登录，请完成上面的登录步骤。\r\n');
-        } else {
-          append('暂未确认连接，可以回到 Clab 发消息重试。\r\n');
-        }
+        setState({ connectionVerified: info?.status.availability === 'ready' });
       })
-      .catch(() => append('暂未确认连接，可以回到 Clab 发消息重试。\r\n'))
+      .catch(() => {
+        if (isCurrent()) setState({ connectionVerified: false });
+      })
       .finally(() => {
         if (isCurrent()) setState({ rechecking: false });
       });
@@ -390,9 +384,9 @@ export function startLogin(agentId: string, attemptId?: string): { started: bool
     })();
     return { started: true, pty: false };
   }
-  if (agentId === 'antigravity') {
+  if (supportsAgentProxy(agentId)) {
     current = { agentId, kind: 'pipe', write: () => undefined, kill: () => onExit(-1) };
-    void antigravityNetworkEnv(launchEnv).then(env => {
+    void agentNetworkEnv(agentId, launchEnv).then(env => {
       if (isCurrent() && !finished) startInteractive(env);
     }).catch(onLaunchError);
     return { started: true, pty: false };

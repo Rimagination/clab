@@ -18,6 +18,7 @@
  * 三种情况用 `known` 区分，**不编造删除行数**。
  */
 
+import { mediaTool } from './media';
 import type { Block, ThinkingBlock, ToolBlock } from './blocks';
 
 // ============= 工具语义 =============
@@ -145,7 +146,8 @@ function verbOf(name: string, input?: Record<string, unknown>): string {
   if (name === 'search' || name === 'grep' || name === 'glob') return '搜索';
   if (name === 'listdir' || name === 'ls') return '查看';
   if (name === 'skill') return '使用技能';
-  if (name === 'imagegen') return '生成图像';
+  const media = mediaTool(name);
+  if (media) return { image: '生成图像', video: '生成视频', retrieve: '查询视频结果' }[media];
   if (name === 'task') return '执行';
   return '调用';
 }
@@ -292,7 +294,7 @@ export function toolItem(block: ToolBlock): TraceItem {
     id: block.toolId || block.id,
     toolName: name,
     verb: verbOf(name, block.input),
-    target: targetOf(name, block.input),
+    target: mediaTool(name) ? '' : targetOf(name, block.input),
     path: toolPathOf(block.input),
     diff: isFileTool(name) ? diffOf(name, block.input) : undefined,
     status: statusOf(block),

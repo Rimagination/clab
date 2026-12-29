@@ -126,7 +126,7 @@ export function TaskBoard({ agents, initialTask, initialProject, onOpen, onClose
   const running = data?.tasks.filter(t => t.state === 'running').length ?? 0;
   return <FeatureDialog title="任务看板" subtitle="本机项目" anchor="data-task-board" width={990} height={700} onClose={onClose}
     actions={<>
-      <button className="tc-icon-btn size-8" aria-label="刷新任务" onClick={() => { void refresh(); bump(n => n + 1); }}><RefreshCw size={15} /></button>
+      <button className="tc-icon-btn size-8" aria-label="刷新任务" title="刷新任务" onClick={() => { void refresh(); bump(n => n + 1); }}><RefreshCw size={15} /></button>
       <CompactButton disabled={busy || !data} onClick={newTask}><Plus size={14} />新任务</CompactButton>
     </>}>
     {(error || offline) && <div className="task-board-error" role="alert">{error || '连接已断开，正在重连。已保留当前内容。'}</div>}
@@ -159,13 +159,13 @@ export function TaskBoard({ agents, initialTask, initialProject, onOpen, onClose
             onClick={() => { changeList(); select(t.id); }}>
             <span className="line-clamp-2 font-medium">{t.title}</span>
             <span className="flex items-center justify-between gap-2 task-board-muted">
-              <span className="truncate">{names.get(t.projectId)}{t.agentId && ' · ' + t.agentId}</span>
+              <span className="truncate">{names.get(t.projectId)}{t.agentId && ' ' + t.agentId}</span>
               <span data-state={t.state}>{label(t)}</span>
             </span>
           </button>)}
           {!visible.length && <div className="task-board-empty">{data ? tasks.length || search || filter !== 'all' ? '没有符合条件的任务' : '暂无项目任务' : '正在加载任务…'}</div>}
         </div>
-        {data && <div className="task-board-footer task-board-muted">本机执行中 {running} 项 · 排队 {data.tasks.filter(t => t.position).length} 项</div>}
+        {data && <div className="task-board-footer task-board-muted">本机执行中 {running} 项，排队 {data.tasks.filter(t => t.position).length} 项</div>}
       </aside>
       <main onFocusCapture={() => { if (!creating && task) select(task.id); }}>
         {compact && <CompactButton variant="text" onClick={changeList}><ArrowLeft size={14} />返回列表</CompactButton>}
@@ -247,7 +247,7 @@ function TaskDetail({ task, project, busy, agents, revision, onOpen, operate, on
   return <div className="grid min-w-0 gap-4">
     <div className="grid gap-2">
       <div className="flex flex-wrap items-center justify-between gap-1 task-board-muted">
-        <span>{project} · <span data-state={state}>{label(task)}</span></span>
+        <span>{project} <span data-state={state}>{label(task)}</span></span>
         {current?.sessionId && <CompactButton variant="text" onClick={() => onOpen(task.projectId, current.sessionId!, id)}>
           打开原会话<ChevronRight size={14} /></CompactButton>}
       </div>
@@ -258,7 +258,7 @@ function TaskDetail({ task, project, busy, agents, revision, onOpen, operate, on
     </div>
     {current && <div className="flex flex-wrap items-center justify-between gap-2">
       <EnumSelect label="执行版本" value={shown!.id} size="compact" options={runs.map((r, i) => ({
-        value: r.id, label: `第 ${runs.length - i} 轮 · ${stateLabels[r.status]} · ${clock(r.startedAt)}`,
+        value: r.id, label: `第 ${runs.length - i} 轮 ${stateLabels[r.status]} ${clock(r.startedAt)}`,
       }))} onChange={setVersion} />
       {!latest && <CompactButton variant="text" onClick={() => setVersion('')}>回到最新一轮</CompactButton>}
       {latest && state === 'review' && <CompactButton variant="outline" onClick={() =>
@@ -270,7 +270,7 @@ function TaskDetail({ task, project, busy, agents, revision, onOpen, operate, on
       </div>}
     </div>}
     {shown && current && <div className="grid min-w-0 gap-2">
-      <p className="task-board-muted">{shown.agentId}{shown.completedAt && ` · ${clock(shown.completedAt)} 结束`}
+      <p className="task-board-muted">{shown.agentId}{shown.completedAt && ` ${clock(shown.completedAt)} 结束`}
         {shown.workspace && <span className="block truncate select-text" title={shown.workspace}>{shown.workspace}</span>}</p>
       {shown.note && <div className="task-board-note"><strong>本轮要求</strong><p>{shown.note}</p></div>}
       {shown.error && <p className="task-board-error">{shown.error}</p>}

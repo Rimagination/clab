@@ -186,8 +186,8 @@ try {
           ctx.fillStyle = colors[8];
           ctx.fillRect(0, 0, 1, 1);
           const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
-          if (Math.max(r,g,b) - Math.min(r,g,b) > 4 || (r > 128) !== isDark) {
-            throw Error('石墨主题应使用随明暗模式变化的中性灰阶');
+          if (!(r < g && g < b) || b - r < 30 || b - r > 85 || (r > 128) !== isDark) {
+            throw Error('石墨主题的活动强度应使用随明暗模式变化的低饱和蓝灰色');
           }
         }
         empty.add(colors[0]);

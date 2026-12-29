@@ -14,8 +14,20 @@
  * CLI 目录缓存（`modelCatalog` 的 `state`）不在这里管——它有自己的 `invalidateCatalog()`。
  * `invalidateAllModelCaches()` 把两者串起来，保证凭据变更后不留下半失效。
  */
-import type { ModelOption } from "./agents/modelCatalog.js";
+import { cachedContextWindow, type ModelOption } from "./agents/modelCatalog.js";
 import { invalidateCatalog } from "./agents/modelCatalog.js";
+import { historyBudget, reportedWindow, windowSize } from './context-budget.js';
+import type { AgentProvider } from './agents/types.js';
+
+export function agentHistoryBudget(agent: string, model: string | null | undefined, fallback: number,
+  prompt: string, system?: string | null, checkpoint?: { blocks?: string | null; model?: string | null },
+  provider?: AgentProvider) {
+  const reported = checkpoint && (checkpoint.model ?? '') === (model ?? '') ? reportedWindow(checkpoint) : undefined;
+  const sdk = agent === 'workbuddy' ? cachedModels.find(m => m.modelId === (model || sdkDefaultModel)) : undefined;
+  const size = windowSize(reported?.size, provider?.contextWindow?.(model ?? undefined), sdk?.contextWindow,
+    cachedContextWindow(agent, model));
+  return historyBudget(fallback, { size, used: reported?.used }, prompt, system ?? '');
+}
 
 /** 缓存可用模型列表（含 description / 免费付费角标，见 agents/sdk-models.ts） */
 export let cachedModels: ModelOption[] = [];

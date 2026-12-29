@@ -6,6 +6,7 @@ import { ASSISTANT_SESSION_ID as owner } from '../shared/assistant-session.ts';
 import { CLAB_LOCAL_TOKEN_ENV, CLAB_TOKEN_HEADER } from '../shared/harness-protocol.ts';
 import { permissionLevels } from '../shared/assistant-routing.ts';
 import { retryNeedsReview } from '../shared/failed-turn.ts';
+import { completedHistoryRows } from '../server/history.ts';
 import { CLAB_CONTROL_BASE_PATH, CLAB_CONTROL_TOKEN_HEADER, CLAB_CONTROL_TOKEN_ENV,
   CLAB_CALLER_SESSION_HEADER } from '../shared/assistant-control.ts';
 
@@ -17,7 +18,8 @@ const {registry}=await import('../server/agents/registry.ts');
 const {quotaSource,quotaLeft,permitMember}=await import('../server/assistant/routing.ts');
 const {saveProvider,bindProvider}=await import('../server/shared-providers.ts');
 const {assistantUsage,recordAssistantCall}=await import('../server/assistant/policy.ts');
-const {default:db,getSession,updateSession,getMessagesBySession}=await import('../server/db.ts');
+const {default:db,getSession,updateSession,getMessagesBySession,createMessage,markRunStarted,sweepInterruptedRuns}=await import('../server/db.ts');
+const {trackContinuation,resumeInterruptedTurns}=await import('../server/turn-continuations.ts');
 const {setAssistantControlHost,clabMcpServerSpec,deriveCallerToken}=await import('../server/assistant-control.ts');
 const {ensureAssistantSession,setAssistantSessionModel}=await import('../server/assistant-session.ts');
 const {assistantTaskIds}=await import('../server/assistant/session-links.ts');
@@ -30,9 +32,28 @@ registry.needsProbe=()=>false;
 registry.ensureProbedInBackground=()=>{};
 registry.ensureProbed=async()=>({timedOut:[]});
 const calls=[];
+let held;
+let nativeController=false;
 registry.stream=async function* (id,ctx) {
   calls.push({id,...ctx});
-  yield {type:'init',sessionId:ctx.sessionId,model:ctx.model};
+  if (ctx.promptSuggestion) {
+    ctx.promptSuggestion.nativeMode='claude';
+    ctx.promptSuggestion.publish('列出测试结果');
+  }
+  yield {type:'init',sessionId:ctx.sessionId,model:ctx.model,
+    resumeToken:nativeController && ctx.sessionId===owner ? ctx.resumeToken || randomUUID() : undefined};
+  if (held) {
+    const started=held;
+    held=undefined;
+    ctx.steering.submit=async text=>{ ctx.steered=text; };
+    yield {type:'text',content:'已保存工作进度 R72'};
+    started.resolve(ctx);
+    if (started.finish) {
+      await started.finish.promise;
+      yield {type:'done',tokens:50};
+    } else if (!ctx.signal.aborted) await once(ctx.signal,'abort');
+    return;
+  }
   yield {type:'text',content:'完成测试 '+id};
   yield {type:'done',tokens:50};
 };
@@ -215,6 +236,143 @@ try {
   assert.equal(calls.at(-1).sessionId,owner);
   assert.match(calls.at(-1).prompt,/fern_demo/);
   assert.match(calls.at(-1).prompt,/完成测试 opencode/);
+  nativeController=true;
+  await send('按第1轮的要求继续修复代码');
+  assert.equal(calls.at(-1).sessionId,owner);
+  const controllerToken=getSession(owner).sdk_session_id;
+  assert.ok(controllerToken);
+  await send('＠opencode 校验独立样例 PINE_517');
+  assert.notEqual(calls.at(-1).sessionId,owner);
+  assert.ok(!calls.at(-1).resumeToken);
+  assert.doesNotMatch(calls.at(-1).prompt,/iris_demo|fern_demo/);
+  await send('接着做');
+  assert.equal(calls.at(-1).resumeToken,controllerToken);
+  assert.match(calls.at(-1).prompt,/上次答复后的新增记录[\s\S]*PINE_517[\s\S]*完成测试 opencode/);
+  assert.doesNotMatch(calls.at(-1).prompt,/iris_demo|fern_demo/);
+  await send('好的');
+  assert.doesNotMatch(calls.at(-1).prompt,/PINE_517/);
+  const queue='/api/sessions/'+owner+'/followups';
+  for (const [task, delegated] of [['接着整理测试稿', false], ['@opencode 校验独立样例 BIRCH_92', true]]) {
+    const tokenBeforeTask=getSession(owner).sdk_session_id;
+    const start=held=Promise.withResolvers();
+    const turn=send(task);
+    const ctx=await Promise.race([start.promise,turn.then(raw=>assert.fail(raw.slice(-500)))]);
+    assert.equal(ctx.sessionId!==owner,delegated);
+    if (!delegated) {
+      assert.ok(ctx.codexSync, 'controller can track native Codex branches');
+      assert.ok(db.prepare('SELECT run_id FROM turn_continuations WHERE session_id=?').get(owner));
+    } else assert.equal(db.prepare('SELECT run_id FROM turn_continuations WHERE session_id=?').get(owner),undefined);
+    const add=async message=>JSON.parse(await request(queue,{action:'add',id:randomUUID(),message}));
+    const state=await add('@codex 另查一份材料');
+    assert.equal(state.items[0].directed,true);
+    const control={...state.items[0],runId:state.active.runId};
+    await request(queue+'/steer',control,202);
+    assert.equal(ctx.steered,undefined);
+    const instruction='本轮补充 '+randomUUID();
+    const next=await add(instruction);
+    assert.equal(next.items[0].id,control.id);
+    await request(queue+'/steer',{...next.items[1],runId:state.active.runId});
+    assert.equal(ctx.steered,instruction);
+    await request('/api/runs/'+state.active.runId+'/pause',{},202);
+    assert.match(await turn,/"status":"aborted"/);
+    const paused=getSession(owner);
+    assert.ok(paused.paused_message_id);
+    assert.equal(db.prepare('SELECT run_id FROM turn_continuations WHERE session_id=?').get(owner),undefined);
+    if (delegated) assert.equal(paused.paused_dispatch_id,getSession(ctx.sessionId).paused_message_id);
+    assert.equal(JSON.parse(await request(queue)).paused,'stopped');
+    const count=assistantTaskIds().length;
+    await request('/api/chat',{sessionId:owner,message:control.message,clientMessageId:control.id,queueItemId:control.id,
+      resumePausedMessageId:paused.paused_message_id},409);
+    if (delegated) {
+      const current=(await request(settings)).policy;
+      await request(settings,{...current,delegate:false});
+      await request('/api/chat',{sessionId:owner,message:'继续',resumePausedMessageId:paused.paused_message_id},409);
+      await request(settings,current);
+    }
+    await send('继续任务',{resumePausedMessageId:paused.paused_message_id});
+    const result=calls.at(-1);
+    assert.equal(result.sessionId,ctx.sessionId);
+    for (const text of [task,instruction,'已保存工作进度 R72']) assert.ok(result.prompt.includes(text),text);
+    assert.equal(assistantTaskIds().length,count);
+    assert.equal(getSession(owner).paused_message_id,null);
+    assert.equal(getSession(ctx.sessionId).paused_message_id,null);
+    if (delegated) {
+      assert.doesNotMatch(result.prompt,/iris_demo|fern_demo|主控助理|助理私有记忆/);
+      assert.equal(getSession(owner).sdk_session_id,tokenBeforeTask);
+    }
+    await request(queue,{...control,action:'remove'});
+  }
+  const resumedElsewhere=held=Promise.withResolvers();
+  const pending=send('@opencode 交给成员单独继续');
+  const member=await Promise.race([resumedElsewhere.promise,pending.then(raw=>assert.fail(raw.slice(-500)))]);
+  const active=JSON.parse(await request(queue)).active;
+  await request('/api/runs/'+active.runId+'/pause',{},202);
+  await pending;
+  const pausedId=getSession(owner).paused_message_id;
+  assert.ok(pausedId);
+  await request('/api/chat',{sessionId:member.sessionId,message:'继续',resumePausedMessageId:getSession(member.sessionId).paused_message_id});
+  assert.equal(getSession(owner).paused_message_id,null);
+  await request('/api/chat',{sessionId:owner,message:'继续',resumePausedMessageId:pausedId},409);
+  console.log('PASS assistant and routed member steer and resume in place without re-dispatch or forwarding history');
+  const guided=held={...Promise.withResolvers(),finish:Promise.withResolvers()};
+  const checking=send('接着核对刚才的测试结果',{promptSuggestions:true});
+  await guided.promise;
+  const extra='加入对照组 '+randomUUID();
+  const next=JSON.parse(await request(queue,{action:'add',id:randomUUID(),message:extra}));
+  await request(queue+'/steer',{...next.items[0],runId:next.active.runId});
+  guided.finish.resolve();
+  await checking;
+  assert.ok(calls.at(-1).promptSuggestion);
+  const run=db.prepare("SELECT id FROM runs WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(owner).id;
+  const suggestion='/api/sessions/'+owner+'/prompt-suggestion/'+run;
+  assert.equal(JSON.parse(await request(suggestion,{})).text,'列出测试结果');
+  assert.equal(JSON.parse(await request(suggestion,{})).text,null);
+  const transcript=getMessagesBySession(owner);
+  assert.equal(transcript.at(-1).steered_run_id,run);
+  const context=completedHistoryRows(transcript).at(-2).content;
+  assert.ok(context.includes(extra)&&context.includes('接着核对刚才的测试结果'));
+  const fork=JSON.parse(await request('/api/sessions/'+owner+'/branch',{messageId:transcript.at(-1).id}));
+  assert.equal(completedHistoryRows(getMessagesBySession(fork.sessionId)).at(-2).content,context);
+  assert.equal(getSession(fork.sessionId).sdk_session_id,null);
+  const guidedToken=getSession(owner).sdk_session_id;
+  assert.ok(guidedToken);
+  setAssistantSessionModel(getSession(owner),{agentId:'opencode'});
+  setAssistantSessionModel(getSession(owner),{agentId:'codex'});
+  assert.equal(getSession(owner).sdk_session_id,guidedToken);
+  await send('继续');
+  assert.equal(calls.at(-1).resumeToken,guidedToken);
+  assert.ok(!calls.at(-1).prompt.includes(extra));
+  console.log('PASS completed guidance survives handoff without being resent or losing the native thread');
+  const binding=getSession(owner);
+  const model=calls.at(-1).model;
+  const simulateExit=()=>{
+    const prompt=randomUUID(), interrupted=randomUUID();
+    createMessage({id:prompt,session_id:owner,role:'user',content:'UNFINISHED_PRIVATE_REQUEST',created_at:new Date().toISOString()});
+    markRunStarted(interrupted,owner,binding.agent_id);
+    db.prepare("INSERT INTO turn_usage (id,session_id,round_id,agent_id,model,status,started) VALUES (?,?,?,?,?,'running',?)")
+      .run(interrupted,owner,interrupted,binding.agent_id,model,Date.now());
+    const checkpoint=trackContinuation(interrupted,getSession(owner),prompt,new AbortController().signal);
+    checkpoint.accept({type:'thinking',content:'progress'});
+    sweepInterruptedRuns();
+  };
+  const restart=()=>resumeInterruptedTurns({port:server.address().port,host:'127.0.0.1'});
+  const beforeRestart=calls.length;
+  const originalPolicy=(await request(settings)).policy;
+  simulateExit();
+  await request(settings,{...originalPolicy,delegate:false});
+  await restart();
+  assert.equal(calls.length,beforeRestart);
+  await request(settings,originalPolicy);
+  simulateExit();
+  await restart();
+  await restart();
+  assert.equal(calls.length,beforeRestart+1);
+  assert.equal(calls.at(-1).sessionId,owner);
+  assert.equal(calls.at(-1).requireNativeResume,true);
+  assert.equal(calls.at(-1).resumeToken,binding.sdk_session_id);
+  assert.doesNotMatch(calls.at(-1).prompt,/UNFINISHED_PRIVATE_REQUEST/);
+  console.log('PASS controller-only suggestions and one-shot restart with unchanged authorization');
+  nativeController=false;
   amounts.codex=8;
   const sent=calls.length, children=assistantTaskIds().length, used=assistantUsage().total;
   for(const text of ['帮我处理','你不记得了？','接着修复刚才的 SQL 报错']) {

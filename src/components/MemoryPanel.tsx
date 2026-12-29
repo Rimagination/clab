@@ -52,6 +52,7 @@ export function MemoryPanel() {
   const readVersion = useRef(0);
   const searchVersion = useRef(0);
   const readUser = useRef(false);
+  const revisions = useRef(new Map<string, string>());
   const coreDrafts = useRef(new Map<string, string>());
 
   const isProject = !!projectPath;
@@ -69,6 +70,9 @@ export function MemoryPanel() {
       if (!readUser.current) {
         setUser(j.user ?? '');
         readUser.current = true;
+      }
+      if (!coreDrafts.current.has(projectPath)) {
+        revisions.current.set(projectPath, (projectPath ? j.project : j)?.revision ?? '');
       }
       setStats(j.stats ?? null);
       if (projectPath) {
@@ -111,7 +115,7 @@ export function MemoryPanel() {
       // 画像永远写全局；核心记忆跟随当前作用域
       const body =
         which === 'core'
-          ? { core, scope: isProject ? 'project' : 'global', cwd: isProject ? projectPath : undefined }
+          ? { core, expectedRevision: revisions.current.get(projectPath), scope: isProject ? 'project' : 'global', cwd: isProject ? projectPath : undefined }
           : { user };
       const r = await api.put('/api/memory', {
         headers: { 'content-type': 'application/json' },
@@ -120,6 +124,7 @@ export function MemoryPanel() {
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || t('settings.memory.saveFailedShort'));
       if (which === 'core') {
+        revisions.current.set(projectPath, j.core.revision);
         coreDrafts.current.delete(projectPath);
         if (isProject) setProjectStats(j.projectStats ?? null);
       }

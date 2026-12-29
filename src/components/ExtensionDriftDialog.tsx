@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bot, Check, Loader2 } from 'lucide-react';
+import { Popconfirm } from 'tdesign-react';
+import type { ExtensionReview, ExtensionReviewAction } from '../../shared/extension-review';
+import { CompactButton } from './CompactButton';
 import { FeatureDialog } from './FeatureDialog';
 import {
   EXT_DRIFT_LABEL,
@@ -14,7 +17,7 @@ const DRIFT_COLOR: Record<ExtensionDriftState, string> = {
   new: 'var(--tc-status-ok)',
   updated: 'var(--td-brand-color)',
   conflict: 'var(--tc-status-warn)',
-  gone: 'var(--td-text-color-placeholder)',
+  gone: 'var(--td-text-color-secondary)',
 };
 
 const keyOf = (entry: Pick<ExtensionDriftEntry, 'kind' | 'name'>) => `${entry.kind}:${entry.name}`;
@@ -46,6 +49,8 @@ export function ExtensionDriftDialog({
   applying,
   error,
   onApply,
+  onResolve,
+  sourceLabel,
   onClose,
   onOpenEntry,
   onHandoff,
@@ -54,6 +59,8 @@ export function ExtensionDriftDialog({
   applying: boolean;
   error: string | null;
   onApply: (entries: Array<{ kind: ExtensionKind; name: string }>) => Promise<ExtensionDriftApplyResult[] | null>;
+  onResolve: (action: ExtensionReviewAction, review: ExtensionReview) => Promise<boolean>;
+  sourceLabel: (id: string) => string;
   onClose: () => void;
   onOpenEntry: (kind: ExtensionKind, name: string) => void;
   onHandoff: (prompt: string) => void;
@@ -63,6 +70,7 @@ export function ExtensionDriftDialog({
   const [selected, setSelected] = useState<Set<string>>(() => new Set(safe.map(keyOf)));
   const seenRef = useRef<Set<string>>(new Set(safe.map(keyOf)));
   const [result, setResult] = useState<string | null>(null);
+  const [resolving, setResolving] = useState(false);
 
   useEffect(() => {
     const valid = new Set(safe.map(keyOf));
@@ -111,13 +119,26 @@ export function ExtensionDriftDialog({
     setResult(skipped > 0 ? `已同步 ${applied} 条，另有 ${skipped} 条未应用` : `已同步 ${applied} 条`);
   };
 
+  const decide = async (entry: ExtensionDriftEntry, action: ExtensionReviewAction) => {
+    if (!entry.review || applying) return;
+    setResult(null);
+    setResolving(true);
+    try {
+      if (await onResolve(action, entry.review)) {
+        setResult(`已${action === 'keep' ? '保留' : '移除'}「${entry.title || entry.name}」的 Clab 副本`);
+      }
+    } finally {
+      setResolving(false);
+    }
+  };
+
   const { counts } = report;
-  const statusText = applying ? '正在同步…' : safe.length > 0 ? `已选 ${selected.size} / ${safe.length} 条` : '';
+  const statusText = resolving ? '正在处理…' : applying ? '正在同步…' : safe.length > 0 ? `已选 ${selected.size} / ${safe.length} 条` : '';
   const chips = [
     counts.new > 0 ? `新发现 ${counts.new}` : '',
     counts.updated > 0 ? `源已更新 ${counts.updated}` : '',
     counts.conflict > 0 ? `有冲突 ${counts.conflict}` : '',
-    counts.gone > 0 ? `源已消失 ${counts.gone}` : '',
+    counts.gone > 0 ? `${EXT_DRIFT_LABEL.gone} ${counts.gone}` : '',
   ].filter(Boolean);
 
   return (
@@ -130,7 +151,7 @@ export function ExtensionDriftDialog({
       closeOnEscape={!applying}
       onClose={() => { if (!applying) onClose(); }}
     >
-      <div className="clab-feature-body grid content-start gap-4">
+      <div className="clab-feature-body grid flex-1 grid-cols-1 content-start gap-4">
         <div className="flex flex-wrap items-center gap-1.5 text-caption" data-ext-drift-counts>
           <span style={{ color: 'var(--td-text-color-secondary)' }}>共 {counts.total} 处变化</span>
           {chips.map(chip => (
@@ -150,16 +171,15 @@ export function ExtensionDriftDialog({
               <h3 className="text-body" style={{ color: 'var(--td-text-color-primary)' }}>
                 可直接同步 {safe.length}
               </h3>
-              <button
+              <CompactButton
                 type="button"
+                variant="text" theme="primary"
                 disabled={applying}
                 onClick={toggleAll}
-                className="inline-flex h-7 shrink-0 items-center rounded-md px-2 text-secondary transition-colors hover:bg-[var(--tc-hover-chrome)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--td-brand-color)] disabled:opacity-50"
-                style={{ color: 'var(--td-brand-color)' }}
                 data-ext-drift-select-all
               >
                 {allSelected ? '取消全选' : '全选'}
-              </button>
+              </CompactButton>
             </div>
             <p className="text-secondary leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
               同步只更新 Clab 里的副本，不会改写本机 Agent 目录。
@@ -217,27 +237,31 @@ export function ExtensionDriftDialog({
             <h3 className="text-body" style={{ color: 'var(--td-text-color-primary)' }}>
               需要你决定 {decisions.length}
             </h3>
-            <p className="text-secondary leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
-              冲突不会覆盖你的编辑，源已消失的条目也不会自动删除。先查看，或交给助理排查后再处理。
-            </p>
-            <ul className="m-0 grid list-none gap-1 p-0" data-ext-drift-decision-list>
+            {counts.gone > 0 && <p className="text-secondary leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
+              已卸载且不再使用时，可以移除 Clab 副本。仍在使用或不确定时，选「保留副本」就不会再提醒这次变化。两种操作都不会改动其他客户端。
+            </p>}
+            {counts.conflict > 0 && <p className="text-secondary leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
+              有冲突时，选「保留副本」可保留你的编辑。想改用来源版本，点「查看」后选择「用源的覆盖」。
+            </p>}
+            <ul className="m-0 grid grid-cols-1 list-none gap-2 p-0" data-ext-drift-decision-list>
               {decisions.map(entry => {
                 const key = keyOf(entry);
+                const { review } = entry;
+                const gone = entry.state === 'gone';
+                const name = entry.title || entry.name;
+                const sources = review?.previousAgents.map(sourceLabel).join('、');
                 return (
                   <li
-                    key={key}
-                    className="flex items-start gap-3 rounded-lg px-2.5 py-2.5"
+                    key={`${key}:${review?.itemId}:${review?.revision}:${review?.sourceHash}`}
+                    className="flex flex-wrap items-center gap-2 rounded-lg p-3"
                     style={{ backgroundColor: 'var(--tc-layer-2)' }}
                     data-ext-drift-row={key}
                     data-ext-drift-state={entry.state}
                   >
-                    <span className="min-w-0 flex-1">
+                    <span className="min-w-0 flex-[1_1_240px] [overflow-wrap:anywhere]">
                       <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="text-caption font-medium" style={{ color: DRIFT_COLOR[entry.state] }}>
-                          {entryLabel(entry)}
-                        </span>
-                        <span className="truncate text-body" style={{ color: 'var(--td-text-color-primary)' }}>
-                          {entry.title || entry.name}
+                        <span className="text-body font-medium" style={{ color: 'var(--td-text-color-primary)' }}>
+                          {name}
                         </span>
                         {entry.title && entry.title !== entry.name && (
                           <span className="text-caption" style={{ color: 'var(--td-text-color-secondary)' }}>
@@ -246,18 +270,23 @@ export function ExtensionDriftDialog({
                         )}
                       </span>
                       <span className="mt-0.5 block text-secondary leading-5" style={{ color: 'var(--td-text-color-secondary)' }}>
-                        {entry.detail}
+                        {gone ? `${entryKindLabel(entry.kind)}${sources ? `，此前从 ${sources} 导入` : ''}，本次未找到来源` : entry.detail}
                       </span>
+                      {gone && review?.locallyModified && <span className="block text-secondary" style={{ color: 'var(--tc-status-warn)' }}>
+                        你编辑过这份副本，建议先保留。
+                      </span>}
                     </span>
-                    <button
-                      type="button"
-                      disabled={applying}
-                      onClick={() => onOpenEntry(entry.kind, entry.name)}
-                      className="tc-btn-secondary shrink-0"
-                      data-ext-drift-open={key}
-                    >
-                      查看
-                    </button>
+                    <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+                      <CompactButton theme="default" variant="text" disabled={applying}
+                        onClick={() => onOpenEntry(entry.kind, entry.name)} data-ext-drift-open={key}>查看</CompactButton>
+                      {review && <CompactButton theme="default" variant="outline" disabled={applying}
+                        onClick={() => void decide(entry, 'keep')} data-ext-drift-keep={key}>保留副本</CompactButton>}
+                      {gone && review && <Popconfirm placement="bottom-right" theme="danger"
+                        content={`从 Clab 移除「${name}」的副本？${review.locallyModified ? '你在 Clab 的编辑也会丢失。' : ''}不会卸载其他客户端的扩展。`}
+                        confirmBtn="确认移除" cancelBtn="取消" onConfirm={() => void decide(entry, 'remove')}>
+                        <CompactButton theme="danger" variant="text" disabled={applying} data-ext-drift-remove={key}>移除副本</CompactButton>
+                      </Popconfirm>}
+                    </div>
                   </li>
                 );
               })}
@@ -271,8 +300,11 @@ export function ExtensionDriftDialog({
           </p>
         )}
 
-        {result && (
-          <p role="status" className="text-secondary" style={{ color: 'var(--tc-status-ok)' }} data-ext-drift-result>
+      </div>
+
+      <div className="clab-feature-footer flex-wrap" style={{ justifyContent: 'flex-start', rowGap: 8 }}>
+        {result && !error && (
+          <p role="status" className="w-full text-secondary [overflow-wrap:anywhere]" style={{ color: 'var(--tc-status-ok)' }} data-ext-drift-result>
             {result}
           </p>
         )}
@@ -281,25 +313,22 @@ export function ExtensionDriftDialog({
             {error}
           </p>
         )}
-      </div>
-
-      <div className="clab-feature-footer flex-wrap" style={{ justifyContent: 'flex-start', rowGap: 8 }}>
         {statusText && (
           <span className="clab-feature-status" style={{ whiteSpace: 'nowrap' }} data-ext-drift-status>
             {statusText}
           </span>
         )}
         <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
-          <button
+          {report.entries.length > 0 && <button
             type="button"
-            disabled={applying || report.entries.length === 0}
+            disabled={applying}
             onClick={() => onHandoff(handoffPrompt(report.entries))}
             className="tc-btn-secondary inline-flex items-center gap-1.5"
             data-ext-drift-handoff
           >
             <Bot size={14} aria-hidden="true" />
             交给助理处理
-          </button>
+          </button>}
           {safe.length > 0 ? (
             <button
               type="button"
@@ -308,14 +337,14 @@ export function ExtensionDriftDialog({
               className="tc-btn-brand inline-flex items-center gap-1.5"
               data-ext-drift-apply-selected
             >
-              {applying
+              {applying && !resolving
                 ? <Loader2 size={14} className="animate-spin" aria-hidden="true" />
                 : <Check size={14} aria-hidden="true" />}
-              {applying ? '同步中…' : `同步所选（${selected.size}）`}
+              {applying && !resolving ? '同步中…' : `同步所选（${selected.size}）`}
             </button>
           ) : (
-            <button type="button" disabled={applying} onClick={onClose} className="tc-btn-brand">
-              完成
+            <button type="button" disabled={applying} onClick={onClose} className={decisions.length ? 'tc-btn-secondary' : 'tc-btn-brand'}>
+              {decisions.length ? '稍后处理' : '完成'}
             </button>
           )}
         </div>

@@ -131,6 +131,16 @@ run_start → block_* (多次) → [permission_request → 用户答复] → run
 
 ## 七、验证
 
+上下文回归用 `node --import tsx scripts/verify-context-policy.mjs --full` 遍历 30、160 和 1,000 轮合成对话中的更正位置。省略 `--full` 时千轮样例抽查 9 个位置。该测试检查送入上下文的内容。用 `node --import tsx scripts/verify-context-wire.mjs` 检查本地 HTTP 请求体与预算，用 `node --import tsx scripts/verify-handoff-attachments.mjs` 检查聊天路由、附件和换人后的回忆。
+
+可选的真实回答测试为 `node --import tsx scripts/verify-context-live.mjs --live`。它通过已登录的原生 Codex 临时会话发送三份合成材料，禁用工具与搜索，消耗模型额度。使用本机 Codex 配置的模型或 `CLAB_TEST_MODEL` 指定的模型。三题分别使用换人摘要、HTTP 历史的文本表示和群聊摘录，仅用于检查同一模型读取不同上下文的效果。
+
+验证脚本的临时目录为仓库内的 `.tmp/tests/`。在本机对应 `D:\clab\.tmp\tests`，已经由 `.gitignore` 排除。`package.json` 中的验证命令通过 `--require` 加载 `scripts/lib/test-temp-root.cjs`，仅为测试设置 `TEMP`、`TMP` 和 `TMPDIR`。子进程继承同一目录，正常开发服务与桌面软件沿用原配置。直接运行脚本时，公共验证辅助模块也会设置该目录。需要单独的测试目录时可显式设置 `CLAB_TEST_TMPDIR`。
+
+测试完成后应先关闭数据库和子进程，再删除本次创建的临时目录。Windows 文件锁导致删除失败时，残留会留在 `.tmp/tests/`，后续可在验证任务结束后清理。
+
+运行 `npm run verify:temp-root` 可检查 npm 入口、子进程和开发任务的临时目录设置。
+
 不是单元测试，是**在真实界面里断言可观测行为**：Playwright 驱动本机 Chrome 打开真实页面，用真实鼠标坐标点击并用 `elementFromPoint` 自证命中。
 
 ```bash
@@ -213,32 +223,38 @@ node scripts/verify-package-macos.mjs release/mac-arm64/Clab.app
 
 ### 更新产物（本地复现 CI）
 
-Windows 客户端通过 GitHub 最新正式版的 `latest.json` 检查更新。单独上传安装程序不会触发提醒。发布时将 package.json 和锁文件版本对齐，推送相同版本的 `vX.Y.Z` 标签触发发布工作流。预发布版用独立的 `vX.Y.Z-beta.N` 等标签，不能占用最新正式版入口。
+Windows 客户端通过 GitHub 最新正式版的 `latest-v4.json` 检查更新。仅在清单返回 HTTP 404 时按顺序尝试 `latest-v3.json`、`latest-v2.json`、`latest.json`。四份清单分别签名，旧客户端按原地址读取。单独上传安装程序不会触发提醒。发布时将 package.json 和锁文件版本对齐，推送相同版本的 `vX.Y.Z` 或 `vX.Y.Z.N` 标签触发发布工作流。预发布版用独立的 `vX.Y.Z-beta.N` 等标签，不能占用最新正式版入口。
 
 公开版 0.1.0 使用指纹 `2d7226634698e315` 的旧公钥。0.2.0 起使用指纹 `30003c82fbca0f1e` 的发布公钥，指纹取 SPKI DER 的 SHA-256 前 16 个十六进制字符。0.1.0 用户需从正式发布页手动安装一次，升级前请另存未发送的草稿。后续发版沿用仓库 Actions Secret `CLAB_UPDATE_PRIVATE_KEY`，不要重新生成密钥。客户端的更新清单签名和 Windows 程序签名分开管理。
 
-应用内更新走「只替换 `resources/app.asar`」，资产由同一套脚本生成，本地与
-`.github/workflows/release-update.yml` 的产物一致：
+差分更新只替换 `resources/app.asar` 和有变动的 `resources/app.asar.unpacked`。包外快照按目录逐层排序写入相对路径与文件字节，忽略时间戳。两部分各自使用相同的分块差分和 Brotli 压缩流程。CI 在签名前用 `scripts/update-bases.ts` 从最近 6 个可信正式版获取主程序和去重后的包外快照，核对签名与摘要。旧版 v2 只有目录指纹，0.2.2 客户端必须包外文件一致才能通过 v2 升级。
+
+v4 的 `assets.full` 是本次构建的 `Clab-<版本>-x64-setup.exe`。客户端核对签名、版号、文件名、HTTPS 地址、大小和 SHA-512，只有在无可用差分时才自动下载。用户确认重启后再核验文件和任务状态，启动安装程序并传入 `--clab-update --force-run`。安装程序识别唯一的已注册版本后静默覆盖，保留原目录、快捷方式和旧版留在 `.tmp` 的工作文件。普通网络中断可续传，验证失败禁止回退。v1 至 v3 的 `assets.full` 仍是 ZIP，仅供兼容。
+
+本地复现时使用与 `.github/workflows/release-update.yml` 相同的脚本。
 
 ```bash
 npm run build && npm run build:electron
-node scripts/build-installer.mjs --dir                        # 产出 release/win-unpacked/
+node scripts/build-installer.mjs --win nsis --x64 --keep-unpacked --publish never
 npm run update:build -- --notes-file release-notes.md
 ```
 
-产物在 `release/update/`：`app-<版本>.asar`、`Clab-<版本>-x64-full.zip`、
-已签名的 `latest.json`。CI 把清单签名私钥放在 Secret `CLAB_UPDATE_PRIVATE_KEY`
+产物在 `release/update/`，包括 `app-<版本>.asar`、`Clab-<版本>-x64-full.zip`、四份清单、`*.asar.br`、`*.unpacked.br` 和比各自压缩包小的 `*.delta.br`。EXE 位于 `release/`，也可以通过 `--installer` 指定同版安装程序的路径。运行 `node --import tsx scripts/verify-unpacked-update.ts` 验证签名、下载选择、替换和回滚。CI 把清单签名私钥放在 Secret `CLAB_UPDATE_PRIVATE_KEY`
 （base64 PKCS#8）。本地复现时只在签名进程中临时提供同名变量，私钥不要写入仓库。签名后用客户端公钥验签，失败则不上传。运行 `npm run verify:a171-update` 验证协议，构建后运行 `npm run verify:update-notice` 检查侧栏、更新详情和手动下载流程。
 
 ### 更新状态文件的生命周期与清理口径
 
-一次更新在系统 temp 的 `clab-update/` 与 `resources/` 下最多留下这些文件：
+Windows 安装器通过 `patches/app-builder-lib+26.15.3.patch` 接入 `build/clab-staging.nsh`。构建时使用 `scripts/build-installer.mjs`，锁定 Nsis7z 支持的 BCJ 过滤器。安装器在目标目录旁创建独立临时目录，解压核对后才启动旧版卸载器。仅为本次安装进程及其卸载子进程设置 TMP 和 TEMP，安装结束时恢复，不额外缓存安装 EXE。
+
+应用内更新使用安装盘上的暂存目录。系统临时目录同盘且在安装目录外时复用其中的 `clab-update/`，跨盘时使用安装目录旁的 `<安装目录>.clab-update-<用户标识>`。旧版启动的交换程序仍从原目录读取健康回执。一次更新在暂存目录与 `resources/` 下最多留下这些文件：
 
 | 文件 | 何时出现 | 谁写 | 何时必须消失 |
 | --- | --- | --- | --- |
 | `<asset>.download` / `.part` | 下载中 / 下载完成 | 主进程 | 交接成功、交接失败、重新下载、用户忽略 |
+| `clab-setup-<UUID>.exe` | 安装程序二次校验后 | 主进程 | 下次启动核对版本后清理，仍被占用时下次更新重试 |
 | `apply-job.json`、`update-swap.cjs` | 点「退出并重启」时 | 主进程 | helper 结束（成功 / 失败 / 回滚） |
 | `app.asar.bak` | 旧 asar 被换下时 | helper | 健康确认、自动回滚、失败还原、用户忽略 |
+| `app.asar.unpacked.new-*`、`app.asar.unpacked.bak` | 在安装盘校验新目录并备份原目录时 | helper | 健康确认或恢复成功后清理。恢复受阻时保留备份 |
 | `health.json` | 新版本窗口加载成功 | 主进程 `confirmHealthy()` | helper 读到后自删；下次启动兜底清理 |
 | `apply-state.json` | 每次交接 | helper / 主进程 | 成功即删；失败记录在「当前版本 ≥ 记录版本」时删；用户点「忽略」时删 |
 

@@ -34,6 +34,7 @@ interface ToolResult {
 const TOOLS = [
   {
     name: 'extensions_changes',
+    annotations: { readOnlyHint: true },
     description:
       '查看本机 Agent 扩展（技能与 MCP）和 Clab 库之间的差异。只读，不会修改文件或库。' +
       'new / updated 可以直接同步；conflict 表示 Clab 里的副本有本地编辑，绝不能覆盖；' +
@@ -74,6 +75,7 @@ const TOOLS = [
   },
   {
     name: 'agents_list',
+    annotations: { readOnlyHint: true },
     description: '列出 Clab 中可发起对话的 Agent，以及它们当前的可用状态。',
     inputSchema: {
       type: 'object',
@@ -83,6 +85,7 @@ const TOOLS = [
   },
   {
     name: 'sessions_list',
+    annotations: { readOnlyHint: true },
     description: '列出 Clab 最近的会话，包含绑定的 Agent、工作目录、消息数以及是否正在运行。',
     inputSchema: {
       type: 'object',
@@ -113,6 +116,7 @@ const TOOLS = [
   },
   {
     name: 'session_result',
+    annotations: { readOnlyHint: true },
     description:
       '读取指定会话的最新运行状态（running、lastRunStatus）和最新一条助手回复正文（reply.text 与错误块 errors）。' +
       '用 sessions_create 派发任务后调本工具收回结果；传 waitSeconds（0-20 秒）可最多等待当前回合结束后再返回。' +

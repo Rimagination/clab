@@ -110,6 +110,10 @@ const ANSWER = [
   '',
   '![期刊排版](sample (1).png)',
   '',
+  '![授权二维码](C:/Users/Test/AppData/Local/Temp/rag-feishu-test/auth-qr.png)',
+  '',
+  '二维码文件：`C:\\Users\\Test\\AppData\\Local\\Temp\\rag-feishu-test\\auth-qr.png`',
+  '',
   '1. **另见 *Nature***',
   '2. ***Heliyon*（Elsevier，2024-06）**',
   '',
@@ -247,9 +251,13 @@ async function newPage(browser, opts = {}) {
     const url = route.request().url();
     const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
     if (url.includes('/api/runs/active')) return json({ runs: [] });
-    if (url.includes('/api/chat/image?')) return route.fulfill({
-      contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="45"><text x="8" y="26" font-style="italic">Heliyon</text></svg>',
-    });
+    if (url.includes('/api/chat/image?')) {
+      const source = new URL(url).searchParams.get('source') || '';
+      const [width, height] = source.endsWith('auth-qr.png') ? [800, 800]
+        : source === 'wide.png' ? [1600, 800] : source === 'tall.png' ? [600, 2400] : [120, 45];
+      return route.fulfill({ contentType: 'image/svg+xml',
+        body: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="#eee"/><text x="8" y="26" font-style="italic">Heliyon</text></svg>` });
+    }
     if (url.includes('/api/verify/results?')) return json({ verifications: [], reviewableMessageIds: ['m2'],
       reviewRounds: [{ id: 'm2', roundId: 'sample' }] });
     if (url.endsWith('/turn-records/edits/sample')) return json({ partial: false, files: [
@@ -310,6 +318,7 @@ const INLINE_LINKS = `(() => {
         const svg = a.querySelector('svg');
         out.push({
           href: a.getAttribute('href'),
+          file: a.getAttribute('data-clab-file'),
           url: a.getAttribute('data-clab-url'),
           blocked: a.hasAttribute('data-clab-link-blocked'),
           ext: a.hasAttribute('data-clab-extlink'),
@@ -330,6 +339,25 @@ const INLINE_LINKS = `(() => {
   return out;
 })()`;
 
+async function checkPreview(image, label) {
+  await image.scrollIntoViewIfNeeded();
+  const result = await image.evaluate(async img => {
+    await img.decode();
+    const box = img.getBoundingClientRect();
+    const frame = img.closest('button').getBoundingClientRect();
+    const column = img.closest('figure').getBoundingClientRect();
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+    const scale = Math.min(1, (column.width - 2) / img.naturalWidth, 10 * rem / img.naturalHeight);
+    return {
+      width: box.width, height: box.height,
+      fits: Math.abs(box.width - img.naturalWidth * scale) <= 1 && Math.abs(box.height - img.naturalHeight * scale) <= 1,
+      aligned: Math.abs(frame.left - column.left) <= 1 && Math.abs(frame.width - box.width - 2) <= 1 &&
+        Math.abs(frame.height - box.height - 2) <= 1 && frame.right <= column.right + 1,
+    };
+  });
+  ok(result.fits && result.aligned, label + '等比完整显示，边框紧贴图片并靠左', JSON.stringify(result));
+}
+
 let browser = null;
 try {
   await mkdir(OUT, { recursive: true });
@@ -344,6 +372,7 @@ try {
   console.log('\n[1] 分级渲染：链接卡 / 证据块 / 代码改动卡 / 推测标签');
   {
     const { ctx, page, pageErrors } = await newPage(browser);
+    await page.route('**/api/chat/image?*auth-qr.png*', route => route.fulfill({ status: 404, body: 'missing' }), { times: 1 });
     await openChat(page);
 
     ok((await page.locator('[data-answer-markdown]').count()) > 0, '答案容器已渲染');
@@ -388,9 +417,30 @@ try {
     ]), '粗体开头和结尾的期刊名显示为斜体，正文不残留星号', JSON.stringify(titles));
     await journals.screenshot({ path: join(OUT, 'a174-journals.png') });
     const figure = page.locator('[data-answer-markdown] .tc-answer-figure img[alt="期刊排版"]');
+    await figure.scrollIntoViewIfNeeded();
     await figure.evaluate(img => img.decode());
-    ok(await figure.evaluate(img => Math.abs(img.clientWidth - img.closest('figure').clientWidth) <= 2 &&
-      Math.abs(img.clientHeight - img.clientWidth * img.naturalHeight / img.naturalWidth) < 1), '单张截图占据正文列宽且保持原始比例');
+    ok(await figure.evaluate(img => img.clientWidth === img.naturalWidth && img.clientHeight === img.naturalHeight),
+      '小图保持原始尺寸');
+    const unavailable = page.locator('.tc-answer-figure-state').filter({ hasText: '当前会话无法读取' });
+    ok((await unavailable.innerText({ timeout: 8000 })).includes('拖入输入框'), '本地图片读取失败时告诉用户如何继续');
+    await unavailable.getByRole('button', { name: '重试' }).click();
+    const qr = page.locator('.tc-answer-figure img[alt="授权二维码"]');
+    await qr.evaluate(img => img.decode());
+    await checkPreview(qr, '方图');
+    const pathLink = page.locator('a[data-clab-file]').filter({ hasText: 'auth-qr.png' });
+    ok(await qr.count() === 1 && await pathLink.count() === 1 && !await page.locator('[data-answer-document-card][data-format="PNG"]').count(),
+      '嵌入图与反引号中的 Windows 路径保留一张图和一个行内入口，不追加图片文件卡');
+    await pathLink.click({ timeout: 5000 });
+    const enlarged = page.locator('.tc-chat-image-preview img').last();
+    ok(await enlarged.evaluate(async img => { await img.decode(); return img.naturalWidth === 800; }),
+      '反引号中的图片路径可打开原图');
+    await page.keyboard.press('Escape');
+    await enlarged.waitFor({ state: 'detached' });
+    await qr.click();
+    ok(await enlarged.evaluate(async img => { await img.decode(); return img.naturalWidth === 800 && img.clientWidth > 160; }),
+      '缩略图点开后显示原图');
+    await page.keyboard.press('Escape');
+    await enlarged.waitFor({ state: 'detached' });
     const edits = page.locator('[data-turn-edits="m2"]');
     await edits.waitFor();
     ok((await edits.locator('[data-edit-file]').count()) === 2 && /\+63\s*-8/.test(await edits.innerText()),
@@ -627,7 +677,11 @@ try {
     ok(!guess.hasMarker, '原文里的 [推测] 标记已被标签替换');
 
     // —— 行内链接：安全与样式
-    const links = await page.evaluate(INLINE_LINKS);
+    const anchors = await page.evaluate(INLINE_LINKS);
+    const files = anchors.filter(l => l.file !== null);
+    ok(files.length === 1 && files[0].href === '#clab-file-0-png' && files[0].file === '0' && !files[0].ext && !files[0].url,
+      '本地路径只使用对应的文件索引，不暴露文件地址或触发外链处理');
+    const links = anchors.filter(l => l.file === null);
     ok(links.length >= 2, '段落里的行内链接被装饰', `${links.length} 个 <a>`);
     ok(links.every(l => !l.href || /^https?:\/\//i.test(l.href)), '没有 javascript:/data: 之类的 href');
     ok(links.every(l => l.href === null || l.ext), '所有 http(s) 链接都打了 data-clab-extlink');
@@ -750,6 +804,68 @@ try {
       '触屏上无需悬停即可使用表格工具');
     await expand.tap();
     ok(await card.getByRole('dialog').isVisible(), '触屏可点开放大的表格');
+    await ctx.close();
+  }
+
+  {
+    const { ctx, page } = await newPage(browser);
+    const content = [
+      '![横图](wide.png)', '![长截图](tall.png)',
+      '![左图](auth-qr.png) ![右图](wide.png)',
+      '![一](auth-qr.png)\n![二](auth-qr.png)\n![三](auth-qr.png)',
+      '| 原稿 | 定稿 |\n| --- | --- |\n| ![一](auth-qr.png) | ![二](wide.png) |',
+      '| A | B | C | D | E |\n| --- | --- | --- | --- | --- |\n| ![一](tall.png) | ![二](wide.png) | ![三](wide.png) | ![四](wide.png) | ![五](wide.png) |',
+    ].join('\n\n');
+    await page.route('**/api/sessions/s1*', route => route.fulfill({ json: {
+      session: SESSIONS[0], messages: [MESSAGES[0], { ...MESSAGES[1], content, blocks: [{ type: 'text', text: content, state: 'done' }] }],
+    } }));
+    await openChat(page);
+    for (const [width, height] of [[1280, 760], [540, 460]]) {
+      await page.setViewportSize({ width, height });
+      for (const label of ['横图', '长截图']) {
+        await checkPreview(page.locator(`.tc-answer-figure img[alt="${label}"]`), width + 'px ' + label);
+      }
+      const pair = page.locator('[data-image-layout="row"]').first();
+      await pair.scrollIntoViewIfNeeded();
+      await pair.locator('img').nth(1).waitFor();
+      const [left, right] = await pair.locator('img').evaluateAll(async images => {
+        await Promise.all(images.map(img => img.decode()));
+        return images.map(img => img.closest('button').getBoundingClientRect().toJSON());
+      });
+      const column = await pair.boundingBox();
+      const wraps = column.width < left.width + 12 + right.width;
+      ok(Math.abs(left.height - right.height) < 1 && left.width < right.width &&
+        (wraps ? Math.abs(right.top - left.bottom - 12) < 1 && right.left === left.left
+          : right.top === left.top && Math.abs(right.left - left.right - 12) < 1),
+        width + 'px 双图保留各自比例和 12px 间距', wraps ? '换行' : '并排');
+      if (width === 1280) {
+        await pair.locator('img').first().click();
+        const full = page.locator('.tc-chat-image-preview img').last();
+        await full.evaluate(img => img.decode());
+        await page.keyboard.press('ArrowRight');
+        await page.waitForFunction(() => Array.from(document.querySelectorAll('.tc-chat-image-preview img'))
+          .some(img => img.naturalWidth === 1600), undefined, { timeout: 5000 });
+        await page.keyboard.press('Escape');
+        await full.waitFor({ state: 'detached' });
+        ok(true, '从第一张切换到第二张原图并退出');
+      }
+      const three = page.locator('[data-image-layout="row"]').nth(1);
+      await three.scrollIntoViewIfNeeded();
+      await three.locator('img').nth(2).waitFor();
+      ok(await three.locator('img').count() === 3, '同段换行的三图共用一个图集');
+      for (const [mode, count, max] of [['regular', 2, 200], ['compact', 5, 256]]) {
+        const grid = page.locator('[data-image-layout="' + mode + '"]');
+        await grid.scrollIntoViewIfNeeded();
+        await grid.locator('img').nth(count - 1).waitFor();
+        ok(await grid.locator('.tc-chat-image-heading').count() === count &&
+          await grid.evaluate(async (el, max) => {
+            const images = [...el.querySelectorAll('img')];
+            await Promise.all(images.map(img => img.decode()));
+            return el.scrollWidth <= el.clientWidth + 1 && images.every(img =>
+              img.clientHeight <= max && Math.abs(img.clientHeight - img.clientWidth * img.naturalHeight / img.naturalWidth) <= 2);
+          }, max), width + 'px ' + count + ' 列图片表格保留标题和比例，窄窗无溢出');
+      }
+    }
     await ctx.close();
   }
 

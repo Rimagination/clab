@@ -1,13 +1,13 @@
-import { useState, useEffect, useLayoutEffect, useCallback, type CSSProperties, type ReactNode } from 'react';
+import { useRef, useState, useEffect, useLayoutEffect, useCallback, type CSSProperties, type ReactNode } from 'react';
 import { SettingsNavigation, sections, type SettingsSectionKey } from './SettingsNavigation';
 import { desktopMonitor } from '../monitor/bridge';
 import type { StartupMode, MonitorPreferences, MinimizeBehavior } from '../../shared/desktop-monitor';
-import { WorkspaceSettings, type WorkspaceSettingsProps } from './WorkspaceSettings';
+import { WorkspaceSettings } from './WorkspaceSettings';
 import { TeamLab } from './TeamLab';
 import { bootPref, pushPrefs, modifierRequiredForSend, saveSendWithModifier } from '../prefs';
 import './settings-page.css';
 import { useSearchParams } from 'react-router-dom';
-import { useOverflowY } from '../hooks/useOverflowY';
+import { PageScroll } from './PageShell';
 import { emitEnvChanged } from '../lib/credentialEvents';
 import { 
   Input, 
@@ -69,8 +69,9 @@ import {
 import { api } from '../api';
 import { ACCENT_PRESET_OPTIONS, useAccentPreset } from '../accentPreset';
 
-interface SettingsPageProps extends WorkspaceSettingsProps {
+interface SettingsPageProps {
   sessions: Session[];
+  scheduleSettings: ReactNode;
   archivedChats: ReactNode;
   registeredAgents: RegisteredAgent[];
   hiddenAgents: RegisteredAgent[];
@@ -188,7 +189,7 @@ function GroupDivider() {
 }
 
 export function SettingsPage({
-  sessions, onSchedules, archivedChats,
+  sessions, scheduleSettings, archivedChats,
   registeredAgents,
   hiddenAgents,
   onViewAgent,
@@ -222,7 +223,7 @@ export function SettingsPage({
       setSettingsParams({ section: 'models' });
     else if (key === 'providers' && selector === '[data-agent-sources]') setSettingsParams({ section: 'providers', sources: '1' });
     else if (key !== section || settingsParams.size > 1 || raw === 'image' || nativeModels) setSettingsParams(key === 'profile' ? {} : { section: key });
-    else if (!selector) panelScrollEl?.scrollTo(0, 0);
+    else if (!selector) panelScrollRef.current?.scrollTo(0, 0);
   };
   // 登录状态
   const [loginStatus, setLoginStatus] = useState<LoginStatus>({
@@ -230,22 +231,7 @@ export function SettingsPage({
     checking: true,
   });
 
-  /**
-   * A137：右侧内容区装不下时底边渐隐。
-   *
-   * 这不是新需求，是 DESIGN-SYSTEM §4 的 A134 硬规矩：**任何会被容器裁切的内容区
-   * 都必须给出「还有更多」的信号** —— Windows 的 overlay 滚动条静止时完全不画，
-   * 用户看到的不是「可以往下滚」，而是一行被硬切在字中间的文字。
-   *
-   * 触发点：A137 把自建厂商表单的输入框从 24 升到 32，内容高了约 32px，
-   * 登录配置分区的 API Key 那一行正好被弹窗底边切断（截图实证）。
-   * 之前 24px 时刚好卡在边缘，所以这个问题一直没被发现。
-   */
-  const {
-    ref: panelScrollRef,
-    el: panelScrollEl,
-    overflowing: panelOverflowing,
-  } = useOverflowY<HTMLDivElement>();
+  const panelScrollRef = useRef<HTMLDivElement | null>(null);
   
   // 环境变量配置
   const [showEnvConfig, setShowEnvConfig] = useState(false);
@@ -358,11 +344,12 @@ export function SettingsPage({
   }, [credentialTarget]);
 
   useLayoutEffect(() => {
-    if (panelScrollEl) panelScrollEl.scrollTop = 0;
-  }, [section, nativeModels, panelScrollEl]);
+    if (panelScrollRef.current) panelScrollRef.current.scrollTop = 0;
+  }, [section, nativeModels]);
 
   // A search hit can be inside a disclosure, or arrive after an async settings request.
   useEffect(() => {
+    const panelScrollEl = panelScrollRef.current;
     if (!panelScrollEl || !target) return;
     if (section !== target.section) { setTarget(undefined); return; }
     const reveal = () => {
@@ -394,7 +381,7 @@ export function SettingsPage({
     const observer = new MutationObserver(() => { if (reveal()) observer.disconnect(); });
     observer.observe(panelScrollEl, { childList: true, subtree: true, attributeFilter: ['hidden'] });
     return () => observer.disconnect();
-  }, [panelScrollEl, section, target]);
+  }, [section, target]);
 
 
   const workbuddyContent = section === 'login' && (
@@ -635,11 +622,11 @@ export function SettingsPage({
     <div className="settings-shell">
       <SettingsNavigation current={section} onSelect={setSection} onClose={onClose} onBack={onBack} />
       <div className="settings-content">
+        {section === 'schedules' ? scheduleSettings : <>
         <header className="settings-heading">
           <h2 id="settings-heading">{t(current.label)}</h2>
         </header>
-        <div ref={panelScrollRef} className="settings-scroll tc-scroll-fade"
-          role="region" aria-labelledby="settings-heading" data-fade={panelOverflowing ? '1' : undefined}>
+        <PageScroll scrollRef={panelScrollRef} className="settings-scroll" role="region" aria-labelledby="settings-heading">
           <div className="settings-body" data-settings-panel={section}>
         {section === 'login' && (
           <div className="settings-purpose">
@@ -695,7 +682,7 @@ export function SettingsPage({
           <PromptSuggestionSetting />
           <PureModeSetting />
         </>}
-        {section === 'workspace' && <WorkspaceSettings onSchedules={onSchedules} />}
+        {section === 'workspace' && <WorkspaceSettings />}
         {section === 'archived' && archivedChats}
         {section === 'memory' && <MemoryPanel />}
         {section === 'knowledge' && <KbSettingsPanel />}
@@ -813,7 +800,8 @@ export function SettingsPage({
 
         {section === 'about' && <AboutPanel />}
           </div>
-        </div>
+        </PageScroll>
+        </>}
       </div>
     </div>
   );

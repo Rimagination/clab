@@ -1,3 +1,4 @@
+import { SearchField } from './SearchField';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, ChevronLeft, ChevronRight, KeyRound, Plus, Search, Ticket, UserRound } from 'lucide-react';
 import { useTranslation } from '../i18n';
@@ -16,7 +17,9 @@ const pageSize = 24;
 const normalize = (value: string) => value.toLowerCase().replace(/[\s_.-]+/g, '');
 const initial = (p: ServiceBrand) => (p.name.match(/^[a-z]/i)?.[0] ?? p.id.match(/^[a-z]/i)?.[0] ?? '#').toUpperCase();
 
-export function ServicePicker({ catalog, onCancel, onSaved, onLogin }: {
+export function ServicePicker({ catalog, onCancel, onSaved, onLogin, forAgent, beforeCatalog }: {
+  beforeCatalog?: React.ReactNode;
+  forAgent?: import('../../shared/shared-providers').SharedAgent;
   catalog: ServiceBrand[];
   onCancel: () => void;
   onSaved: (provider: ProviderView) => void;
@@ -47,13 +50,13 @@ export function ServicePicker({ catalog, onCancel, onSaved, onLogin }: {
       ...p.methods.flatMap(m => [m.key, m.label, m.plan && t('service.plans'), ...m.routes.map(r => r.baseUrl)])]
       .filter(Boolean).join('|'));
     return terms.every(term => haystack.includes(term));
-  }) : popularServices.map(id => catalog.find(p => p.id === id)!);
+  }) : popularServices.flatMap(id => catalog.filter(p => p.id === id));
   const rows = matches.slice(page * pageSize, (page + 1) * pageSize);
   const pages = Math.ceil(matches.length / pageSize);
   const letters = [...new Set(sorted.map(initial))];
 
   useLayoutEffect(() => {
-    const scroll = root.current?.closest('.settings-scroll');
+    const scroll = root.current?.closest('.settings-scroll, .clab-feature-body');
     if (scroll) scroll.scrollTop = provider ? 0 : savedScroll.current;
     if (!provider) {
       lastButton.current?.focus({ preventScroll: true });
@@ -64,7 +67,7 @@ export function ServicePicker({ catalog, onCancel, onSaved, onLogin }: {
 
   function choose(button: HTMLButtonElement, p?: ServiceBrand) {
     lastButton.current = button;
-    savedScroll.current = root.current?.closest('.settings-scroll')?.scrollTop ?? 0;
+    savedScroll.current = root.current?.closest('.settings-scroll, .clab-feature-body')?.scrollTop ?? 0;
     setProvider(p?.id ?? 'custom');
     setMethodKey(p?.methods.length === 1 ? p.methods[0].key : '');
   }
@@ -93,13 +96,11 @@ export function ServicePicker({ catalog, onCancel, onSaved, onLogin }: {
       </h3>
     </div>
     {!provider && <>
+      {!more && beforeCatalog}
       {more ? <div className="ms-inline ms-directory-tools">
-        <label className="ms-brand-search ms-grow">
-          <Search size={16} aria-hidden="true" />
-          <input type="search" className="tc-input" value={query} autoFocus
-            onChange={e => { setQuery(e.target.value); setLetter(''); setPage(0); }}
-            aria-label={t('service.searchProviders')} placeholder={t('service.searchProviders')} />
-        </label>
+        <SearchField className="ms-brand-search ms-grow" type="search" autoFocus
+          value={query} label={t('service.searchProviders')}
+          onChange={value => { setQuery(value); setLetter(''); setPage(0); }} />
         <EnumSelect label={t('service.initial')} value={letter} align="end"
           onChange={value => { setLetter(value); setPage(0); }}
           options={[{ value: '', label: t('service.allLetters') }, ...letters.map(value => ({ value, label: value }))]} />
@@ -111,7 +112,7 @@ export function ServicePicker({ catalog, onCancel, onSaved, onLogin }: {
         </button>
       </div>}
       <div className="ms-brands">
-        {rows.map(p => <button type="button" key={p.id} data-service-brand={p.id} className="ms-choice"
+        {rows.map(p => <button type="button" key={p.id} data-service-brand={p.id} className="tc-list-item ms-choice"
           onClick={e => choose(e.currentTarget, p)}>
           <ServiceLogo brand={p} />
           <span className="ms-grow"><strong>{p.name}</strong><span className="ms-sub">
@@ -121,10 +122,10 @@ export function ServicePicker({ catalog, onCancel, onSaved, onLogin }: {
         </button>)}
       </div>
       {pages > 1 && <div className="ms-inline ms-pages">
-        <button type="button" className="tc-icon-btn" aria-label={t('service.prevPage')} disabled={!page}
+        <button type="button" className="tc-icon-btn" aria-label={t('service.prevPage')} title={t('service.prevPage')} disabled={!page}
           onClick={() => setPage(page - 1)}><ChevronLeft size={16} /></button>
         <span className="tc-hint" aria-live="polite">{page + 1} / {pages}</span>
-        <button type="button" className="tc-icon-btn" aria-label={t('service.nextPage')} disabled={page + 1 === pages}
+        <button type="button" className="tc-icon-btn" aria-label={t('service.nextPage')} title={t('service.nextPage')} disabled={page + 1 === pages}
           onClick={() => setPage(page + 1)}><ChevronRight size={16} /></button>
       </div>}
       {!matches.length && <p className="tc-hint" role="status">{t('service.noBrand')}</p>}
@@ -159,7 +160,7 @@ export function ServicePicker({ catalog, onCancel, onSaved, onLogin }: {
         })}
       </div>
     </>}
-    {isForm && <SharedServiceEditor key={methodKey || 'custom'} brand={brand} method={method} affected=""
+    {isForm && <SharedServiceEditor key={methodKey || 'custom'} brand={brand} method={method} affected="" forAgent={forAgent}
       onCancel={onCancel} onSaved={onSaved} onBusy={setBusy} />}
   </div>;
 }

@@ -21,7 +21,7 @@
  *                         blocked 的 = `sealed`（含敏感内容，不注入）。
  *   [8] 删除即离开    —— 删当前项 → URL 回到 /extensions，右侧不停在幽灵详情。
  *   [9] 差异检测      —— A168/P4：外部新装 → 摘要 + 审阅弹窗 → 默认勾选 / 取消部分勾选
- *                        后同步所选 → 冲突与源消失进入「需要你决定」且只给查看 →
+ *                        后同步所选 → 冲突与未找到来源进入「需要你决定」并可逐项处理 →
  *                        「交给助理处理」进入助理会话并发出提示词（拦截 /api/chat，不调用真实模型）；
  *                        助理正在运行时先等当前回答结束再发，不打断；刷新后不重发未发送的交接。
  *
@@ -782,7 +782,7 @@ try {
       await page.waitForSelector('[data-ext-row="skill:delta"]', { state: 'visible', timeout: 25000 });
       ok(await page.locator('[data-ext-row="skill:delta"]').isVisible(), '列表里出现了 delta');
 
-      /* 冲突 + 源消失：都进入「需要你决定」，只给查看，不给勾选/同步 */
+      /* 冲突 + 源消失：都进入「需要你决定」，不给勾选/同步 */
       await fetch(`${base}/api/extensions/skill/alpha`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -802,7 +802,7 @@ try {
       );
       ok(
         (await page.getAttribute('[data-ext-drift-row="skill:leaky"]', 'data-ext-drift-state')) === 'gone',
-        'leaky 显示为「源已消失」'
+        'leaky 未找到来源'
       );
       ok(
         (await page.locator('[data-ext-drift-safe-list]').count()) === 0,
@@ -825,7 +825,7 @@ try {
       ok(
         await page.locator('[data-ext-drift-open="skill:alpha"]').isVisible() &&
           await page.locator('[data-ext-drift-open="skill:leaky"]').isVisible(),
-        '冲突与源消失都只提供「查看」'
+        '冲突与未找到来源都可查看'
       );
       const alphaAfter = await json(await fetch(`${base}/api/extensions/skill/alpha`));
       ok(alphaAfter.item?.body === '# 我又改了一次\n', '本地正文没有被差异检测动过', alphaAfter.item?.body);
@@ -967,6 +967,33 @@ try {
       ok(reloadRequests.length === 1, '刷新后不重发未发送的交接内容', `requests=${reloadRequests.length}`);
       releaseReload();
       await page.unroute('**/api/chat');
+
+      await page.goto(base + '/extensions');
+      await openDrift();
+      const reviewDialog = page.locator('[data-ext-drift-dialog]');
+      const staleRow = reviewDialog.locator('[data-ext-drift-row="skill:leaky"]');
+      ok((await staleRow.innerText()).includes('Codex') && (await staleRow.innerText()).includes('未找到来源') &&
+        !(await reviewDialog.getByRole('button', { name: '完成', exact: true }).count()), '展示原来源，尚有未处理项时不显示完成');
+      await reviewDialog.getByRole('button', { name: '稍后处理' }).click();
+      await openDrift();
+      ok(!await reviewDialog.locator('[data-ext-drift-remove="skill:alpha"]').count(), '冲突不能直接移除');
+      await reviewDialog.locator('[data-ext-drift-keep="skill:alpha"]').click();
+      await reviewDialog.locator('[data-ext-drift-row="skill:alpha"]').waitFor({ state: 'detached' });
+      await page.reload();
+      await openDrift();
+      ok((await page.getAttribute('[data-ext-drift]', 'data-ext-drift-total')) === '1', '保留副本后刷新只剩未处理项');
+      await staleRow.locator('[data-ext-drift-remove]').click();
+      await page.getByRole('button', { name: '取消', exact: true }).last().click();
+      ok(await staleRow.isVisible(), '取消确认后未移除');
+      await staleRow.locator('[data-ext-drift-remove]').click();
+      await page.getByRole('button', { name: '确认移除', exact: true }).click();
+      await staleRow.waitFor({ state: 'detached' });
+      await reviewDialog.getByRole('button', { name: '完成', exact: true }).click();
+      await page.reload();
+      await page.waitForSelector('[data-ext-row="skill:alpha"]');
+      const finalDrift = await json(await fetch(base + '/api/extensions/drift'));
+      ok(!finalDrift.counts.total && !await page.locator('[data-ext-drift]').count() &&
+        (await fetch(base + '/api/extensions/skill/leaky')).status === 404, '确认后副本移除，重开页面仍无待处理项');
 
       console.log('\n[10] 对比来源与原生技能同步');
       const targetDir = path.join(FAKE_HOME, '.zcode/skills');

@@ -11,7 +11,21 @@
  */
 
 import { existsSync, readdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
+import { createHash } from 'node:crypto';
+
+/** Keep downloads outside the installation tree, which the EXE upgrade removes. */
+export function windowsUpdateDir(exe: string, temp: string): string {
+  const install = win32.dirname(exe);
+  const relative = win32.relative(install, temp);
+  if (win32.parse(install).root.toLowerCase() === win32.parse(temp).root.toLowerCase()
+      && (relative === '..' || relative.startsWith('..\\'))) {
+    return win32.join(temp, 'clab-update');
+  }
+  // Separate accounts sharing one installation, without embedding the profile path.
+  const scope = createHash('sha256').update(temp.toLowerCase()).digest('hex').slice(0, 16);
+  return `${install}.clab-update-${scope}`;
+}
 
 /**
  * 暂存目录里算「更新资产」的文件后缀。
@@ -36,7 +50,7 @@ export const APPLY_ARTIFACT_FILES = [
 ] as const;
 
 export interface ApplyArtifactScope {
-  /** 系统 temp 下的 `clab-update/` */
+  /** 安装盘上的更新暂存目录 */
   stagingDir: string;
   /** `<resources>/app.asar.bak` —— 不在暂存目录里，必须显式传 */
   backupPath?: string;

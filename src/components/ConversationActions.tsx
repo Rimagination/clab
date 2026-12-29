@@ -271,7 +271,7 @@ export function ConversationActions({
         onSelect: () => { openOrganizer(id); } }] : []),
       { key: 'forward', label: t('chat.handoff'), icon: <Forward size={14} />, divider: true, disabled: !hasHistory,
         onSelect: () => onForward(id) },
-      { key: 'fork', label: t('chat.actions.fork'), icon: <GitFork size={14} />, divider: true, disabled: !hasHistory,
+      { key: 'fork', label: t('chat.action.branch'), icon: <GitFork size={14} />, divider: true, disabled: !hasHistory,
         children: [{ key: 'fork-full', label: t('chat.actions.forkFull'), onSelect: () => onFork(id) }] },
       { key: 'share', label: t('chat.actions.share'), icon: <Share2 size={14} />, divider: true, disabled: !hasHistory,
         children: [
@@ -296,7 +296,7 @@ export function ConversationActions({
       { key: 'archive', label: archivedAt ? t('chat.actions.restore') : t('chat.actions.archive'), divider: true, disabled: !canChange,
         icon: archivedAt ? <ArchiveRestore size={14} /> : <Archive size={14} />,
         shortcut: archivedAt ? undefined : isMac ? '⌘⇧A' : 'Ctrl+Shift+A', onSelect: () => onArchive(id, !archivedAt) },
-      { key: 'delete', label: t('chat.actions.deletePermanently'), icon: <Trash2 size={14} />, danger: true, disabled: !canChange,
+      { key: 'delete', label: t(group ? 'chat.actions.deleteGroup' : 'chat.actions.deletePermanently'), icon: <Trash2 size={14} />, danger: true, disabled: !canChange,
         onSelect: () => setPrompt({ id, kind: 'delete' }) },
     ];
   };
@@ -306,6 +306,7 @@ export function ConversationActions({
   const displayName = getAgent(agentId)?.name || prompted?.title || '';
   const remark = agentId ? remarks[agentId] : prompted ? flags[prompted.id]?.remark : undefined;
   const promptTitle = prompt?.child?.title || prompt?.local?.title || prompted?.title || t('chat.history.untitled');
+  const deletingGroup = !prompt?.local && !prompt?.child && prompted?.kind === 'group';
   const hasPromptedConversation = !!(prompted || prompt?.local || prompt?.child);
   const menuItems = menu?.local ? localItems(menu.local) : record ? recordItems(record) : target ? itemsOf(target) : null;
 
@@ -333,12 +334,14 @@ export function ConversationActions({
       {hasPromptedConversation && prompt?.kind === 'delete' && <DeleteConversationDialog key={prompt.id}
         endpoint={prompt.child ? undefined : prompt.local ? `/api/library/conversations/${encodeURIComponent(prompt.id)}`
           : prompted?.kind === 'group' || prompted?.isLocal ? undefined : `/api/sessions/${encodeURIComponent(prompt.id)}`}
-        title={t(prompt.child ? 'chat.actions.deleteChild' : 'chat.actions.deleteTitle')}
-        confirmText={t(prompt.child ? 'chat.actions.deleteChild' : 'chat.actions.deletePermanently')}
+        title={t(prompt.child ? 'chat.actions.deleteChild' : deletingGroup ? 'chat.actions.deleteGroup' : 'chat.actions.deleteTitle')}
+        confirmText={t(prompt.child ? 'chat.actions.deleteChild' : deletingGroup ? 'chat.actions.deleteGroup'
+          : prompt.local ? 'chat.actions.deleteCopy' : 'chat.actions.deletePermanently')}
+        imported={!!prompt.local}
         detail={prompt.child ? t('chat.actions.deleteChildBody', { title: promptTitle }) : prompt.local ? t('chat.actions.deleteLocalBody', {
           title: promptTitle,
           source: getAgent(prompt.local.agent ?? undefined)?.name ?? prompt.local.agent ?? t('chat.actions.sourceAgent'),
-        }) : t('chat.actions.deleteBody', { title: promptTitle })}
+        }) : t(deletingGroup ? 'chat.actions.deleteGroupBody' : 'chat.actions.deleteBody', { title: promptTitle })}
         agentName={id => getAgent(id)?.name ?? id ?? t('chat.actions.sourceAgent')}
         onDelete={nativeTarget => prompt.child ? changeRecord(prompt.child, { remove: true })
           : prompt.local ? onDeleteLocal(prompt.id, nativeTarget) : onDelete(prompt.id, nativeTarget)} onClose={cancel} />}

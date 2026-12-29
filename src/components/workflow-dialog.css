@@ -38,7 +38,7 @@
   background: var(--tc-surface-chrome);
   color: inherit;
   font-family: ui-monospace, Consolas, monospace;
-  font-size: 13px;
+  font-size: var(--text-body);
   line-height: 1.6;
 }
 .workflow-editor:focus-visible { outline: 2px solid var(--td-brand-color); outline-offset: 1px; }

@@ -230,7 +230,7 @@ console.log('\n[2] 分区导航：只剩图标 + 标签');
   // ⚠️ 这张表与 verify-a28 的 NAV_LABELS 是同一份事实的两处拷贝 ——
   // 加分区时两处都要改，只改一处另一边必红（a28 那边已经这么错过一次）。
   const LABELS = {
-    profile: '常规', appearance: '外观', chat: '聊天与输入', workspace: '工作区', archived: '已归档会话',
+    profile: '常规', appearance: '外观', chat: '聊天与输入', workspace: '工作区', schedules: '定时任务', archived: '已归档会话',
     login: 'Agent 账号与模型', providers: '模型提供商',
     memory: '记忆', knowledge: '知识库', permission: '权限与审批',
     collab: '远程访问', channels: '微信与协作', labs: '实验室', about: '关于与隐私',

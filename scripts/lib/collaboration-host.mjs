@@ -1,4 +1,5 @@
 // Production routes and a disposable database. No real provider or SSH host.
+import './test-temp-root.cjs';
 import { mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';

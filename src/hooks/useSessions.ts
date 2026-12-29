@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Session, SessionSwitch, Message, PermissionMode } from '../types';
+import { readHandoffPreview } from '../../shared/session-context';
 import { api } from '../api';
 import { saveSessionPermission } from '../lib/session-permissions';
 import { restoreDraftSessions } from '../draftStorage';
@@ -13,6 +14,18 @@ const STORAGE_KEYS = {
 const JSON_REQUEST = { 'Content-Type': 'application/json' };
 type ConversationFields = Partial<Pick<Session, 'title' | 'sidebarSection' | 'cwd' | 'pinned'>>;
 type ConversationChange = { id: string; patch: Partial<Session> | null };
+
+function refreshedMessages(session: Session, messages: Message[], sameController: boolean) {
+  if (session.messages.some(m => m.isStreaming)) return session.messages;
+  // The assistant polls for remote updates. An unchanged reply still owns its
+  // one-use suggestion, which is intentionally absent from persisted messages.
+  const live = session.messages.at(-1);
+  const last = messages.at(-1);
+  if (sameController && live?.suggestionRunId && last?.id === live.id && last.role === live.role) {
+    return [...messages.slice(0, -1), { ...last, suggestionRunId: live.suggestionRunId }];
+  }
+  return messages;
+}
 
 async function sessionResult(response: Response) {
   const data = await response.json().catch(() => ({}));
@@ -40,6 +53,7 @@ function parseSessionSwitches(raw: unknown): SessionSwitch[] {
       fromModel: typeof row.fromModel === 'string' ? row.fromModel : '',
       toAgentId: typeof row.toAgentId === 'string' ? row.toAgentId : null,
       toModel: typeof row.toModel === 'string' ? row.toModel : '',
+      handoffPreview: readHandoffPreview(row.handoffPreview),
       handoffSummary: typeof row.handoffSummary === 'string' ? row.handoffSummary : undefined,
       createdAt: row.createdAt,
     }];
@@ -320,7 +334,8 @@ export function useSessions(discussionReady = false) {
                 ...s,
                 ...(assistant && { agentId: assistant.agent_id ?? undefined, model: assistant.model,
                   permissionMode: assistant.permission_mode ?? undefined, cwd: assistant.cwd ?? undefined }),
-                messages: s.messages.some(m => m.isStreaming) ? s.messages : messages,
+                messages: refreshedMessages(s, messages,
+                  !!assistant && assistant.agent_id === s.agentId && assistant.model === s.model),
                 switches,
                 messageCount: messages.length,
                 preview: undefined,

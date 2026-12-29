@@ -22,6 +22,9 @@ export function chatFileTarget(source: string) {
 
 export type ChatFileTarget = NonNullable<ReturnType<typeof chatFileTarget>>;
 
+/** The successful turn that produced a temporary HTML file and its local assets. */
+export type DeliveryWindow = { started: number; ended: number };
+
 export function chatFilePath(source: string) {
   return chatFileTarget(source)?.file;
 }

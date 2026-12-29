@@ -109,7 +109,7 @@
   margin: 0;
   /* B3：分区说明承担正文级解释，11px + placeholder 灰只有 4.74:1 且视觉上
      比 14px 正文明显「虚一档」。抬到 13px / caption 档（5.10:1 白底）。 */
-  font-size: 13px;
+  font-size: var(--text-body);
   line-height: 1.5;
   color: var(--tc-text-caption);
 }
@@ -442,7 +442,7 @@
 }
 
 @media (max-width: 360px) {
-  .chat-row {
+  header > .chat-row {
     gap: 6px;
     padding-inline: 10px;
   }

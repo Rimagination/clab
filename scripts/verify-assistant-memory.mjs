@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { assistantMemoryScope } from '../server/assistant-memory.ts';
-import { ensureAssistantSession, setAssistantSessionModel } from '../server/assistant-session.ts';
+import { assistantHistory, ensureAssistantSession, setAssistantSessionModel } from '../server/assistant-session.ts';
 import { registry } from '../server/agents/registry.ts';
-import { createSession, getMessagesBySession, getSession, updateSession } from '../server/db.ts';
+import { createMessage, createSession, deleteMessagesBySession, getMessagesBySession, getSession, updateSession } from '../server/db.ts';
+import { withoutNativeSession } from '../server/agents/types.ts';
 import { app } from '../server/index.ts';
 import { createMemory, getEvidence, getMemory, invalidateMemory } from '../server/memstore/store.ts';
 import { reserveScheduleStep, setScheduleReservation } from '../server/schedule-receipts.ts';
@@ -179,6 +180,110 @@ try {
   invalidateMemory(relevant.id, 'user');
   assert.deepEqual((await turn(assistant.id)).memories, []);
   console.log('Assistant memory verified across Codex, DeepSeek Harness, private background turns and session boundaries.');
+
+  const sid = assistant.id;
+  deleteMessagesBySession(sid);
+  let detach = false;
+  registry.stream = async function* (agentId, ctx) {
+    if (detach) ctx = withoutNativeSession(ctx);
+    calls.push({ agentId, ...ctx });
+    if (agentId !== 'doubao') yield { type: 'init', sessionId: ctx.sessionId, resumeToken: ctx.resumeToken || randomUUID() };
+    yield { type: 'text', content: 'CX-47 阻塞，等待核实。' };
+    yield { type: 'done' };
+  };
+  const ask = async text => {
+    await turn(sid, text);
+    assert.equal(calls.at(-1).sessionId, sid);
+    return calls.at(-1);
+  };
+  const change = async (agentId, model) => {
+    const { agent_id: expectedAgentId, model: expectedModel } = getSession(sid);
+    const result = await fetch(base + '/api/assistant/session/model', { method: 'PUT', headers,
+      body: JSON.stringify({ agentId, model, expectedAgentId, expectedModel }) });
+    assert.equal(result.status, 200, await result.text());
+  };
+  await post('/api/chat', { sessionId: sid, message: '以后叫我北岸。' });
+  await ask('目标：核对云杉编号 BIRCH_921。必须保留票据。');
+  const token = getSession(sid).sdk_session_id;
+  assert.ok(token);
+  const {setBoundModelLookup}=await import('../server/model-routing.ts');
+  const {boundModelValue}=await import('../server/shared-providers.ts');
+  setBoundModelLookup((_agent, requested)=>requested==='disabled-model' ? '' : undefined);
+  try {
+    const before=getSession(sid);
+    const unavailable=await fetch(base+'/api/assistant/session/model',{method:'PUT',headers,body:JSON.stringify({
+      agentId:before.agent_id,model:'disabled-model',expectedAgentId:before.agent_id,expectedModel:before.model,
+    })});
+    assert.equal(unavailable.status,409);
+    assert.equal(getSession(sid).model,before.model);
+    assert.equal(getSession(sid).sdk_session_id,token);
+  } finally { setBoundModelLookup(boundModelValue); }
+  await change('codex', 'test-codex-next');
+  const resumed = await ask('写一句欢迎语');
+  assert.equal(resumed.resumeToken, token);
+  assert.doesNotMatch(resumed.prompt, /BIRCH_921|CX-47/);
+  const recall = await ask('你还记得第1轮提到的云杉编号吗？');
+  assert.equal(recall.resumeToken, token);
+  assert.match(recall.prompt, /本会话相关摘录[\s\S]*BIRCH_921/);
+  assert.match((await ask('还有哪些阻塞没有解决')).prompt, /本会话任务要点[\s\S]*CX-47/);
+  await change('claude', 'test-claude');
+  const next = await ask('更正，输出格式改为 PDF。');
+  assert.equal(next.resumeToken, null);
+  assert.match(next.prompt, /BIRCH_921/);
+  const otherThread = getSession(sid).sdk_session_id;
+  assert.ok(otherThread && otherThread !== token);
+  await change('codex', 'test-codex-next');
+  const back = await ask('接着做');
+  assert.equal(back.resumeToken, token);
+  assert.match(back.prompt, /上次答复后的新增记录[\s\S]*PDF/);
+  assert.match(back.prompt, /以后叫我北岸/);
+  assert.doesNotMatch(back.prompt, /BIRCH_921/);
+  assert.doesNotMatch((await ask('好了')).prompt, /上次答复后的新增记录|BIRCH_921/);
+  await post('/api/chat', { sessionId: sid, message: '记个待办：整理清单' });
+  const afterTodo = await ask('接着做');
+  assert.equal(afterTodo.resumeToken, token);
+  assert.match(afterTodo.prompt, /上次答复后的新增记录[\s\S]*整理清单/);
+  assert.doesNotMatch(afterTodo.prompt, /BIRCH_921/);
+  const details = await fetch(base + '/api/sessions/' + sid + '/task-highlights', { headers });
+  const highlights = await details.json();
+  assert.match(highlights.items.find(item => item.kind === 'goal').text, /BIRCH_921/);
+  assert.match(highlights.items.find(item => item.kind === 'correction').text, /PDF/);
+  assert.doesNotMatch(JSON.stringify(highlights), /北岸|私有记忆/);
+  await post('/api/chat', { sessionId: sid, message: '忘掉这条偏好：以后叫我北岸' });
+  await change('claude', 'test-claude');
+  const clean = await ask('请回查云杉编号。');
+  assert.equal(clean.resumeToken, null, 'older controller must forget revoked preferences');
+  assert.match(clean.prompt, /BIRCH_921/);
+  assert.doesNotMatch(clean.prompt, /北岸/);
+  detach = true;
+  const rebuilt = await ask('接下去');
+  detach = false;
+  assert.equal(rebuilt.resumeToken, null);
+  assert.match(rebuilt.prompt, /BIRCH_921/);
+  assert.doesNotMatch(rebuilt.prompt, /北岸/);
+  createMessage({ id: randomUUID(), session_id: sid, role: 'assistant', content: 'REMINDER_NOTICE',
+    author_agent_id: null, created_at: new Date().toISOString(), model: null, tool_calls: null });
+  const short = assistantHistory(sid, false, '第1轮的编号是什么？');
+  assert.match(JSON.stringify(short), /BIRCH_921/);
+  assert.doesNotMatch(JSON.stringify(short), /REMINDER_NOTICE|北岸/);
+  const branchPath = '/api/sessions/' + sid + '/branch';
+  await post(branchPath, { messageId: randomUUID() }, 409);
+  const fork = JSON.parse(await post(branchPath, {messageId: getMessagesBySession(sid).at(-1).id}));
+  const excerpt = getMessagesBySession(fork.sessionId).map(m => m.content).join('\n');
+  assert.match(excerpt, /BIRCH_921/);
+  assert.doesNotMatch(excerpt, /REMINDER_NOTICE|北岸|助理私有记忆/);
+  assert.equal(getSession(fork.sessionId).sdk_session_id, null);
+  await change('doubao', 'test-http');
+  const http = (await ask('请回查云杉编号。')).history;
+  assert.match(JSON.stringify(http), /BIRCH_921/);
+  assert.doesNotMatch(JSON.stringify(http), /REMINDER_NOTICE|北岸/);
+  http.forEach((row, i) => assert.equal(row.role, i % 2 ? 'assistant' : 'user'));
+  deleteMessagesBySession(sid);
+  await change('codex', 'test-codex-next');
+  const blank = await ask('你还记得刚才说的编号吗？');
+  assert.equal(blank.resumeToken, null);
+  assert.doesNotMatch(blank.prompt, /BIRCH_921|CX-47/);
+  console.log('PASS assistant recall, highlights, controller deltas, reset, revocation, recovery and paired HTTP history.');
 } finally {
   await new Promise(resolve => server.close(resolve));
 }

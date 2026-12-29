@@ -3,12 +3,12 @@
 </p>
 <h1 align="center">Clab</h1>
 <p align="center">Chat with one agent, bring a team together, and review their work in one desktop app.</p>
-<p align="center"><a href="https://www.clab.work/">Website</a> · <a href="https://www.clab.work/download/Clab-0.2.1-x64-setup.exe?build=77d7949f">Windows</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS preview</a> · <a href="./README.md">简体中文</a></p>
+<p align="center"><a href="https://www.clab.work/">Website</a> · <a href="https://www.clab.work/download/Clab-0.2.3-x64-setup.exe?build=c75eaa8f">Windows</a> · <a href="https://www.clab.work/download/Clab-0.1.0-arm64.dmg">macOS preview</a> · <a href="./README.md">简体中文</a></p>
 <p align="center"><a href="#what-it-is">What it is</a> · <a href="#what-you-can-do">What you can do</a> · <a href="#quick-start">Quick start</a> · <a href="#data--privacy">Data &amp; privacy</a> · <a href="#further-reading">Further reading</a> · <a href="#acknowledgments">Acknowledgments</a></p>
 
 [![Clab group chat showing how to select Codex and Claude Code, change one model and receive two replies](docs/screenshots/clab-team.gif)](website/assets/product-team.mp4)
 
-<sub>Recorded with sample data in the current development build. <a href="docs/screenshots/03-group.png">Group chat</a> · <a href="website/assets/product-members.webp">Members and models</a> · <a href="website/assets/product-modes.webp">Collaboration modes</a></sub>
+<sub>Recorded with sample data in the current development build. <a href="docs/screenshots/03-group.png">Group chat</a> · <a href="website/assets/product-members.webp">Model selection for this turn</a> · <a href="website/assets/product-modes.webp">Collaboration modes</a></sub>
 
 ## What it is
 
@@ -18,9 +18,9 @@ Clab brings Codex, Claude Code, Gemini CLI and other agents into a local desktop
 
 For a group discussion, try a service update. Report exports will be unavailable for half an hour on Friday evening. How should you tell customers?
 
-- **Get two opinions.** Type `@` or select two members in the composer. Pick a model for each. Both receive the same question and answer separately. These choices apply to this message only.
-- **Produce a single deliverable.** Select **Task execution → Divide work** when creating the group or in its collaboration settings. Enable independent verification to require a member who didn't perform the work to check it.
-- **Let Clab choose.** Smart collaboration is the default. You can also set the group to team discussion, independent review or deep research.
+- **Get two opinions.** As in the demo above, use `@` to select Codex and Claude Code and ask each to draft a notice. You can choose a different model for either agent for this turn.
+- **Have another member check the work.** Click **Auto collaboration** at the bottom right of the group composer and turn on **Independent verification**. When members divide the work, someone who didn’t draft the notice checks the time and scope of the outage.
+- **Let Clab choose.** With **Auto collaboration**, Clab can ask one member to answer, start a discussion or divide the work. You can also select **Independent answers**, **Independent review** or **Deep research**.
 
 ## What you can do
 
@@ -33,7 +33,7 @@ Direct and group chats use the same cards for documents, spreadsheets, web pages
 | Reuse prompts | Type `/template` to find, insert or manage templates. In a direct chat, press `Tab` to turn a suggested follow-up into an editable draft. |
 | Track delegated work | Open the assistant's task list to clarify, pause, retry or reassign work. Handle approvals and questions in the inbox. |
 | Schedule a task | Open scheduling from the **+** menu. A recurring direct chat can reuse the conversation or start fresh each time. Keep Clab running for local schedules. |
-| Compare approaches | Use `/compare` to run 2–4 independent sessions and review answers, file changes and checks. For replies in the group itself, choose **Task execution → Separate answers**. |
+| Compare approaches | Use `/compare` to run 2–4 independent sessions and review answers, file changes and checks. For replies in the group itself, choose **Independent answers**. |
 | Search and cite | Use `Ctrl+K` to find messages, files, agents and actions. Preview another conversation's messages or summary with `/reference`. |
 | Save a draft | Use `/stash` to save, `/drafts` to restore and `/context` to check context usage when available. |
 | Investigate a question | Run Deep Research to divide source checks and trace findings to the evidence. [Sample report](website/assets/product-research.webp) |
@@ -45,15 +45,15 @@ Direct and group chats use the same cards for documents, spreadsheets, web pages
 
 ## Quick start
 
-1. Download the [Windows x64 installer](https://www.clab.work/download/Clab-0.2.1-x64-setup.exe?build=77d7949f) or the [Apple Silicon preview](https://www.clab.work/download/Clab-0.1.0-arm64.dmg). Apple hasn't notarized the preview, so macOS may block it on first launch.
+1. Download the [Windows x64 installer](https://www.clab.work/download/Clab-0.2.3-x64-setup.exe?build=c75eaa8f) or the [Apple Silicon preview](https://www.clab.work/download/Clab-0.1.0-arm64.dmg). Apple hasn't notarized the preview, so macOS may block it on first launch.
 2. Open Contacts and pick an agent that's signed in. To add one, click **+** and follow the setup instructions on its profile.
-3. Use **+** in the conversation list to start a group. Choose the members, keep Smart collaboration and ask, “Customers can still view reports while exports are paused on Friday from 8 to 8:30 pm. Write an email and a short in-app notice.”
+3. Use **+** in the conversation list to start a group. Choose the members, keep **Auto collaboration** and ask, “Customers can still view reports while exports are paused on Friday from 8 to 8:30 pm. Write an email and a short in-app notice.”
 
-**Windows 0.2.1 is available.** On 0.2.0, check for updates under Settings → About & Privacy. Save important drafts separately and let running tasks finish before restarting. Your settings and chat history are preserved.
+**Windows 0.2.3 is available.** Check for updates in Settings → About & Privacy. Clab prefers a compatible delta. Starting with 0.2.3, it automatically downloads and verifies the EXE installer when a delta is unavailable.
 
-**Windows 0.1.0 users need to upgrade manually once.** Save any drafts separately, quit Clab from the system tray and install 0.2.1 in the same folder. No uninstall is needed. See the [upgrade instructions](https://github.com/Rimagination/clab/releases/tag/v0.2.1).
+If your version offers a ZIP or you use 0.1.0, save drafts, wait for tasks to finish, quit Clab from the system tray, and run the installer above. It reuses a single existing installation, keeps chats and settings, and backs up duplicate desktop shortcuts. See the [upgrade instructions](https://github.com/Rimagination/clab/releases/tag/v0.2.3).
 
-The Windows installer is for 0.2.1 and the macOS preview is for 0.1.0. The demos preview features that may not yet be in the public source or installers. See the [release notes](https://github.com/Rimagination/clab/releases) for availability. Sign-in, quotas and charges depend on each provider. Tools and models depend on the agent's configuration.
+The Windows installer is for 0.2.3 and the macOS preview is for 0.1.0. The demos preview features that may not yet be in the public source or installers. See the [release notes](https://github.com/Rimagination/clab/releases) for availability. Sign-in, quotas and charges depend on each provider. Tools and models depend on the agent's configuration.
 
 ## Further reading
 
@@ -87,7 +87,7 @@ Built-in integrations detect predefined commands and installation paths.
 
 > The Trae integration is currently unavailable. It requires the enterprise `traecli` executable. The `trae-cn` shim included with the IDE cannot run it.
 
-![Contacts](docs/screenshots/01-contacts.png)
+![Codex profile in Contacts with the default model, recent conversations and completed turns this week](docs/screenshots/01-contacts.png)
 
 *Open a profile to see connection status, the default model and recent conversations. The chats, completed turns, average duration over the last 20 turns and tasks delivered this week are all sample data.*
 

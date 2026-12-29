@@ -1425,7 +1425,7 @@ function historyPanel(rows: NoticeRecord[]) {
     showSheet('删除提醒记录', el('p','将同步删除这 ' + keys.length + ' 条历史提醒，保留原会话和消息。'),
       option('确认删除',false,() => void change('delete-notices',keys)), option('取消',false,() => {}));
   }
-  panel.append(feedback, option('清空当前列表', false, () => remove(rows.map(item => item.key)), false, false));
+  panel.append(feedback, option('清空当前提醒列表', false, () => remove(rows.map(item => item.key)), false, false));
   for (const item of rows) {
     const row = el('div', '', 'notice-item');
     const label = el('span', item.title);
@@ -1445,10 +1445,10 @@ async function showAttention(inline = false, previous?: string) {
   const request = ++attentionRequest;
   const source = channel;
   const panel = inline ? $('desk-list') : $('sheet-content');
-  const present = (...nodes: Node[]) => inline ? $('desk-list').replaceChildren(...nodes) : showSheet('待处理', ...nodes);
+  const present = (...nodes: Node[]) => inline ? $('desk-list').replaceChildren(...nodes) : showSheet(hubNames.attention, ...nodes);
   const valid = () => request === attentionRequest && source === channel && (inline ?
     tab === 'attention' && ticket === hubRequest && !selected :
-    sheet.open && $('sheet-title').textContent === '待处理');
+    sheet.open && $('sheet-title').textContent === hubNames.attention);
   if (!previous) present(el('p', '正在检查原主机…', 'sheet-note'));
   let signature = previous;
   try {

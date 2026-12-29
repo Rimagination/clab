@@ -167,6 +167,11 @@ try {
   await turn(b, '检索文献，附 DOI');
   const recurring = signal(await snapshot(), '附 DOI');
   assert.equal(recurring.kind, 'habit');
+  const { discussionDraft } = await import('../shared/personal-agent.ts');
+  const prompt = discussionDraft(recurring, false);
+  assert.ok(prompt.includes(recurring.label) && !prompt.includes(recurring.sources[0].messageId));
+  await post(learning, { action:'correct', id:recurring.id, expectedLabel:'过期的判断', preference:'参考文献附上页码' }, 400);
+  assert.ok(signal(await snapshot(), '附 DOI'), 'stale chat confirmation leaves the original inference intact');
   assert.deepEqual(recurring.sources.map(row => row.agentId), ['claude', 'codex']);
   await turn(b, '整理成表格');
   await turn(c, '检索文献');
@@ -185,6 +190,10 @@ try {
   await turn(owner, '帮我考虑接下来的方案');
   assert.match(calls.at(-1), /"inferred".*先给结论/);
   assert.doesNotMatch(calls.at(-1), /原始课题|不对，回答先给结论|附 DOI|检索文献|整理成表格/);
+  // Only after checking automatic context, explicitly quote the finding in this chat.
+  await turn(owner, prompt);
+  assert.match(calls.at(-1), /用户在讨论主动学习中的判断/);
+  assert.equal(signal(await snapshot(), '附 DOI').count, recurring.count, 'quoted inferences do not teach themselves');
   await turn(owner, '定时汇报', { backgroundTurn: true });
   assert.doesNotMatch(calls.at(-1), /"inferred"/);
   await turn(b, '不对，改成先讲依据');

@@ -167,7 +167,7 @@ function GroupMentionModels({ sessionId, member, selection, onBack, onSelect, on
   return <>
     <div className="group-composer-menu-heading">
       <button type="button" className="tc-icon-btn h-8 w-8" onClick={onBack}
-        aria-label={en ? 'Back to members' : '返回成员列表'}><ArrowLeft size={16} /></button>
+        aria-label={en ? 'Back to members' : '返回成员列表'} title={en ? 'Back to members' : '返回成员列表'}><ArrowLeft size={16} /></button>
       <span className="truncate">{member.name}</span>
     </div>
     <button type="button" className="group-composer-option" onClick={() => pick()}
@@ -179,7 +179,7 @@ function GroupMentionModels({ sessionId, member, selection, onBack, onSelect, on
     </button>
     {error ? <div className="group-composer-menu-heading" role="status">
       {en ? 'Model list unavailable' : '暂时无法读取模型清单'}
-      <button type="button" className="tc-icon-btn ml-auto px-2" onClick={refreshModels}>{t("chat.input.refreshModels")}</button>
+      <button type="button" className="tc-btn-secondary ml-auto" onClick={refreshModels}>{t("chat.input.refreshModels")}</button>
     </div> : !catalog ? <p className="group-composer-menu-heading" role="status">{t("chat.input.discoveringModels")}</p> : <>
       {!readonly && models.size > 7 && <input type="search" className="tc-input group-composer-search"
         aria-label={en ? 'Search models' : '搜索模型'} placeholder={en ? 'Search models' : '搜索模型'}

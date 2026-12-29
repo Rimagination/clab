@@ -633,7 +633,6 @@ function ContactRow({
   const displayName = remark || contactName(agent);
   const view = agentStatusViewOf(agent);
   const entry = agentEntryAction(agent, view.key);
-  const qoderLoginLabel = agent.status.availability === 'unknown' ? 'contacts.connectQoder' : 'contacts.authorizeCli';
   const canChat = entry === 'chat';
   const keyInvalid = view.key === 'credential-invalid' || view.key === 'diag-auth_expired';
   const profileLabel = t('contacts.viewProfile', { name: displayName });
@@ -668,7 +667,7 @@ function ContactRow({
       followUp = agent.id === 'workbuddy' && !agent.custom
         ? { label: sdkLogin.label || t('contacts.login'), run: sdkLogin.openLogin }
         : agent.login && onOpenLogin
-        ? { label: t(agent.id === 'qoder' ? qoderLoginLabel : 'contacts.login'), run: onOpenLogin }
+        ? { label: t(agent.id === 'qoder' && agent.status.availability === 'unknown' ? 'contacts.connectQoder' : 'login.account'), run: onOpenLogin }
         : { label: t('contacts.loginGuide'), run: () => onViewDetail('login') };
       break;
     case 'key':

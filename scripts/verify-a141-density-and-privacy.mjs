@@ -465,23 +465,15 @@ console.log('\n[5] 关于与隐私：无统计开关、有承诺、有入口、�
   ok(switches === 0, '隐私卡里没有统计开关（没有可关的东西，就不该给开关）', `${switches} 个`);
 
   const body = await page.locator('[data-settings-panel]').last().innerText();
-  ok(/不收集任何信息/.test(body), '明说「不收集任何信息」');
+  ok(/不采集使用数据/.test(body) && /不收集使用统计、埋点数据或崩溃报告/.test(body), '明确不采集的使用数据类型');
   ok(!/允许发送匿名统计/.test(body), '旧文案「允许发送匿名统计」已消失');
-  /* 2026-10-29：原先这里断言「逐项否认统计/埋点/崩溃上报」那段文案存在。
-     用户要求整段删除，原因是它的后半句「全部代码在 GitHub 公开，可自行核验」
-     **兑现不了**（本仓远端 private，点进去 404）。
-     于是断言从「文案在」翻转成「不实承诺不在」——
-     否定式必须配肯定式（本函数上面的 `/不收集任何信息/`、下面的「数据在哪」
-     断言，以及 `[data-about-privacy]` 的 count 断言），否则「整张隐私卡被删掉」也会绿。 */
+  // 分别验证数据保存位置、联网范围和不采集的项目，避免用绝对承诺替代。
   ok(!/GitHub 公开/.test(body), '不再声称「代码在 GitHub 公开可核验」（仓库 private，兑现不了）');
-  ok(/你自己配置的模型服务商/.test(body), '说清了唯一会离开本机的东西是什么');
+  ok(/对话内容直接发送至已配置的模型服务商/.test(body) && /检查更新、获取模型目录和下载组件时不发送对话内容/.test(body), '区分模型调用和其他联网请求');
   /* 中文标点前多一格空白，是 JSX 换行折叠成空格的典型产物 ——
      肉眼在缩略图上根本看不出来，只有取文本才抓得到。 */
   ok(!/服务商\s+，/.test(body), '标点没有被 JSX 换行折叠出的空格顶开');
-  /* 2026-11-23：隐私文案去绝对化（法律风险线）——「全部数据只存在本机」
-     改成「你的对话内容不会离开本机」（更新检查/组件下载也会联网，旧措辞过度
-     承诺）。两种表述都回答了「数据在哪」，断言接受任一；卡片整个删掉仍会红。 */
-  ok(/只存在本机|不会离开本机/.test(body), '给「数据在哪」一个明确答案');
+  ok(/对话记录保存在本机/.test(body), '说明对话记录的保存位置');
 
   /* 2026-11-04（用户确认）：隐私从「陈述句 + 三段块」改成三张条目卡。
      原期望：`.tc-about-keep li` 与 `.tc-about-block-body` 同字号
@@ -576,7 +568,7 @@ console.log('\n[5] 关于与隐私：无统计开关、有承诺、有入口、�
   });
   ok(v3.heroFirst && v3.heroCentered, 'v3：身份焦点是第一个区块且居中（一屏一主角）',
     `first=${v3.heroFirst} / centered=${v3.heroCentered}`);
-  ok(/你的数据只留在你这台机器上|Your data stays on this machine/.test(v3.promiseText),
+  ok(/对话记录保存在本机|Your data stays on this machine/.test(v3.promiseText),
     'v3：隐私区有一句主承诺', v3.promiseText.slice(0, 30));
   ok(v3.promiseSize !== null && v3.bodySize !== null && v3.promiseSize > v3.bodySize,
     'v3：主承诺字号高于要点正文（层级靠字号，不靠加框）',
@@ -608,7 +600,7 @@ console.log('\n[5] 关于与隐私：无统计开关、有承诺、有入口、�
   const star = page.locator('[data-about-star]');
   ok((await star.count()) === 1, '点星引导卡存在');
   const starText = (await star.count()) ? await star.innerText() : '';
-  ok(/点个星|点星/.test(starText), '文案明确引导点星', starText.replace(/\s+/g, ' ').slice(0, 40));
+  ok(/GitHub.*标星/.test(starText), '文案明确引导点星', starText.replace(/\s+/g, ' ').slice(0, 40));
   /* T8-2（UI 优化 2026-11-18）：支持段删掉与隐私卡 3 重复的「不收费/不投放
      广告/不收集数据」前缀，只留一句引导 —— 「为什么值得支持」由隐私组
      第 3 张卡（永久免费且无广告）常驻承载。判据改查同一分区内的整页文本，

@@ -37,7 +37,7 @@ import { findDef, type AgentDefinition } from '../server/agents/definitions.js';
 import type { AgentEvent, SendContext } from '../server/agents/types.js';
 import { classifyFailure, failureAdvice } from '../server/agents/recovery.js';
 import { createModelRoute, deleteModelRoute } from '../server/modelRoutes.js';
-import { loadAntigravityProxySettings, saveAntigravityProxySettings } from '../server/agents/antigravityNetwork.js';
+import { loadAgentProxySettings, saveAgentProxySettings } from '../server/agents/agentNetwork.js';
 
 let pass = 0;
 let fail = 0;
@@ -120,6 +120,10 @@ rl.on('line', line => {
     return;
   }
   if (msg.method === 'session/new') {
+    if (mode === 'proxy-error') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Proxy connection refused' } });
+      return;
+    }
     if (mode === 'hang-new') return; // 永不回复，进程保持存活（复现 gateway 挂死）
     if (mode === 'agy-auth') {
       send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } });
@@ -341,7 +345,7 @@ const launchesPath = path.join(tmpDir, 'launches.jsonl');
 const modePath = path.join(tmpDir, 'mode.txt');
 const configSetPath = path.join(tmpDir, 'config-set.jsonl');
 
-function setMode(mode: 'load' | 'resume' | 'ok' | 'hang-new' | 'hang-init' | 'dsh-config' | 'slow-prompt' | 'silent-prompt' | 'agy-auth' | 'agy-config' | 'agy-permission' | 'agy-work' | 'agy-steer' | 'extension-steer'): void {
+function setMode(mode: 'load' | 'resume' | 'ok' | 'hang-new' | 'hang-init' | 'dsh-config' | 'slow-prompt' | 'silent-prompt' | 'agy-auth' | 'agy-config' | 'agy-permission' | 'agy-work' | 'agy-steer' | 'extension-steer' | 'proxy-error'): void {
   fs.writeFileSync(modePath, mode, 'utf8');
 }
 function readLaunches(): number[] {
@@ -642,6 +646,13 @@ console.log('[S] 基线：session/new 正常回包时行为不变');
     say('CAP3', '群成员的原生编号失效时仅发送一次带完整近期背景的请求',
       prompts.length === 1 && String(prompts[0].value).includes('bounded-history') &&
       recovered.events.some(e => e.type === 'done') && !errorMessage(recovered.events));
+    const start = readConfigSets().length;
+    const direct = await collect(adapter, { ...makeCtx('direct-missing'), chatKind: 'direct', resumeToken: 'missing',
+      prompt: 'delta-only', directSession: { fullPrompt: () => 'full-direct-history' } }, WATCHDOG_MS);
+    const submitted = readConfigSets().slice(start).filter(p => p.configId === 'prompt');
+    say('CAP6', '单聊失效时只提交一次完整交接，不把增量发给空白会话',
+      submitted.length === 1 && String(submitted[0].value).includes('full-direct-history') &&
+      !String(submitted[0].value).includes('delta-only') && !errorMessage(direct.events));
   } finally {
     adapter.dispose();
   }
@@ -664,6 +675,11 @@ console.log('[S] 基线：session/new 正常回包时行为不变');
     say('CAP5', '临时任务不替换或关闭群成员的原生会话',
       operations.length === 1 && operations[0].configId === 'session/load' &&
       again.events.some(e => e.type === 'init' && e.resumeToken === ctx.resumeToken));
+    const direct = await collect(adapter, { ...makeCtx('direct-loaded'), chatKind: 'direct', resumeToken: 'direct-id',
+      prompt: 'new-turn', directSession: { fullPrompt: () => 'full-direct-history' } }, WATCHDOG_MS);
+    say('CAP7', '单聊按原编号恢复只支持 load 的会话',
+      readConfigSets().some(p => p.configId === 'session/load' && p.sessionId === 'direct-id') &&
+      direct.events.some(e => e.type === 'init' && e.resumeToken === 'direct-id') && !errorMessage(direct.events));
   } finally {
     adapter.dispose();
   }
@@ -1146,39 +1162,58 @@ console.log('[Antigravity] 登录服务器不可达与本机登录态区分');
   }
 }
 
-console.log('[Antigravity] 运行中保存代理和空闲后重连');
 {
-  const previous = loadAntigravityProxySettings();
   const def = buildDef();
-  const adapter = new AcpAdapter({ ...def, descriptor: { ...def.descriptor, id: 'antigravity' } }, {
+  const muse = new AcpAdapter({ ...def, descriptor: { ...def.descriptor, id: 'muse-code' }, acp: { probeSession: true } });
+  try {
+    setMode('proxy-error');
+    const offline = await muse.probe();
+    say('MUN1', 'Muse 代理错误提示检查 Meta 连通性', offline.availability === 'unreachable' &&
+      !!failureAdvice('muse-code', offline.message)?.includes('Meta'));
+    setMode('agy-auth');
+    say('MUN2', 'Muse 缺少凭据时仍显示未登录', (await muse.probe()).availability === 'needs-auth');
+  } finally {
+    muse.dispose();
+  }
+}
+
+for (const id of ['antigravity', 'muse-code'] as const) {
+  console.log(`[${id}] 运行中保存代理和空闲后重连`);
+  const prefix = id === 'antigravity' ? 'AGP' : 'MUP';
+  const previous = loadAgentProxySettings(id);
+  const def = buildDef();
+  const adapter = new AcpAdapter({ ...def, descriptor: { ...def.descriptor, id } }, {
     requestTimeoutMs: INJECTED_TIMEOUT, initTimeoutMs: INJECTED_TIMEOUT,
   });
   const marker = path.join(tmpDir, 'agy-proxy-applied.txt');
   resetLaunches();
   setMode('agy-permission');
-  saveAntigravityProxySettings({ mode: 'direct', address: '', bypass: '' });
+  saveAgentProxySettings(id, { mode: 'direct', address: '', bypass: '' });
   try {
     const events: AgentEvent[] = [];
     const steering: NonNullable<SendContext['steering']> = {};
     for await (const event of adapter.send({ ...makeCtx('agy-old-proxy'), steering, allowedTools: ['shell'], permissionMode: 'default' })) {
       events.push(event);
       if (event.type !== 'permission_request') continue;
-      say('AGP0', '审批未决时保留排队，不发送重叠请求', await steering.submit?.('hold') === 'unavailable');
-      saveAntigravityProxySettings({ mode: 'custom', address: 'http://127.0.0.1:17321', bypass: '.proxy-test.example' });
+      // 仅 Antigravity 支持运行中追加提示。
+      if (id === 'antigravity') {
+        say('AGP0', '审批未决时保留排队，不发送重叠请求', await steering.submit?.('hold') === 'unavailable');
+      }
+      saveAgentProxySettings(id, { mode: 'custom', address: 'http://127.0.0.1:17321', bypass: '.proxy-test.example' });
       const waiting = await collect(adapter, makeCtx('agy-proxy-pending'), WATCHDOG_MS);
-      say('AGP1', '已有请求继续，新请求等待代理切换', /新的网络代理/.test(errorMessage(waiting.events)) && readLaunches().length === 1);
+      say(`${prefix}1`, '已有请求继续，新请求等待代理切换', /新的网络代理/.test(errorMessage(waiting.events)) && readLaunches().length === 1);
       adapter.resolvePermission(event.requestId, { behavior: 'allow', optionId: 'once' });
     }
-    say('AGP2', '保存代理不会中断当前请求', events.some(event => event.type === 'text' && event.content === 'once') &&
+    say(`${prefix}2`, '保存代理不会中断当前请求', events.some(event => event.type === 'text' && event.content === 'once') &&
       events.some(event => event.type === 'done') && !events.some(event => event.type === 'error'));
     setMode('ok');
     const next = await collect(adapter, makeCtx('agy-new-proxy'), WATCHDOG_MS);
-    say('AGP3', '空闲后重启 ACP，子进程收到用户的代理和直连例外',
+    say(`${prefix}3`, '空闲后重启 ACP，子进程收到用户的代理和直连例外',
       next.events.some(event => event.type === 'done') && readLaunches().length === 2 &&
       fs.existsSync(marker) && Number(fs.readFileSync(marker, 'utf8')) === readLaunches().at(-1));
   } finally {
     adapter.dispose();
-    saveAntigravityProxySettings(previous);
+    saveAgentProxySettings(id, previous);
   }
 }
 

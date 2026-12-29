@@ -712,7 +712,7 @@ app.post("/api/save-env-config", (req, res) => {
   const { apiKey, authToken, internetEnv, baseUrl } = req.body;
   
   if (!apiKey && !authToken) {
-    return res.status(400).json({ error: '请至少配置 API Key 或 Auth Token' });
+    return res.status(400).json({ error: '请至少配置 API 密钥或身份验证令牌' });
   }
   
   const configuredVars: string[] = [];

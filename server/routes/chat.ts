@@ -43,7 +43,7 @@ import {
 import { runImport as extRunImport, refreshItem as extRefreshItem, redactConfig, scanAllMcp } from '../extensions/import.js';
 import { applyHits as extApplyHits } from '../extensions/normalize.js';
 import { buildMcpConfig, safeAgentId } from '../extensions/distribute.js';
-import { applyDrift as extApplyDrift, scanDrift as extScanDrift } from '../extensions/drift.js';
+import { applyDrift as extApplyDrift, resolveDrift, scanDrift as extScanDrift } from '../extensions/drift.js';
 import { mcpEmbeddedLogo, skillLogo } from '../extensions/logo.js';
 import { linkSkill, linkSkills } from '../extensions/link-skill.js';
 import { manageSkills, skillInstalls, undoSkill } from '../extensions/skill-management.js';
@@ -73,6 +73,10 @@ import { listPendingPermissionMeta, peekPendingPermissionMeta, resolvePermission
 import { registry } from '../agents/registry.js';
 import { describeOpenCodeFreeLimit, isOpenCodeQuotaQuestion, readOpenCodeFreeLimit } from '../agents/opencode-free-limit.js';
 import { findDef } from '../agents/definitions.js';
+import { branchBusy, savedLink } from '../agents/codex-branch.js';
+import { codexSyncFor } from '../codex-handoff.js';
+import { deltaHeader, directCursor, directHandoff, directScope, forgetDirectMember,
+  nativeDirectAgent, saveDirectMember, validDirectToken } from '../direct-member-sessions.js';
 import { RunProjector } from '../agents/projector.js';
 import { scoreAgentSkills } from '../agents/types.js';
 import { boundModelForAgent, resolveStoredModelForAgent } from '../model-routing.js';
@@ -93,9 +97,11 @@ import { admitProjectTaskChat, isProjectTaskSessionReserved, projectRunningTasks
 import { nativeDeletionInProgress } from '../native-conversation-delete.js';
 import { redactSecret } from '../log-redact.js';
 import { lastTurn, retryNeedsReview, retryStart } from '../../shared/failed-turn.js';
-import { isFailedAssistantRow, assembleHistory, assembleGroupTranscript, completedHistoryRows, HISTORY_TOKEN_BUDGET } from '../history.js';
-import { agentHandoffSummary, checkedHandoff, withoutAttachmentPaths } from '../handoff-attachments.js';
-import { groupTranscriptRows, memberSnapshot, type MemberSnapshot } from '../group-member-sessions.js';
+import { isFailedAssistantRow, assembleHistory, assembleGroupTranscript, completedHistoryRows, HISTORY_TOKEN_BUDGET, SUMMARY_TOKEN_BUDGET } from '../history.js';
+import { explicitRecall, requestsRecall } from '../context-policy.js';
+import { agentHistoryBudget } from '../model-cache.js';
+import { agentHandoffSummary, checkedHandoff, fitHandoff, handoffForTurn, withoutAttachmentPaths } from '../handoff-attachments.js';
+import { groupTranscriptRows, memberCheckpoint, memberSnapshot, type MemberSnapshot } from '../group-member-sessions.js';
 import { claimTeamRecovery, startTeamRecovery, teamRecovery, type TeamRecovery } from '../team-recovery.js';
 import { knowledgeRequestForPicks } from '../knowledge/request.js';
 import { selectedKnowledgeRefs } from '../knowledge/picks.js';
@@ -103,15 +109,18 @@ import { buildRequestedKnowledgeContext, chatKnowledgeRequest } from '../knowled
 import { isKbToolEnabled } from '../kb/optout.js';
 import { isPureModeEnabled, loadPrefs } from '../preferences.js';
 import { splitChatAttachments } from '../../shared/pasted-image.js';
+import { mediaCommand, mediaProblem, nativeMediaPrompt, qoderVideoTasks } from '../../shared/media.js';
 import { stripLeadingGroupMentions } from '../../shared/group-addressing.js';
 import { listConversationProjects } from '../library/store.js';
 import { conversationAgent, conversationProjectKey } from '../../shared/conversation-agent.js';
-import { buildMemoryInjection } from '../memstore/injector.js';
+import { sessionTaskState } from '../session-task-state.js';
+import { asksForProgress, prioritizedTasks, scheduleContext } from '../context-scheduler.js';
+import { routeSessionRetrieval } from '../context-semantic.js';
 import { makeAgentMessage, clipMessageText, type AgentIntent } from '../../shared/agent-messages.js';
 import { buildBlackboardPrefix, getTaskBlackboard, updateBlackboard, type BlackboardReport } from '../blackboard.js';
 import { assembleAgentContext } from '../context-assembler.js';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session.js';
-import { assistantHistory, sessionAssistantModel } from '../assistant-session.js';
+import { assistantHistory, controllerScope, sessionAssistantModel } from '../assistant-session.js';
 import { resolveAssistantModel } from '../assistant-model.js';
 import { converseWithAssistant } from '../personal-assistant.js';
 import { personalCommand, personalContext } from '../assistant/personal-chat.js';
@@ -123,9 +132,9 @@ import { assistantDecisionPrompt, captureAssistantDecision, cleanAssistantDecisi
 import { assistantClabToolsAvailable } from '../assistant/availability.js';
 import { CLAB_PEER_TOOLS_PROMPT, CLAB_TOOLS_PROMPT } from '../assistant-control.js';
 import { assistantTaskIds, isDelegationMember, rootTask } from '../assistant/session-links.js';
-import { assistantScope, delegationMode, permitMember, refreshAllowance, routeAssistant } from '../assistant/routing.js';
+import { addressedMember, assistantScope, delegationMode, permitMember, refreshAllowance, routeAssistant } from '../assistant/routing.js';
 import { currentPolicy, recordAssistantCall } from '../assistant/policy.js';
-import { dispatchTask, dispatchReason } from '../assistant/dispatch.js';
+import { dispatchTask, dispatchForTurn, pausedDispatch, type DispatchControl } from '../assistant/dispatch.js';
 import { stopChildTasks } from '../assistant/task-tree.js';
 import { scheduleAutoReflect } from '../memstore/auto-reflect.js';
 import { writeRunCheckpoint } from '../run-checkpoint.js';
@@ -177,7 +186,9 @@ import {
   memoryStats,
   projectMemoryStats,
   projectScope,
-  readCoreMemory,
+  assembleMemoryContext,
+  readCoreSnapshot,
+  MemoryConflict,
   readSkill,
   readUserProfile,
   reindexMemory,
@@ -248,7 +259,9 @@ app.delete("/api/sessions/:sessionId/messages", (req, res) => {
     if (!session) {
       return res.status(404).json({ error: "会话不存在" });
     }
+    if (isSessionWorkActive(sessionId)) return res.status(409).json({ error: '请等待当前任务结束后再清空记录。' });
     const deleted = db.deleteMessagesBySession(sessionId);
+    if (session.agent_id) registry.getProvider(session.agent_id)?.resetSession?.(sessionId);
     console.log(`[Sessions] 已清空 ${sessionId} 的聊天记录（${deleted} 条）`);
     res.json({ success: true, deleted });
   } catch (error: any) {
@@ -280,10 +293,13 @@ app.post("/api/sessions/:sessionId/branch", (req, res) => {
       return res.status(400).json({ error: "空会话无法分支" });
     }
 
-    // 截至该消息（含它自己）。找不到 messageId 时退化为整段历史 ——
-    // 宁可按完整会话分支，也不返回 400 让用户白点一次。
+    // A stale selection must never broaden an assistant export to the whole chat.
     const cut = messageId ? all.findIndex(m => m.id === messageId) : -1;
-    const copied = cut >= 0 ? all.slice(0, cut + 1) : all;
+    const personal = sessionId === ASSISTANT_SESSION_ID;
+    if (personal && messageId && cut < 0) return res.status(409).json({ error: '原消息已变更，请刷新后再分支。' });
+    const history = cut >= 0 ? all.slice(0, cut + 1) : all;
+    const copied = personal ? assistantModelRows(history, session.title) : history;
+    if (!copied.length) return res.status(409).json({ error: '没有可带入普通会话的对话记录。' });
 
     const newId = uuidv4();
     const now = new Date().toISOString();
@@ -317,6 +333,7 @@ app.post("/api/sessions/:sessionId/branch", (req, res) => {
         session_id: newId,
         role: m.role,
         content: m.content,
+        steered_run_id: m.steered_run_id,
         model: m.model,
         author_agent_id: m.author_agent_id,
         created_at: m.created_at,
@@ -342,6 +359,7 @@ app.post("/api/sessions/:sessionId/branch", (req, res) => {
         toAgentId: sw.toAgentId,
         toModel: sw.toModel,
         handoffSummary: sw.handoffSummary,
+        handoffPreview: sw.handoffPreview,
         createdAt: sw.createdAt,
       });
     }
@@ -361,7 +379,7 @@ app.post("/api/sessions/:sessionId/branch", (req, res) => {
 app.post("/api/sessions/:sessionId/handoff", (req, res) => {
   try {
     const { sessionId } = req.params;
-    if (sessionMoving(sessionId) || isSessionWorkActive(sessionId) || isProjectTaskSessionReserved(sessionId) ||
+    if (nativeDeletionInProgress(sessionId) || sessionMoving(sessionId) || isSessionWorkActive(sessionId) || isProjectTaskSessionReserved(sessionId) ||
         isForwardTargetBusy(sessionId) || !mayEnterScheduleSession(sessionId, undefined)) {
       return res.status(409).json({ error: '请等这轮任务结束后再切换 Agent。' });
     }
@@ -385,16 +403,13 @@ app.post("/api/sessions/:sessionId/handoff", (req, res) => {
     const target = registry.get(targetAgentId);
     if (!target) return res.status(404).json({ error: `未知的 Agent: ${targetAgentId}` });
 
-    const summary = agentHandoffSummary(db.getMessagesBySession(sessionId), session.cwd,
-      target.kind !== 'http', handoffEvidence(sessionId));
     const switchEvent = db.withTransaction(() => {
+      const { handoffPreview, ...binding } = directHandoff(session, targetAgentId, target.kind, session.cwd, registry.getProvider(targetAgentId));
       db.updateSession(sessionId, {
         agent_id: targetAgentId,
         model: '',
         reasoning_effort: null,
-        sdk_session_id: null,
-        sdk_thread_permission: null,
-        handoff_context: summary || null,
+        ...binding,
       });
       return db.createSessionSwitch({
         sessionId,
@@ -403,11 +418,15 @@ app.post("/api/sessions/:sessionId/handoff", (req, res) => {
         fromModel: session.model ?? '',
         toAgentId: targetAgentId,
         toModel: '',
-        handoffSummary: summary,
+        handoffSummary: binding.handoff_context ?? undefined,
+        handoffPreview,
       });
     });
-    registry.getProvider(session.agent_id || '')?.resetSession?.(sessionId);
-    registry.getProvider(targetAgentId)?.resetSession?.(sessionId);
+    const summary = switchEvent.handoffSummary || '';
+    // A live-only ACP process may be the sole owner of the parked conversation.
+    const previous = registry.getProvider(session.agent_id || '');
+    if (previous?.descriptor.kind !== 'acp') previous?.resetSession?.(sessionId);
+    if (target.kind !== 'acp') registry.getProvider(targetAgentId)?.resetSession?.(sessionId);
 
     console.log(
       `[Sessions] 转交 ${sessionId}: ${session.agent_id} → ${targetAgentId}` +
@@ -679,7 +698,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     return res.status(409).json({ error: '队列正在发送或消息已变更，请重新查看会话。' });
   }
   if (typeof sessionId === 'string' && nativeDeletionInProgress(sessionId)) {
-    return res.status(409).json({ error: '正在删除这条 Agent 原生会话，请稍后再试。' });
+    return res.status(409).json({ error: '正在删除 Agent 中的原会话，请稍后再试。' });
   }
   if (!mayEnterScheduleSession(sessionId, backgroundTurn === true ? clientMessageId : undefined)) {
     return res.status(409).json({ error: '此会话正在执行定时任务。' });
@@ -721,7 +740,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   const continuePaused = resumePausedMessageId !== undefined ||
     (!!boundSession?.paused_message_id && !editTurn && !regenerate && !backgroundTurn && rawResumeChoice !== 'fresh' &&
       rawResumeChoice !== 'skip' && typeof message === 'string' && isContinueRequest(message));
-  const pausedTask = continuePaused && boundSession?.paused_message_id && !regenerate && !backgroundTurn && !assistant
+  const pausedTask = continuePaused && boundSession?.paused_message_id && !regenerate && !backgroundTurn
     ? db.getMessage(boundSession.paused_message_id) : undefined;
   if (continuePaused && (!pausedTask || pausedTask.role !== 'user' || pausedTask.session_id !== sessionId ||
       (resumePausedMessageId !== undefined && resumePausedMessageId !== pausedTask.id))) {
@@ -729,6 +748,9 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   }
   if (pausedTask && isSessionWorkActive(pausedTask.session_id, true)) {
     return res.status(409).json({ error: '请等当前任务保存进度后再继续。' });
+  }
+  if (assistant && pausedTask && typeof message === 'string' && addressedMember(splitChatAttachments(message)?.text ?? message)) {
+    return res.status(409).json({ error: '点名的消息请在当前任务结束后单独发送。' });
   }
   const linked = !assistant && typeof sessionId==='string' && assistantScope(sessionId);
   const memberTask = linked && assistantTaskIds().includes(sessionId);
@@ -742,12 +764,41 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // capability mentioned in that evidence as a routing instruction.
   const assistantHandoff = assistant && !backgroundTurn && req.body.assistantHandoff === true;
   const autoRoute = assistant && policy?.auto && boundSession && typeof message === 'string';
+  // A resume belongs to its original task, even when the new instruction
+  // would normally select a different member. Never replay it in a new child.
+  const dispatchId = assistant && pausedTask ? boundSession?.paused_dispatch_id ?? undefined : undefined;
+  const previousDispatch = dispatchId ? pausedDispatch(dispatchId) : undefined;
+  if (dispatchId && (!previousDispatch?.agent_id || !autoRoute || !policy?.delegate)) {
+    return res.status(409).json({ error: '原委派任务或授权已变更，请在委派任务中核对后继续。' });
+  }
   const needsController = autoRoute && (assistantHandoff || pickedRefs || scenarioId || boundSession.scenario_id ||
     splitChatAttachments(message) || boundSession.handoff_context || restart);
   const route = autoRoute
-    ? await routeAssistant(assistantHandoff ? '' : message, sessionMode, replayAgent || (needsController ? fixed : undefined)) : undefined;
+    ? await routeAssistant(assistantHandoff || pausedTask || restart ? '' : message, sessionMode,
+      pausedTask ? previousDispatch?.agent_id || fixed : replayAgent || (needsController ? fixed : undefined)) : undefined;
+  if (dispatchId && !route?.choice) return res.status(409).json({ error: route?.denied || '原委派成员不可用。' });
   const agentId = route?.choice?.agent ?? fixed;
-  const alternate = assistant && agentId !== fixed;
+  const media = !backgroundTurn && !projectTaskRun && !pausedTask && !restart && typeof message === 'string'
+    ? mediaCommand(message) : undefined;
+  if (media?.action === 'cogview') {
+    return res.status(400).json({ error: '请在空闲的单聊中单独发送 /cogview 文字描述。' });
+  }
+  if (media) {
+    const problem = mediaProblem(media, agentId);
+    if (problem || assistant || memberTurn) {
+      return res.status(400).json({ error: problem === 'media.missingPrompt' ? '请在命令后输入生成描述。'
+        : '请在已开通对应工具的 Agent 单聊中使用这个命令。' });
+    }
+    if (sessionMode === 'plan') return res.status(400).json({ error: '当前为只读模式，无法调用媒体工具。请先更改会话权限。' });
+    if (boundModelForAgent(agentId) !== undefined) {
+      return res.status(409).json({ error: '当前 Agent 绑定了外部模型。请切回原生账号或选择其他可用 Agent。' });
+    }
+    if (media.action === 'retrieve' && !boundSession?.sdk_session_id) {
+      return res.status(409).json({ error: '未找到原 Qoder 会话，未提交新任务。' });
+    }
+  }
+  const retrieveVideo = media?.action === 'retrieve';
+  const alternate = assistant && (!!previousDispatch || agentId !== fixed);
   const managedMode = route?.choice?.permission ?? (memberTurn ? delegationMode(sessionId) : undefined);
   if (memberTurn && !memberTask && managedMode && sessionMode!==managedMode) {
     return res.status(403).json({error:'目标会话的权限与当前委派不一致。'});
@@ -798,13 +849,19 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // 默认模型（claude-sonnet-4），对非 SDK Agent 来说那并不是用户的选择。
   // `resolveStoredModelForAgent` 还会把 Tencent SDK 清单里已下线的旧名回退成
   // undefined（不传 --model，交给 SDK 默认）。
-  const requestedModel = assistant && session ? (await resolveAssistantModel(alternate ? {agentId} : sessionAssistantModel(session))).model
+  const requestedModel = assistant && session ? (await resolveAssistantModel(previousDispatch ? sessionAssistantModel(previousDispatch)
+    : alternate ? {agentId} : sessionAssistantModel(session))).model
     : model || session?.model || undefined;
   const resolvedModel = resolveStoredModelForAgent(agentId, requestedModel);
   if (boundModelForAgent(agentId, resolvedModel) === '') {
     return res.status(409).json({ error: '请在对话框中选择已启用的模型后再发送。' });
   }
-  if (restart && (resolvedModel || '') !== session?.model) return res.status(409).json({ error: '原模型已变更，跳过续接。' });
+  if (restart) {
+    // A controller can use the agent default without pinning it in sessions.
+    const originalModel = assistant ? db.default.prepare('SELECT model FROM turn_usage WHERE id=? AND session_id=?')
+      .get(restart.run_id, sessionId)?.model ?? session?.model : session?.model;
+    if ((resolvedModel || '') !== originalModel) return res.status(409).json({ error: '原模型已变更，跳过续接。' });
+  }
 
   // Validate before mutating session settings. withSessionWork includes
   // requests still preparing their turn, before a run id has been created.
@@ -812,7 +869,9 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   let retryFailed = false;
   let replaced: db.DbMessage[] = [];
   let editedPrompt: db.DbMessage | undefined;
-  if (regenerate || editTurn) {
+  // A one-use restart ticket resumes an unfinished prompt. There is no
+  // completed reply to validate, replace or delete.
+  if (!restart && (regenerate || editTurn)) {
     if (!session || isSessionWorkActive(session.id, true)) {
       return res.status(409).json({ error: '会话正在运行或已变更，请核对后再试。' });
     }
@@ -890,8 +949,11 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     if (!session.scenario_id && scenarioId) patch.scenario_id = scenarioId;
     if (!session.system_prompt && systemPrompt) patch.system_prompt = systemPrompt;
     if (Object.keys(patch).length > 0) {
+      const previousToken = session.sdk_session_id;
       db.updateSession(session.id, patch);
-      session = { ...session, ...patch };
+      // Scope changes can invalidate native bindings in database triggers.
+      session = db.getSession(session.id)!;
+      if (previousToken && !session.sdk_session_id) await provider.resetSession?.(session.id);
     }
   }
 
@@ -943,6 +1005,29 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     historyRows = [];
   }
 
+  const direct = !alternate && nativeDirectAgent(agentId, provider.descriptor.kind);
+  const nativeScope = direct ? directScope(session, agentId, provider.descriptor.kind, cwd || session.cwd || process.cwd(),
+    effectivePermissionMode, scenarioId || session.scenario_id || undefined) : undefined;
+  const scope = assistant ? controllerScope(nativeScope, clabTools) : nativeScope;
+  const saved = direct ? memberCheckpoint(session.id, agentId) : undefined;
+  const imported = db.localImport(session.id);
+  const local = !saved ? imported : undefined;
+  const enteringLocal = !!local && !regenerate && !editTurn && local.imported_tail_id === historyRows.at(-1)?.id;
+  // A failed first send may leave the original token without a checkpoint.
+  // Keep enforcing the import boundary even when the failed turn has added rows.
+  const originalToken = !!local && local.native_key === agentId + ':' + resumeToken;
+  const invalidImport = local && (enteringLocal || originalToken) &&
+    (!originalToken || !local.native_scope || local.native_scope !== scope?.());
+  const cursor = saved && directCursor(saved, scope, agentId, historyRows);
+  const pendingDelta = session.handoff_context?.startsWith(deltaHeader);
+  if (direct && resumeToken && (!validDirectToken(agentId, resumeToken) || invalidImport ||
+      (!(assistant && restart) && (assistant || saved || pendingDelta) && cursor?.token !== resumeToken))) {
+    forgetDirectMember(session.id, agentId);
+    db.updateSession(session.id, { sdk_session_id: null, sdk_thread_permission: null });
+    await provider.resetSession?.(session.id);
+    resumeToken = null;
+  }
+
   const forwardRetry = !editTurn && !pausedTask && backgroundTurn !== true ? failedForwardRetry(session.id, historyRows, message) : undefined;
   const explicitResumeChoice = rawResumeChoice === 'fresh' || rawResumeChoice === 'skip' || rawResumeChoice === 'continue'
     ? rawResumeChoice : null;
@@ -952,9 +1037,13 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   const continueRequested = !editTurn && !scheduledRequest && !regenerate && isContinueRequest(message);
   // A retry sends the saved prompt once, without an old native pending turn.
   const lastReply = historyRows.at(-1);
-  const plainFailure = lastReply?.role === 'assistant' && isFailedAssistantRow(lastReply)
+  const plainFailure = lastReply?.role === 'assistant' && (!lastReply.author_agent_id || lastReply.author_agent_id === agentId) &&
+    isFailedAssistantRow(lastReply)
     && !retryNeedsReview(lastReply.blocks, lastReply.tool_calls);
-  let resumeChoice = editTurn || retryFailed ? 'fresh' : explicitResumeChoice ??
+  // A busy branch rejected the request before dispatch. An explicit retry is safe on that same branch.
+  const retryBranch = agentId === 'codex' && !!resumeToken && plainFailure && lastReply.blocks?.includes(branchBusy);
+  let resumeChoice = editTurn || (retryFailed && !retryBranch) ? 'fresh' : explicitResumeChoice ??
+    (retryBranch ? 'continue' : null) ??
     (automaticForwardRetry || (plainFailure && !continueRequested && !backgroundTurn && !pausedTask && !restart)
       ? 'fresh' : continueRequested ? 'continue' : null);
   if ((automaticForwardRetry || resumeChoice === 'fresh' || resumeChoice === 'skip') && isSessionWorkActive(session.id, true)) {
@@ -964,7 +1053,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   const pausedReply = pausedTask && historyRows.find(row => row.role === 'assistant' && row.id === session!.paused_reply_id);
   let pausedGuidance = pausedTask ? [session.paused_guidance, !isContinueRequest(message) && message]
     .filter(Boolean).join('\n\n') : '';
-  if (pausedTask && (provider.descriptor.kind === 'acp' || !pausedReply || historyRows.at(-1)?.id !== pausedReply.id ||
+  if (pausedTask && !alternate && (provider.descriptor.kind === 'acp' || !pausedReply || historyRows.at(-1)?.id !== pausedReply.id ||
       pausedReply.author_agent_id !== agentId || (pausedReply.model ?? '') !== (selectedModel ?? '') ||
       session.paused_permission_mode !== effectivePermissionMode)) {
     // ACP cancellation is a notification. A new native session avoids racing the cancelled prompt.
@@ -975,8 +1064,18 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   }
 
   const attachmentRoot = cwd && session.cwd && path.relative(session.cwd, cwd) ? null : session.cwd;
-  const freshHistory = () => agentHandoffSummary(
-    completedHistoryRows(assistant ? assistantModelRows(historyRows, session.title) : historyRows), attachmentRoot, true, {});
+  const historyQuery = splitChatAttachments(message)?.text ?? message;
+  // Validate native cursors against the full log, but never let the turn being
+  // regenerated or a preference command enter the assistant's history paths.
+  const lastPrompt = regenerate && (assistant || provider.descriptor.kind === 'http')
+    ? historyRows.findLastIndex(row => row.role === 'user') : -1;
+  const priorRows = lastPrompt < 0 ? historyRows : historyRows.slice(0, lastPrompt);
+  const modelRows = alternate ? [] : assistant ? assistantModelRows(priorRows, session.title) : priorRows;
+  const historyLimit = (fallback: number, prompt = message) =>
+    agentHistoryBudget(agentId, selectedModel, fallback, prompt, session.system_prompt, undefined, provider);
+  const freshHistory = (hints?: import('../history.js').HistoryHints) => agentHandoffSummary(
+    completedHistoryRows(modelRows),
+    attachmentRoot, true, {}, '', historyLimit(SUMMARY_TOKEN_BUDGET), historyQuery, undefined, hints);
   let freshSummary = '';
   if (continueRequested && resumeChoice === 'continue' && resumeToken && agentId === 'opencode') {
     const directory = opencodeSessionDirectory(resumeToken);
@@ -989,6 +1088,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // 上下文和进度都在原生会话里，Clab 不再拼「原任务」提示词或另起会话。
   // ACP 的取消是通知，续接语义不同，保留原有兜底。
   const nativeContinue = !!resumeToken && provider.descriptor.kind !== 'acp';
+  if (retrieveVideo && (!nativeContinue || resumeChoice === 'fresh' || resumeChoice === 'skip' ||
+      !qoderVideoTasks(historyRows).has(media.prompt))) {
+    return res.status(409).json({ error: '无法在原 Qoder 会话核对该视频任务，未提交新任务。请回到原会话查看。' });
+  }
   const unfinished = !session.handoff_context && resumeChoice === 'continue' && continueRequested && !nativeContinue
     ? resumeToken ? findDanglingTurn(agentId, resumeToken, historyRows) : findLocalDanglingTurn(historyRows)
     : null;
@@ -1009,8 +1112,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     resumeToken = null;
   }
   if (!pausedTask && resumeToken && !resumeChoice && runHub.activeRuns().every(r => r.sessionId !== session.id)) {
-    const dangling = findDanglingTurn(agentId, resumeToken, historyRows);
-    const last = historyRows.at(-1);
+    // An error from B is not an unfinished command in A's native thread.
+    const nativeRows = pendingDelta && cursor ? historyRows.slice(0, cursor.next) : historyRows;
+    const dangling = findDanglingTurn(agentId, resumeToken, nativeRows);
+    const last = nativeRows.at(-1);
     // An independent scheduled invocation cannot answer the interactive dialog.
     // Only discard a failed, tool-free turn. Preserve confirmation for partial work.
     if (scheduledRequest && dangling?.source === 'local' && !dangling.askTool &&
@@ -1020,7 +1125,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
       const preview =
         dangling.userText.replace(/\s+/g, ' ').trim().slice(0, 90)
         || '（无法读取指令原文）';
-      const lastAssistant = [...historyRows].reverse().find(r => r.role === 'assistant');
+      const lastAssistant = nativeRows.findLast(r => r.role === 'assistant');
       const fromModel = lastAssistant?.model || session.model || '';
       const modelChanged = !!fromModel && !!selectedModel && fromModel !== selectedModel;
       const effectiveCwd = cwd || session.cwd || process.cwd();
@@ -1091,6 +1196,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
    * 悄悄改掉。历史摘要只是背景，措辞里明确写了「不是待办指令」。
    */
   if (!pausedTask && (resumeChoice === 'fresh' || resumeChoice === 'skip')) {
+    if (assistant && saved) forgetDirectMember(session.id, agentId);
     if (!editTurn && !retryFailed) db.updateSession(session.id, { sdk_session_id: null, sdk_thread_permission: null });
     resumeToken = null;
     await provider.resetSession?.(session.id);
@@ -1110,18 +1216,32 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // 转发和换人可以同时发生，分别保留。不要在调用前消费，认证失败和用户中止均可重试。
   const forwardPrefix = forwardRetry?.context || forwardedContext(session.id, backgroundTurn === true ? clientMessageId
     : regenerate === true ? db.getLatestUserMessageId(session.id) : undefined);
-  const handoff = session.handoff_context && checkedHandoff(session.handoff_context, historyRows,
-    attachmentRoot, provider.descriptor.kind !== 'http');
-  const handoffPrefix = [handoff && `【会话交接】\n${handoff}`, forwardPrefix]
-    .filter(Boolean).join('\n\n');
-
+  // A delta only makes sense paired with the exact thread it was built for.
+  // A fresh retry or a changed route needs the full bounded handoff instead.
+  const fullHandoff = () => agentHandoffSummary(modelRows, attachmentRoot, true, handoffEvidence(session.id),
+    '', historyLimit(SUMMARY_TOKEN_BUDGET), historyQuery);
+  const checked = pendingDelta && !resumeToken ? fullHandoff()
+    : pendingDelta ? deltaHeader + checkedHandoff(session.handoff_context!.slice(deltaHeader.length),
+      modelRows, attachmentRoot, true)
+    : session.handoff_context && checkedHandoff(session.handoff_context, modelRows,
+      attachmentRoot, provider.descriptor.kind !== 'http');
+  // A returning controller can miss other controllers' turns and delegated
+  // results. Build its delta at send time so it never becomes a saved handoff
+  // or suppresses local commands, identity and private preferences.
+  const controllerDelta = assistant && !checked && cursor && resumeToken === cursor.token &&
+    cursor.next < priorRows.length ? agentHandoffSummary(
+      completedHistoryRows(assistantModelRows(priorRows.slice(cursor.next), session.title)),
+      attachmentRoot, true, handoffEvidence(session.id, cursor.reply), deltaHeader,
+      historyLimit(SUMMARY_TOKEN_BUDGET), historyQuery) : '';
+  const handoffBudget = (fixedText: string) => agentHistoryBudget(agentId, selectedModel,
+    provider.descriptor.kind === 'http' ? HISTORY_TOKEN_BUDGET : SUMMARY_TOKEN_BUDGET,
+    fixedText, session.system_prompt, resumeToken && cursor ? historyRows[cursor.replyIndex] : undefined, provider);
   /**
    * A208：HTTP 直连型 Agent 的历史装配。
    *
    * 这一类接口每次请求都是无状态的（豆包 / Kimi / 自建 OpenAI 兼容网关），
    * 适配器原来只把本轮一句放进 messages —— 界面上是连续对话，模型看到的
-   * 却是一张白纸。这里从 chat.db 取已完成的回合，按 token 预算从最早的开始
-   * 丢，再交给适配器翻译成各家的 messages / contents。
+   * 却是一张白纸。这里只取已完成的回合，待本轮提示装配后再按可用预算选择。
    *
    * 只给 `kind === 'http'` 的 Agent：CLI 型有自己的会话文件（resumeToken），
    * 再灌一份历史等于两套上下文打架；无状态的 CLI（如 Trae）也不在本次范围，
@@ -1130,33 +1250,19 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
    * 历史窗口在**插入本轮 user 消息之前**取，所以天然不含当前提问。
    * 重新生成时库里那条 user 就是本轮 prompt，要单独剔除，否则会重复一遍。
    */
-  let chatHistory: Array<{ role: 'user' | 'assistant'; content: string }> | undefined;
-  if (!session.handoff_context && provider.descriptor.kind === 'http') {
-    let rowsForHistory = historyRows;
-    if (regenerate) {
-      let lastUser = -1;
-      for (let i = rowsForHistory.length - 1; i >= 0; i -= 1) {
-        if (rowsForHistory[i].role === 'user') {
-          lastUser = i;
-          break;
-        }
-      }
-      if (lastUser >= 0) rowsForHistory = rowsForHistory.slice(0, lastUser);
-    }
-    const asm = assembleHistory(withoutAttachmentPaths(assistant ? assistantModelRows(rowsForHistory, session.title) : rowsForHistory));
-    chatHistory = asm.messages.length > 0 ? asm.messages : undefined;
-    console.log(
-      `[Chat] HTTP 历史装配：带上 ${asm.stats.rounds} 轮 / 估算 ${asm.stats.tokens} token` +
-      `（预算 ${HISTORY_TOKEN_BUDGET}，扫描 ${asm.stats.scannedRounds} 轮，` +
-      `失败跳过 ${asm.stats.droppedFailed}，预算丢弃 ${asm.stats.droppedBudget}）`
-    );
-  }
+  const httpRows = !session.handoff_context && provider.descriptor.kind === 'http'
+    ? withoutAttachmentPaths(modelRows) : undefined;
 
+  const localThread = !!resumeToken && !!imported?.native_scope && imported.native_key === agentId + ':' + resumeToken;
+  if (provider.descriptor.kind === 'mcp' && imported?.native_scope &&
+      String(imported.native_key).startsWith(agentId + ':') && !localThread) {
+    return res.status(409).json({ error: '原桌面会话绑定已变化，已停止发送。请核对原会话。' });
+  }
   if (restart && (!resumeToken || !validContinuation(restart) || isSessionWorkActive(session.id, true))) {
     return res.status(409).json({ error: '原会话已变更，跳过续接。' });
   }
   // No await between rechecking the snapshot and committing the replacement.
-  if (regenerate || editedPrompt) {
+  if (!restart && (regenerate || editedPrompt)) {
     const latest = lastTurn(db.getMessagesBySession(session.id));
     if (!latest || latest.tailId !== (editTurn?.tailId ?? replaceMessageId) ||
         latest.prompt.content !== (editedPrompt?.content ?? message) || isSessionWorkActive(session.id, true) ||
@@ -1184,7 +1290,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
         for (const row of replaced) {
           if (!db.deleteMessage(row.id)) throw new Error('Missing reply');
         }
-        if (editedPrompt || retryFailed) db.updateSession(session!.id, {
+        if (editedPrompt || (retryFailed && !retryBranch)) db.updateSession(session!.id, {
           sdk_session_id: null, sdk_thread_permission: null,
           paused_message_id: null, paused_reply_id: null, paused_permission_mode: null, paused_guidance: null,
         });
@@ -1214,6 +1320,9 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
       detail: dbError?.message,
     });
   }
+
+  // Only discard a parked binding once the fresh user turn has been accepted.
+  if (saved && !resumeToken) forgetDirectMember(session.id, agentId);
 
   // 设置 SSE 头
   res.setHeader("Content-Type", "text/event-stream");
@@ -1253,11 +1362,16 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   };
   let acceptingPause = true;
   let pauseRequested = false;
+  const dispatch = memberTurn && dispatchForTurn(session.id, userMessageId, runId);
+  const child: DispatchControl = { pausedId: dispatchId };
   const delegated = backgroundTurn && !projectTaskRun && !isScheduledAttempt(session.id, userMessageId)
     && assistantTaskIds().includes(session.id);
-  runHub.setAbortHandler(runId, abortRun, !assistant && (!backgroundTurn || delegated) && !regenerate ? () => {
+  runHub.setAbortHandler(runId, abortRun, (!backgroundTurn || delegated) && !projectTaskRun && !regenerate ? () => {
     if (pauseRequested) return true;
     if (!acceptingPause || ac.signal.aborted) return false;
+    // A child that has already completed must not be replayed on resume.
+    if (child.childRun && !runHub.stop(child.childRun, true)) return false;
+    child.pausing = true;
     pauseRequested = true;
     abortRun();
     return true;
@@ -1312,37 +1426,26 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     !backgroundTurn && !projectTaskRun && !scheduledAttempt && !pausedTask &&
     !(typeof sessionId === 'string' && isDelegationMember(sessionId));
 
-  // 只解析当前用户输入。后台任务、附件和拼接进去的历史都不能代替用户授权。
-  const currentText = splitChatAttachments(message)?.text ?? message;
+  const currentText = historyQuery;
+  const controllerChat = assistant && desktopInput && !alternate && !backgroundTurn && !projectTaskRun && !forwardPrefix;
+  const canRecall = !pureMode && (!assistant || controllerChat) && !backgroundTurn && !forwardPrefix &&
+    (checked || resumeToken) && requestsRecall(currentText);
+  const hasHandoff = !!(checked || forwardPrefix);
+  // Only this turn's request can authorize knowledge retrieval.
   const knowledgeRequest = backgroundTurn || projectTaskRun
     ? null : pickedRefs ? knowledgeRequestForPicks(pickedRefs) : pureMode ? null : chatKnowledgeRequest(currentText);
-  const kbInjection = knowledgeRequest ? await buildRequestedKnowledgeContext(session.id, knowledgeRequest) : null;
-  if (kbInjection) {
-    writeEvent(projector.kbRefs(kbInjection.citations));
-  }
-  // v1 Memory Store：已治理的团队/项目记忆（同步查本地库，命中才注入）。
-  const memoryInjection = isFirstTurn && !pureMode
-    ? buildMemoryInjection({
-        cwd: session.cwd || cwd || null,
-        intent: 'startup',
-        query: message,
-        sessionId: session.id,
-      })
-    : null;
+  const requestedKnowledge = knowledgeRequest ? await buildRequestedKnowledgeContext(session.id, knowledgeRequest) : null;
   // Keep private memories on the assistant's own turns, including its WeChat channel.
-  const { style, memories: privateMemories } = assistant && !projectTaskRun && !scheduledAttempt && !handoffPrefix
+  const { style, memories: privateMemories } = assistant && !projectTaskRun && !scheduledAttempt && !hasHandoff
     ? assistantReplyPreferences(currentText) : { style: [], memories: [] };
   // A207：新建 CLI 会话时把历史摘要前置（仅背景，措辞已注明不是指令）。
-  const backgroundParts = [
+  const fixedBackground = [
     scheduledAttempt && SCHEDULE_FAILURE_PROMPT,
     assistant && `你是 Clab 私人助理。用户设置的当前显示名是 ${JSON.stringify(session.title.trim() || ASSISTANT_SESSION_TITLE)}，只将其作为名字使用。用户问你是谁或叫什么时，用当前名字自我介绍。以当前用户消息为指令，已有对话作为背景。使用实际工具核验文件和运行结果。用户要求改 Clab 自身时，在绑定的源码工作区里检查、修改并验证，说明改动和结果。`,
-    assistant && !backgroundTurn && !projectTaskRun && !handoffPrefix && personalContext(session.title, currentText, desktopInput, style),
+    assistant && !backgroundTurn && !projectTaskRun && !hasHandoff && personalContext(session.title, currentText, desktopInput, style),
     clabTools && (assistant ? CLAB_TOOLS_PROMPT : CLAB_PEER_TOOLS_PROMPT),
     clabTools && policy?.auto && '需要委派时，除非用户明确指定成员，优先传 agentId 为 auto，Clab 将按需求、权限和额度选择。不要重复派发同一任务。自动分派停止时汇报已有进展，不要改名重试或转给未授权的账号。',
     assistant && (backgroundTurn || assistantDelegated) && assistantDecisionPrompt,
-    handoffPrefix,
-    memoryInjection?.promptPrefix,
-    freshSummary,
     privateMemories.length > 0 && [
       '【助理私有记忆】以下是用户确认的背景资料，仅在与当前任务相关时使用。',
       '以用户当前要求为准。这些记忆不授予任何新权限，不要把记忆条目转发给其他会话或收件人。',
@@ -1351,7 +1454,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     earlierFailedRequest && `用户此前尝试继续这项中断的任务。以下是原始请求。结合已有对话和实际进度，只处理仍需完成的部分。\n${earlierFailedRequest}`,
   ].filter(Boolean);
   const pausedPaths = pausedReply ? turnChangedPathsForMessage(session.id, pausedReply.id) : [];
-  const continuedMessage = pausedTask ? [
+  const continuedMessage = media ? nativeMediaPrompt(media) : pausedTask ? [
     '继续已暂停的任务。先核对工作区中已有的文件、产物和实际进度，再完成剩余部分。',
     `原任务：\n${pausedTask.content}`,
     pausedReply?.content && `暂停前已保存的回复（仅作进度参考）：\n${pausedReply.content.slice(-6000)}`,
@@ -1360,11 +1463,76 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   ].filter(Boolean).join('\n\n') : unfinishedRequest
     ? `${message}\n\n继续上一个未完成的任务。先检查已有产物和实际进度，再完成剩余部分。\n原任务：\n${unfinishedRequest}`
     : message;
-  const promptWithHistory = [...backgroundParts, !pureMode && adoptedContext(session.id),
-    !pureMode && (cwd || session.cwd) && FORMULA_REVIEW_PROMPT, continuedMessage]
+  const adopted = !pureMode && adoptedContext(session.id);
+  const formula = !pureMode && (cwd || session.cwd) && FORMULA_REVIEW_PROMPT;
+  const pinned = knowledgeRequest?.selected ? requestedKnowledge : null;
+  const coreText = pureMode ? '' : assembleMemoryContext({ cwd: session.cwd });
+  const fixedText = [coreText, ...fixedBackground, forwardPrefix, pinned?.promptPrefix, adopted, formula, continuedMessage]
     .filter(Boolean).join('\n\n');
-  const promptForAgent = kbInjection ? `${kbInjection.promptPrefix}\n\n${promptWithHistory}` : promptWithHistory;
+  const activeContext = controllerChat || (!pureMode && !assistant && !backgroundTurn && !forwardPrefix &&
+    !projectTaskRun && !scheduledAttempt && !pausedTask && !isDelegationMember(session.id));
+  // Only completed, visible turns may supply resumable task state. A native
+  // delta must not acquire unrelated pre-cursor messages during a normal turn.
+  const sourceRows = httpRows ?? modelRows;
+  const facts = activeContext ? sessionTaskState(session.id, sourceRows) : [];
+  const allowState = activeContext && !httpRows && !pendingDelta && !controllerDelta &&
+    (!!freshSummary || (!!checked && !!canRecall) ||
+      (enteringLocal && !!(checked || resumeToken) && isContinueRequest(currentText)) ||
+      (!!resumeToken && !isContinueRequest(currentText) && asksForProgress(currentText)));
+  const allowance = handoffBudget(fixedText);
+  const scheduled = scheduleContext({
+    sessionId: session.id, cwd: session.cwd || cwd || null, query: currentText,
+    fixed: [coreText, adopted].filter(Boolean).join('\n'), budget: allowance,
+    knowledge: pinned ? null : requestedKnowledge, facts, renderTasks: allowState,
+    preview: checked || controllerDelta || freshSummary,
+    history: !!(httpRows?.length || checked || controllerDelta || freshSummary || canRecall),
+    memory: (isFirstTurn && !pureMode) || (enteringLocal && activeContext) ? 'startup' : !assistant && activeContext &&
+      (requestsRecall(currentText) || (!isContinueRequest(currentText) && asksForProgress(currentText))) ? 'followup' : undefined,
+  });
+  const kbInjection = pinned ?? scheduled.knowledge;
+  if (kbInjection) writeEvent(projector.kbRefs(kbInjection.citations));
+  const room = Math.max(0, scheduled.historyBudget - (checked ? 12 : 0));
+  const prepare = (semantic?: import('../context-semantic.js').SemanticMatches, taskCovered = false) => {
+    const hints = { semantic, tasks: scheduled.tasks };
+    const evidence = [...scheduled.stateFacts, ...(scheduled.memory?.items.map(item => item.claim) ?? []),
+      ...(kbInjection?.citations.map(c => c.snippet) ?? [])];
+    const summary = freshSummary && semantic ? freshHistory(hints) : freshSummary;
+    const { handoff, recall } = handoffForTurn(checked || controllerDelta, canRecall && !taskCovered ? modelRows : undefined,
+      currentText, room, hints);
+    const handoffPrefix = [checked && handoff && `【会话交接】\n${handoff}`, forwardPrefix].filter(Boolean).join('\n\n');
+    const assemblePrompt = (rebuild = false) => {
+      const recovery = rebuild ? (pendingDelta ? fullHandoff() : freshHistory(hints)) : summary;
+      // A rejected native resume starts with an empty window. The old thread's
+      // occupied slots no longer apply, but the selected optional blocks still do.
+      const recoveryRoom = rebuild
+        ? Math.max(0, historyLimit(SUMMARY_TOKEN_BUDGET, fixedText) - (allowance - scheduled.historyBudget))
+        : scheduled.historyBudget;
+      const background = recovery && fitHandoff(recovery, recoveryRoom, currentText);
+      if (!rebuild && background) evidence.push(background);
+      return [kbInjection?.promptPrefix, ...fixedBackground, !rebuild && recall, !rebuild && controllerDelta && handoff,
+        rebuild ? forwardPrefix : handoffPrefix, scheduled.memory?.promptPrefix, background, scheduled.state,
+        adopted, formula, continuedMessage].filter(Boolean).join('\n\n');
+    };
+    const promptForAgent = assemblePrompt();
+    const pairedBudget = httpRows && Math.min(scheduled.historyBudget, historyLimit(HISTORY_TOKEN_BUDGET, promptForAgent));
+    const history = httpRows && assembleHistory(httpRows, {
+      ...hints, tokenBudget: pairedBudget,
+      query: historyQuery,
+    });
+    const chatHistory = history?.messages.length ? history.messages : undefined;
+    evidence.push(handoff, recall, ...(chatHistory?.map(m => m.content) ?? []));
+    return { value: { handoffPrefix, promptForAgent, chatHistory, assemblePrompt }, evidence, pairedBudget };
+  };
+  const { value: { handoffPrefix, promptForAgent, chatHistory, assemblePrompt } } = await routeSessionRetrieval({
+    sessionId: session.id, query: currentText, signal: ac.signal, budget: room, stateFacts: scheduled.stateFacts,
+    rows: activeContext && (canRecall || httpRows || freshSummary) ? () => completedHistoryRows(sourceRows) : undefined,
+    prepare,
+  });
+  const directSession: NonNullable<Parameters<typeof registry.stream>[1]['directSession']> | undefined =
+    direct ? { fullPrompt: () => assemblePrompt(true), fallbackId: resumeToken ? cursor?.fallbackId : undefined } : undefined;
 
+  const codexSync = directSession && scope && agentId === 'codex' && !directSession.fallbackId
+    ? codexSyncFor(session.id, resumeToken, cursor && saved?.codex_sync) : undefined;
   let newResumeToken: string | null = null;
   // 原生会话不存在只作废该会话的续接令牌与池条目，不改 Agent 健康状态；
   // 下一条消息（或「用新会话重试」）会新建原生会话，Clab 聊天记录保留。
@@ -1373,6 +1541,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   const clearMissingNativeSession = (text: string): boolean => {
     if (antigravityDesktop) return false;
     if (!isNativeSessionMissingError(text)) return false;
+    if (direct) forgetDirectMember(session.id, agentId);
     db.updateSession(session.id, { sdk_session_id: null, sdk_thread_permission: null });
     const stale = newResumeToken ?? resumeToken;
     resumeToken = null;
@@ -1395,12 +1564,19 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     messageId: assistantMessageId, agentId, model: selectedModel,
   });
   if (!assistant) attachPersonalRun(session.id, runId, pausedTask?.id);
-  const goodMotion = !pureMode && requestsGoodMotion(message);
-  const promptSuggestion = !policy && req.body.promptSuggestions === true && !backgroundTurn && !projectTaskRun &&
+  const goodMotion = !media && !pureMode && requestsGoodMotion(message);
+  // A controller may suggest a follow-up using its own authorized route.
+  // Never send private excerpts to the global backup predictor.
+  const currentAllowed = controllerChat ? () => JSON.stringify(currentPolicy()) === JSON.stringify(policy) &&
+    !permitMember(agentId, effectivePermissionMode, false, selectedModel) : undefined;
+  const promptSuggestion = (assistant ? controllerChat : !policy) && req.body.promptSuggestions === true && !backgroundTurn && !projectTaskRun &&
     !queueItemId && !pausedTask && !forwardRetry && !assistantDelegated &&
-    currentText.trim() && loadPrefs().promptSuggestionsEnabled !== false ? new SuggestionSource() : undefined;
-  const liveTurn = !assistant && !backgroundTurn && !projectTaskRun && !regenerate && !policy
-    ? followups.openDirect(session.id, runId, userMessageId) : undefined;
+    currentText.trim() && loadPrefs().promptSuggestionsEnabled !== false ? new SuggestionSource(false, undefined, currentAllowed) : undefined;
+  // Only a directly routed member may receive the controller's steering.
+  // Other tasks in the tree have independent lifetimes and permissions.
+  const liveTurn = dispatch ? followups.controllerTurn(dispatch.run)
+    : !backgroundTurn && !projectTaskRun && !regenerate && (assistant || !policy)
+      ? followups.openDirect(session, runId, userMessageId) : undefined;
   const context = {
     sessionId: session.id,
     chatKind: 'direct' as const,
@@ -1410,7 +1586,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     pureMode,
     historySearchTool: !pureMode && knowledgeRequest?.sources.includes('history') === true && isKbToolEnabled(agentId),
     clabTools,
-    noProviderFallback: !!policy,
+    mediaAction: media?.action,
+    noProviderFallback: !!policy || !!media,
     goodMotion,
     systemPrompt,
     // A63：生效顺序 请求体 > 会话里存的值 > 后端进程目录。
@@ -1429,7 +1606,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     // 免得给 CLI 传一个空串档位。
     reasoningEffort: alternate ? undefined : (session.reasoning_effort ?? undefined) || undefined,
     resumeToken,
-    requireNativeResume: !!restart,
+    directSession,
+    codexSync,
+    requireNativeResume: !!restart || retrieveVideo,
+    localThread,
     antigravityDesktop,
     // A208：只有无状态 HTTP 适配器会用；CLI 适配器忽略
     history: chatHistory,
@@ -1446,12 +1626,13 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     signal: ac.signal,
   } satisfies Parameters<typeof registry.stream>[1];
 
-  const directAssistant = assistant && !backgroundTurn && !projectTaskRun && !goodMotion && !knowledgeRequest && !handoffPrefix;
+  const directAssistant = assistant && !pausedTask && !restart && !backgroundTurn && !projectTaskRun && !goodMotion && !knowledgeRequest && !handoffPrefix;
   const localAnswer = directAssistant ? personalCommand(message, session.title, !!regenerate, undefined, desktopInput) : undefined;
   const memoryClaim = directAssistant && !localAnswer ? assistantMemoryCommand(message, session.title) : undefined;
   const appRequest = directAssistant && (
-    /课题组|第\s*[零一二三四五六七八九十\d]+\s*章|这章|那章|(?:工作|任务|项目)进度|前后稿/.test(message) ||
-    asksForAssistantMemory(message) || /[？?]|用什么|哪种格式/u.test(message) && privateMemories.length > 0
+    /课题组|第\s*[零一二三四五六七八九十\d]+\s*章|这章|那章|前后稿/.test(message) ||
+    asksForAssistantMemory(message) || (!explicitRecall(currentText) &&
+      (/(?:工作|任务|项目)进度/.test(message) || (/[？?]|用什么|哪种格式/u.test(message) && privateMemories.length > 0)))
   );
   const openCodeLimit = agentId === 'opencode' && selectedModel && !backgroundTurn && !pausedTask && !knowledgeRequest && isOpenCodeQuotaQuestion(message)
     ? readOpenCodeFreeLimit(selectedModel) : undefined;
@@ -1470,15 +1651,14 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
         if (reason) throw new Error('本轮未发送。' + reason + '。请在「用量与授权」中检查设置。');
         if (alternate && route?.choice && managedMode) {
           providerReceipt = {notCalled:true};
-          registry.getProvider(fixed)?.resetSession?.(session!.id);
-          db.updateSession(session!.id, {sdk_session_id:null,sdk_thread_permission:null});
           const content = await dispatchTask({run:runId,agent:agentId,model:selectedModel,permission:managedMode,
-            message,cwd:cwd || session!.cwd,reason:route.choice.reason,signal:ac.signal});
+            message,cwd:cwd || session!.cwd,reason:route.choice.reason,signal:ac.signal,
+            resumeId:dispatchId,control:child});
           yield {type:'text' as const,content};
           yield {type:'done' as const};
           return;
         }
-        recordAssistantCall(runId,agentId,route?.choice?.reason ?? dispatchReason(session!.id) ?? (assistant ? 'fixed' : 'delegate'),rootTask(session!.id));
+        recordAssistantCall(runId,agentId,route?.choice?.reason ?? (dispatch ? dispatch.reason : assistant ? 'fixed' : 'delegate'),rootTask(session!.id));
       } catch (err) {
         blocked = true;
         providerReceipt = {notCalled:true};
@@ -1500,11 +1680,15 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     yield { type: 'done' as const };
   })() : memoryClaim !== undefined || localAnswer !== undefined ? (async function* () {
     const text = localAnswer ?? rememberAssistantMemory(memoryClaim!, message, !regenerate);
-    db.updateSession(session!.id, { sdk_session_id: null, sdk_thread_permission: null });
+    // Local errands never advanced the native cursor. The next controller
+    // turn can catch up unless the command changed its private preferences.
+    if (!cursor || controllerScope(nativeScope, clabTools)?.(cursor.fallbackId) !== saved?.scope) {
+      db.updateSession(session!.id, { sdk_session_id: null, sdk_thread_permission: null });
+    }
     yield { type: 'text' as const, content: text };
     yield { type: 'done' as const };
   })() : appRequest && !policy ? (async function* () {
-    const reply = await converseWithAssistant(message, assistantHistory(session!.id, true),
+    const reply = await converseWithAssistant(message, assistantHistory(session!.id, true, currentText),
       undefined, ac.signal, sessionAssistantModel(session!)).catch(() => undefined);
     if (reply && !reply.delegate) {
       db.updateSession(session!.id, { sdk_session_id: null, sdk_thread_permission: null });
@@ -1517,14 +1701,19 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
 
   // Only directly addressed turns with a real native resume path can continue.
   // Scheduled jobs, delegated tasks and workflows have their own delivery ledgers.
-  const resumable = provider.descriptor.kind === 'sdk' || provider.descriptor.kind === 'acp' ||
-    (agentId !== 'gemini' && !!findDef(agentId)?.cli?.extractResumeToken);
-  const checkpoint = resumable && !assistant && !backgroundTurn && !projectTaskRun && !regenerate &&
-    !localReply && !clabTools && !pausedTask && !forwardRetry && !session.handoff_context &&
-    !isDelegationMember(session.id) && loadPrefs().resumeInterruptedRuns !== false
+  const recoverable = assistant ? controllerChat && !!scope && !directSession?.fallbackId && !appRequest
+    : !clabTools && !isDelegationMember(session.id);
+  const checkpoint = direct && recoverable && !backgroundTurn && !projectTaskRun && !regenerate &&
+    !localReply && !pausedTask && !forwardRetry && !session.handoff_context &&
+    loadPrefs().resumeInterruptedRuns !== false
     ? trackContinuation(runId, session, userMessageId, ac.signal) : undefined;
   try {
     for await (const ev of stream) {
+      if (directSession?.detached && resumeToken) {
+        forgetDirectMember(session.id, agentId);
+        db.updateSession(session.id, { sdk_session_id: null, sdk_thread_permission: null });
+        resumeToken = null;
+      }
       checkpoint?.accept(ev);
       // A217：零产出失败（initialize / 首字护栏超时）时，适配器要求作废它
       // 本轮刚写下的 cliSessionId —— 那个令牌对应的 CLI 转录是空的，下一轮
@@ -1544,8 +1733,15 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
       runHub.observeOutput(runId, ev);
       if (ev.type === 'init' && ev.receipt) providerReceipt = mergeProviderReceipt(providerReceipt, ev.receipt);
       // 续接令牌要在投影之前处理：它属于会话状态，不是可渲染的块
-      if (!alternate && ev.type === 'init' && ev.resumeToken && ev.resumeToken !== resumeToken) {
+      if (!alternate && ev.type === 'init' && validDirectToken(agentId, ev.resumeToken) && ev.resumeToken !== resumeToken) {
         newResumeToken = ev.resumeToken;
+        // Keep the new binding even if the first branch answer is interrupted.
+        // The acknowledged local reply and source cursor haven't moved yet.
+        if (codexSync?.link?.branch === newResumeToken && cursor && resumeToken === cursor.token) {
+          db.default.prepare(`UPDATE group_member_sessions SET token=?, codex_sync=?
+            WHERE session_id=? AND agent_id='codex' AND token=? AND reply_id=?`)
+            .run(newResumeToken, savedLink(codexSync, newResumeToken), session.id, cursor.token, cursor.reply);
+        }
         db.updateSession(session.id, {
           sdk_session_id: ev.resumeToken,
           // 下轮续接前核对线程的权限档。
@@ -1612,7 +1808,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // 收尾：关闭所有打开的块（文本/思考/工具），先于落库
   acceptingPause = false;
   if (liveTurn) {
-    await followups.closeDirect(session.id, runId);
+    await followups.closeDirect(dispatch ? ASSISTANT_SESSION_ID : session.id, liveTurn.runId);
     pausedGuidance = [pausedGuidance, ...liveTurn.accepted].filter(Boolean).join('\n\n');
   }
   const runStatus = ac.signal.aborted ? 'aborted' : hadError ? 'error' : 'ok';
@@ -1678,12 +1874,20 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
       } else writeReply();
       replyStored = true;
     };
-    if (session.handoff_context && runStatus === 'ok' && !localReply && blocks.some(b => b.type !== 'raw' && b.type !== 'thinking')) {
+    if ((session.handoff_context || direct) && runStatus === 'ok' && !localReply &&
+        blocks.some(b => b.type !== 'raw' && b.type !== 'thinking')) {
       db.withTransaction(() => {
         persistReply();
         db.updateSession(session.id, { handoff_context: null });
+        if (direct && !directSession?.unconfirmed) saveDirectMember(session, agentId, scope, assistantMessageId,
+          newResumeToken ?? (directSession?.detached ? null : resumeToken), directSession?.fallbackId, codexSync, runId);
       });
     } else persistReply();
+    if (activeContext && runStatus === 'ok' && !ac.signal.aborted && !localReply) {
+      const input = db.getMessage(regenerate ? db.getLatestUserMessageId(session.id) ?? '' : userMessageId);
+      const output = db.getMessage(assistantMessageId);
+      if (input && output) sessionTaskState(session.id, assistant ? assistantModelRows([input, output], session.title) : [input, output]);
+    }
     if (desktopInput && runStatus === 'ok' && !backgroundTurn && !projectTaskRun && !regenerate && !pausedTask &&
         !handoffPrefix && !forwardRetry && !pureMode && !localReply && !goodMotion && !assistantDelegated) {
       const enrolled = observeTurn(session.id, userMessageId, agentId, currentText, Date.parse(now), assistantMessageId);
@@ -1729,10 +1933,11 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   }
   let pausedMessageId: string | null | undefined = editedPrompt || retryFailed ? null : undefined;
   if (pauseRequested) {
-    const originalTask = continueRequested && historyRows.findLast(row => row.role === 'user' && !isContinueRequest(row.content));
+    const originalTask = continueRequested && historyRows.findLast(row => row.role === 'user' && !row.steered_run_id && !isContinueRequest(row.content));
     pausedMessageId = pausedTask?.id ?? (originalTask ? originalTask.id : userMessageId);
     db.updateSession(session.id, {
       paused_message_id: pausedMessageId,
+      paused_dispatch_id: child.pausedId,
       paused_reply_id: db.getMessage(assistantMessageId) ? assistantMessageId : pausedTask ? session.paused_reply_id ?? null : null,
       paused_permission_mode: effectivePermissionMode,
       paused_guidance: pausedGuidance || null,
@@ -1785,7 +1990,7 @@ app.get("/api/memory", (req, res) => {
     const cwd = typeof req.query.cwd === "string" ? req.query.cwd : "";
     const project = projectScope(cwd);
     res.json({
-      core: readCoreMemory(),
+      ...readCoreSnapshot(),
       user: readUserProfile(),
       skills: listSkills().map(s => ({ name: s.name, title: s.title, tokens: s.tokens })),
       stats: memoryStats(),
@@ -1794,7 +1999,7 @@ app.get("/api/memory", (req, res) => {
             cwd,
             key: project.key,
             name: getProjectByPath(cwd)?.name ?? cwd,
-            core: readCoreMemory(cwd),
+            ...readCoreSnapshot(cwd),
             skills: listSkills(cwd)
               .filter(s => s.scope === "project")
               .map(s => ({ name: s.name, title: s.title, tokens: s.tokens })),
@@ -1821,14 +2026,18 @@ app.get("/api/memory", (req, res) => {
  */
 app.put("/api/memory", (req, res) => {
   try {
-    const { core, user, cwd, scope } = req.body ?? {};
+    const { core, user, cwd, scope, expectedRevision } = req.body ?? {};
     const isProject = scope === "project";
     if (isProject && (typeof cwd !== "string" || !cwd.trim())) {
       res.status(400).json({ error: "scope=project 时必须提供 cwd" });
       return;
     }
     const out: Record<string, unknown> = {};
-    if (typeof core === "string") out.core = writeCoreMemory(core, isProject ? cwd : null);
+    if (expectedRevision !== undefined && typeof expectedRevision !== "string") {
+      res.status(400).json({ error: "记忆版本无效。" });
+      return;
+    }
+    if (typeof core === "string") out.core = writeCoreMemory(core, isProject ? cwd : null, expectedRevision);
     if (typeof user === "string") out.user = writeUserProfile(user);
     res.json({
       ok: true,
@@ -1837,6 +2046,10 @@ app.put("/api/memory", (req, res) => {
       projectStats: isProject ? projectMemoryStats(cwd) : null,
     });
   } catch (error: any) {
+    if (error instanceof MemoryConflict) {
+      res.status(409).json({ error: error.message, code: "MEMORY_CONFLICT" });
+      return;
+    }
     console.error("[Memory] write error:", error);
     res.status(500).json({ error: error?.message || "保存记忆失败" });
   }
@@ -1985,6 +2198,21 @@ app.get("/api/extensions/drift", (_req, res) => {
   } catch (e: any) {
     res.status(500).json({ error: e?.message || "扫描差异失败" });
   }
+});
+
+app.post('/api/extensions/drift/resolve', workflowLocalOnly, (req, res) => {
+  const { action, review } = req.body ?? {};
+  if ((action !== 'keep' && action !== 'remove') || typeof review?.itemId !== 'string' ||
+      !Number.isInteger(review.revision) || !(review.sourceHash === null || typeof review.sourceHash === 'string')) {
+    res.status(400).json({ error: '请选择要保留或移除的副本。' });
+    return;
+  }
+  const result = resolveDrift(action, review);
+  if (!result.ok) {
+    res.status(409).json({ ...result, error: '来源或副本已变化，未执行操作。请查看最新清单。' });
+    return;
+  }
+  res.json(result);
 });
 
 app.post("/api/extensions/drift/apply", (req, res) => {
@@ -3740,13 +3968,24 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
         const origin = resuming || isResearch || invitation ? messages.findIndex(row => row.id === userMessageId) : -1;
         // Confirmed role changes reach agents via the scheduler. Pending proposals and expired one-offs stay out of prompts.
         const history = groupHistory(session.id,origin < 0 ? messages : messages.slice(0, origin + 1));
-        const transcript = revision ? '' : assembleGroupTranscript(history, memberNameOf);
+        const useHints = ordinaryGroup && !revision && !workerItem && !backgroundTurn &&
+          !scheduledMessage && !req.header(PROJECT_TASK_RUN_HEADER) && history.at(-1)?.id === userMessageId;
+        const earlier = useHints ? history.slice(0, -1) : [];
+        const tasks = useHints ? prioritizedTasks(sessionTaskState(session.id, earlier, true), taskPrompt).tasks : undefined;
+        const { value: { transcript, hints } } = await routeSessionRetrieval({
+          sessionId: session.id, query: taskPrompt, signal: ac.signal, budget: SUMMARY_TOKEN_BUDGET,
+          rows: useHints ? () => earlier : undefined,
+          prepare(semantic) {
+            const hints = { tasks, semantic };
+            const transcript = revision ? '' : assembleGroupTranscript(history, memberNameOf, hints);
+            return { value: { transcript, hints }, evidence: [transcript] };
+          },
+        });
         if (transcript) {
           messageForOrchestration = `${transcript}\n\n【本次请求】\n${taskPrompt}`;
         }
-        if (ordinaryGroup && !revision && !workerItem && !backgroundTurn &&
-            !scheduledMessage && !req.header(PROJECT_TASK_RUN_HEADER) && history.at(-1)?.id === userMessageId) {
-          snapshot = memberSnapshot(history, memberNameOf, taskPrompt, messageForOrchestration);
+        if (useHints) {
+          snapshot = memberSnapshot(history, memberNameOf, taskPrompt, messageForOrchestration, hints);
         }
       } catch (e: any) {
         console.warn('[GroupChat] 群聊背景读取失败（不影响本轮）:', e?.message ?? e);

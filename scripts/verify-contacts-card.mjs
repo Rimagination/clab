@@ -240,7 +240,7 @@ try {
     ok(await page.locator('[data-credential-row]:visible').count()===1, '按名称筛选账号');
     await search.fill('');
     await page.screenshot({path:join(OUT,'settings-accounts.png')});
-    ok(!await page.getByRole('button',{name:'多位 Agent 共用密钥'}).count(), '账号页不再提示跳转共享密钥');
+    ok(!await page.getByRole('button',{name:'多个 Agent 共用密钥'}).count(), '账号页不再提示跳转共享密钥');
     await page.locator('[data-settings-section=providers]').click();
     await page.locator('[data-assign-service=mimo]').waitFor();
     await page.screenshot({path:join(OUT,'settings-providers.png')});
@@ -392,10 +392,10 @@ try {
     // hero 视觉骨架与分组收纳
     ok(await page.locator('[data-profile-hero]').count() === 1, '名片有横向 hero 卡容器');
     const avBox = await page.locator('[data-agent-logo-upload]').boundingBox();
-    const h2Box = await page.locator('[data-agent-detail-page] h2').first().boundingBox();
-    ok(!!avBox && !!h2Box && avBox.width >= 60 && Math.abs(avBox.y - h2Box.y) < 20,
+    const nameBox = await page.locator('[data-profile-hero]').getByRole('heading', { name: 'WorkBuddy' }).boundingBox();
+    ok(!!avBox && !!nameBox && avBox.width >= 60 && Math.abs(avBox.y - nameBox.y) < 20,
       'hero 左侧大头像（≥60px）与右侧名称同一横排',
-      avBox && h2Box ? `avatar=${Math.round(avBox.width)}x${Math.round(avBox.height)} 顶差=${Math.round(avBox.y - h2Box.y)}px` : '');
+      avBox && nameBox ? `avatar=${Math.round(avBox.width)}x${Math.round(avBox.height)} 顶差=${Math.round(avBox.y - nameBox.y)}px` : '');
     ok(await page.locator('[data-profile-hero] [data-start-chat]').count() === 1 &&
       await page.locator('[data-start-chat]').count() === 1,
       '「发起新对话」主按钮在名片卡内底部操作区且全页唯一');
@@ -687,7 +687,7 @@ try {
     ok((await profile.innerText()).includes('已找到 Claude Agent SDK') &&
       (await page.locator('[data-agent-row="claude"]').innerText()).includes('已识别 SDK'), '检测到 SDK 后仅提示缺少运行文件');
     await page.locator('[data-agent-row="key-only"]').click();
-    ok((await profile.innerText()).includes('需要 API Key'), '密钥接入在名片和列表显示相同的引导');
+    ok((await profile.innerText()).includes('需要 API 密钥'), '密钥接入在名片和列表显示相同的引导');
     ok(calls.length === 0, '选中和查看详情不会自动安装');
     await Promise.all([
       page.waitForResponse(r => r.url().endsWith('/api/agent-runtimes/opencode/install')),
@@ -709,10 +709,11 @@ try {
       if (endpoint.endsWith('/cancel')) phase = 'cancelled';
       return route.fulfill({ json: { runtimes: [{ id: agent.id, source: 'fixture', phase }] } });
     });
+    await page.route('**/api/agents/opencode?probe=1', route => route.fulfill({ json: { agent } }));
     await page.route('**/api/agents/login-terminal/**', route => {
       const req = route.request();
       if (req.method() === 'POST') requests.push({ url: req.url(), body: req.postDataJSON() });
-      return route.fulfill({ json: { agentId: agent.id, running: true, pty: true, output: 'Choose provider' } });
+      return route.fulfill({ json: { agentId: agent.id, running: true, pty: true, output: 'Choose provider\n> Local account\n  API key' } });
     });
     await gotoContacts(page);
     const install = page.locator('[data-agent-diag-action="opencode"]');
@@ -731,7 +732,15 @@ try {
     agent.status = { installed: true, availability: 'needs-auth' };
     phase = 'idle';
     const dialog = page.locator('[data-login-terminal]');
-    await dialog.getByText('Choose provider').waitFor({ timeout: 8000 });
+    await dialog.getByText('Local account', { exact: true }).waitFor({ timeout: 8000 });
+    ok(!await dialog.locator('[data-login-terminal-output]').isVisible() &&
+      !await dialog.locator('[data-login-terminal-input]').count(), '默认仅呈现当前选择，不展示终端和自由输入');
+    await dialog.locator('summary').click();
+    await dialog.locator('[data-login-terminal-input]').waitFor();
+    ok(await dialog.locator('.clab-feature-heading [data-avatar-frame]').isVisible() &&
+      await dialog.locator('.clab-feature-footer [data-login-terminal-input]').isVisible(),
+      '交互登录复用带 Agent 标志的公共弹窗和固定底栏');
+    await dialog.locator('summary').click();
     ok(requests.length === 1 && requests[0].body.agentId === agent.id, '安装后仅为当前仍需登录的 Agent 发起一次授权');
     await Promise.all([
       page.waitForResponse(r => r.url().endsWith('/login-terminal/write')),
@@ -740,6 +749,47 @@ try {
     ok(requests[1]?.body.key === 'down' && requests[1].body.attemptId === requests[0].body.attemptId,
       '不需要输入命令，菜单按键绑定本次登录');
     await page.screenshot({ path: join(OUT, 'runtime-login.png') });
+    await page.setViewportSize({ width: 340, height: 610 });
+    await dialog.getByRole('button', { name: '确认', exact: true }).waitFor();
+    ok(await dialog.evaluate(el => [...el.querySelectorAll('.clab-feature-body, .clab-feature-footer, [data-login-navigation]')]
+      .every(row => row.scrollWidth <= row.clientWidth + 1)), '窄窗登录提示、菜单与底栏不横向溢出');
+    await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/login-terminal/stop')),
+      dialog.getByRole('button', { name: '取消登录' }).click(),
+    ]);
+    ok(requests.at(-1)?.body.attemptId === requests[0].body.attemptId, '取消只停止当前弹窗发起的授权');
+    const previous = requests.length;
+    agent.status = { installed: true, availability: 'ready' };
+    await page.setViewportSize({ width: 1080, height: 720 });
+    await page.locator('[data-agent-open-login]').first().click();
+    await dialog.getByText(/已沿用本机连接/).waitFor({ timeout: 5000 });
+    ok(requests.length === previous, '复检发现本机已登录时，直接沿用已有连接');
+    await dialog.locator('.clab-feature-actions button').click();
+    await dialog.waitFor({ state: 'hidden' });
+    const actions = [];
+    const provider = { id: 'demo', name: '示例服务', model: 'sample', authType: 'api-key',
+      protocol: 'openai-chat-completions', baseUrl: 'https://example.invalid/v1' };
+    await page.route('**/api/shared-providers**', route => {
+      const req = route.request();
+      if (req.method() === 'GET') return route.fulfill({ json: { providers: [
+        provider, { ...provider, id: 'another', name: '不兼容服务', protocol: 'gemini' },
+      ], bindings: {} } });
+      actions.push({ path: new URL(req.url()).pathname, body: req.postDataJSON() });
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.locator('[data-agent-api-access]').getByText('兼容模型服务').click();
+    const access = page.locator('[data-agent-api-dialog]');
+    await access.getByText('示例服务', { exact: true }).waitFor();
+    ok(!await access.getByText('不兼容服务').count() && !actions.length, '只列出兼容的已存服务，不自动测试或切换');
+    await access.locator('[data-test-service]').click();
+    await access.getByText('连接正常').waitFor();
+    ok(actions.length === 1 && actions[0].path.endsWith('/demo/test') &&
+      actions[0].body.model === provider.model && actions[0].body.protocol === provider.protocol, '按用户选择的服务和模型测试，不修改关联');
+    await access.getByRole('button', { name: '用于 OpenCode' }).click();
+    await access.waitFor({ state: 'hidden' });
+    const change = actions[1]?.body.changes?.[0];
+    ok(actions.length === 2 && change?.agent === 'opencode' && change.providerId === provider.id &&
+      change.model === 'sample' && requests.length === previous, '选择 API 只关联当前 Agent 和模型，不触发账号登录');
     ok(!errors.length, '安装和授权衔接无页面异常');
     await ctx.close();
   }

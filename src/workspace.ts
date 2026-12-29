@@ -132,7 +132,7 @@ export async function createWorkspace(): Promise<{ path?: string; error?: string
   try {
     return (await fn()) ?? null;
   } catch (e) {
-    return { error: e instanceof Error ? e.message : '新建工作区失败' };
+    return { error: e instanceof Error ? e.message : '新建工作文件夹失败' };
   }
 }
 

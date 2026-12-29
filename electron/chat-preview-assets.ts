@@ -2,6 +2,7 @@ import { lstat, open } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { Parser } from 'htmlparser2';
 import { resolveInside } from '../server/fs.js';
+import type { DeliveryWindow } from '../shared/chat-files.js';
 
 export type PreviewAssets = Map<string, { type: string; data: Uint8Array }>;
 
@@ -39,7 +40,7 @@ export function previewReferences(data: Uint8Array) {
   return refs;
 }
 
-export async function readPreviewAssets(root: string, refs: ReturnType<typeof previewReferences>) {
+export async function readPreviewAssets(root: string, refs: ReturnType<typeof previewReferences>, delivery?: DeliveryWindow) {
   const assets: PreviewAssets = new Map();
   let remaining = 64 * 1024 * 1024;
   for (const [url, { file, type }] of refs) {
@@ -53,6 +54,9 @@ export async function readPreviewAssets(root: string, refs: ReturnType<typeof pr
       try {
         const stat = await handle.stat();
         if (stat.dev !== before.dev || stat.ino !== before.ino || stat.nlink !== 1 || stat.size > remaining) continue;
+        // A temporary HTML document does not authorize pre-existing files in the temp tree.
+        if (delivery && !(stat.birthtimeMs > 0 && Math.floor(stat.birthtimeMs) >= delivery.started &&
+          Math.floor(Math.max(stat.birthtimeMs, stat.mtimeMs)) <= delivery.ended)) continue;
         const data = await handle.readFile();
         if (data.length !== stat.size) continue;
         remaining -= data.length;

@@ -1,4 +1,5 @@
 // Run after the web and Electron builds with node scripts/verify-startup-modes.mjs.
+import './lib/test-temp-root.cjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';

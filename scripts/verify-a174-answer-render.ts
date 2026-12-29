@@ -186,7 +186,17 @@ section('回答中的聊天图片');
     captioned[1].source === 'D:/demo folder/result (1).png' && captioned[2].kind === 'md',
     '含空格与括号的本地截图保留在文字和列表之间，不重复添加文件卡');
   ok(planAnswer('![A](before.png)![B](after.png)', options).some(part =>
-    part.kind === 'image-gallery' && part.images.length === 2), '相邻插图仍是两张独立图片');
+    part.kind === 'image-gallery' && part.layout === 'row' && part.images.length === 2), '相邻插图保留为可切换的双图');
+  const rows = planAnswer('![A](first.png)\n![B](second.png) ![C](third.png)\n\n![D](last.png)', options);
+  ok(rows.length === 2 && rows[0].kind === 'image-gallery' && rows[0].layout === 'row' &&
+    rows[0].images.map(image => image.alt).join() === 'A,B,C' && rows[1].kind === 'figure', '同段图片按序合并，空行分组');
+  const compare = '| 前 | 后 |\n| --- | --- |\n| ![A](before.png) | ![B](after.png) |';
+  const pair = planAnswer(compare, options)[0];
+  ok(pair.kind === 'image-gallery' && pair.layout === 'table' && pair.images.map(image => image.note).join() === '前,后',
+    '一行纯图片表格的列标题保留在各自图片上方');
+  ok(planAnswer(compare + '\n| 旧 | 新 |', options)[0].kind === 'table' &&
+    planAnswer(compare.replace('![A](before.png)', '文字'), options)[0].kind === 'table',
+    '混合内容和多行表格保留原有表格操作');
   const samples = '- **抽帧确认**：![final_logo_open.png](file:///D:/clab/previews/final_logo_open.png)（片头 7.2s）、' +
     '![final_logo_close.png](file:///D:/clab/previews/final_logo_close.png)（片尾 74.6s）';
   const gallery = planAnswer(samples, options)[0];

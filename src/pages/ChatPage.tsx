@@ -25,7 +25,6 @@ import { parseChatInvite } from '../../shared/chat-invite';
 import { groupMentionName, groupReplyTargets, toggleGroupMention, type GroupReplyTarget } from '../../shared/group-addressing';
 import { ContextMenu } from '../components/ContextMenu';
 import { groupReplyOwnerOf, usesGroupReplyOwner } from '../../shared/group-reply-owner';
-import { formatTps, totalTps } from '../../shared/output-speed';
 import { ChatMessages, GroupStartupStatus } from '../components/ChatMessages';
 import { RunWatch } from '../components/RunWatch';
 import { ConversationTurnRail, JumpToLatest } from '../components/ConversationTurnRail';
@@ -490,7 +489,7 @@ export function ChatPage({
   const inputRef = useRef(inputValue);
   inputRef.current = inputValue;
   const isAssistant = currentSession?.id === ASSISTANT_SESSION_ID;
-  const directTaskControls = !!currentSession && !isGroup && !isAssistant;
+  const directTaskControls = !!currentSession && !isGroup;
   const sendTarget = useRef({ id: currentSessionId, send: onSendMessage });
   sendTarget.current = { id: currentSessionId, send: onSendMessage };
   const groupQueue = isGroup && !group.workflow && usesGroupModelDefaults(orchestration);
@@ -527,14 +526,16 @@ export function ChatPage({
   const queuedHandoff = useSyncExternalStore(subscribeHandoffs, handoffSequence);
   useEffect(() => {
     if (currentSessionId !== ASSISTANT_SESSION_ID || !currentSession || isGroup) return;
-    if (!messagesLoaded || messagesFailed || loading || agentSwitching || pausing || !currentSession.agentId) return;
+    if (!messagesLoaded || messagesFailed || loading || agentSwitching || pausing || !currentSession.agentId ||
+        hostRun || followups.queue.active || followups.queue.dispatching || followups.queue.items.length || currentSession.pausedMessageId) return;
     const next = peekAssistantHandoff();
     if (!next || handoffAttemptedRef.current === next.id) return;
     handoffAttemptedRef.current = next.id;
     const taken = takeAssistantHandoff(next.id);
     if (!taken) return;
     void Promise.resolve(sendTarget.current.send(taken.prompt, { keepComposerDraft: true, assistantHandoff: true })).catch(() => {});
-  }, [currentSessionId, currentSession, isGroup, messagesLoaded, messagesFailed, loading, agentSwitching, pausing, queuedHandoff]);
+  }, [currentSessionId, currentSession, isGroup, messagesLoaded, messagesFailed, loading, agentSwitching, pausing, queuedHandoff,
+    hostRun, followups.queue]);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -754,8 +755,9 @@ export function ChatPage({
       MessagePlugin.info(t(followups.queue.paused ? 'chat.input.guidePaused'
         : separate ? 'chat.input.guideSeparate' : 'chat.input.guideQueued'));
     };
+    if (item.directed && (loading || currentSession?.pausedMessageId)) return keepQueued(true);
     if (groupQueue) {
-      if (item.directed || queuedContent(item.message).text.trim().length > 1500) return keepQueued(true);
+      if (queuedContent(item.message).text.trim().length > 1500) return keepQueued(true);
       if (!steerRound || !group.isLoading || !queueOwner) return keepQueued();
       try {
         const response = await api.post('/api/group-chat/adjust', {
@@ -773,7 +775,9 @@ export function ChatPage({
     }
     if (!directTaskControls || agentSwitching || pausing || !messagesLoaded || messagesFailed) return;
     if (loading) {
-      const runId = followups.queue.steerRunId;
+      // A client can become steerable between queue snapshots. Ask the
+      // server about this exact run instead of rejecting a stale snapshot.
+      const runId = followups.queue.steerRunId ?? followups.queue.active?.runId;
       if (!queueOwner || !runId) return keepQueued();
       try {
         const response = await api.post('/api/sessions/' + encodeURIComponent(queueOwner) + '/followups/steer', {
@@ -1072,15 +1076,11 @@ export function ChatPage({
           <div className="shrink-0 px-4">
             <div ref={setStatusHost} className="tc-chat-column tc-session-status" data-session-status>
               {currentSession && !isResearch && <RunWatch
-                runs={sessionRuns} session={currentSession} loading={loading} container={scrollContainerRef}
+                runs={sessionRuns} sessionId={currentSession.id} container={scrollContainerRef}
                 onLocate={leaveLatest} onReconnect={hostRun && !loading ? () => {
                   lastQueueRun.current = undefined;
                   void followups.refresh();
                 } : undefined} />}
-              {sessionRuns.some(run => run.liveTps) &&
-                <span className="text-secondary tabular-nums" data-live-tps title={t('chat.speed.estimate')}>
-                  {formatTps(totalTps(sessionRuns))}
-                </span>}
             </div>
           </div>
           {messagesFailed && currentSession && <SessionHistoryError key={currentSession.id}
@@ -1162,6 +1162,9 @@ export function ChatPage({
                 getAgent={getAgent}
                 agent={currentAgent}
                 groupMode={isGroup}
+                onRetrieveVideo={!isGroup && !isAssistant && currentSession?.agentId === 'qoder' && !loading &&
+                  !agentSwitching && !modelSwitching && !editing && messagesLoaded && !messagesFailed
+                  ? id => void onSendMessage(`/取回视频 ${id}`, { keepComposerDraft: true }) : undefined}
                 groupActivity={assignments ? groupActivity : undefined}
                 researchMode={isResearch}
                 researchReportId={isResearch ? research.queue?.task?.reportMessageId : undefined}
@@ -1269,6 +1272,7 @@ export function ChatPage({
             statusHost={statusHost}
             session={currentSession}
             modelAgentId={currentAgent?.id ?? currentSession?.agentId}
+            mediaAgents={allAgents}
             groupSuggestionRunId={queuesResearch ? undefined : group.suggestionRunId}
             skipSuggestion={!!skippedReply && skippedReply === currentSession?.messages.at(-1)?.id}
             draftExtras={draftExtras}
@@ -1326,6 +1330,7 @@ export function ChatPage({
                 onReasoningEffortChange && !isGroup ? v => onReasoningEffortChange(currentSession.id, v) : undefined
             }
             mentionMembers={isGroup ? groupMembers : undefined}
+            assistantAgents={isAssistant ? allAgents : undefined}
             groupControls={isGroup ? { mode: orchestration, owner: replyOwner, members: coordinatorOptions, assistant: groupAssistant, models: groupModels,
               disabled: loading || savingGroup, onOwnerChange: changeCoordinator, onSettings: () => openCollaboration.current?.() } : undefined}
             permissionGap={livePermissionGap}

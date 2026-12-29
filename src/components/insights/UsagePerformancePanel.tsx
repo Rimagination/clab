@@ -218,7 +218,10 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
               : initError || history === 'failed' ? t('insights.usage.initFailed')
               : history === 'partial' ? t('insights.usage.partial')
               : history === 'empty' ? t('insights.usage.noHistory')
-              : t('insights.usage.initHint') + ' ' + t('insights.usage.extraHint')}
+              : <>
+                  {t('insights.usage.initHint')}
+                  <span className="mt-1 block">{t('insights.usage.extraHint')}</span>
+                </>}
           </p>
           {!busy && <button type="button" className="tc-btn-secondary" onClick={() => void initialize()}>
             {t(history === 'available' && !initError ? 'insights.usage.initialize' : 'insights.usage.tryAgain')}
@@ -287,7 +290,7 @@ export function UsagePerformancePanel({ agents }: { agents: RegisteredAgent[] })
                   </td>
                   <td className="usage-secondary usage-optional" title={row.requestedModel ?? undefined}>{row.requestedModel ? modelName(row.requestedModel) : missing}</td>
                   <td className="usage-secondary usage-optional">{row.sessionKind === null ? missing
-                    : t(row.sessionKind === 'group' ? 'insights.usage.groupSession' : 'insights.usage.localSession')}</td>
+                    : t(row.sessionKind === 'group' ? 'insights.usage.groupSession' : 'insights.usage.directSession')}</td>
                   <td title={row.model === null ? undefined : row.modelReported ? row.model : t('insights.usage.requested', { model: row.model })}>
                     {row.model ?? missing}
                   </td>

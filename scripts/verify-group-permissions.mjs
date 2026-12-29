@@ -77,7 +77,7 @@ const realStream = registry.stream.bind(registry);
 let piVersion;
 registry.get = id => {
   const agent = original(id);
-  return agent && { ...agent, status: { ...agent.status, availability: 'ready', nativeAutoApproval: id === 'deveco',
+  return agent && { ...agent, status: { ...agent.status, availability: 'ready', nativeAutoApproval: id === 'deveco' || id === 'opencode',
     ...(id === 'pi' ? {version: piVersion} : {}) } };
 };
 registry.needsProbe = () => false;

@@ -80,7 +80,24 @@ export async function cacheImage(
     const ext = EXT_BY_MIME[mime];
     if (!ext) return null;
 
-    const buf = Buffer.from(await res.arrayBuffer());
+    return await storeImage(Buffer.from(await res.arrayBuffer()), dir, ext);
+  } catch {
+    return null;
+  }
+}
+
+/** Native Codex returns a PNG payload, not a URL. Never fetch strings supplied by the model. */
+export async function cacheGeneratedPng(encoded: string, dir: string): Promise<CachedImage | null> {
+  if (!encoded.startsWith('iVBORw0KGgo') || encoded.length > 4 * Math.ceil(MAX_BYTES / 3) ||
+      encoded.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(encoded)) return null;
+  const buf = Buffer.from(encoded, 'base64');
+  if (buf.length < 45 || buf.toString('hex', 0, 16) !== '89504e470d0a1a0a0000000d49484452' ||
+      buf.toString('hex', buf.length - 12) !== '0000000049454e44ae426082') return null;
+  return storeImage(buf, dir, 'png');
+}
+
+async function storeImage(buf: Buffer, dir: string, ext: string): Promise<CachedImage | null> {
+  try {
     if (buf.byteLength === 0 || buf.byteLength > MAX_BYTES) return null;
 
     // 内容哈希命名：同一张图重复缓存不会产生副本，且天然满足文件名白名单
@@ -97,9 +114,15 @@ export async function cacheImage(
       // 不存在，继续写
     }
     // 先写临时文件再 rename：避免进程在写一半时被杀，留下半张图
-    const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
-    await fs.writeFile(tmp, buf);
-    await fs.rename(tmp, target);
+    const tmp = `${target}.tmp-${crypto.randomUUID()}`;
+    try {
+      await fs.writeFile(tmp, buf);
+      await fs.rename(tmp, target);
+    } catch {
+      // Concurrent completions can publish the same content hash first on Windows.
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      if ((await fs.stat(target)).size !== buf.byteLength) return null;
+    }
 
     return { file, bytes: buf.byteLength };
   } catch {

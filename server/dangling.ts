@@ -101,10 +101,11 @@ function clipOneLine(text: unknown, max = 140): string {
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
-function opencodeDbPath(): string | null {
+export function opencodeDbPath(store = 'opencode'): string | null {
+  if (!/^[a-z0-9_-]+$/i.test(store)) return null;
   const xdg = (process.env.XDG_DATA_HOME ?? '').trim();
   const base = xdg || path.join(os.homedir(), '.local', 'share');
-  const candidate = path.join(base, 'opencode', 'opencode.db');
+  const candidate = path.join(base, store, store + '.db');
   try {
     return fs.existsSync(candidate) ? candidate : null;
   } catch {
@@ -112,12 +113,13 @@ function opencodeDbPath(): string | null {
   }
 }
 
-function withOpencodeDb<T>(fn: (db: DatabaseSync) => T): T | null {
-  const p = opencodeDbPath();
+export function withOpencodeDb<T>(fn: (db: DatabaseSync) => T, store = 'opencode'): T | null {
+  const p = opencodeDbPath(store);
   if (!p) return null;
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(p, { readOnly: true });
+    db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=200');
     return fn(db);
   } catch {
     // 库被占用/版本不兼容/表结构变了：一律降级，不影响正常对话
@@ -259,7 +261,7 @@ function probeOpencode(resumeToken: string): OpencodeProbe {
 
 /** 退路：按 chat.db 里最后一条助手消息是否失败来判断（保守，宁多问一句） */
 export function findLocalDanglingTurn(rows: HistorySourceRow[]): DanglingTurn | null {
-  const list = rows.filter(r => r.role === 'user' || r.role === 'assistant');
+  const list = rows.filter(r => (r.role === 'user' && !r.steered_run_id) || r.role === 'assistant');
   if (list.length === 0) return null;
 
   const last = list[list.length - 1];
@@ -333,7 +335,7 @@ export function findDanglingTurn(
  *
  * 返回 null = 读不到（库不存在 / 表结构变了 / 别的 CLI）。
  */
-export function opencodeSessionDirectory(resumeToken: string): string | null {
+export function opencodeSessionDirectory(resumeToken: string, store = 'opencode'): string | null {
   return withOpencodeDb(db => {
     for (const table of ['session_v2', 'session']) {
       try {
@@ -346,7 +348,7 @@ export function opencodeSessionDirectory(resumeToken: string): string | null {
       }
     }
     return null;
-  });
+  }, store);
 }
 
 /**

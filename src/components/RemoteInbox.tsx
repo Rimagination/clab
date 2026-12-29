@@ -1,3 +1,4 @@
+import { EnumSelect } from './EnumSelect';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { mobileChangeLabel, mobileTaskLabel, mobileWorkLabel, type MobileInbox, type MobileTask } from '../../shared/mobile-review';
@@ -147,12 +148,12 @@ export function RemoteInbox({ onOpen }: { onOpen(id: string): void }) {
         {task && run ? <article className={card} key={run.id}>
           <p className={note}>{task.projectName}　{run.agentId}　{mobileTaskLabel[run.status]}</p>
           <h3 className="font-medium">{task.title}</h3>
-          {!!task.versions?.length && <select aria-label="交付版本" className="tc-input min-h-11 w-full px-2"
-            disabled={blocked} value={run.id} onChange={e => void act(undefined, task.id, e.currentTarget.value)}>
-            {task.versions.map((v, i) => <option key={v.id} value={v.id}>
-              第 {v.number} 版 · {i ? '历史记录' : '最新'} · {new Date(v.startedAt).toLocaleString()}
-            </option>)}
-          </select>}
+          {!!task.versions?.length && <EnumSelect size="field" label="交付版本" showHints
+            disabled={blocked} value={run.id} onChange={id => void act(undefined, task.id, id)}
+            options={task.versions.map((v, i) => ({
+              value: v.id, label: '第 ' + v.number + ' 版（' + (i ? '历史记录' : '最新') + '）',
+              hint: new Date(v.startedAt).toLocaleString(),
+            }))} />}
           {task.note && <p className={note}>本轮要求　{task.note}</p>}
           {[run.progress, run.error, run.result !== run.error && run.result].map((line, i) =>
             line && <p className="whitespace-pre-wrap" key={i}>{line}</p>)}

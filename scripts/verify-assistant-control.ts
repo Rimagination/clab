@@ -147,6 +147,10 @@ assert.ok(
   '控制令牌不进入 MCP 配置或命令行参数'
 );
 assert.ok(spec.args.some(arg => arg.includes('clab-mcp')), `MCP 入口已解析：${spec.args.join(' ')}`);
+const { codexMcpConfig } = await import('../server/agents/adapters/codex-worker.js');
+const flags = codexMcpConfig(spec);
+assert.ok(flags.some(flag => flag.startsWith('mcp_servers.clab.env_vars=') && flag.includes(CLAB_CONTROL_TOKEN_ENV)));
+assert.ok(!flags.join(' ').includes(controlToken), 'Codex 引导连接的启动参数不含控制令牌');
 const codexSource = fs.readFileSync(path.join(ROOT, 'server', 'agents', 'adapters', 'codex-sdk.ts'), 'utf8');
 assert.ok(
   codexSource.includes('env_vars: Object.keys(clabSpec.secretEnv)') &&
@@ -303,6 +307,9 @@ try {
 
   const toolList = await rpc('tools/list');
   const names = (toolList.result?.tools ?? []).map((tool: any) => tool.name).sort();
+  const queries = (toolList.result?.tools ?? []).filter((tool: any) => tool.annotations?.readOnlyHint);
+  assert.deepEqual(queries.map((tool: any) => tool.name).sort(),
+    ['agents_list', 'extensions_changes', 'session_result', 'sessions_list']);
   ok(
     names.join(',') === 'agents_list,ask_caller,extensions_apply,extensions_changes,send_session_message,session_result,sessions_create,sessions_list',
     'tools/list 暴露 8 个受控工具',

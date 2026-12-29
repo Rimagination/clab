@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useNavigate } from 'react-router-dom';
 import { ArrowRight, ChevronDown, ChevronRight, Search, X, Check } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
+import { CompactButton } from './CompactButton';
 import { GroupAvatar, groupAvatarMembersOf } from './UserAvatar';
 import { useAgentRemarks } from '../agentRemarks';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 import { useTranslation } from '../i18n';
 import { useSessionFlags } from '../sessionFlags';
+import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 import { groupReplyOwnerOf, usesGroupReplyOwner } from '../../shared/group-reply-owner';
 import { GroupReplyOwnerSelect, type GroupAssistantBinding } from './GroupReplyOwnerSelect';
-import { agentStatusViewOf, availabilityLabelOf, groupModeLabel, type OrchestrationMode, type RegisteredAgent, type Session } from '../types';
+import { agentStatusViewOf, groupModeLabel, type OrchestrationMode, type RegisteredAgent, type Session } from '../types';
 import { GroupModePicker, GroupVerification } from './GroupModePicker';
 import { MemberModel } from './GroupDefaultModels';
 import { usesGroupModelDefaults } from '../../shared/orchestration';
@@ -62,6 +65,7 @@ export function NewGroupDialog({
   onOpenGroup,
 }: NewGroupDialogProps) {
   const { t, locale } = useTranslation();
+  const navigate = useNavigate();
   const [keyword, setKeyword] = useState('');
   /** 勾选顺序无关，但已选名单按勾选先后排 —— 用户刚点的人在最后，能立刻看到 */
   const [selected, setSelected] = useState<string[]>([]);
@@ -133,16 +137,33 @@ export function NewGroupDialog({
     [groups, kw]
   );
 
+  // 与通讯录的「可用 / 已验证」一致。部分 Agent 单独配置群聊目标。
+  const candidates = useMemo(() => new Map(agents
+    .filter(a => a.capabilities.includes('chat') && a.status.groupReady !== false && agentStatusViewOf(a).key === 'ready')
+    .map(a => [a.id, a])), [agents]);
+  const assistant = groupAssistant?.agentId && candidates.has(groupAssistant.agentId) ? groupAssistant : undefined;
+
+  // 名册可能在弹窗打开时刷新。搜索只影响展示，不能清掉搜索范围外的勾选。
+  useLayoutEffect(() => {
+    const next = selected.filter(id => candidates.has(id));
+    if (next.length !== selected.length) {
+      setSelected(next);
+      setModels(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => candidates.has(id))));
+    }
+    if (replyOwner && (replyOwner === ASSISTANT_SESSION_ID ? !assistant : !candidates.has(replyOwner))) {
+      setReplyOwner(undefined);
+    }
+  }, [candidates, selected, replyOwner, assistant]);
+
   const filteredAgents = useMemo(
     () =>
-      agents
-        .filter(a => (kw ? nameOf(a).toLowerCase().includes(kw) : true))
+      Array.from(candidates.values())
+        .filter(a => !kw || nameOf(a).toLowerCase().includes(kw))
         // 按显示名排：分组之后每组内部的顺序也该是稳定的
-        .slice()
         .sort((a, b) => nameOf(a).localeCompare(nameOf(b), 'zh-Hans-CN')),
     // nameOf 依赖 remarks，remarks 变了要重排
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [agents, kw, remarks]
+    [candidates, kw, remarks]
   );
 
   /** 首字母分段（只在 Agent 多于 FLAT_LIST_MAX 时用）：拉丁字母归自己，其余归 `#` */
@@ -228,7 +249,6 @@ export function NewGroupDialog({
   /** 一行可勾选的 Agent（左栏与字母分组共用同一行结构） */
   const agentRow = (a: RegisteredAgent) => {
     const checked = selected.includes(a.id);
-    const meta = agentStatusViewOf(a);
     return (
       <button
         key={a.id}
@@ -264,12 +284,6 @@ export function NewGroupDialog({
         <span className="min-w-0 flex-1 truncate text-body" style={{ color: 'var(--td-text-color-primary)' }}>
           {nameOf(a)}
         </span>
-        {/* 不可用的如实标出来 —— 拉进群也只会得到一条失败回复 */}
-        {a.status.availability !== 'ready' && (
-          <span className="shrink-0 text-caption" style={{ color: meta.color }}>
-            {availabilityLabelOf(a)}
-          </span>
-        )}
       </button>
     );
   };
@@ -310,7 +324,7 @@ export function NewGroupDialog({
                 <span className="shrink-0">{t('chat.groupReply.default')}</span>
                 <GroupReplyOwnerSelect
                   members={selected.map(id => ({ id, name: getAgent(id)?.name ?? id }))}
-                  assistant={groupAssistant}
+                  assistant={assistant}
                   owner={replyOwner}
                   onChange={setReplyOwner}
                   disabled={creating}
@@ -458,10 +472,23 @@ export function NewGroupDialog({
               </button>
 
               {contactsOpen &&
-                (filteredAgents.length === 0 ? (
+                (candidates.size === 0 ? (
+                  <div className="flex flex-col items-center gap-2 px-5 py-3 text-center">
+                    <p className="text-body">{t('newGroup.noAvailableAgents')}</p>
+                    <p className="text-secondary text-[var(--td-text-color-secondary)]">{t('newGroup.setupHint')}</p>
+                    <div className="flex flex-wrap justify-center gap-2">
+                      <CompactButton variant="outline" onClick={() => { onClose(); navigate('/contacts'); }}>
+                        {t('chat.first.contacts')}
+                      </CompactButton>
+                      <CompactButton variant="outline" onClick={() => { onClose(); navigate('/settings?section=providers&sources=1'); }}>
+                        {t('settings.openSettings')}
+                      </CompactButton>
+                    </div>
+                  </div>
+                ) : filteredAgents.length === 0 ? (
                   <div className="px-12 py-3 text-caption" style={{ color: 'var(--td-text-color-placeholder)' }}>
                     <p>{t('newGroup.noMatchAgents')}</p>
-                    {agents.length > 0 && kw && (
+                    {kw && (
                       <button
                         type="button"
                         onClick={() => setKeyword('')}
@@ -493,7 +520,7 @@ export function NewGroupDialog({
           </div>
 
           {/* ── 宽屏右栏：已选（C-1：<1100px 时整栏收起，落到底部已选条）── */}
-          {!narrow && (
+          {!narrow && candidates.size > 0 && (
             <div
               className="flex w-[320px] shrink-0 flex-col"
               style={{
@@ -531,7 +558,7 @@ export function NewGroupDialog({
         </div>
 
         {/* ── 窄屏已选条（C-1）：右栏收起后，已选名单从这里看、从这里删 ── */}
-        {narrow && (
+        {narrow && candidates.size > 0 && (
           <div className="shrink-0 border-t border-[var(--tc-divider)] px-4 py-2" data-new-group-selected-bar>
             <div className="flex flex-wrap items-center justify-between gap-x-2 text-secondary">
               <span className="font-medium">{t('newGroup.selectedCount', { n: selected.length })}</span>
@@ -573,7 +600,7 @@ export function NewGroupDialog({
                  用户（尤其第一次用的人）看不出是「还没选人」还是「坏了」。
                  `title` 是鼠标侧的解释，界面侧的解释写在右栏空态 /
                  窄屏已选条里。 */
-              title={selected.length === 0 ? t('newGroup.submitHint') : undefined}
+              title={candidates.size === 0 ? t('newGroup.noAvailableAgents') : selected.length === 0 ? t('newGroup.submitHint') : undefined}
               data-new-group-submit
               className="tc-btn-brand"
             >
@@ -589,7 +616,7 @@ export function NewGroupDialog({
 
 interface NewGroupDialogProps {
   open: boolean;
-  /** 通讯录里的全部 Agent（可勾选的成员池） */
+  /** 可见名册。建群仅从中选择可用成员，已有群仍按完整名册显示。 */
   agents: RegisteredAgent[];
   /** 已有的群聊会话：底部「或打开一个已有群」展开后就是这份数据 */
   groups: Session[];

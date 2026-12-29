@@ -80,7 +80,7 @@ export function ServiceModels({ provider, onSaved }: { provider: ProviderView; o
   }
   return <fieldset className="ms-editor" data-service-model-list disabled={busy} aria-busy={busy}>
     <div className="ms-between">
-      <h3 className="tc-section-title">{t('service.modelList')} · {all.length}</h3>
+      <h3 className="tc-section-title">{t('service.modelList')} ({all.length})</h3>
       {!adding && <button type="button" className="tc-btn-secondary" disabled={!!edit} data-add-model onClick={discover}>
         <Plus size={16} />{t('service.addModels')}
       </button>}
@@ -115,7 +115,7 @@ export function ServiceModels({ provider, onSaved }: { provider: ProviderView; o
             <span className="ms-grow">{id}
               {Object.prototype.hasOwnProperty.call(results, id) && <span className="ms-sub" role="status">{results[id].message}</span>}
               {results[id]?.failed && <AssistantHandoffButton kind="model" disabled={busy}
-                items={[[provider.name, id, connectionFailure(results[id].message)].join('  ')]} />}
+                items={[[provider.name, id, connectionFailure(results[id].message)].join(' ')]} />}
             </span>
           </div>
           {edit?.id === id ? <div className="ms-actions ms-model-edit">

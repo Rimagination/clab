@@ -353,7 +353,7 @@ async function main() {
     );
     const bkDetail = badKey.steps?.find(s => s.step === 'models')?.detail ?? '';
     ok(badKey.ok === false, '测试连接：Key 错误时失败');
-    ok(/API Key 无效/.test(bkDetail), '401 转成人话', bkDetail);
+    ok(/API 密钥无效/.test(bkDetail), '401 转成人话', bkDetail);
 
     const noKey = await fetch(`${base}/api/agents/custom/test`, {
       method: 'POST',

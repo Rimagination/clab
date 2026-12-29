@@ -442,7 +442,7 @@ export function registerResearchTeamRoutes(app: Express) {
     const passed = batch.cells.filter(cell => cell.variant === variant && cell.assessment === 'pass').length;
     const assignments = RESEARCH_ROLES.map(({ id, label }) => `${label}由 ${batch.config.models[roles[id]]} 负责`).join('，');
     const memory = [session.group_memory?.trim(), `【课题组验证经验】${passed}/${batch.tasks.length} 项达标。\n${assignments}。\n${text}`].filter(Boolean).join('\n\n');
-    if (memory.length > GROUP_MEMORY_LIMIT) return res.status(409).json({ error: '群记忆空间不足，请在群公告精简后再写入。' });
+    if (memory.length > GROUP_MEMORY_LIMIT) return res.status(409).json({ error: '协作指令已超出长度限制，请精简后再追加。' });
     const profile: ResearchTeamProfile = { models: batch.config.models, roles };
     db.exec('BEGIN');
     try {

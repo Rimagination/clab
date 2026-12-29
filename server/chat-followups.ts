@@ -6,6 +6,8 @@ import { parseOrchestrationMode, usesGroupModelDefaults } from '../shared/orches
 import { extractMentioned } from '../shared/group-addressing.js';
 import { CHAT_ATTACHMENT_ONLY_PROMPT, splitChatAttachmentPaths } from '../shared/pasted-image.js';
 import { registry } from './agents/registry.js';
+import { currentPolicy } from './assistant/policy.js';
+import { addressedMember } from './assistant/routing.js';
 import type { ActiveSteering } from './agents/types.js';
 import { activeBlueprint, groupModelSettings, validMemberEffort, validMemberModel } from './team-blueprints.js';
 import { localManagement } from './local-access.js';
@@ -46,12 +48,17 @@ function scope(session: DbSession) {
   if (session.kind === 'group') return JSON.stringify([session.cwd, session.permission_mode || 'default',
     session.orchestration, session.agent_ids, session.group_reply_owner, session.group_auto_review,
     session.model, session.reasoning_effort, groupModelSettings(session.id, members(session)), activeBlueprint(session.id)]);
-  return JSON.stringify([session.agent_id, session.cwd, session.permission_mode || 'default', session.model]);
+  const direct = [session.agent_id, session.cwd, session.permission_mode || 'default', session.model];
+  return JSON.stringify(session.id === ASSISTANT_SESSION_ID ? [...direct, currentPolicy()] : direct);
 }
 
 function eligible(session: DbSession | undefined): session is DbSession {
   return !!session && !session.archived_at && (ordinaryGroup(session) ||
-    (session.id !== ASSISTANT_SESSION_ID && session.kind === 'direct' && !!session.agent_id));
+    (session.kind === 'direct' && !!session.agent_id));
+}
+
+function addressedToMember(sessionId: string, message: string) {
+  return sessionId === ASSISTANT_SESSION_ID && !!addressedMember(splitChatAttachmentPaths(message)?.text ?? message);
 }
 
 // A group has multiple runs. Keep the round's framing here and replay each member
@@ -92,7 +99,7 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
   sql.exec("UPDATE chat_followups SET state = 'restart' WHERE state = 'ready'");
   const dispatching = new Map<string, string>();
   const groups = new Map<string, GroupStream>();
-  const direct = new Map<string, { runId: string; userId: string; steering: ActiveSteering; accepted: string[] }>();
+  const direct = new Map<string, { runId: string; userId: string; steering: ActiveSteering; accepted: string[]; controllerScope?: string }>();
   const steering = new Map<string, { id: string; done: Promise<void> }>();
   const list = (sessionId: string) => sql.prepare(`SELECT id, message, version, scope, group_options, NULLIF(state, 'ready') AS pause
     FROM chat_followups WHERE session_id = ? AND state <> 'sent' ORDER BY rowid`).all(sessionId) as unknown as Row[];
@@ -116,7 +123,7 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
     return {
       steerRunId: live?.steering.submit ? live.runId : undefined,
       items: rows.map(({ id, message, version, group_options }) => ({ id, message, version,
-        directed: group_options && JSON.parse(group_options).targets?.length ? true : undefined })),
+        directed: (group_options && JSON.parse(group_options).targets?.length) || addressedToMember(sessionId, message) ? true : undefined })),
       paused: rows[0]?.pause ?? undefined,
       dispatching: dispatching.get(sessionId),
       lastSent,
@@ -155,7 +162,7 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
 
   const base = '/api/sessions/:sessionId/followups';
   async function steer(sessionId: string, id: unknown, version: unknown, group: boolean,
-    apply: (message: string) => string | undefined | Promise<string | undefined>) {
+    apply: (message: string, scope: string) => string | undefined | Promise<string | undefined>) {
     const item = list(sessionId).find(row => row.id === id);
     const session = getSession(sessionId);
     if (!eligible(session) || !item || item.version !== version || steering.has(sessionId) ||
@@ -167,7 +174,7 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
     const done = new Promise<void>(resolve => { release = resolve; });
     steering.set(sessionId, { id: item.id, done });
     try {
-      const error = await apply(item.message);
+      const error = await apply(item.message, item.scope);
       // A definitive non-delivery leaves the row and its FIFO position intact.
       if (error === 'queued') return error;
       if (error) {
@@ -189,11 +196,14 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
     const { id, version, runId } = req.body ?? {};
     const live = direct.get(sessionId);
     const submit = live?.steering.submit;
-    const error = await steer(sessionId, id, version, false, async message => {
+    const error = await steer(sessionId, id, version, false, async (message, itemScope) => {
+      // A new address must go through routing and authorization on its own turn.
+      if (addressedToMember(sessionId, message)) return 'queued';
+      if (live?.controllerScope && live.controllerScope !== itemScope) return 'queued';
       if (!live || !submit || live.runId !== runId || await submit(message) === 'unavailable') return 'queued';
       withTransaction(() => {
         createMessage({ id, session_id: sessionId, role: 'user', content: message, created_at: new Date().toISOString(),
-          model: null, author_agent_id: null, tool_calls: null });
+          model: null, author_agent_id: null, tool_calls: null, steered_run_id: live.runId });
         sql.prepare('DELETE FROM chat_followups WHERE id = ?').run(id);
       });
       live.accepted.push(message);
@@ -213,6 +223,9 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
   });
   app.post(base, (req, res) => {
     const { sessionId } = req.params;
+    // Queued messages are delivered by the local host. Never turn remote
+    // input into a desktop personalization command.
+    if (sessionId === ASSISTANT_SESSION_ID && res.locals.device) return res.sendStatus(403);
     const session = getSession(sessionId);
     if (!eligible(session)) return res.status(409).json({ error: '该会话暂时无法使用待发送队列' });
     const { action, id, message, version } = req.body ?? {};
@@ -267,10 +280,15 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
     res.json(snapshot(sessionId));
   });
   return {
-    openDirect(sessionId: string, runId: string, userId: string) {
-      const live = { runId, userId, steering: {} as ActiveSteering, accepted: [] as string[] };
-      direct.set(sessionId, live);
+    openDirect(session: DbSession, runId: string, userId: string) {
+      const live = { runId, userId, steering: {} as ActiveSteering, accepted: [] as string[],
+        controllerScope: session.id === ASSISTANT_SESSION_ID ? scope(session) : undefined };
+      direct.set(session.id, live);
       return live;
+    },
+    controllerTurn(runId: string) {
+      const live = direct.get(ASSISTANT_SESSION_ID);
+      return live?.runId === runId ? live : undefined;
     },
     async closeDirect(sessionId: string, runId: string) {
       if (direct.get(sessionId)?.runId !== runId) return;

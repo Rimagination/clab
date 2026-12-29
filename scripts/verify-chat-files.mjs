@@ -1,12 +1,12 @@
 import './lib/temp-data-dir.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdir, stat, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { LIBRARY_FILE_PREFIX } from '../shared/chat-media.ts';
 import { planAnswer } from '../src/answer/renderPlan.ts';
-import { chatFileUrl } from '../shared/chat-files.ts';
+import { chatFileTarget, chatFileUrl } from '../shared/chat-files.ts';
 import db, { createMessage, createSession } from '../server/db.ts';
 import { upsertConversation } from '../server/library/store.ts';
 import { app } from '../server/index.ts';
@@ -135,10 +135,146 @@ try {
   assert.equal([...assets.values()][0].data.toString(), 'ok');
   console.log('PASS local preview snapshots declared assets only, without parent, network or symlink escapes');
 
+  // A workspace-bound assistant may deliver one temporary image twice in the same reply.
+  const scratch = join(process.env.CLAB_DATA_DIR, 'system-temp');
+  const tempKey = process.platform === 'win32' ? 'TEMP' : 'TMPDIR';
+  const oldTemp = process.env[tempKey];
+  try {
+    process.env[tempKey] = scratch;
+    const folder = join(scratch, 'rag-feishu-test');
+    await mkdir(folder, { recursive: true });
+    const png = join(folder, 'auth-qr.png');
+    const other = join(folder, 'private.png');
+    const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+    for (const file of [png, other]) await writeFile(file, bytes);
+    const source = png.replaceAll('\\', '/');
+    const content = '![授权二维码](' + source + ')\n\n二维码文件：`' + png + '`';
+    const record = { ...reply, session_id: 'direct', author_agent_id: 'zcode', content };
+    createMessage({ ...record, id: 'temp-reply' });
+    const url = chatFileUrl('temp-reply', source);
+    await check(url, 404);
+    const info = await stat(png);
+    const start = Math.floor(info.birthtimeMs) - 1;
+    const end = Math.ceil(Math.max(info.birthtimeMs, info.mtimeMs)) + 1;
+    db.prepare(`INSERT INTO turn_usage(id,session_id,round_id,message_id,agent_id,status,started,ended)
+      VALUES ('temp-turn','direct','temp','temp-reply','zcode','ok',?,?)`).run(start,end);
+    assert.deepEqual(Buffer.from(await (await check(url)).arrayBuffer()), bytes);
+    const location = await (await check(chatFileUrl('temp-reply', png) + '&locate=1')).json();
+    assert.equal(location.path, png);
+    assert.equal(location.relative, null);
+    await check(chatFileUrl('temp-reply', other), 404);
+    createMessage({ ...record, id: 'temp-cross', session_id: 'group' });
+    await check(chatFileUrl('temp-cross', png), 404);
+    createMessage({ ...record, id: 'temp-example', content: '~~~md\n' + content + '\n~~~' });
+    await check(chatFileUrl('temp-example', png), 404);
+    await utimes(png, new Date(), new Date(end + 10000));
+    await check(url, 404);
+    console.log('PASS temporary images require an unchanged file, a completed delivery and a same-session citation');
+
+    const types = {
+      document: 'pdf doc docx xls xlsx ppt pptx html htm csv tsv odt ods odp rtf pages numbers md markdown txt tex json jsonl log epub zip 7z rar tar gz tgz bz2 xz parquet geojson gpx kml tif tiff heic psd mov mkv avi wmv flv m4b wma ' +
+        'js mjs cjs jsx mjsx cjsx ts mts cts tsx mtsx ctsx vue svelte astro css scss less py pyi ipynb r rmd qmd rs go java kt swift m mm c cpp cc h hpp cs rb php sql lua dart scala toml yaml yml xml ini gradle sh ps1',
+      audio: 'mp3 wav flac m4a aac ogg oga opus weba',
+      video: 'mp4 m4v webm ogv',
+      image: 'png jpg jpeg gif webp bmp avif svg ico',
+    };
+    const tempTurn = db.prepare(`INSERT INTO turn_usage(id,session_id,round_id,message_id,agent_id,status,started,ended)
+      VALUES (?,'direct','files',?,'zcode','ok',?,?)`);
+    for (const [kind, extensions] of Object.entries(types)) {
+      for (const ext of extensions.split(' ')) {
+        const id = 'temp-' + ext;
+        const file = join(folder, '交付 100% 完成.' + ext);
+        const uri = pathToFileURL(file).href;
+        const text = '打开 [交付](' + uri + ')。\n\n路径：`' + file + '`';
+        const plan = planAnswer(text, { localFiles: true, figures: true, videos: true, imageLinks: true });
+        const items = plan.flatMap(part => part.kind === 'links' ? part.items : []);
+        assert.deepEqual(items.map(item => item.url), [uri], ext);
+        assert.equal(chatFileTarget(uri)?.kind, kind, ext);
+        const body = ext === 'html' ? '<link rel="stylesheet" href="style.css"><script src="app.js"></script><img src="changed.png">'
+          : 'fixture-' + ext;
+        await writeFile(file, body);
+        const stats = [await stat(file)];
+        if (ext === 'html') {
+          for (const name of ['style.css', 'app.js', 'changed.png']) {
+            await writeFile(join(folder, name), name);
+            stats.push(await stat(join(folder, name)));
+          }
+        }
+        const from = Math.floor(Math.min(...stats.map(s => s.birthtimeMs))) - 1;
+        const to = Math.ceil(Math.max(...stats.map(s => Math.max(s.birthtimeMs, s.mtimeMs)))) + 1;
+        createMessage({ ...record, id, content: text });
+        const request = chatFileUrl(id, items[0].url);
+        if (ext === 'pdf') await check(request, 403);
+        tempTurn.run(id, id, from, to);
+        assert.equal(await (await check(request)).text(), body, ext);
+        const location = await (await check(chatFileUrl(id, file) + '&locate=1')).json();
+        assert.equal(location.path, file, ext);
+        assert.equal(location.relative, null);
+        if (ext === 'html') {
+          assert.deepEqual(location.delivery, { started: from, ended: to });
+          await utimes(join(folder, 'changed.png'), new Date(), new Date(to + 10000));
+          const assets = await readPreviewAssets(folder, previewReferences(Buffer.from(body)), location.delivery);
+          assert.deepEqual([...assets.keys()], ['/style.css', '/app.js']);
+          await check(chatFileUrl(id, join(folder, 'app.js')), 404);
+        }
+        if (kind === 'audio' || kind === 'video') {
+          const range = await fetch(origin + request, { headers: { Range: 'bytes=0-2' } });
+          assert.equal(range.status, 206);
+          assert.equal(await range.text(), 'fix');
+        }
+        if (ext === 'docx') {
+          createMessage({ ...record, id: 'temp-wrong-session', session_id: 'group', content: text });
+          await check(chatFileUrl('temp-wrong-session', uri), 403);
+          await link(file, join(folder, 'alias.docx'));
+          await check(request, 403);
+        }
+        if (ext === 'xlsx') {
+          createMessage({ ...record, id: 'temp-again', content: '`' + file + '`' });
+          await check(chatFileUrl('temp-again', uri));
+          createMessage({ ...record, id: 'temp-fenced', content: '~~~md\n' + text + '\n~~~' });
+          await check(chatFileUrl('temp-fenced', uri), 404);
+        }
+        if (ext === 'pptx') {
+          const groupFile = join(folder, 'group.pptx');
+          await writeFile(groupFile, 'group');
+          const group = { ...record, session_id: 'group', author_agent_id: 'claude' };
+          createMessage({ ...group, id: 'temp-group', content: '', blocks: JSON.stringify([{ type: 'artifact', uri: groupFile }]) });
+          db.prepare(`INSERT INTO turn_usage(id,session_id,round_id,message_id,agent_id,status,started,ended)
+            VALUES ('group-files','group','group-files','temp-group','claude','ok',?,?)`).run(from, Date.now() + 100);
+          createMessage({ ...group, id: 'temp-member', author_agent_id: 'codex', content: '[报告](' + pathToFileURL(groupFile).href + ')' });
+          assert.equal(await (await check(chatFileUrl('temp-member', groupFile))).text(), 'group');
+          await check(chatFileUrl('temp-member', uri), 404);
+        }
+        if (ext === 'pdf') {
+          db.prepare("UPDATE turn_usage SET status='error' WHERE id=?").run(id);
+          await check(request, 403);
+          db.prepare("UPDATE turn_usage SET status='ok',started=? WHERE id=?").run(to + 1, id);
+          await check(request, 403);
+          db.prepare('UPDATE turn_usage SET started=? WHERE id=?').run(from, id);
+          await utimes(file, new Date(), new Date(to + 10000));
+          await check(request + '&locate=1', 403);
+        }
+        if (ext === 'zip') {
+          await truncate(file, 64 * 1024 * 1024 + 1);
+          db.prepare('UPDATE turn_usage SET ended=? WHERE id=?').run(Date.now() + 1000, id);
+          await check(request, 413);
+        }
+      }
+      console.log('PASS temporary', kind, extensions.split(' ').length, extensions);
+    }
+  } finally {
+    if (oldTemp == null) delete process.env[tempKey];
+    else process.env[tempKey] = oldTemp;
+  }
+
   // The native report belongs to Antigravity's own thread, outside the group workspace.
   const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
   const oldHome = process.env[homeKey];
+  const originalCwd = process.cwd();
   try {
+    // The default test temp tree lives under the checkout. Keep the projectless
+    // fallback workspace separate from the simulated home and its private files.
+    process.chdir(root);
     const home = join(process.env.CLAB_DATA_DIR, 'fixture-home');
     const token = '9b3f1f40-57fe-4c33-b7a5-26540307fcfe';
     const folder = join(home, '.gemini', 'antigravity-cli', 'brain', token);
@@ -236,6 +372,7 @@ try {
     await check(repeated, 404);
     console.log('PASS desktop images require a matching delivery in this conversation and a current citation');
   } finally {
+    process.chdir(originalCwd);
     if (oldHome == null) delete process.env[homeKey];
     else process.env[homeKey] = oldHome;
   }

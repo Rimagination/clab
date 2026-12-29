@@ -406,7 +406,7 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
                 })}
               </div>
               {currentBatch.learned ? <div className="rounded-md border border-[var(--tc-edge)] px-3 py-2">
-                <h3 className="font-medium">已写入群记忆：组合 {currentBatch.learned.variant}</h3>
+                <h3 className="font-medium">已追加到协作指令：组合 {currentBatch.learned.variant}</h3>
                 <p className={`whitespace-pre-wrap break-words ${muted}`}>{currentBatch.learned.text}</p>
               </div> : assessed && eligible.length > 0 && <div className="grid gap-2 rounded-lg border border-[var(--tc-edge)] p-3">
                 <div className="flex flex-wrap items-center gap-2 font-medium">验证过的组合
@@ -417,7 +417,7 @@ export function GroupCollaborationPanel({ sessionId, groupTitle, onMemoryChange,
                   value={experience} onChange={event => setExperience(event.target.value)} placeholder="这套分工在哪类任务上有效？下次要沿用什么？" />
                 <label className="flex items-center gap-2"><input type="checkbox" checked={apply} onChange={event => setApply(event.target.checked)} />作为本群新任务的默认分工</label>
                 <button type="button" className="tc-btn-brand justify-self-end" disabled={busy || !experience.trim()}
-                  onClick={() => void mutate(learn)}>写入群记忆</button>
+                  onClick={() => void mutate(learn)}>追加到协作指令</button>
               </div>}
               {assessed && variant && <SettingDisclosure label="发布可复用分工" className="clab-setting-surface">
                 <div className="grid gap-2">

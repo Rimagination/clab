@@ -19,9 +19,9 @@ import { listMiMoSessions, loadMiMoTargets, saveMiMoTarget } from '../agents/mim
 import { getLoginState, startLogin, stopLogin, writeLogin } from '../agents/loginRunner.js';
 import { hideBuiltinAgent, loadHiddenAgentIds, showBuiltinAgent } from '../agents/hiddenAgents.js';
 import type { CapabilityProfile } from '../../shared/capabilities.js';
-import { ANTIGRAVITY_PROXY_API } from '../../shared/antigravity-proxy.js';
-import { loadAntigravityProxySettings, parseAntigravityProxyAddress, parseAntigravityProxySettings,
-  saveAntigravityProxySettings, testAntigravityProxy } from '../agents/antigravityNetwork.js';
+import { agentProxyApi, PROXY_AGENT_IDS } from '../../shared/agent-proxy.js';
+import { loadAgentProxySettings, parseAgentProxyAddress, parseAgentProxySettings,
+  saveAgentProxySettings, testAgentProxy } from '../agents/agentNetwork.js';
 
 /**
  * 给名册条目挂上「最近一次观测到的过程能力」（P2）。
@@ -104,32 +104,41 @@ export function registerAgentRosterRoutes(app: Express): void {
   app.post(sessionsPath, async (req, res) => {
     try {
       const sessions = await listMiMoSessions();
-      const targets = saveMiMoTarget(req.body?.kind, req.body?.id, sessions);
+      const target = req.body?.id;
+      if (target && typeof target === 'string' && db.default.prepare(
+        'SELECT 1 FROM local_conversation_links WHERE native_key=? AND native_scope IS NOT NULL'
+      ).get('mimo-desktop:' + target)) {
+        throw new Error('这条会话已在 Clab 中单独续接，请选择其他共享会话。');
+      }
+      const targets = saveMiMoTarget(req.body?.kind, target, sessions);
       await registry.probeOne('mimo-desktop', true);
       res.json({ sessions, targets });
     } catch (err) { res.status(400).json({ error: (err as Error).message }); }
   });
 
-  app.get(ANTIGRAVITY_PROXY_API, (_req, res) => {
-    res.set('Cache-Control', 'no-store').json(loadAntigravityProxySettings());
-  });
+  for (const id of PROXY_AGENT_IDS) {
+    const endpoint = agentProxyApi(id);
+    app.get(endpoint, (_req, res) => {
+      res.set('Cache-Control', 'no-store').json(loadAgentProxySettings(id));
+    });
 
-  app.put(ANTIGRAVITY_PROXY_API, (req, res) => {
-    const result = parseAntigravityProxySettings(req.body);
-    if ('error' in result) return res.status(400).json(result);
-    try {
-      saveAntigravityProxySettings(result.settings);
-      res.json(result.settings);
-    } catch {
-      res.status(500).json({ error: 'save-failed' });
-    }
-  });
+    app.put(endpoint, (req, res) => {
+      const result = parseAgentProxySettings(req.body);
+      if ('error' in result) return res.status(400).json(result);
+      try {
+        saveAgentProxySettings(id, result.settings);
+        res.json(result.settings);
+      } catch {
+        res.status(500).json({ error: 'save-failed' });
+      }
+    });
 
-  app.post(`${ANTIGRAVITY_PROXY_API}/test`, async (req, res) => {
-    const address = parseAntigravityProxyAddress(req.body?.address);
-    if (!address) return res.status(400).json({ error: 'invalid-address' });
-    res.json({ result: await testAntigravityProxy(address) });
-  });
+    app.post(`${endpoint}/test`, async (req, res) => {
+      const address = parseAgentProxyAddress(req.body?.address);
+      if (!address) return res.status(400).json({ error: 'invalid-address' });
+      res.json({ result: await testAgentProxy(id, address) });
+    });
+  }
 
   // ════════ P2：登录代管（可见终端 + 退出自动 canary 复检）════════
   // 路由必须注册在 /api/agents/:agentId 之前（既有规矩）。

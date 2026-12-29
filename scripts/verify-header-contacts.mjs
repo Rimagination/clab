@@ -4,7 +4,7 @@
  * 覆盖两件事：
  *   1. 聊天头部（一对一 / 群聊）：52px 单行、无头像、无模型按钮，
  *      「⋯」菜单显示会话工具，删除从会话列表右键菜单进入；
- *   2. 通讯录：搜索胶囊和添加菜单，群聊统一从聊天进入。
+ *   2. 通讯录：搜索、添加目录和名片配置，群聊统一从聊天进入。
  *
  * 全部离线：静态服务器托管 dist/ + Playwright 拦 /api/** 喂夹具。
  * 运行：node scripts/verify-header-contacts.mjs（需先 npm run build）
@@ -49,7 +49,7 @@ const AGENTS_WITH_FAMILY = [
     id: 'kimicode', name: 'Kimi', vendor: 'Moonshot', kind: 'http', icon: 'kimicode', color: '#0F0F0F',
     description: '开放平台 API', capabilities: ['chat'],
     family: 'kimi', familyName: 'Kimi', surface: 'http', region: 'cn', regionName: '中国站',
-    authScope: 'kimi-open-platform', authScopeName: 'Kimi 开放平台 API Key',
+    authScope: 'kimi-open-platform', authScopeName: 'Kimi 开放平台 API 密钥',
     endpointHosts: ['api.moonshot.cn'],
     // 双向 peers：真实后端由 registry 按 family 反查生成，两边都会有；
     // 夹具必须照这个形状写，否则「跳过去之后回不去」测不出来。
@@ -96,7 +96,7 @@ const AGENTS_WITH_FAMILY = [
  *   - codex  npm + 本机没 Node → 要出现复制按钮**和**「命令会失败」的警告
  *   - antigravity  script → 主按钮是打开安装页，复制是次按钮
  *   - zcode  installer 且**没有 url** → 一个按钮都不该有（宁缺勿假）
- *   - claude  Agent 的 key + needs-auth → 显示「填写 API Key」
+ *   - claude  Agent 的 key + needs-auth → 显示「填写 API 密钥」
  *   - doubao  模型 API → 不进入获取 Agent 清单
  *   - gemini  cli + needs-auth + 有 install 元数据 → **必须不出现**获取卡片（反例）
  *
@@ -294,15 +294,20 @@ await mkdir(OUT, { recursive: true });
 const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
 let antigravityDownloads = 0;
+let runtimePhase = 'idle';
 let loginTarget = null;
 
 await ctx.route('**/api/**', async route => {
   const url = route.request().url();
   const json = o => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(o) });
   if (url.endsWith('/api/agent-credentials')) return json({ credentials: [{
+    agentId:'claude', name:'Claude Code', keyEnv:'ANTHROPIC_API_KEY', keyEnvs:['ANTHROPIC_API_KEY'],
+    configured:false, masked:'', baseUrl:'', fromEnv:false,
+  }, {
     agentId:'gemini', name:'Gemini', keyEnv:'GEMINI_API_KEY', keyEnvs:['GEMINI_API_KEY','GOOGLE_API_KEY'],
     baseUrlEnv:'GOOGLE_GEMINI_BASE_URL', configured:false, masked:'', baseUrl:'', fromEnv:false,
   }] });
+  if (url.endsWith('/api/agents/antigravity?probe=1')) return json({agent: CURRENT_AGENTS.find(a => a.id === 'antigravity')});
   if (url.endsWith('/api/agents/login-terminal/start')) {
     loginTarget = route.request().postDataJSON().agentId;
     return json({ started: true });
@@ -310,18 +315,24 @@ await ctx.route('**/api/**', async route => {
   if (url.endsWith('/api/agents/login-terminal/state')) {
     return json({ agentId: loginTarget, running: false, rechecking: false, exitCode: 0, output: '' });
   }
-  if (url.endsWith('/api/vendor-components/antigravity/download') && route.request().method() === 'POST') {
-    antigravityDownloads++;
-    return json({ ok: true });
+  if (url.includes('/api/agent-runtimes')) {
+    if (route.request().method() === 'POST') {
+      if (url.endsWith('/antigravity/install')) {
+        antigravityDownloads++;
+        runtimePhase = 'installing';
+      } else if (url.endsWith('/antigravity/cancel')) runtimePhase = 'cancelled';
+      else return route.fulfill({ status: 400 });
+    }
+    return json({ runtimes: [{ id: 'antigravity', source: 'fixture', phase: runtimePhase,
+      bytes: runtimePhase === 'installing' ? 45_000_000 : 0, total: 245_000_000 }] });
   }
-  if (url.endsWith('/api/vendor-components')) return json({ components: [{
-    id: 'antigravity', label: 'Antigravity CLI', agentIds: ['antigravity'], approxBytes: 245_000_000,
-    installed: false, state: antigravityDownloads ? 'downloading' : 'missing',
-    totalBytes: 245_000_000, receivedBytes: antigravityDownloads ? 45_000_000 : 0,
-  }] });
+  if (url.endsWith('/api/agents/codex/probe') && route.request().method() === 'POST') {
+    const { status } = CURRENT_AGENTS.find(a => a.id === 'codex');
+    return json({ agentId: 'codex', ok: false, status, durationMs: 10, probedAt: status.probedAt });
+  }
   if (url.includes('/api/chat')) return route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'data: {"type":"done"}\n' });
   if (url.includes('/api/permission-response')) return json({ ok: true });
-  if (url.includes('/api/agents/probe')) {
+  if (url.endsWith('/api/agents/probe') && route.request().method() === 'POST') {
     PROBE_HITS++;
     return json({ agents: CURRENT_AGENTS });
   }
@@ -350,6 +361,14 @@ async function go(path) {
 
 async function shot(name) {
   await page.screenshot({ path: join(OUT, `${name}.png`) });
+}
+
+async function openIdentity(id) {
+  await page.locator(`[data-agent-profile="${id}"]`).click();
+  await page.waitForURL(url => url.searchParams.get('agent') === id);
+  const fold = page.locator('[data-profile-fold="ident"]');
+  if (!await fold.evaluate(el => el.open)) await fold.locator('summary').first().click();
+  await fold.locator('[data-agent-identity]').waitFor();
 }
 
 if (process.argv.includes('--google')) {
@@ -541,14 +560,15 @@ ok((await search.count()) === 1, '有顶部搜索框');
   });
   ok(radius === '9999px', '搜索框是全圆胶囊', String(radius));
 }
-// 通讯录的「+」用于添加和检测 Agent。
-ok((await page.getByRole('button', { name: '添加', exact: true }).count()) === 1, '搜索框右侧有「+」添加按钮');
-await page.getByRole('button', { name: '添加', exact: true }).click();
-await page.waitForTimeout(200);
-ok((await page.getByRole('button', { name: '重新探测' }).count()) === 1, '「+」菜单里有重新探测');
-ok((await page.getByRole('button', { name: '发起群聊', exact: true }).count()) === 0, '通讯录添加菜单没有建群入口');
-await page.getByRole('button', { name: '添加', exact: true }).click();
-await page.waitForTimeout(200);
+const addAgentButton = page.getByRole('button', { name: '添加 Agent', exact: true });
+ok(await addAgentButton.count() === 1, '搜索框旁有添加 Agent 按钮');
+await addAgentButton.click();
+const addAgentDialog = page.getByRole('dialog', { name: '添加 Agent', exact: true });
+await addAgentDialog.waitFor();
+ok(await addAgentDialog.getByRole('button', { name: '手动添加 Agent' }).isVisible(), '添加窗口提供手动接入');
+ok(await addAgentDialog.getByRole('button', { name: '发起群聊', exact: true }).count() === 0, '添加窗口没有建群入口');
+await page.keyboard.press('Escape');
+await addAgentDialog.waitFor({ state: 'hidden' });
 
 ok((await page.getByRole('tab', { name: '群聊', exact: true }).count()) === 0, '通讯录没有群聊标签');
 ok((await page.getByText(/点右上角.*发起群聊/).count()) === 0, '通讯录空态不再提示建群');
@@ -564,13 +584,13 @@ for (const title of ['在线', '待处理', '未接入']) {
     [...document.querySelectorAll('.tc-list-item')].map(el => el.innerText.replace(/\n/g, ' ').trim())
   );
   ok(rows.length === 4, '四个 Agent 都在同一条名单里', `rows=${rows.length}`);
-  // 夹具里 Gemini CLI（未登录）排在最前，排序后必须落到末尾
+  // 夹具里 Gemini（未登录）排在最前，排序后必须落到末尾
   ok(/^WorkBuddy/.test(rows[0] ?? ''), '第一个是在线的 WorkBuddy（在线优先）', rows[0]?.slice(0, 24));
-  ok(/Gemini CLI/.test(rows[rows.length - 1] ?? ''), '不可用的 Gemini CLI 被排到最末', rows[rows.length - 1]?.slice(0, 24));
-  ok(rows[rows.length - 1]?.includes('未登录'), '不可用的行标出状态文字（不是只剩颜色）', rows[rows.length - 1]);
+  ok(/^Gemini 需要登录/.test(rows[rows.length - 1] ?? ''), '需要登录的 Gemini 排到最末', rows[rows.length - 1]?.slice(0, 24));
+  ok(rows[rows.length - 1]?.includes('需要登录'), '不可用的行标出状态文字（不是只剩颜色）', rows[rows.length - 1]);
   // A134：在线行也必须有词 —— 这条是审查报告 P0-3 的正面证据
-  ok(/在线|未验证/.test(rows[0]), '可进入对话的行同样有状态文字', rows[0]);
-  const withWord = rows.filter(r => /在线|未验证|未登录|需修复|网络不通|未安装|不可用|未探测|API Key/.test(r)).length;
+  ok(/可用|未验证/.test(rows[0]), '可进入对话的行同样有状态文字', rows[0]);
+  const withWord = rows.filter(r => /可用|未验证|需要登录|需修复|网络不通|未安装|不可用|未探测|API 密钥/.test(r)).length;
   ok(withWord === rows.length, '每一行都带状态词（同一列表只有一种表达方式）', `${withWord}/${rows.length}`);
 }
 await shot('verify-contacts');
@@ -597,7 +617,7 @@ console.log('\n[3b] 通讯录资料页：去掉「详细资料」标题、资料
 
   const geo = await page.evaluate(() => {
     const bar = document.querySelector('[data-detail-back]')?.parentElement;
-    const name = document.querySelector('main h2');
+    const name = document.querySelector('[data-profile-hero] h1');
     const scroller = document.querySelector('main [class*="overflow-y-auto"]');
     return {
       barH: bar ? bar.getBoundingClientRect().height : 0,
@@ -609,7 +629,7 @@ console.log('\n[3b] 通讯录资料页：去掉「详细资料」标题、资料
   ok(geo.barH > 0 && geo.barH <= 56, '页头收窄成一条（不再是 88px 的标题栏）', `${Math.round(geo.barH)}px`);
   ok(geo.padTop >= 0 && geo.padTop <= 16, '资料区内边距收紧，内容整体上提', `pt=${geo.padTop}px`);
   // 早先：标题栏 40 + PanelHeader 88 + py-8 32 + 头像 80 + mt-4 16 ≈ 256
-  // 现在：标题栏 40 + 窄条 52 + pt-3 12 + 头像 80 + mt-4 16 ≈ 200
+  // 现在名字和头像并排，定位到名片顶部的主标题。
   ok(geo.nameTop > 0 && geo.nameTop < 215, '大头像/名字确实提上来了', `name.top=${Math.round(geo.nameTop)}（原 ≈256）`);
 
   await shot('verify-agent-detail');
@@ -661,8 +681,7 @@ await page.waitForTimeout(1200);
 
 // 资料页保留 Agent 身份，相关链接只指向 Agent。
 {
-  await page.locator('[data-agent-profile="kimicli"]').click();
-  await page.waitForTimeout(700);
+  await openIdentity('kimicli');
   ok((await page.locator('[data-agent-identity]').count()) === 1, '资料页有「身份」小节');
   const idText = await page.locator('[data-agent-identity]').innerText();
   ok(idText.includes('Kimi'), '身份小节显示产品族', idText.replace(/\n/g, ' ').slice(0, 50));
@@ -681,7 +700,7 @@ const GEMINI_PAIR = [
     id: 'gemini', name: 'Gemini', vendor: 'Google', kind: 'cli', icon: 'gemini', color: '#3186FF',
     description: '多模态', capabilities: ['chat'],
     family: 'google', familyName: 'Google', surface: 'cli', region: 'intl', regionName: '国际站',
-    authScope: 'google-ai-studio', authScopeName: 'Google AI Studio API Key', apiKeyOnly: true,
+    authScope: 'google-ai-studio', authScopeName: 'Google AI Studio API 密钥', apiKeyOnly: true,
     familyPeers: [{ id: 'antigravity', name: 'Antigravity CLI', authScope: 'google' }],
     status: { availability: 'needs-auth', installed: true, version: '0.9.2' },
   },
@@ -714,9 +733,7 @@ await page.waitForTimeout(1200);
   await googleToggle.click();
   ok(await page.locator('[data-agent-row="gemini"]').isVisible(), '展开同族 Agent');
 
-  await page.locator('[data-agent-profile="antigravity"]').click();
-  await page.waitForTimeout(700);
-  await page.locator('[data-profile-fold="ident"] summary').first().click();
+  await openIdentity('antigravity');
   const t = await page.locator('[data-agent-identity]').innerText();
   ok(/不互通/.test(t), 'Google 账号与 AI Studio API Key 分开计费', t.replace(/\n/g, ' ').slice(0, 90));
   ok(t.includes('Gemini'), '点名对方是谁', t.replace(/\n/g, ' ').slice(0, 70));
@@ -726,14 +743,16 @@ await page.waitForTimeout(1200);
   await access.waitFor();
   await page.locator('[data-credential-key="gemini"]').waitFor();
   await shot('verify-gemini-access');
-  ok((await access.innerText()).includes('免费额度'), 'Gemini 名片说明 CLI 密钥和个人账号方式');
+  ok(/Google AI Studio.*API 密钥.*个人 Google 账号.*Antigravity/.test(await access.innerText()), 'Gemini 名片说明 CLI 密钥和个人账号方式');
   await page.evaluate(() => {
     window.open = (...args) => { window.geminiLink = args; return null; };
   });
   await access.getByRole('button',{name:'打开 Gemini 网页版'}).click();
   const link = await page.evaluate(() => window.geminiLink);
   ok(link[0] === 'https://gemini.google.com/app' && link[2] === 'noopener,noreferrer', '只打开 Gemini 官网，不传入会话信息');
-  await access.getByRole('button',{name:'填写 API Key'}).click();
+  // 从名片打开接入方式时表单已经展开。收起后测试快捷按钮能否重新定位到密钥输入框。
+  await page.locator('[data-profile-fold="conn"][open] summary').first().click();
+  await access.getByRole('button',{name:'填写 API 密钥'}).click();
   await page.locator('[data-agent-credential-inline] input[type="password"]:focus').waitFor({timeout:3000});
   ok(await page.locator('[data-agent-credential-inline] input[type="password"]').evaluate(el => el === document.activeElement),
     'Gemini 定位到本机 API Key 输入框');
@@ -742,7 +761,7 @@ await page.waitForTimeout(1200);
   await start;
   ok(loginTarget === 'antigravity', 'Gemini 的个人账号按钮启动 Antigravity 授权');
   await page.locator('[data-login-terminal]').getByRole('button', { name: '关闭' }).last().click();
-  await page.locator('[data-agent-diag-action="claude"]').filter({ hasText: '填写 API Key' }).click();
+  await page.locator('[data-agent-diag-action="claude"]').filter({ hasText: '填写 API 密钥' }).click();
   ok(await page.locator('[data-agent-credential-inline]').isVisible(), 'Claude Code 打开资料页的 API Key 编辑器');
 }
 await shot('verify-contacts-family-google');
@@ -811,8 +830,7 @@ await page.locator('nav button[aria-label="通讯录"]').click();
 await page.waitForTimeout(1200);
 {
   // ── Qoder CN：只卡死，没有下一步 ──
-  await page.locator('[data-agent-profile="qoder"]').click();
-  await page.waitForTimeout(700);
+  await openIdentity('qoder');
   ok((await page.locator('[data-local-siblings]').count()) === 1, '资料页出现「其他版本」区块');
   ok((await page.locator('[data-local-sibling="qoder-cn"]').count()) === 1, '列出的是 Qoder CN');
   const qoderBlock = await page.locator('[data-local-sibling="qoder-cn"]').innerText();
@@ -826,8 +844,7 @@ await page.waitForTimeout(1200);
   // ── WorkBuddy 国际版：缺什么 + 有了之后怎么做，两行都要有 ──
   await page.locator('[data-detail-back]').click();
   await page.waitForTimeout(500);
-  await page.locator('[data-agent-profile="workbuddy"]').click();
-  await page.waitForTimeout(700);
+  await openIdentity('workbuddy');
   const wbBlock = await page.locator('[data-local-sibling="workbuddy-intl"]').innerText();
   ok(/国际版/.test(wbBlock), 'WorkBuddy 那条写「国际版」', wbBlock.replace(/\n/g, ' ').slice(0, 50));
   ok(/networkEnvironment=external/.test(wbBlock), '把判定依据（external）摆出来，不是空口说国际版');
@@ -847,8 +864,7 @@ await page.waitForTimeout(1200);
   // ── ZCode：上次请求（不是「当前连接」）──
   await page.locator('[data-detail-back]').click();
   await page.waitForTimeout(500);
-  await page.locator('[data-agent-profile="zcode"]').click();
-  await page.waitForTimeout(700);
+  await openIdentity('zcode');
   const zText = await page.locator('[data-agent-identity]').innerText();
   ok(/上次请求/.test(zText), '标签是「上次请求」', zText.replace(/\n/g, ' ').slice(0, 60));
   ok(!/当前连接/.test(zText), '**不写**「当前连接」—— 使用记录不能冒充实时状态');
@@ -860,7 +876,7 @@ await page.waitForTimeout(1200);
 await shot('verify-contacts-hints');
 
 // ============= [3f] 获取 Agent（A71）=============
-console.log('\n[3f] 获取 Agent：按 method 出按钮 / needs-auth 反例 / 不画假控件');
+console.log('\n[3f] 添加 Agent、刷新目录、安装、登录和填写密钥');
 CURRENT_AGENTS = AGENTS_FOR_INSTALL;
 // 拦 window.open：界面上「打开安装页 / 打开项目页」必须走系统浏览器，
 // 不能在应用内开新窗口。这里只记录不真开，顺带验证 URL 是不是白名单内那个。
@@ -885,141 +901,53 @@ ok(
   (await banner.innerText()).replace(/\n/g, ' ')
 );
 
-// ── 「+」菜单入口 ──
-await page.locator('button[aria-label="添加"]').click();
-await page.waitForTimeout(250);
+// 目录只做选择。安装、登录和凭据配置都在所选 Agent 的名片进行。
 const getEntry = page.locator('[data-contacts-get-agents]');
-ok((await getEntry.count()) === 1, '「+」菜单里有「获取 Agent」');
-await getEntry.click();
-await page.waitForTimeout(500);
-
 const getDialog = page.locator('[data-get-agents]');
-ok((await getDialog.count()) === 1, '打开「获取 Agent」清单弹窗');
-const dlgText = await getDialog.innerText();
-ok(
-  /复制命令/.test(dlgText) && /打开安装页/.test(dlgText) && /填写 API Key/.test(dlgText),
-  '清单里三种按钮都在'
-);
-ok(!/一键安装/.test(dlgText) && !/立即安装/.test(dlgText), '**没有「一键安装」字样**（我们只复制与跳转）');
-
-// ── 分组 ──
-for (const [m, n] of [['npm', 1], ['script', 1], ['installer', 1], ['key', 1]]) {
-  const cnt = await page.locator(`[data-get-agents-group="${m}"] [data-get-agents-row]`).count();
-  ok(cnt === n, `分组 ${m} 有 ${n} 条`, `实际 ${cnt}`);
+const tiles = getDialog.locator('[data-get-agents-row]');
+async function openCatalog() {
+  await getEntry.click();
+  await addAgentDialog.waitFor();
+  await getDialog.getByRole('button', { name: '显示更多' }).click();
+  await getDialog.getByRole('button', { name: '收起', exact: true }).waitFor();
 }
-ok((await page.locator('[data-get-agents-group="unknown"]').count()) === 0, 'unknown 分组不出现（没有这种条目）');
-ok(
-  (await page.locator('[data-get-agents-row="gemini"]').count()) === 0,
-  'needs-auth 的 CLI **不进清单**（它已经装好了，只差登录）'
-);
+async function chooseAgent(id) {
+  await getDialog.locator(`[data-get-agents-row="${id}"]`).click();
+  await getDialog.waitFor({ state: 'hidden' });
+  await page.waitForURL(url => url.searchParams.get('agent') === id);
+  await page.locator('[data-agent-detail-col]').waitFor();
+}
 
-// ── npm 形态：复制 + 打开项目页 + Node 警告 ──
-const codexRow = page.locator('[data-get-agents-row="codex"] [data-install-card]');
-ok((await codexRow.count()) === 1, 'codex 有获取卡片');
-ok(
-  (await codexRow.getAttribute('data-install-method')) === 'npm',
-  'codex 的 method 是 npm'
-);
-const codexCmd = (await page.locator('[data-get-agents-row="codex"] [data-install-command]').innerText()).trim();
-ok(codexCmd === 'npm i -g @openai/codex', '命令逐字正确（含包名）', codexCmd);
-ok(
-  (await codexRow.locator('[data-install-copy]').count()) === 1,
-  'npm 类主按钮是「复制命令」'
-);
-ok((await codexRow.locator('[data-install-open]').count()) === 1, 'npm 类次按钮是打开项目页');
-ok((await codexRow.locator('[data-install-open-settings]').count()) === 0, 'npm 类没有「填 Key」按钮');
-ok(
-  /没有 Node\.js/.test(await codexRow.locator('[data-install-env-warn]').innerText()),
-  '本机没 Node 时**提前说明这条命令会失败**'
-);
+await getEntry.click();
+await addAgentDialog.waitFor();
+const catalogIds = () => tiles.evaluateAll(rows => rows.map(row => row.dataset.getAgentsRow));
+ok((await catalogIds()).join() === 'codex,claude,antigravity', '添加 Agent 默认只展示常用项');
+await getDialog.getByRole('button', { name: '显示更多' }).click();
+ok((await catalogIds()).join() === 'codex,claude,antigravity,zcode,gemini', '展开目录列出其他 Agent，排除豆包模型 API');
+for (const [id, status] of [
+  ['codex', '需要安装运行组件'], ['antigravity', '需要安装运行组件'], ['zcode', '需要安装运行组件'],
+  ['claude', '需要 API 密钥'], ['gemini', '需要登录'],
+]) {
+  const tile = getDialog.locator(`[data-get-agents-row="${id}"]`);
+  ok(await tile.isVisible() && (await tile.innerText()).includes(status), `${id} 在目录里提示「${status}」`);
+}
+ok(await getDialog.locator('[data-install-card], [data-install-reprobe], [data-runtime-action]').count() === 0,
+  '目录没有重复的安装卡或单项操作');
+ok(await getDialog.locator('[data-get-agents-reprobe]').count() === 1, '目录只有一个刷新入口');
+ok(!/一键安装|立即安装/.test(await getDialog.innerText()), '目录不承诺一键安装');
+await shot('verify-get-agents');
 
-// ── script 形态：主按钮是打开安装页 ──
-const agyRow = page.locator('[data-get-agents-row="antigravity"] [data-install-card]');
-const agyManaged = page.locator('[data-get-agents-row="antigravity"] [data-vendor-component="antigravity"]');
-await agyManaged.locator('[data-vendor-component-download]').click();
-await agyManaged.locator('[data-vendor-component-state="downloading"]').waitFor();
-ok(antigravityDownloads === 1, 'Antigravity 可在获取 Agent 面板下载运行组件');
-ok((await agyRow.getAttribute('data-install-method')) === 'script', 'antigravity 的 method 是 script');
-const agyOpen = agyRow.locator('[data-install-open]');
-ok(
-  (await agyOpen.count()) === 1 && /打开安装页/.test(await agyOpen.innerText()),
-  'script 类主按钮是「打开安装页」'
-);
-ok((await agyRow.locator('[data-install-copy]').count()) === 1, 'script 类次按钮是复制命令');
-ok((await agyRow.locator('[data-install-env-warn]').count()) === 0, '本机有 PowerShell 时不出现环境警告');
-
-// ── installer 且没有 url：一个按钮都不该有 ──
-const zcRow = page.locator('[data-get-agents-row="zcode"] [data-install-card]');
-ok((await zcRow.getAttribute('data-install-method')) === 'installer', 'zcode 的 method 是 installer');
-ok(
-  (await zcRow
-    .locator('[data-install-open], [data-install-copy], [data-install-open-settings]')
-    .count()) === 0,
-  '**核实不到官方页时不画按钮**（画一个 404 比不画更糟）'
-);
-ok(/没有命令行安装方式/.test(await zcRow.innerText()), '但把「为什么没有按钮」说清');
-
-// ── key 形态：needs-auth 也要出现「填写 API Key」──
-ok(await page.locator('[data-get-agents-row="doubao"]').count() === 0, '获取 Agent 清单排除豆包模型 API');
-const keyRow = page.locator('[data-get-agents-row="claude"] [data-install-card]');
-ok((await keyRow.getAttribute('data-install-method')) === 'key', 'Claude Code 的 Key 配置在获取清单可见');
-ok(
-  (await keyRow.locator('[data-install-open-settings]').count()) === 1,
-  'key 类出现「填写 API Key」（不需要安装的那一类）'
-);
-ok((await keyRow.locator('[data-install-copy]').count()) === 0, 'key 类没有复制按钮');
-
-// ── 复制：剪贴板内容与展示的必须是同一份 ──
-await ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
-await codexRow.locator('[data-install-copy]').click();
-await page.waitForTimeout(300);
-const clip = await page.evaluate(() => navigator.clipboard.readText());
-ok(clip === codexCmd, '剪贴板内容与屏幕上的命令**逐字一致**', `剪贴板="${clip}"`);
-ok(
-  /已复制/.test(await codexRow.locator('[data-install-copy]').innerText()),
-  '复制后按钮变成「已复制」（有反馈）'
-);
-
-// ── 打开官网：URL 必须是白名单里那一个 ──
-const opened = await page.evaluate(() => window.__opened);
-await codexRow.locator('[data-install-open]').click();
-await page.waitForTimeout(200);
-const opened2 = await page.evaluate(() => window.__opened);
-ok(
-  opened2.length === opened.length + 1 && opened2[opened2.length - 1] === 'https://github.com/openai/codex',
-  '「打开项目页」打开的是白名单内的官方 URL',
-  opened2.join(',')
-);
-
-// ── 重新检测：真的发了 POST ──
+// 刷新返回更多条目，同时验证列表是否更新、双列目录溢出时能否滚动到底。
+CURRENT_AGENTS = [...AGENTS_FOR_INSTALL, ...Array.from({ length: 12 }, (_, i) => ({
+  id: 'extra-' + i, name: 'Agent ' + i, kind: 'cli', capabilities: ['chat'],
+  status: { availability: 'ready', installed: true },
+}))];
 const before = PROBE_HITS;
-await page.locator('[data-get-agents-reprobe]').click();
-await page.waitForTimeout(600);
-ok(PROBE_HITS > before, '「重新检测」真的请求了 /api/agents/probe', `${before} → ${PROBE_HITS}`);
-
-// ── A134：清单页不再逐张卡画「重新检测」 ──
-/**
- * 原来 4 张卡各一颗 + 底栏一颗 = 一屏 5 颗按钮打同一个接口。它不是行级动作
- * （`POST /api/agents/probe` 是全量重探），画在卡上等于把一个全局动作伪装成
- * 行级动作；底栏是 shrink-0 常驻的，不需要第二入口。
- *
- * 这条必须用「计数」钉住，不能用「底栏那颗还在」代替 —— 后者在 5 颗都在时
- * 同样绿，正是被修掉的那个状态。
- */
-ok(
-  (await page.locator('[data-get-agents-row] [data-install-reprobe]').count()) === 0,
-  '清单页的卡片里没有「重新检测」（全局动作收进底栏）',
-  `还剩 ${await page.locator('[data-get-agents-row] [data-install-reprobe]').count()} 颗`
-);
-ok((await page.locator('[data-get-agents-reprobe]').count()) === 1, '底栏那颗「重新检测」还在（唯一的入口）');
-
-// zcode（installer 且没有 url）本来就没有主操作，去掉重新检测后整行按钮应该消失，
-// 不能留一段空白行 —— 那会在卡片底部多出 12px 幽灵间距。
-ok(
-  (await page.locator('[data-get-agents-row="zcode"] [data-install-card] > div.mt-3').count()) === 0,
-  '没有主操作的卡片不留空按钮行',
-  '留了空行 = 卡片底部多一段说不清来历的间距'
-);
+await getDialog.locator('[data-get-agents-reprobe]').click();
+await getDialog.locator('[data-get-agents-row="extra-11"]').waitFor({ state: 'attached' });
+ok(PROBE_HITS === before + 1, '刷新列表只发送一次 POST /api/agents/probe');
+ok(await tiles.count() === 17, '刷新后目录展示新增条目');
+await getDialog.locator('.tc-scroll-fade[data-fade="1"]').waitFor({ timeout: 5000 });
 
 // ── A134：内容溢出时底边渐隐（Windows 的 overlay 滚动条静止时不画）──
 {
@@ -1070,63 +998,139 @@ ok(
   });
 }
 
-await shot('verify-get-agents');
-
-// ── 资料页：卡片复用同一套 ──
-await page.locator('[data-get-agents-overlay]').click({ position: { x: 5, y: 5 } });
-await page.waitForTimeout(300);
-await page.locator('[data-agent-diag-action="codex"]').filter({ hasText: '安装指引' }).click();
-await page.waitForTimeout(600);
+// 打开目录、刷新或查看名片，都不应触发安装。
+await chooseAgent('codex');
+const installCard = page.locator('[data-agent-install] [data-install-card]');
+await page.locator('[data-agent-install]:focus').waitFor();
+ok(await installCard.isVisible(), '选择 Codex 后聚焦安装指引并显示手动安装卡');
+const codexRow = installCard;
+ok((await codexRow.count()) === 1, 'codex 有获取卡片');
 ok(
-  (await page.locator('[data-agent-install] [data-install-card]').count()) === 1,
-  '资料页也有「获取」卡片（与清单页同一组件）'
+  (await codexRow.getAttribute('data-install-method')) === 'npm',
+  'codex 的 method 是 npm'
 );
-ok(await page.locator('[data-agent-install]').evaluate(el => el === document.activeElement), '安装指引定位到当前 Agent 的安装卡');
+const codexCmd = (await codexRow.locator('[data-install-command]').innerText()).trim();
+ok(codexCmd === 'npm i -g @openai/codex', '命令逐字正确（含包名）', codexCmd);
 ok(
-  (await page.locator('[data-agent-install] [data-install-command]').innerText()).trim() === codexCmd,
-  '资料页里的命令与清单页一致'
+  (await codexRow.locator('[data-install-copy]').count()) === 1,
+  'npm 类主按钮是「复制命令」'
 );
-/**
- * 与上面「清单页卡片里没有重新检测」互补的一条。
- *
- * 只有前者的话，把 `canReprobe` 直接删掉（两个形态都不画）也会全绿 ——
- * 资料页**没有**常驻底栏，那颗按钮是唯一的重新探测入口，丢了它用户装完
- * 只能去别处找。这条守的就是「`!bare` 这个条件还在起作用」。
- */
+ok((await codexRow.locator('[data-install-open]').count()) === 1, 'npm 类次按钮是打开项目页');
+ok((await codexRow.locator('[data-install-open-settings]').count()) === 0, 'npm 类没有「填 Key」按钮');
 ok(
-  (await page.locator('[data-agent-install] [data-install-reprobe]').count()) === 1,
-  '资料页的卡片**保留**「重新检测」（那里没有底栏，这是唯一入口）',
-  `实际 ${await page.locator('[data-agent-install] [data-install-reprobe]').count()} 颗`
+  /没有 Node\.js/.test(await codexRow.locator('[data-install-env-warn]').innerText()),
+  '本机没 Node 时**提前说明这条命令会失败**'
 );
 
-// ── 反例：CLI 类条目在 needs-auth 下不许出现获取卡片 ──
+// ── 复制：剪贴板内容与展示的必须是同一份 ──
+await page.evaluate(() => {
+  // 隔离系统剪贴板，检查交给浏览器的文本。
+  navigator.clipboard.writeText = async text => { window.__copied = text; };
+});
+await codexRow.locator('[data-install-copy]').click();
+await codexRow.getByText('已复制', { exact: true }).waitFor();
+const clip = await page.evaluate(() => window.__copied);
+ok(clip === codexCmd, '剪贴板内容与屏幕上的命令**逐字一致**', `剪贴板="${clip}"`);
+ok(
+  /已复制/.test(await codexRow.locator('[data-install-copy]').innerText()),
+  '复制后按钮变成「已复制」（有反馈）'
+);
+
+// ── 打开官网：URL 必须是白名单里那一个 ──
+const opened = await page.evaluate(() => window.__opened);
+await codexRow.locator('[data-install-open]').click();
+const opened2 = await page.evaluate(() => window.__opened);
+ok(
+  opened2.length === opened.length + 1 && opened2[opened2.length - 1] === 'https://github.com/openai/codex',
+  '「打开项目页」打开的是白名单内的官方 URL',
+  opened2.join(',')
+);
+
+// 名片上的重新检测只请求当前 Agent。
+const priorProbes = PROBE_HITS;
+const profileProbe = page.locator('[data-profile-reprobe]');
+ok(await profileProbe.isVisible() && !await codexRow.locator('[data-install-reprobe]').count(),
+  '重新检测位于名片操作区，手动安装卡不再重复显示');
+await Promise.all([
+  page.waitForResponse(r => r.url().endsWith('/api/agents/codex/probe') && r.request().method() === 'POST'),
+  profileProbe.click(),
+]);
+ok(PROBE_HITS === priorProbes, '名片只检测 Codex，没有刷新整个目录');
 await page.locator('[data-detail-back]').click();
-await page.waitForTimeout(400);
-await page.locator('[data-agent-diag-action="gemini"]').filter({ hasText: '登录指引' }).click();
-await page.waitForTimeout(600);
+await page.locator('[data-agent-diag-action="codex"]').filter({ hasText: '安装指引' }).click();
+await page.locator('[data-agent-install]:focus').waitFor();
+ok((await installCard.locator('[data-install-command]').innerText()).trim() === codexCmd,
+  '通讯录行尾与添加目录打开同一条安装指引');
+
+await page.locator('[data-detail-back]').click();
+await openCatalog();
+await chooseAgent('antigravity');
+const agyManaged = page.locator('[data-runtime-id="antigravity"]');
+ok(!await installCard.isVisible(), '默认收起手动安装说明');
+await agyManaged.locator('[data-runtime-manual] summary').click();
+const agyRow = installCard;
+ok((await agyRow.getAttribute('data-install-method')) === 'script', 'antigravity 的 method 是 script');
+const agyOpen = agyRow.locator('[data-install-open]');
+ok(
+  (await agyOpen.count()) === 1 && /打开安装页/.test(await agyOpen.innerText()),
+  'script 类主按钮是「打开安装页」'
+);
+ok((await agyRow.locator('[data-install-copy]').count()) === 1, 'script 类次按钮是复制命令');
+ok((await agyRow.locator('[data-install-env-warn]').count()) === 0, '本机有 PowerShell 时不出现环境警告');
+
+ok(antigravityDownloads === 0, '查看目录、名片及手动安装说明不自动下载');
+await agyManaged.locator('[data-runtime-action="install"]').click();
+await agyManaged.locator('[data-runtime-action="cancel"]').waitFor();
+ok(antigravityDownloads === 1 && (await agyManaged.innerText()).includes('已下载'),
+  '明确安装 Antigravity 后只发一次安装请求并显示进度');
+await agyManaged.locator('[data-runtime-action="cancel"]').click();
+await agyManaged.getByText('已取消', {exact: true}).waitFor();
+ok(await agyManaged.locator('[data-runtime-action="install"]').isVisible(), '取消后可重新安装');
+
+await page.locator('[data-detail-back]').click();
+await openCatalog();
+await chooseAgent('zcode');
+const zcRow = installCard;
+ok((await zcRow.getAttribute('data-install-method')) === 'installer', 'zcode 的 method 是 installer');
+ok(
+  (await zcRow
+    .locator('[data-install-open], [data-install-copy], [data-install-open-settings]')
+    .count()) === 0,
+  '**核实不到官方页时不画按钮**（画一个 404 比不画更糟）'
+);
+ok(/没有命令行安装方式/.test(await zcRow.innerText()), '但把「为什么没有按钮」说清');
+
+ok(await zcRow.locator(':scope > div.mt-3').count() === 0, '没有主操作的卡片不留空按钮行');
+
+await page.locator('[data-detail-back]').click();
+await openCatalog();
+await chooseAgent('gemini');
+await page.locator('[data-agent-login-guide]:focus').waitFor();
 ok(
   (await page.locator('[data-agent-install]').count()) === 0,
   '**反例**：已装未登录的 CLI 不出现获取卡片（否则用户会去重装一个没坏的东西）'
 );
-ok((await page.locator('[data-agent-install] [data-install-open]').count()) === 0, '同一条：也不出现任何打开/复制按钮');
+ok(await page.locator('[data-agent-detail-col] [data-install-open], [data-agent-detail-col] [data-install-copy], [data-agent-detail-col] [data-runtime-action="install"]').count() === 0,
+  '已安装的 Gemini 名片不显示下载、复制安装命令或重新安装按钮');
 ok(await page.locator('[data-agent-login-guide]').evaluate(el => el === document.activeElement), '登录指引定位到当前 Agent 的登录说明');
 
-// ── 反例：key 类在 needs-auth 下必须出现 ──
-// （A153：详情页不再弹去设置页，而是就地展开凭据编辑器。
-//   所以这里断言跳转按钮消失、编辑器出现。）
 await page.locator('[data-detail-back]').click();
-await page.waitForTimeout(400);
-await page.locator('[data-agent-diag-action="claude"]').filter({ hasText: '填写 API Key' }).click();
-await page.waitForTimeout(600);
+await openCatalog();
+await chooseAgent('claude');
+const claudeEditor = page.locator('[data-agent-credential-inline]');
+await claudeEditor.locator('[data-credential-editor="claude"]').waitFor();
+ok(await installCard.getAttribute('data-install-method') === 'key', 'Claude Code 名片说明密钥配置方式');
+ok(!await installCard.locator('[data-install-copy]').count(), '密钥类没有复制安装命令的按钮');
 ok(
   (await page.locator('[data-agent-install] [data-install-open-settings]').count()) === 0,
-  '**反例**：key 类在详情页**不**再弹「填写 API Key」跳转按钮'
+  '在名片内填写密钥，无需跳转到设置页'
 );
-ok(
-  (await page.locator('[data-agent-credential-inline]').count()) === 1,
-  'key 类就地展开凭据编辑器（取/存/清 + 连通性 + 模型）'
-);
-ok(await page.locator('[data-agent-credential-inline]').evaluate(el => el === document.activeElement), '填写 API Key 定位到当前 Agent 的凭据编辑器');
+ok(await claudeEditor.evaluate(el => el === document.activeElement), '填写 API 密钥时聚焦当前 Agent 的凭据编辑器');
+await claudeEditor.getByRole('button', { name: '添加服务商' }).click();
+const claudeKey = claudeEditor.locator('[data-credential-key="claude"] input');
+await claudeKey.waitFor();
+ok(await claudeKey.isEditable() && await claudeKey.getAttribute('type') === 'password',
+  '添加服务商后，可在名片中填写密钥且输入内容受遮挡');
 
 // ============= [4] 控制台 ==============
 console.log('\n[4] 控制台');

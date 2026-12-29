@@ -308,7 +308,9 @@ try {
   const threadTools = page.getByRole('button', { name: '会话功能', exact: true });
   const threadMenu = page.getByRole('group', { name: '会话功能', exact: true });
   const slimToolbar = await threadToolbar.boundingBox();
-  assert.ok(slimToolbar.height >= 44 && slimToolbar.height <= 50);
+  // The 44px touch target has 8px padding above and below.
+  assert.equal(slimToolbar.height, 60);
+  assert.ok((await threadTools.boundingBox()).height >= 44);
   await threadTools.click();
   assert.equal(await threadMenu.getByRole('button', { name: '删除', exact: true }).isDisabled(), true);
   assert.equal(await threadMenu.getByRole('button', { name: '归档', exact: true }).isDisabled(), true);
@@ -317,8 +319,8 @@ try {
   await threadMenu.waitFor({ state: 'hidden' });
   assert.equal(await threadTools.getAttribute('aria-expanded'), 'false');
   await threadTools.click();
-  await threadMenu.getByRole('button', { name: '待处理', exact: true }).click();
-  await page.getByRole('dialog', { name: '待处理' }).getByRole('button', { name: '关闭', exact: true }).click();
+  await threadMenu.getByRole('button', { name: '需要我', exact: true }).click();
+  await page.getByRole('dialog', { name: '需要我' }).getByRole('button', { name: '关闭', exact: true }).click();
   const sender = page.locator('[data-message-id="user-1"]');
   await sender.getByText(initialNickname, { exact: true }).waitFor();
   const uploadedAvatar = sender.locator('[data-user-avatar-image]');
@@ -439,7 +441,7 @@ try {
   await page.getByRole('button', { name: /移动会话改名/ }).click();
   await threadTools.click();
   await threadMenu.getByRole('button', { name: '归档', exact: true }).click();
-  await page.getByRole('heading', { name: '会话', exact: true }).waitFor();
+  await page.getByRole('region', { name: '会话', exact: true }).waitFor();
   assert.ok(idle.archived_at);
   assert.equal(await page.getByRole('button', { name: /移动会话改名/ }).count(), 0);
   await page.evaluate(() => {
@@ -475,7 +477,7 @@ try {
   await threadTools.click();
   await threadMenu.getByRole('button', { name: '删除', exact: true }).click();
   await deleting.getByRole('button', { name: '删除会话', exact: true }).click();
-  await page.getByRole('heading', { name: '会话', exact: true }).waitFor();
+  await page.getByRole('region', { name: '会话', exact: true }).waitFor();
   assert.equal(createdChats.size, 0);
   assert.ok(frames.length > 10);
   assert.ok(frames.every(frame => !frame.includes(invitationSecret) && !frame.includes(body) && !frame.includes(title) &&

@@ -78,6 +78,7 @@ import type {
   PermissionDecision,
   SendContext,
 } from '../types.js';
+import { withoutNativeSession } from '../types.js';
 import {
   buildStdinUserMessage,
   classifyControlMessage,
@@ -845,7 +846,7 @@ export class CliAdapter implements AgentProvider {
       return {
         ok: false,
         declared: true,
-        hint: `${d.descriptor.apiKeyOnly ? '未配置 API Key' : '未检测到登录凭据'}（已检查环境变量 ${d.authEnvs.join(
+        hint: `${d.descriptor.apiKeyOnly ? '未配置 API 密钥' : '未检测到登录凭据'}（已检查环境变量 ${d.authEnvs.join(
           '、'
         )}）。怎么恢复：${recoveryHintFor(d.descriptor.id)}`,
       };
@@ -957,9 +958,13 @@ export class CliAdapter implements AgentProvider {
      * 「自动」档下 `withAnswerLanguagePrefix()` **原样返回 ctx.prompt**，
      * 不多一个字节 —— 这是本项设置「零副作用」的定义方式。
      */
-    if (this.descriptor.id === 'pi' && ctx.groupMember && ctx.resumeToken &&
+    if (this.descriptor.id === 'pi' && (ctx.groupMember || ctx.directSession) && ctx.resumeToken &&
         !hasPiSession(ctx.resumeToken, ctx.cwd || process.cwd())) {
-      ctx = { ...ctx, resumeToken: null, prompt: ctx.groupMember.fullPrompt };
+      if (ctx.requireNativeResume || ctx.localThread) {
+        yield { type: 'error', message: 'Pi 原会话不存在，请检查工作目录或原记录。' };
+        return;
+      }
+      ctx = withoutNativeSession(ctx);
     }
     const promptForCli = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
     const shared = applyEnvironment ? undefined : providerForTurn(this.descriptor.id, ctx.sharedProviderFallbackId, ctx.model);
@@ -1526,6 +1531,21 @@ export class CliAdapter implements AgentProvider {
         return;
       }
       if (readingSuggestion) return;
+      // A single stdout chunk can contain both an init and an approval
+      // request. Stop synchronously, before the next line reaches the CLI.
+      const token = this.spec.extractResumeToken?.(obj);
+      const childFrame = obj as { parent_tool_use_id?: unknown; parentSessionId?: unknown } | null;
+      if (token && (!(ctx.groupMember || ctx.directSession) ||
+          (!memberSession && !childFrame?.parent_tool_use_id && !childFrame?.parentSessionId))) {
+        if (ctx.resumeToken && token !== ctx.resumeToken) {
+          queue.push({ type: 'error', message: '助手返回了不同的会话编号，已停止续接。请先在原客户端核对本轮状态。' });
+          stopAll('abort');
+          return;
+        }
+        memberSession = token;
+        queue.push({ type: 'init', sessionId: ctx.sessionId, resumeToken: token,
+          source: output.parse === 'text' ? 'parsed_text' : 'structured_cli' });
+      }
       const piError = piTurn?.receive(obj);
       if (piError) {
         sawError = true;
@@ -1559,6 +1579,11 @@ export class CliAdapter implements AgentProvider {
       if (bidi) {
         const ask = classifyControlMessage(obj);
         if (ask) {
+          if (ask.kind === 'can_use_tool' && ctx.localThread && !memberSession) {
+            queue.push({ type: 'error', message: '尚未核实原会话编号，已停止本轮工具审批。' });
+            stopAll('abort');
+            return;
+          }
           handleControlAsk(ask);
           return;
         }
@@ -1568,18 +1593,6 @@ export class CliAdapter implements AgentProvider {
           if (ctx.steering) ctx.steering.submit = undefined;
           endStdin();
         }
-      }
-      const token = this.spec.extractResumeToken?.(obj);
-      // A tool or child agent may emit its own session envelope later in the stream.
-      // Bind the group member to the top-level session only.
-      if (token && (!ctx.groupMember || (!memberSession && !(obj as { parent_tool_use_id?: unknown })?.parent_tool_use_id))) {
-        memberSession = token;
-        queue.push({
-          type: 'init',
-          sessionId: ctx.sessionId,
-          resumeToken: token,
-          source: output.parse === 'text' ? 'parsed_text' : 'structured_cli',
-        });
       }
       // Session metadata, provider configuration and RPC acknowledgements
       // are control frames, not raw conversation output.

@@ -43,6 +43,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
+import postcss from 'postcss';
 
 const ROOT = process.cwd();
 const SRC = path.join(ROOT, 'src');
@@ -281,6 +283,107 @@ ok(mHits.length === 0, `界面源码无装饰性中点 A·B 拼接（规则 M，
 // ── E：令牌接线 ─────────────────────────────────────────────────────
 const css = fs.readFileSync(path.join(SRC, 'index.css'), 'utf8');
 const tw = fs.readFileSync(path.join(ROOT, 'tailwind.config.js'), 'utf8');
+
+// 页面组件必须包住对应的主区，不能仅导入组件或复制它的 CSS 类名。
+const pages = new Map([
+  ['data-attention-inbox', ['PageInner', 'PageTitle', 'PageScroll']],
+  ['data-ext-panel', ['PageInner', 'PageTitle', 'PageScroll', 'SearchField']],
+  ['data-insights-detail', ['PageInner', 'PageTitle', 'PageScroll']],
+  ['data-memory-detail', ['PageInner', 'PageTitle', 'PageBack', 'PageScroll']],
+  ['data-ext-detail', ['PageInner', 'PageTitle', 'PageBack', 'PageScroll']],
+  ['data-agent-detail-page', ['PageInner', 'PageTitle', 'PageBack', 'PageScroll']],
+  ['data-library-detail', ['PageInner', 'PageTitle', 'PageBack']],
+  ['data-paper-detail', ['PageInner', 'PageTitle', 'PageBack', 'PageScroll']],
+]);
+const pageHits = [];
+function checkMarkup(file, source, expected, report) {
+  const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const labelHelpers = new Set();
+  function visit(node, parts) {
+    // 识别返回 { title, 'aria-label' } 的本地辅助函数。普通 {...props} 仍需显式标注。
+    if (ts.isVariableDeclaration(node) && node.initializer && ts.isArrowFunction(node.initializer)) {
+      const body = ts.skipParentheses(node.initializer.body);
+      if (ts.isObjectLiteralExpression(body) &&
+          ['title', 'aria-label'].every(key => body.properties.some(p => p.name?.text === key))) {
+        labelHelpers.add(node.name.getText(tree));
+      }
+    }
+    if (ts.isJsxText(node) && node.text.includes('·')) report(node, '去掉 JSX 文本中的装饰性中点');
+    if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const tag = node.openingElement ?? node;
+      const name = tag.tagName.getText(tree);
+      const attrs = tag.attributes.properties;
+      const attr = key => attrs.find(a => a.name?.text === key);
+      const classes = attr('className')?.initializer?.getText(tree) ?? '';
+      if (/\btc-page-(shell|inner|title)\b/.test(classes) && !file.endsWith('/PageShell.tsx')) {
+        report(node, '请复用 PageShell、PageInner、PageTitle');
+      }
+      if (name === 'button' && /\btc-icon-btn\b/.test(classes) && (!attr('title') || !attr('aria-label'))) {
+        const labeled = attrs.some(a => ts.isJsxSpreadAttribute(a) && ts.isCallExpression(a.expression) &&
+          labelHelpers.has(a.expression.expression.getText(tree)));
+        if (!labeled) report(node, '图标按钮需同时提供 title 和 aria-label');
+      }
+      parts?.add(name);
+      const marker = attrs.find(a => expected.has(a.name?.text))?.name.text;
+      if (marker) {
+        const children = new Set();
+        ts.forEachChild(node, child => visit(child, children));
+        const required = expected.get(marker);
+        if (name !== 'PageShell' || required.some(key => !children.has(key))) {
+          report(node, [marker, '需使用', 'PageShell', ...required].join(' '));
+        }
+        expected.delete(marker);
+        return;
+      }
+    }
+    ts.forEachChild(node, child => visit(child, parts));
+  }
+  visit(tree);
+}
+const probes = [];
+checkMarkup('sample.tsx', '<div data-test><button className="tc-icon-btn" />{n} · {info}</div>',
+  new Map([['data-test', ['PageTitle']]]), (_, reason) => probes.push(reason));
+ok(probes.length === 3, '[自检] 识别缺失页面外壳、无标签图标按钮与 JSX 装饰中点');
+for (const file of files.filter(f => f.endsWith('.tsx'))) {
+  const rel = path.relative(ROOT, file).replaceAll('\\', '/');
+  checkMarkup(rel, fs.readFileSync(file, 'utf8'), pages, (node, reason) => {
+    const line = node.getSourceFile().getLineAndCharacterOfPosition(node.getStart()).line + 1;
+    pageHits.push(rel + ':' + line + ' ' + reason);
+  });
+}
+for (const key of pages.keys()) pageHits.push('找不到页面 ' + key);
+ok(pageHits.length === 0, '主区复用公共页面组件，检查图标按钮名称和 JSX 文案', pageHits.join('\n      '));
+
+const styles = postcss.parse(css);
+for (const [selector, prop, token] of [
+  ['.tc-page-shell', 'background-color', '--tc-surface-content'],
+  ['.tc-page-shell', 'border-radius', '--tc-column-radius'],
+  ['.tc-page-title', 'font-size', '--text-page'],
+  ['.tc-page-inner', 'padding-inline', '--space-6'],
+]) {
+  const rule = styles.nodes.find(node => node.selector === selector);
+  ok(rule?.nodes.some(d => d.prop === prop && d.value === 'var(' + token + ')'),
+    selector + ' 的 ' + prop + ' 使用 ' + token);
+}
+for (const prop of ['min-width', 'min-height']) {
+  const rule = styles.nodes.find(node => node.selector === '.tc-icon-btn');
+  ok(rule?.nodes.some(d => d.prop === prop && d.value === '32px'), '图标按钮默认 ' + prop + ' 为 32px');
+}
+const sizeHits = [];
+for (const file of walkCss(SRC)) {
+  if (file === path.join(SRC, 'index.css')) continue; // 全局主题在此定义字号
+  const rel = path.relative(SRC, file).replaceAll('\\', '/');
+  postcss.parse(fs.readFileSync(file, 'utf8')).walkDecls('font-size', d => {
+    if (rel === 'pages/remote-chat.css' && d.parent.selector === '.remote-search input, .remote-composer textarea'
+        && d.value === '16px') return; // 移动端输入防止聚焦缩放
+    const smallAction = d.value === 'var(--text-caption)' &&
+      /(?:^|[ >+~,(])(?:button|a|summary|\.tc-btn-compact)\b/.test(d.parent.selector);
+    if (/^[\d.]+px$/.test(d.value) || d.value === 'var(--text-display)' || smallAction) {
+      sizeHits.push(rel + ':' + d.source.start.line + ' ' + d.parent.selector + ' ' + d.value);
+    }
+  });
+}
+ok(!sizeHits.length, '业务样式字号跟随排版令牌', sizeHits.join('\n      '));
 
 const EXPECTED = {
   'caption': 11,

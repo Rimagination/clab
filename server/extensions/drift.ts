@@ -50,7 +50,8 @@
  * `useExtensionDrift`），面板关掉就停。
  */
 
-import { findItem, listItems, listSources } from './store.js';
+import type { ExtensionReview, ExtensionReviewAction } from '../../shared/extension-review.js';
+import { deleteItem, findItem, keepCopy, listItems, listSources, type ExtensionItem } from './store.js';
 import { mcpContentHash, importByName, scanAllMcp, scanAllSkills, skillContentHash } from './import.js';
 
 export type DriftState = 'new' | 'updated' | 'conflict' | 'gone';
@@ -66,6 +67,7 @@ export interface DriftEntry {
   sourcePath: string | null;
   /** 只有非主来源的副本变了，正文仍以主来源为准 */
   copyOnly: boolean;
+  review?: ExtensionReview;
   /** 界面直接显示的一句话，不再让前端自己拼 */
   detail: string;
 }
@@ -80,8 +82,11 @@ export interface DriftReport {
 /** 排序权重：先让用户看「会丢东西的」，再看「能一键跟上的」，最后看「已经没了的」。 */
 const STATE_ORDER: Record<DriftState, number> = { conflict: 0, updated: 1, new: 2, gone: 3 };
 
-function label(kind: 'skill' | 'mcp'): string {
-  return kind === 'skill' ? '技能' : 'MCP';
+function reviewOf(item: ExtensionItem, sourceHash: string | null): ExtensionReview {
+  return {
+    itemId: item.id, revision: item.revision, sourceHash, locallyModified: item.locallyModified,
+    previousAgents: sourceHash === null ? [...new Set(listSources(item.id).map(s => s.agentId))] : [],
+  };
 }
 
 /** 库里登记的「来源路径 → 指纹」 */
@@ -145,8 +150,9 @@ export function scanDrift(): DriftReport {
        不能拿 extension_source 里主来源那一行的指纹比：`importOne` 在
        冲突分支也会把来源指纹刷成新值（正文却没换），用它判会让「冲突」
        被一次应用静默抹掉（A168 §5）。副本行则用它自己登记的指纹。 */
+    const primaryHash = skillContentHash(primary);
     const changed =
-      item.contentHash !== skillContentHash(primary)
+      item.contentHash !== primaryHash && !(item.locallyModified && item.keptDrift === primaryHash)
         ? primary
         : list.slice(1).find(s => hashChanged(stored, s.dirPath, skillContentHash(s)));
     if (!changed) continue; // 所有来源都没变
@@ -158,6 +164,7 @@ export function scanDrift(): DriftReport {
       name,
       title: item.title ?? primary.title,
       state: isPrimary && item.locallyModified ? 'conflict' : 'updated',
+      review: isPrimary && item.locallyModified ? reviewOf(item, primaryHash) : undefined,
       agentId: changed.agentId,
       sourcePath: changed.dirPath,
       copyOnly: !isPrimary,
@@ -197,8 +204,9 @@ export function scanDrift(): DriftReport {
       continue;
     }
     const stored = sourceHashes(item.id);
+    const primaryHash = mcpContentHash(primary);
     const changed =
-      item.contentHash !== mcpContentHash(primary)
+      item.contentHash !== primaryHash && !(item.locallyModified && item.keptDrift === primaryHash)
         ? primary
         : list.slice(1).find(m => hashChanged(stored, m.sourcePath, mcpContentHash(m)));
     if (!changed) continue;
@@ -208,6 +216,7 @@ export function scanDrift(): DriftReport {
       name,
       title: item.title ?? name,
       state: isPrimary && item.locallyModified ? 'conflict' : 'updated',
+      review: isPrimary && item.locallyModified ? reviewOf(item, primaryHash) : undefined,
       agentId: changed.agentId,
       sourcePath: changed.sourcePath,
       copyOnly: !isPrimary,
@@ -221,16 +230,17 @@ export function scanDrift(): DriftReport {
 
   // ── 已经扫不到的 ─────────────────────────────────────────
   for (const item of listItems()) {
-    if (seen.has(`${item.kind}:${item.name}`)) continue;
+    if (seen.has(`${item.kind}:${item.name}`) || item.keptDrift === 'gone') continue;
     entries.push({
       kind: item.kind,
       name: item.name,
       title: item.title,
       state: 'gone',
+      review: reviewOf(item, null),
       agentId: null,
       sourcePath: null,
       copyOnly: false,
-      detail: `本机已经找不到这个${label(item.kind)}的源文件`,
+      detail: item.kind === 'skill' ? '本次未扫描到这个技能。' : '本次未在本机配置中找到这个 MCP 服务。',
     });
   }
 
@@ -245,6 +255,21 @@ export function scanDrift(): DriftReport {
   for (const e of entries) counts[e.state] += 1;
 
   return { scannedAt: new Date().toISOString(), entries, counts };
+}
+
+/** 仅供本机用户逐项决定。同步和助理工具都不走这个入口。 */
+export function resolveDrift(action: ExtensionReviewAction, expected: ExtensionReview) {
+  const report = scanDrift();
+  const entry = report.entries.find(e => e.review?.itemId === expected.itemId);
+  const review = entry?.review;
+  if (!entry || !review || review.revision !== expected.revision || review.sourceHash !== expected.sourceHash ||
+      (action === 'remove' && entry.state !== 'gone')) {
+    return { ok: false, report };
+  }
+  const ok = action === 'keep'
+    ? keepCopy(review.itemId, review.revision, review.sourceHash)
+    : action === 'remove' && deleteItem(entry.kind, entry.name, review);
+  return { ok, report: scanDrift() };
 }
 
 export interface DriftApplyResult {

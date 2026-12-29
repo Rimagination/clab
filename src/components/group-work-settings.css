@@ -324,7 +324,6 @@ details[open] > .group-setting-row {
 .tc-round-section > div { color: var(--td-text-color-primary); }
 .tc-round-actions { flex-wrap: wrap; margin-left: 38px; }
 .tc-round-actions .tc-icon-btn { margin-left: 0; }
-.tc-round-actions .tc-btn-compact { font-size: var(--text-caption); }
 @container (width < 340px) {
   .tc-round-thread .group-setting-row { gap: 4px; }
   .tc-round-actions { margin-left: 0; }

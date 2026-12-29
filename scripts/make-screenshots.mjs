@@ -309,7 +309,7 @@ const scenes = {
       await click(trigger);
       await hold(.5);
       await click(page.locator('button[data-agent="' + agentId + '"]'));
-      await page.locator('[data-handoff-summary] div').filter({ hasText: handoffSummary }).last().waitFor({ state: 'attached' });
+      await page.locator('[data-switch-id="switch-' + agentId + '"] [data-handoff-summary] summary').waitFor();
       await page.mouse.move(5, 5);
       await page.evaluate(() => document.querySelector('[data-recorder]')?.hidePopover());
       await hold(1.1);

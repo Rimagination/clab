@@ -11,7 +11,7 @@
  *   [2] 无默认选中（P-2）：radiogroup 退役，动作是原生按钮，键盘 Enter 直触发；
  *   [3] 「永久允许」的持久化边界说明挂在按钮 title（可撤销 + 门禁仍在）；
  *   [4] 答复链路：点「永久允许」→ 请求体带 persistAgent:true；键盘激活同体；
- *   [5] 设置→权限管理：持久授权行出现、撤销即消失、空态与边界说明如实；
+ *   [5] 设置 → 权限与审批 → 持久授权：持久授权行出现、撤销即消失、空态与边界说明如实；
  *   [6] 控制台无错误。
  *
  * 运行：npm run build && node scripts/verify-permission-scope-ui.mjs
@@ -283,7 +283,7 @@ console.log('\n[3] 「永久允许」的 title 写明边界：可撤销 + 门禁
   // 两步流程退役后没有「选中后再说明」的位置：悬停 title 是唯一承载点
   eq(await page.locator('[data-permission-scope-hint]').count(), 0, '不再渲染常驻边界说明行');
   const hint = await page.locator('[data-permission-action="agent"]').getAttribute('title');
-  ok(/撤销/.test(hint ?? '') && /门禁/.test(hint ?? ''),
+  ok(/设置 → 权限与审批 → 持久授权.*撤销/.test(hint ?? '') && /高危操作仍会被拦截/.test(hint ?? ''),
     'title 写明两件事：可在设置撤销 + 高危仍被门禁拦', hint ?? '');
   await page.screenshot({ path: join(OUT, 'scope-agent-hint.png'), fullPage: false });
   await ctx.close();
@@ -328,7 +328,7 @@ console.log('\n[4] 点「永久允许」→ 一次点击直接带 persistAgent:t
 }
 
 // ============= [5] 设置 → 权限管理：可查可撤销，空态与边界如实 =============
-console.log('\n[5] 设置→权限管理：授权行、撤销即消失、空态与边界说明');
+console.log('\n[5] 设置 → 权限与审批 → 持久授权：授权行、撤销即消失、空态与边界说明');
 {
   const { ctx, page, deletes } = await newPage([], { grants: true });
   await page.goto(base + '/settings', { waitUntil: 'networkidle' });
@@ -344,7 +344,7 @@ console.log('\n[5] 设置→权限管理：授权行、撤销即消失、空态�
   const rowText = await page.locator('[data-permission-grant-row]').first().innerText();
   ok(/WorkBuddy/.test(rowText), 'Agent 列显示名册里的名字（不是裸 id）', rowText.replace(/\s+/g, ' ').slice(0, 60));
   ok(/Bash/.test(rowText), '工具列原样展示 toolName');
-  ok(/该 Agent 永久/.test(rowText), '范围 pill 写明持久档');
+  ok(/永久允许/.test(rowText), '范围 pill 写明持久档');
   // 授权时间取到分钟、按本地时区渲染 —— 夹具给 UTC 串，期望值用同一公式算，
   // 不假设测试机的时区
   const expectedTime = (() => {

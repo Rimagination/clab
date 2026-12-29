@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { requestWindow, type CallMeter } from '../../shared/chat-meter.js';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +12,7 @@ interface CodexTurnMetadata {
   receipt: Partial<TurnProviderReceipt>;
   tokens?: number;
   tokenBreakdown?: TokenBreakdown;
+  meter?: CallMeter;
   text?: { tokens: number; durationMs: number };
 }
 
@@ -43,11 +45,12 @@ export function readCodexTurnMetadata(threadId: string, started: number, newNati
     let totalTokens: number | undefined;
     let tokenBreakdown: TokenBreakdown | undefined;
     let settingsModel: string | undefined;
+    const meter: CallMeter = {};
     const textItems = new Map<string, { tokens: number; start: number; end: number }>();
     let missingTextTiming = false;
     const receipt: Partial<TurnProviderReceipt> = {};
     for (const line of lines) {
-      if (!/"(?:turn_context|thread_settings_applied|task_started|token_count|item_completed|token_usage_record|task_complete|turn_aborted)"/.test(line)) continue;
+      if (!/"(?:turn_context|thread_settings_applied|task_started|token_count|item_completed|token_usage_record|task_complete|turn_aborted|context_compacted|compacted)"/.test(line)) continue;
       let record;
       try { record = JSON.parse(line); } catch { continue; }
       const timestamp = Date.parse(record?.timestamp);
@@ -69,8 +72,16 @@ export function readCodexTurnMetadata(threadId: string, started: number, newNati
       }
       if (!active) continue;
       if (event === 'token_count' && (payload.turn_id === undefined || payload.turn_id === turnId)) {
+        const info = payload.info;
+        if (info?.last_token_usage) {
+          meter.window = requestWindow(info.last_token_usage.input_tokens, info.model_context_window);
+        }
         const plan = payload.rate_limits?.plan_type;
         if (typeof plan === 'string' && /^[a-z0-9_ -]{1,64}$/i.test(plan)) receipt.planName = plan;
+      }
+      if ((event === 'context_compacted' || record.type === 'compacted') && (!payload.turn_id || payload.turn_id === turnId)) {
+        meter.compacted = true;
+        delete meter.window;
       }
       if (payload.turn_id !== turnId) continue;
       if (event === 'task_complete' || event === 'turn_aborted') {
@@ -112,6 +123,7 @@ export function readCodexTurnMetadata(threadId: string, started: number, newNati
     const result: CodexTurnMetadata = { receipt, ...(completed && totalTokens !== undefined ? { tokens: totalTokens } : {}) };
     if (failure) result.failure = failure;
     if (completed) result.turnId = turnId;
+    if (completed && (meter.window || meter.compacted)) result.meter = meter;
     if (completed && tokenBreakdown) result.tokenBreakdown = tokenBreakdown;
     if (sawStart && completed && !missingTextTiming && textItems.size) {
       let tokens = 0;

@@ -482,7 +482,7 @@ try {
       '点击列表进入可编辑的聊天页，无旧场景开关');
 
     // 截住本次测试的发送，避免使用本机密钥或调用真实代理。
-    const draft = '/生图 山间晨光';
+    const draft = '/cogview 山间晨光';
     const endpoint = /\/api\/(image|chat)(?:\?|$)/;
     await page.route(endpoint, route => route.fulfill({ status: 400, json: { error: '冒烟测试模拟失败' } }));
     await input.fill(draft);

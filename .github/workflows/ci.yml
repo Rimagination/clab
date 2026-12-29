@@ -57,6 +57,9 @@ jobs:
         # 覆盖断线重连的快照去重与成员 run_end 收尾（纯内存，不依赖本机 Agent）。
         run: npm run verify:runhub
 
+      - name: 上下文筛选与回查离线回归
+        run: npm run verify:context
+
       - name: 设计令牌与控件尺寸棘轮
         run: npm run verify:uiux-tokens
 

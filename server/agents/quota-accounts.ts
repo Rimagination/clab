@@ -136,7 +136,7 @@ async function readArkAgentPlan(): Promise<QuotaReading> {
   const secret = agentKey || agentSecret ? agentSecret : process.env.VOLCENGINE_SECRET_ACCESS_KEY?.trim();
   if (!key || !secret) return {
     state: 'access-denied',
-    detail: '火山方舟 Agent Plan 的额度查询需要同一账号的 OpenAPI AK/SK。现有推理 API Key 可用于聊天。',
+    detail: '火山方舟 Agent Plan 的额度查询需要同一账号的 OpenAPI AK/SK。现有推理 API 密钥可用于聊天。',
   };
 
   const host = 'ark.cn-beijing.volcengineapi.com';

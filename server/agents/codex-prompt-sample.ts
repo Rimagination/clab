@@ -43,7 +43,11 @@ export async function sampleCodex(binary: string, cwd: string, threadId: string,
     rpc.notify('initialized', {});
     const resumed = await rpc.request('thread/resume', { threadId, excludeTurns: true }, 10_000) as { thread: { id: string } };
     if (resumed.thread.id !== threadId) throw new Error('Codex thread changed');
-    return await sampleLoadedCodex(rpc, threadId, expectedTurnId, signal, user, answer, discussion);
+    try {
+      return await sampleLoadedCodex(rpc, threadId, expectedTurnId, signal, user, answer, discussion);
+    } finally {
+      if (!signal.aborted) await rpc.request('thread/unsubscribe', { threadId }, 3000).catch(() => {});
+    }
   } finally {
     signal.removeEventListener('abort', close);
     close();

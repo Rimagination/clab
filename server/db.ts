@@ -1,3 +1,4 @@
+import { readHandoffPreview, type HandoffPreview } from '../shared/session-context.js';
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import path from 'path';
@@ -113,7 +114,7 @@ db.exec(`
     message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE
   );
 
-  -- Private native session checkpoints. Never include these in a chat export or fork.
+  -- Private checkpoints shared by direct agents and group members. Never export or fork.
   CREATE TABLE IF NOT EXISTS group_member_sessions (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     agent_id TEXT NOT NULL,
@@ -521,14 +522,16 @@ ensureColumn('verifications', 'workspace_version', 'workspace_version TEXT');
  * 「显式选了 default」目前行为相同，但真到要区分「跟随 Agent 自带档位」时，
  * NULL 才有地方放。`pinned` 那种布尔位才需要 NOT NULL。
  */
+ensureColumn('group_member_sessions', 'codex_sync', 'codex_sync TEXT');
 ensureColumn('sessions', 'permission_mode', 'permission_mode TEXT');
 ensureColumn('messages', 'author_agent_id', 'author_agent_id TEXT');
 ensureColumn('messages', 'assistant_name', 'assistant_name TEXT');
 db.exec(`
   DROP TRIGGER IF EXISTS reset_member_sessions;
-  CREATE TRIGGER IF NOT EXISTS reset_member_scope AFTER UPDATE OF cwd, permission_mode, group_memory, scenario_id ON sessions
-  WHEN OLD.cwd IS NOT NEW.cwd OR OLD.permission_mode IS NOT NEW.permission_mode
-    OR OLD.group_memory IS NOT NEW.group_memory OR OLD.scenario_id IS NOT NEW.scenario_id
+  DROP TRIGGER IF EXISTS reset_member_scope;
+  CREATE TRIGGER reset_member_scope AFTER UPDATE OF cwd, permission_mode, group_memory, scenario_id ON sessions
+  WHEN OLD.kind='group' AND (OLD.cwd IS NOT NEW.cwd OR OLD.permission_mode IS NOT NEW.permission_mode
+    OR OLD.group_memory IS NOT NEW.group_memory OR OLD.scenario_id IS NOT NEW.scenario_id)
   BEGIN DELETE FROM group_member_sessions WHERE session_id = OLD.id; END;
   CREATE TRIGGER IF NOT EXISTS remove_departed_members AFTER UPDATE OF agent_ids ON sessions
   WHEN OLD.agent_ids IS NOT NEW.agent_ids
@@ -538,9 +541,7 @@ db.exec(`
       WHERE value = group_member_sessions.agent_id
     );
   END;
-  CREATE TRIGGER IF NOT EXISTS reset_edited_member_history AFTER UPDATE OF content, author_agent_id, assistant_name ON messages
-  WHEN OLD.content IS NOT NEW.content OR OLD.author_agent_id IS NOT NEW.author_agent_id OR OLD.assistant_name IS NOT NEW.assistant_name
-  BEGIN DELETE FROM group_member_sessions WHERE session_id = OLD.session_id; END;
+  DROP TRIGGER IF EXISTS reset_edited_member_history;
 `);
 /**
  * Codex 线程创建时的权限档。
@@ -569,6 +570,7 @@ ensureColumn('sessions', 'sidebar_section', 'sidebar_section TEXT');
  * 老库为 NULL = 从没归一化过，回滚按钮不出现，语义正确。
  */
 ensureColumn('extension_item', 'body_original', 'body_original TEXT');
+ensureColumn('extension_item', 'kept_drift', 'kept_drift TEXT');
 /**
  * A98：会话所属项目。
  *
@@ -584,6 +586,35 @@ ensureColumn('sessions', 'project_id', 'project_id TEXT');
 // A226：待消费的会话交接摘要（跨 Agent 转交）。NULL = 没有待交接内容。
 // 目标 Agent 成功回复并落库后才消费。切换记录另存当时的只读快照，便于核对。
 ensureColumn('sessions', 'handoff_context', 'handoff_context TEXT');
+db.exec(`
+  -- Disposable per-message task events. Offsets only, no second transcript.
+  CREATE TABLE IF NOT EXISTS session_task_events (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    events TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS task_events_by_session ON session_task_events(session_id);
+  CREATE TRIGGER IF NOT EXISTS invalidate_task_events AFTER UPDATE OF session_id, role, content, blocks, author_agent_id, assistant_name ON messages
+  BEGIN
+    DELETE FROM session_task_events WHERE message_id = OLD.id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS reset_direct_scope AFTER UPDATE OF cwd, permission_mode, system_prompt, scenario_id, kind ON sessions
+  WHEN OLD.kind = 'direct' AND (OLD.cwd IS NOT NEW.cwd OR OLD.kind IS NOT NEW.kind
+    OR COALESCE(OLD.permission_mode,'default') != COALESCE(NEW.permission_mode,'default')
+    OR OLD.system_prompt IS NOT NEW.system_prompt OR OLD.scenario_id IS NOT NEW.scenario_id)
+  BEGIN
+    DELETE FROM group_member_sessions WHERE session_id = OLD.id;
+    UPDATE sessions SET sdk_session_id=NULL, sdk_thread_permission=NULL WHERE id=OLD.id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS reset_edited_member_history AFTER UPDATE OF content, author_agent_id, assistant_name, blocks ON messages
+  WHEN OLD.content IS NOT NEW.content OR OLD.author_agent_id IS NOT NEW.author_agent_id
+    OR OLD.assistant_name IS NOT NEW.assistant_name OR OLD.blocks IS NOT NEW.blocks
+  BEGIN
+    DELETE FROM group_member_sessions WHERE session_id=OLD.session_id;
+    UPDATE sessions SET sdk_session_id=NULL, sdk_thread_permission=NULL WHERE id=OLD.session_id AND kind='direct';
+  END;
+`);
 
 // Independent of sdk_session_id, which rotates on handoff and on a fresh retry.
 db.exec(`CREATE TABLE IF NOT EXISTS local_conversation_links (
@@ -593,10 +624,11 @@ db.exec(`CREATE TABLE IF NOT EXISTS local_conversation_links (
 );
 -- Imported history may be opened after an existing Clab chat has already changed agents.
 -- Retain its previous native identity without touching the session or copying messages.
-CREATE TRIGGER IF NOT EXISTS remember_local_conversation_v3
+CREATE TRIGGER IF NOT EXISTS remember_local_conversation_v4
 AFTER UPDATE OF sdk_session_id, agent_id ON sessions
-WHEN OLD.kind = 'direct' AND OLD.agent_id IN ('qoder','qoder-cn','claude','codex','workbuddy','opencode','zcode','pi','antigravity','deepseek-harness')
- AND length(OLD.sdk_session_id) BETWEEN 8 AND 108
+WHEN OLD.kind = 'direct' AND length(OLD.agent_id) BETWEEN 1 AND 128
+ AND OLD.agent_id NOT GLOB '*[^a-zA-Z0-9_-]*'
+ AND length(OLD.sdk_session_id) BETWEEN 8 AND 128
  AND OLD.sdk_session_id NOT GLOB '*[^a-zA-Z0-9_-]*'
  AND (OLD.sdk_session_id IS NOT NEW.sdk_session_id OR OLD.agent_id IS NOT NEW.agent_id)
 BEGIN
@@ -604,9 +636,19 @@ BEGIN
   VALUES (OLD.agent_id || ':' || OLD.sdk_session_id, OLD.agent_id || ':' || OLD.sdk_session_id, OLD.id);
 END;
 DROP TRIGGER IF EXISTS remember_local_conversation;
-DROP TRIGGER IF EXISTS remember_local_conversation_v2;`);
+DROP TRIGGER IF EXISTS remember_local_conversation_v2;
+DROP TRIGGER IF EXISTS remember_local_conversation_v3;`);
 ensureColumn('local_conversation_links', 'native_store', 'native_store TEXT');
 ensureColumn('local_conversation_links', 'imported_through', 'imported_through INTEGER');
+ensureColumn('local_conversation_links', 'imported_tail_id', 'imported_tail_id TEXT');
+ensureColumn('local_conversation_links', 'native_scope', 'native_scope TEXT');
+db.exec('CREATE INDEX IF NOT EXISTS local_import_session ON local_conversation_links(session_id) WHERE imported_tail_id IS NOT NULL');
+
+// The import boundary is not a receipt. Only a completed Clab turn establishes one.
+export function localImport(sessionId: string) {
+  return db.prepare(`SELECT native_key, native_scope, imported_tail_id FROM local_conversation_links
+    WHERE session_id = ? AND imported_tail_id IS NOT NULL`).get(sessionId);
+}
 
 export function isAntigravityDesktopThread(sessionId: string, token: string): boolean {
   return !!db.prepare(`SELECT 1 FROM local_conversation_links
@@ -614,10 +656,25 @@ export function isAntigravityDesktopThread(sessionId: string, token: string): bo
 }
 
 ensureColumn('session_switches', 'handoff_summary', 'handoff_summary TEXT');
+ensureColumn('session_switches', 'handoff_preview', 'handoff_preview TEXT');
 ensureColumn('sessions', 'paused_message_id', 'paused_message_id TEXT');
 ensureColumn('sessions', 'paused_reply_id', 'paused_reply_id TEXT');
 ensureColumn('sessions', 'paused_permission_mode', 'paused_permission_mode TEXT');
 ensureColumn('sessions', 'paused_guidance', 'paused_guidance TEXT');
+ensureColumn('sessions', 'paused_dispatch_id', 'paused_dispatch_id TEXT');
+// The same pause can also be resolved from the member chat or the task tree.
+// Invalidate the controller's shortcut only for that exact child prompt.
+for (const [name, event, changed] of [
+  ['changed', 'UPDATE OF paused_message_id', 'AND NEW.paused_message_id IS NOT OLD.paused_message_id'],
+  ['deleted', 'DELETE', ''],
+]) {
+  db.exec(`CREATE TRIGGER IF NOT EXISTS paused_dispatch_${name} AFTER ${event} ON sessions
+    WHEN OLD.paused_message_id IS NOT NULL ${changed}
+    BEGIN
+      UPDATE sessions SET paused_message_id=NULL, paused_reply_id=NULL, paused_permission_mode=NULL,
+        paused_guidance=NULL, paused_dispatch_id=NULL WHERE paused_dispatch_id=OLD.paused_message_id;
+    END`);
+}
 // A229：项目任务的指派人（Agent id）。NULL = 未指派。
 // 刻意**不校验**名册：指给一个还没装的 Agent 是合法的排班，装好即生效。
 ensureColumn('project_tasks', 'assignee_agent_id', 'assignee_agent_id TEXT');
@@ -636,6 +693,7 @@ ensureColumn('messages', 'tokens', 'tokens INTEGER');
  */
 ensureColumn('messages', 'blocks', 'blocks TEXT');
 ensureColumn('messages', 'kb_refs', 'kb_refs TEXT');
+ensureColumn('messages', 'steered_run_id', 'steered_run_id TEXT');
 
 /** node:sqlite 的 changes 在部分版本返回 BigInt，统一转成 number */
 function toNumber(value: number | bigint): number {
@@ -747,6 +805,8 @@ export interface DbSession {
   paused_reply_id?: string | null;
   paused_permission_mode?: string | null;
   paused_guidance?: string | null;
+  /** Original user message in the directly dispatched member session. */
+  paused_dispatch_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -760,6 +820,7 @@ export interface DbSessionSwitch {
   to_agent_id: string | null;
   to_model: string;
   handoff_summary: string | null;
+  handoff_preview?: string | null;
   created_at: string;
 }
 
@@ -773,6 +834,7 @@ export interface SessionSwitchRecord {
   toAgentId: string | null;
   toModel: string;
   handoffSummary?: string;
+  handoffPreview?: HandoffPreview;
   createdAt: string;
 }
 
@@ -802,6 +864,8 @@ export interface DbMessage {
   blocks: string | null;
   /** Redacted excerpts supplied for this answer. NULL for ordinary turns, [] for an empty search. */
   kb_refs?: string | null;
+  /** An accepted follow-up belongs to this run, not a new unanswered turn. */
+  steered_run_id?: string | null;
 }
 
 /**
@@ -1232,6 +1296,7 @@ export function updateSession(
       | 'paused_reply_id'
       | 'paused_permission_mode'
       | 'paused_guidance'
+      | 'paused_dispatch_id'
     >
   >
 ): boolean {
@@ -1315,6 +1380,8 @@ export function updateSession(
   if (updates.paused_message_id !== undefined) {
     fields.push('paused_message_id = ?');
     values.push(updates.paused_message_id);
+    fields.push('paused_dispatch_id = ?');
+    values.push(updates.paused_dispatch_id ?? null);
   }
   if (updates.paused_reply_id !== undefined) {
     fields.push('paused_reply_id = ?');
@@ -1408,7 +1475,9 @@ export function deleteMessagesBySession(sessionId: string): number {
     // 否则空会话会挂着一条指向旧上下文的切换状态。
     db.prepare('DELETE FROM session_switches WHERE session_id = ?').run(bind(sessionId));
     db.prepare('DELETE FROM chat_followups WHERE session_id = ?').run(bind(sessionId));
-    db.prepare('UPDATE sessions SET handoff_context = NULL WHERE id = ?').run(bind(sessionId));
+    db.prepare(`UPDATE sessions SET handoff_context = NULL, sdk_session_id = NULL, sdk_thread_permission = NULL,
+      paused_message_id = NULL, paused_reply_id = NULL, paused_permission_mode = NULL, paused_guidance = NULL,
+      paused_dispatch_id = NULL WHERE id = ?`).run(bind(sessionId));
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -1440,14 +1509,19 @@ export function getSessionPreview(sessionId: string) {
 
 // 获取会话的所有消息
 export function getMessagesBySession(sessionId: string): DbMessage[] {
-  const stmt = db.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC');
+  const stmt = db.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC');
   return stmt.all(sessionId) as unknown as DbMessage[];
 }
 
 // ============= 会话切换记录 =============
 
 function toSessionSwitch(row: DbSessionSwitch): SessionSwitchRecord {
+  let handoffPreview: HandoffPreview | undefined;
+  if (row.handoff_preview) {
+    try { handoffPreview = readHandoffPreview(JSON.parse(row.handoff_preview)); } catch { /* Legacy record. */ }
+  }
   return {
+    ...(handoffPreview && { handoffPreview }),
     id: row.id,
     sessionId: row.session_id,
     kind: row.kind,
@@ -1468,6 +1542,7 @@ export function createSessionSwitch(input: {
   toAgentId?: string | null;
   toModel?: string | null;
   handoffSummary?: string;
+  handoffPreview?: HandoffPreview;
   createdAt?: string;
 }): SessionSwitchRecord {
   const row: DbSessionSwitch = {
@@ -1479,11 +1554,12 @@ export function createSessionSwitch(input: {
     to_agent_id: input.toAgentId ?? null,
     to_model: input.toModel ?? '',
     handoff_summary: input.handoffSummary || null,
+    handoff_preview: input.handoffPreview ? JSON.stringify(input.handoffPreview) : null,
     created_at: input.createdAt ?? new Date().toISOString(),
   };
   db.prepare(`
-    INSERT INTO session_switches (id, session_id, kind, from_agent_id, from_model, to_agent_id, to_model, handoff_summary, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO session_switches (id, session_id, kind, from_agent_id, from_model, to_agent_id, to_model, handoff_summary, handoff_preview, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     bind(row.id),
     bind(row.session_id),
@@ -1493,6 +1569,7 @@ export function createSessionSwitch(input: {
     bind(row.to_agent_id),
     bind(row.to_model),
     bind(row.handoff_summary),
+    bind(row.handoff_preview ?? null),
     bind(row.created_at)
   );
   return toSessionSwitch(row);
@@ -1645,8 +1722,8 @@ export function getMessage(id: string): DbMessage | undefined {
 // 创建消息
 export function createMessage(message: DbMessageInput, options?: { unread: boolean }): DbMessage {
   const stmt = db.prepare(`
-    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, assistant_name, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, assistant_name, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs, steered_run_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     bind(message.id),
@@ -1663,7 +1740,8 @@ export function createMessage(message: DbMessageInput, options?: { unread: boole
     bind(message.cost),
     bind(message.tokens),
     bind(message.blocks),
-    bind(message.kb_refs)
+    bind(message.kb_refs),
+    bind(message.steered_run_id)
   );
 
   if (options?.unread && message.role === 'assistant' && (message.content.trim() || message.images)) {
@@ -1762,8 +1840,8 @@ export function deleteMessage(id: string): boolean {
 // 批量创建消息（用于保存对话）
 export function createMessages(messages: DbMessageInput[]): void {
   const stmt = db.prepare(`
-    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, assistant_name, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (id, session_id, role, content, model, author_agent_id, assistant_name, created_at, tool_calls, images, duration_ms, cost, tokens, blocks, kb_refs, steered_run_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   db.exec('BEGIN');
@@ -1784,7 +1862,8 @@ export function createMessages(messages: DbMessageInput[]): void {
         bind(msg.cost),
         bind(msg.tokens),
         bind(msg.blocks),
-        bind(msg.kb_refs)
+        bind(msg.kb_refs),
+        bind(msg.steered_run_id)
       );
     }
     db.exec('COMMIT');

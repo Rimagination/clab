@@ -54,6 +54,8 @@ export interface ExtensionItem {
   bodyHash: string;
   revision: number;
   locallyModified: boolean;
+  /** 用户选择保留副本时的来源指纹，或未找到来源时的 'gone'。 */
+  keptDrift: string | null;
   blocked: boolean;
   blockedReason: string | null;
   enabled: boolean;
@@ -117,6 +119,7 @@ function rowToItem(r: Record<string, unknown>): ExtensionItem {
     bodyHash: String(r.body_hash ?? ''),
     revision: Number(r.revision ?? 1),
     locallyModified: Number(r.locally_modified ?? 0) === 1,
+    keptDrift: r.kept_drift == null ? null : String(r.kept_drift),
     blocked: Number(r.blocked ?? 0) === 1,
     blockedReason: r.blocked_reason == null ? null : String(r.blocked_reason),
     enabled: Number(r.enabled ?? 1) === 1,
@@ -311,8 +314,11 @@ export function importOne(p: ImportPayload): { outcome: ImportOutcome; itemId: s
     });
   }
 
-  // 源没变：只刷新 seen_at（由 upsertSource 做），正文一律不动
-  if (existing.contentHash === p.contentHash) {
+  // 重新导入恢复的来源后，下次丢失应再次提醒。保留过的冲突只对该版本有效。
+  if (existing.keptDrift && existing.keptDrift !== p.contentHash) {
+    db.prepare('UPDATE extension_item SET kept_drift = NULL WHERE id = ?').run(existing.id);
+  }
+  if (existing.contentHash === p.contentHash || (existing.locallyModified && existing.keptDrift === p.contentHash)) {
     upsertSource(existing.id, p.agentId, p.sourcePath, p.contentHash);
     return { outcome: 'unchanged', itemId: existing.id };
   }
@@ -433,16 +439,21 @@ export function revertNormalized(kind: ExtensionKind, name: string): ExtensionIt
   return findItem(kind, name);
 }
 
-/** 删 OPC 副本。**只删库里的行，不碰源文件。** 三张表 DELETE 同事务。 */
-export function deleteItem(kind: ExtensionKind, name: string): boolean {
-  const existing = findItem(kind, name);
-  if (!existing) return false;
-  tx(() => {
+export function keepCopy(id: string, revision: number, sourceHash: string | null): boolean {
+  return db.prepare('UPDATE extension_item SET kept_drift = ? WHERE id = ? AND revision = ?')
+    .run(sourceHash ?? 'gone', id, revision).changes === 1;
+}
+
+/** 只删 Clab 副本，不碰源文件。审阅时须匹配确认过的那份副本。 */
+export function deleteItem(kind: ExtensionKind, name: string, expected?: { itemId: string; revision: number }): boolean {
+  return tx(() => {
+    const existing = findItem(kind, name);
+    if (!existing || (expected && (existing.id !== expected.itemId || existing.revision !== expected.revision))) return false;
     db.prepare('DELETE FROM extension_source WHERE item_id = ?').run(existing.id);
     db.prepare('DELETE FROM extension_target WHERE item_id = ?').run(existing.id);
     db.prepare('DELETE FROM extension_item WHERE id = ?').run(existing.id);
+    return true;
   });
-  return true;
 }
 
 /** 冲突三选一：用源的覆盖（把 locally_modified 清掉）。
@@ -461,7 +472,7 @@ export function deleteItem(kind: ExtensionKind, name: string): boolean {
 export function acceptSource(kind: ExtensionKind, name: string): boolean {
   const existing = findItem(kind, name);
   if (!existing) return false;
-  db.prepare('UPDATE extension_item SET locally_modified = 0, updated_at = ? WHERE id = ?').run(
+  db.prepare('UPDATE extension_item SET locally_modified = 0, kept_drift = NULL, updated_at = ? WHERE id = ?').run(
     nowIso(),
     existing.id
   );

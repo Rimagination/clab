@@ -13,8 +13,8 @@ import './lib/temp-data-dir.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AsyncQueue } from '../server/agents/channel.js';
-import { mapSdkMessage, SdkAdapter, type TurnState } from '../server/agents/adapters/sdk.js';
-import { restoreSdkImages } from '../server/agents/adapters/sdkToolResults.js';
+import { configKeyOf, configDiff, directWorkbuddyMedia, mapSdkMessage, SdkAdapter, type TurnState } from '../server/agents/adapters/sdk.js';
+import { restoreSdkMedia, sdkGeneratedMedia } from '../server/agents/adapters/sdkToolResults.js';
 import { mapClaudeSdkMessage } from '../server/agents/adapters/claude-sdk.js';
 import {
   createStreamTextState,
@@ -73,7 +73,7 @@ const sessionId = argOf('--session-id') || ('stub-' + process.pid);
 const model = argOf('--model');
 const mode = process.env.STUB_MODE || 'plain';
 
-log({ event: 'start', pid: process.pid, sessionId, model, argv, mode });
+log({ event: 'start', pid: process.pid, sessionId, model, argv, mode, defer: process.env.CODEBUDDY_DEFER_TOOL_LOADING });
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 send({ type: 'system', subtype: 'init', session_id: sessionId, model: model || 'stub-model', cwd: process.cwd(), tools: [] });
 
@@ -287,6 +287,17 @@ async function l2(): Promise<void> {
     `主回答出现 ${mainTimes} 次 / 拼接=${subTexts.map((t) => t.content).join('')}`
   );
 
+  const prevDefer = process.env.CODEBUDDY_DEFER_TOOL_LOADING;
+  delete process.env.CODEBUDDY_DEFER_TOOL_LOADING;
+  clearLog();
+  const chat = { ...ctx({ sessionId: 'media-switch' }), allowedTools: undefined };
+  await drain(adapter.send(chat));
+  await drain(adapter.send({ ...chat, prompt: '画一只猫' }));
+  await drain(adapter.send({ ...chat, prompt: '生成一个短视频' }));
+  await drain(adapter.send({ ...chat, prompt: '总结报告' }));
+  const starts = log().filter(row => row.event === 'start');
+  say('2-9b 只在媒体回合关闭延迟加载，连续媒体请求复用进程',
+    starts.length === 3 && starts[0].defer === undefined && starts[1].defer === 'false' && starts[2].defer === undefined);
   adapter.dispose();
 
   const queue = new AsyncQueue<AgentEvent>();
@@ -319,9 +330,32 @@ async function l2(): Promise<void> {
   say('2-11 工具回传的错误与图片只处理一次', events.some(e => e.type === 'tool_result' && e.isError && e.toolId === 'failed')
     && events.filter(e => e.type === 'artifact' && e.uri === uri).length === 1);
   const archived = [{ type: 'raw', entries: [{ channel: 'sdk:user', payload: nested }] }];
-  const recovered = restoreSdkImages(archived, `已保存到 \`${uri}\``) as Array<{ uri?: string }>;
+  const recovered = restoreSdkMedia(archived, `已保存到 \`${uri}\``) as Array<{ uri?: string }>;
   say('2-12 历史工具回传可恢复图片，已有 Markdown 图片不再添加', recovered.at(-1)?.uri === uri &&
-    restoreSdkImages(archived, `![图](<${uri}>)`) === archived);
+    restoreSdkMedia(archived, `![图](<${uri}>)`) === archived);
+
+  const video = path.join(root, '短片.mp4');
+  const result = { type: 'video_gen_tool_result', status: 'completed', videos: [
+    { localPath: video }, { localPath: video }, { localPath: 'https://example.com/private.mp4' }, { localPath: uri },
+  ] };
+  const tool = { type: 'tool_result', tool_use_id: 'movie', content: [{ type: 'text', text: JSON.stringify(result) }] };
+  const saved = [{ type: 'raw', entries: [{ channel: 'sdk:user', payload: tool }] }];
+  const restored = restoreSdkMedia(saved, '') as Array<{ uri?: string; mediaType?: string }>;
+  say('2-13 视频只接受本地成片并去重，已有视频链接不重复展示',
+    restored.length === 2 && restored[1].uri === video && restored[1].mediaType === 'video/mp4' &&
+    restoreSdkMedia(saved, `[查看](<${video}>)`) === saved && restoreSdkMedia(restored, '') === restored &&
+    !sdkGeneratedMedia({ ...tool, is_error: true }, 'err').length &&
+    !sdkGeneratedMedia({ _meta: { rawResponse: { ...result, status: 'running' } } }, 'pending').length);
+  const regular = { ...context, allowedTools: undefined, prompt: '总结报告' };
+  const media = { ...regular, prompt: '帮我生成一个五秒视频' };
+  say('2-14 媒体请求更换 WorkBuddy 工具加载方式，保留普通会话和工具限制',
+    directWorkbuddyMedia(media, 'workbuddy') && !directWorkbuddyMedia(regular, 'workbuddy') &&
+    !directWorkbuddyMedia(media, 'claude') && !directWorkbuddyMedia({ ...media, allowedTools: [] }, 'workbuddy') &&
+    configDiff(configKeyOf(regular, 'workbuddy'), configKeyOf(media, 'workbuddy')) === 'structural');
+  process.env.CODEBUDDY_DEFER_TOOL_LOADING = 'true';
+  say('2-15 尊重已有的延迟加载设置', !directWorkbuddyMedia(media, 'workbuddy'));
+  if (prevDefer === undefined) delete process.env.CODEBUDDY_DEFER_TOOL_LOADING;
+  else process.env.CODEBUDDY_DEFER_TOOL_LOADING = prevDefer;
 }
 
 // ============= L3：Claude SDK 映射（同一套去重） =============

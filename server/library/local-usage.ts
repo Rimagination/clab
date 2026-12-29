@@ -190,7 +190,7 @@ export class LocalReceipts {
   assistant(agent: string, message: any, requestId?: string) {
     if (this.seq < 0 || !message) return;
     const model = label(message.model ?? message.modelId ?? message.source?.model);
-    const id = (agent === 'qoder' && message.usage?.request_id) || message.id ||
+    const id = ((agent === 'qoder' || agent === 'qoder-cn') && message.usage?.request_id) || message.id ||
       (agent === 'claude' && typeof requestId === 'string' && requestId ? 'request:'+requestId : undefined);
     const stable = typeof id === 'string' && !!id;
     if (stable && agent !== 'claude') {
@@ -198,7 +198,7 @@ export class LocalReceipts {
       this.ids.add(id);
     }
     const u = agent === 'antigravity' ? message : message.usage ?? message.tokens ?? {};
-    const qoderCredits = agent === 'qoder' && stable ? charge(u.credits) : undefined;
+    const qoderCredits = (agent === 'qoder' || agent === 'qoder-cn') && stable ? charge(u.credits) : undefined;
     const workbuddyCredits = agent === 'workbuddy' ? charge(message.credit) : undefined;
     let input = count(u.input_tokens ?? u.input ?? u.inputTokens ?? u.prompt_tokens);
     const cached = count(u.cached_input_tokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens ?? u.cacheRead ?? u.cacheReadTokens ?? u.cache?.read);

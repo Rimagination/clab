@@ -42,7 +42,9 @@ import { assistantClabToolsAvailable } from './assistant/availability.js';
 import { CLAB_TOOLS_PROMPT } from './assistant-control.js';
 import type { KnowledgeRequest } from './knowledge/request.js';
 import { isKbToolEnabled } from './kb/optout.js';
-import { buildMemoryInjection, type MemoryInjection } from './memstore/injector.js';
+import { scheduleContext } from './context-scheduler.js';
+import { agentHistoryBudget } from './model-cache.js';
+import { SUMMARY_TOKEN_BUDGET } from './history.js';
 import { getScenario } from '../shared/scenarios.js';
 import { errorTextOfBlocks, textOfBlocks, toolCallsOfBlocks, type RunEvent } from '../shared/blocks.js';
 // auth 类错误（401/凭据失效）的自动善后：对该 Agent 立刻 re-probe 一次，
@@ -176,20 +178,6 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
   // 同一条用户请求的多个群成员共享一次检索，包括并发执行的成员。
   let requestedContext: ReturnType<typeof buildRequestedKnowledgeContext> | undefined;
 
-  /** v1 Memory Store：已治理记忆（同步、本地库、首轮一次）。 */
-  let storeMemo: MemoryInjection | null | undefined;
-  const storeFor = (query: string): MemoryInjection | null => {
-    if (storeMemo === undefined) {
-      storeMemo = buildMemoryInjection({
-        cwd: deps.cwd ?? session.cwd ?? null,
-        intent: 'startup',
-        query,
-        sessionId: session.id,
-      });
-    }
-    return storeMemo;
-  };
-
   const runAgentImpl = async (
     agentId: string,
     prompt: string,
@@ -286,19 +274,34 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     };
 
     const knowledgeRequest = visible && !isolatedReview && !blockedReason ? deps.knowledgeRequest : null;
-    const kbInjection = knowledgeRequest
+    const snapshot = deps.memberHistory?.();
+    const worktree = deps.cwdFor?.(agentId);
+    const ordinary = snapshot && !blockedReason && !assistant && !worktree && visible && !isolatedReview &&
+      !crossReadOnly && !formatText && !peer;
+    const memberProvider = ordinary ? registry.getProvider(agentId) : undefined;
+    const requested = knowledgeRequest
       ? await (requestedContext ??= buildRequestedKnowledgeContext(session.id, knowledgeRequest))
       : null;
-    const injectedPrefix = isolatedReview || peer || blockedReason ? '' : [
+    const pinned = knowledgeRequest?.selected ? requested : null;
+    const allowBackground = !isolatedReview && !peer && !blockedReason;
+    const required = allowBackground ? [
       assistant && `你是本群的 Clab 私人助理，显示名为 ${JSON.stringify(assistant.name)}。用户问你是谁时，用这个名字自我介绍。按本轮分工要求处理请求，保留群聊的权限与工作目录。`,
       clabTools && CLAB_TOOLS_PROMPT,
       session.group_memory && `【本群记忆】\n${session.group_memory}\n【本群记忆结束】\n按当前任务要求使用上述背景与约定。`,
-      !deps.researchTrial && !crossReadOnly && storeFor(deps.triggerPrompt || prompt)?.promptPrefix,
-      kbInjection?.promptPrefix,
       visible && !formatText && deps.cwd && FORMULA_REVIEW_PROMPT,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    ].filter(Boolean).join('\n\n') : '';
+    const fixed = ordinary ? prompt.replace(snapshot.full, () => snapshot.request) : prompt;
+    const allowance = agentHistoryBudget(agentId, resolvedModel, SUMMARY_TOKEN_BUDGET,
+      [fixed, required, pinned?.promptPrefix].filter(Boolean).join('\n\n'), undefined, undefined, memberProvider);
+    const scheduled = scheduleContext({
+      sessionId: session.id, cwd: deps.cwd ?? session.cwd, query: deps.triggerPrompt || fixed,
+      budget: allowance, fixed: session.group_memory ?? '', knowledge: pinned ? null : requested,
+      memory: allowBackground && visible && !deps.researchTrial && !crossReadOnly ? 'startup' : undefined,
+      history: !!ordinary,
+    });
+    const kbInjection = pinned ?? scheduled.knowledge;
+    const injectedPrefix = allowBackground ? [required, scheduled.memory?.promptPrefix, kbInjection?.promptPrefix]
+      .filter(Boolean).join('\n\n') : '';
     const promptForAgent = injectedPrefix ? `${injectedPrefix}\n\n${prompt}` : prompt;
 
     // ── A244 闸门②：单棒空闲超时 ────────────────────────────────────
@@ -336,10 +339,6 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       messageId: visible ? messageId : undefined, agentId, model: resolvedModel, phase: deps.isolatedTrial ? 'benchmark' : phase,
     });
     const performance = observeTurnText();
-    const snapshot = deps.memberHistory?.();
-    const worktree = deps.cwdFor?.(agentId);
-    const ordinary = snapshot && !blockedReason && !assistant && !worktree && visible && !isolatedReview &&
-      !crossReadOnly && !formatText && !peer;
     const allowedTools = deps.allowedTools ?? allowedToolsFor(deps.scenarioId || undefined, session.scenario_id);
     const context: SendContext = {
       sessionId: agentSessionId,
@@ -376,7 +375,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       signal,
     };
     const saveMember = ordinary && beginMemberTurn(snapshot, agentId,
-      registry.getProvider(agentId)?.descriptor.kind, context, injectedPrefix);
+      memberProvider?.descriptor.kind, context, injectedPrefix, memberProvider, scheduled.historyBudget);
     let memberToken: string | undefined;
     const stream = !blockedReason && registry.stream(agentId, context);
 

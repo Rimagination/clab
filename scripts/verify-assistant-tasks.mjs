@@ -45,8 +45,12 @@ registry.stream = async function* (agentId, ctx) {
     yield { type: 'error', message: 'fixture failure' };
     return;
   }
-  yield { type: 'text', content: '已收到。' };
-  if (hold.has(ctx.sessionId) || ctx.prompt.includes('保持运行') && !calls.slice(0, -1).some(c => c.session === ctx.sessionId)) {
+  const reply = ctx.prompt.includes('只限周报，其他场景照常')
+    ? '明白，范围只限周报。\n建议记住「项目周报先写结论」'
+    : ctx.prompt.includes('我想和你核对这条判断') ? '这是只针对周报，还是所有材料？' : '已收到。';
+  yield { type: 'text', content: reply };
+  if (hold.has(ctx.sessionId) || (ctx.sessionId !== ASSISTANT_SESSION_ID && ctx.prompt.includes('保持运行') &&
+      !calls.slice(0, -1).some(c => c.session === ctx.sessionId))) {
     if (!ctx.signal.aborted) await new Promise(resolve => ctx.signal.addEventListener('abort', resolve, { once: true }));
     return;
   }
@@ -252,7 +256,8 @@ try {
       assert.match(ctx.prompt, /汇报要点/);
       reviews++;
       yield { type: 'text', content: JSON.stringify({ findings: [
-        { kind: 'work', label: '每次汇报需要解释周际变化', refs: [1,2] }] }) };
+        { kind: 'work', label: '每次汇报需要解释周际变化', refs: [1,2] },
+        { kind: 'habit', label: '汇报材料习惯先写结论', refs: [1,2] }] }) };
       yield { type: 'done', tokens: 876 };
     };
     for (const agent of ['codex', 'antigravity']) {
@@ -284,7 +289,30 @@ try {
     const unchanged = calls.length;
     await toolbar.locator('[data-learning-preview]').getByText('看看建议').click();
     const learn = dialog.locator('[data-learning]');
+    const section = id => dialog.locator('[data-assistant-section="' + id + '"]');
+    const capture = async name => {
+      if (process.env.CLAB_LEARNING_SCREENSHOTS) await dialog.screenshot({
+        path: join(process.env.CLAB_LEARNING_SCREENSHOTS, name + '.png'),
+      });
+    };
+    assert.equal(await section('learning').getAttribute('aria-pressed'), 'true');
+    await learn.getByRole('button', { name: '加入草稿', exact: true }).waitFor();
+    assert.equal(await dialog.locator('[data-assistant-task]:visible, [data-codex-review]:visible').count(), 0);
+    await capture('learning');
+    await learn.getByText('预览草稿').click();
+    await learn.getByText(/请帮我准备项目周报/).waitFor();
+    assert.equal(await draft.inputValue(), '保留原有草稿');
+    await learn.getByText('查看来源').first().click();
     await learn.getByText(/codex.*例会材料codex/).waitFor();
+    await learn.getByText('先聊聊建议').click();
+    await dialog.waitFor({state:'hidden'});
+    assert.match(await draft.inputValue(), /保留原有草稿[\s\S]*我想先聊聊这个建议[\s\S]*准备项目周报/);
+    assert.doesNotMatch(await draft.inputValue(), /例会材料codex|prompt-codex/);
+    assert.equal(calls.length, unchanged);
+    await draft.fill('保留原有草稿');
+    await expandToolbar();
+    await toolbar.getByText('查看全部').click();
+    await section('learning').click();
     await learn.getByText('稍后再看').click();
     await dialog.waitFor({ state: 'hidden' });
     await toolbar.locator('[data-learning-preview]').waitFor({ state: 'hidden' });
@@ -292,14 +320,19 @@ try {
     assert.equal(calls.length, unchanged);
     await expandToolbar();
     await toolbar.getByText('查看全部').click();
-    await learn.getByText('加入草稿').waitFor();
+    await section('learning').click();
+    await learn.getByRole('button', { name: '加入草稿', exact: true }).waitFor();
     await page.setViewportSize({ width: 390, height: 740 });
     assert.ok(await learn.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await capture('learning-narrow');
+    await section('review').click();
     await learn.getByText('暂停学习').click();
     await learn.getByText('恢复学习').click();
-    await learn.getByText('加入草稿').click();
+    await section('learning').click();
+    await learn.getByRole('button', { name: '加入草稿', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' });
     assert.match(await draft.inputValue(), /保留原有草稿[\s\S]*请帮我准备项目周报/);
+    await draft.fill('');
     await page.locator('[data-learning-preview]').waitFor({ state: 'hidden' });
     await expandToolbar();
     assert.ok(await toolbar.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
@@ -310,13 +343,9 @@ try {
     await history.getByText('转发记录').click();
     await history.locator('[data-forward-link="origin"]').getByText('原会话：例会材料codex').waitFor();
     await history.getByText('转发记录').click();
-    await learn.getByText('查看判断与来源').click();
+    await section('review').click();
     const codex = learn.locator('[data-codex-review]');
     await codex.getByText('开启复盘').click();
-    await learn.getByText('每次汇报需要解释周际变化').waitFor();
-    const sources = learn.locator('details:not([open])').filter({ hasText: '例会材料codex' });
-    await sources.getByText('查看来源').click();
-    assert.equal(await learn.locator('details[open]').filter({ hasText: '例会材料codex' }).last().locator('button').count(), 2);
     await codex.getByText(/已复盘 2 轮/).waitFor();
     // TDesign renders disabled controls as a div with a disabled attribute.
     assert.ok(await codex.getByText('立即复盘').evaluate(el => !!el.closest('[disabled]')));
@@ -337,29 +366,114 @@ try {
       project_dir: null, agent: 'claude', message_count: 2, created_at: at, updated_at: at },
       ['以后每次都要核对数字','已核对'].map((content,seq)=>({seq,role:seq?'assistant':'user',content,ts:at,author:null})));
     await codex.getByText('纳入复盘').click();
-    await codex.getByText(/候选 1 轮，模型已复盘 0 轮/).waitFor({ timeout: 15000 });
+    await codex.locator('[data-native-history] dt').getByText('候选轮数').waitFor({ timeout: 15000 });
+    assert.deepEqual(await codex.locator('[data-native-history] dd').allTextContents(), ['1','1','1','0']);
     assert.ok(await codex.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await page.setViewportSize({ width: 1260, height: 800 });
+    await capture('review');
+    await page.setViewportSize({ width: 390, height: 740 });
     await codex.getByText('移出复盘').click();
     await codex.getByText('纳入复盘').waitFor();
-    const finding = learn.locator('div.border-t').filter({ hasText: '每次汇报需要解释周际变化' }).last();
+    await section('learning').click();
+    const finding = learn.locator('[data-learning-item]').filter({ hasText: '每次汇报需要解释周际变化' });
+    await finding.getByText('查看来源').click();
+    assert.equal(await finding.locator('[data-learning-sources] button').count(), 2);
+    await finding.getByText('自己处理').click();
+    await finding.getByText('忽略 90 天').waitFor();
     await finding.getByText('忘记', { exact: true }).click();
-    await finding.getByText('确认忘记').click();
+    await page.getByText('确认忘记', { exact: true }).click();
     await finding.waitFor({ state: 'hidden' });
+    const habit = learn.locator('[data-learning-item]').filter({ hasText: '汇报材料习惯先写结论' });
+    const beforeChat = calls.length;
+    await habit.getByText('和助理聊聊').click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.match(await draft.inputValue(), /我想和你核对这条判断[\s\S]*汇报材料习惯先写结论/);
+    assert.equal(calls.length, beforeChat, 'discussing a finding only prepares the draft');
+    await draft.press('Enter');
+    await page.getByText('这是只针对周报，还是所有材料？', {exact:true}).first().waitFor();
+    const confirm = page.locator('[data-learning-confirm]');
+    assert.equal(await confirm.count(), 0);
+    await draft.fill('只限周报，其他场景照常');
+    await page.locator('[data-chat-composer] [data-send-ready]').waitFor();
+    await draft.press('Enter');
+    await confirm.waitFor();
+    assert.equal(await confirm.locator('input').inputValue(), '项目周报先写结论');
+    const { personalStyle } = await import('../server/assistant-memory.ts');
+    assert.ok(!personalStyle().includes('项目周报先写结论'));
+    await confirm.locator('input').fill('撰写项目周报时先写结论，再写数据');
+    await confirm.getByText('保存为私有偏好').click();
+    await confirm.waitFor({state:'hidden'});
+    assert.ok(personalStyle().includes('撰写项目周报时先写结论，再写数据'));
+    await page.locator('[data-thread-panel-toggle]').click();
+    const details = page.locator('#conversation-details');
+    await details.getByText('任务要点', { exact: true }).waitFor();
+    const highlights = await request('/api/sessions/' + ASSISTANT_SESSION_ID + '/task-highlights');
+    const goal = highlights.items.find(item => item.kind === 'goal');
+    await details.getByText('最初请求', { exact: true }).click();
+    await page.waitForURL('**/chat/' + ASSISTANT_SESSION_ID + '#msg-' + goal.messageId);
+    console.log('✓ 我的助理会话详情展示任务要点，可跳回原消息');
+    await expandToolbar();
+    await toolbar.getByText('查看全部').click();
+    await section('learning').click();
+    assert.equal(await habit.count(), 0, 'saved preference replaces only the discussed inference');
+    console.log('✓ 讨论草稿不直接发送，追问后可修改并确认偏好');
+    await section('review').click();
     await codex.getByText('关闭复盘').click();
     await codex.getByText('开启复盘').waitFor();
+    assert.ok(await codex.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await section('learning').click();
+    await learn.getByText('自己处理').click();
     await learn.getByText('更正', { exact: true }).click();
     await learn.locator('input.tc-input').fill('以后核对清单都要保留顺序');
+    await section('tasks').click();
+    await section('learning').click();
+    assert.equal(await learn.locator('input.tc-input').inputValue(), '以后核对清单都要保留顺序');
     assert.ok(await learn.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await learn.getByText('保存为私有偏好').click();
     await learn.getByText('还在了解你。', { exact: false }).waitFor();
-    const { personalStyle } = await import('../server/assistant-memory.ts');
     assert.ok(personalStyle().includes('以后核对清单都要保留顺序'));
     console.log('✓ 单条忘记、窄窗更正并确认保存私有偏好');
     assert.equal(reviews, 1);
-    assert.ok(await codex.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await page.keyboard.press('Escape');
     await dialog.waitFor({state:'hidden'});
     await page.setViewportSize({width:1260,height:800});
+    // Long findings and several sources must leave the text a full reading column.
+    const learningUrl = '**/api/assistant/personal/learning';
+    const longList = route => route.fulfill({json: {
+      enabled: true,
+      offer: { id: 'plan', label: '要我把这周的项目进展和待确认的问题整理成一份周报吗？', draft: '请帮我整理项目周报。' },
+      patterns: [
+        ['correction', '在汇报中引用上周的数据时，要说明统计口径的变化，避免把统计范围扩大写成项目进度提升。'],
+        ['habit', '给团队整理周报时，先写需要大家决定的事项，再列出各项目的进展和下一步安排。'],
+        ['work', '核对本月的计划与实际交付，整理尚未解决的问题。'],
+        ['sequence', '确认项目进度后，按负责人整理待办清单。'],
+      ].map(([kind, label], i) => ({id: i === 1 ? 'plan' : 'note-' + i, kind, label, count: 2, origin: 'review',
+        sources: ['例会材料', '交付清单'].map((title, j) => ({ title, agentId:'codex', sessionId:'learn-codex', messageId:'prompt-' + j }))})),
+    }});
+    await page.route(learningUrl, longList);
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await toolbar.locator('[data-learning-preview]').getByText(/项目进展和待确认/).click();
+    const firstNote = learn.locator('[data-learning-item="note-0"]');
+    await firstNote.waitFor();
+    if (process.env.CLAB_LEARNING_SCREENSHOTS) await page.locator('.t-message').first().waitFor({state:'hidden'});
+    await capture('learning-list');
+    for (const width of [1260, 390]) {
+      await page.setViewportSize({width, height: 800});
+      assert.ok(await firstNote.evaluate(el => {
+        const body = el.querySelector('p').getBoundingClientRect();
+        const actions = el.querySelector('button').getBoundingClientRect();
+        return el.scrollWidth <= el.clientWidth + 1 && body.width >= el.clientWidth - 36 && actions.top >= body.bottom;
+      }), 'long observations have a full-width row above their actions');
+    }
+    await capture('learning-list-narrow');
+    await learn.locator('[data-learning-item]').last().scrollIntoViewIfNeeded();
+    await section('tasks').click();
+    assert.equal(await dialog.locator('.clab-feature-body').evaluate(el => el.scrollTop), 0);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    await page.unroute(learningUrl, longList);
+    await page.setViewportSize({width:1260,height:800});
+    console.log('✓ 长判断独占一行，窄窗操作换行，切换后回到页首');
     for (const [label,mode] of [['默认模式','default'],['自动编辑','acceptEdits'],['只读','plan'],['完全访问','bypassPermissions']]) {
       await page.locator('[data-permission-mode-select]').first().click();
       await page.locator('.permission-select-popup .t-select-option:visible').filter({hasText:label}).click();
@@ -400,14 +514,33 @@ try {
       document.dispatchEvent(new Event('visibilitychange'));
       window.dispatchEvent(new Event('clab:attention-changed'));
     });
-    await page.reload({ waitUntil: 'networkidle' });
+    // The assistant polls in the background. Wait for the relevant snapshot,
+    // since other requests need not become idle while the chat is open.
+    await Promise.all([page.waitForResponse('**/api/assistant/tasks'),page.reload()]);
+    await draft.waitFor();
     assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
     assert.equal(await toolbar.isVisible(), false, 'ongoing work, future reminders and forwards stay quiet');
+    const authorized = page.getByRole('listbox', { name: '点名或引用' });
+    const savedDraft = await draft.inputValue();
+    await draft.fill('＠cod');
+    await authorized.getByRole('option', { name: /Codex.*本轮点名/ }).waitFor();
+    await authorized.getByRole('option', { name: /引用文件/ }).waitFor();
+    assert.equal(await authorized.locator('.group-composer-model-choice').count(), 0);
+    await draft.press('Tab');
+    assert.equal(await draft.inputValue(), '@codex ');
+    await draft.fill('正文提到 @cod');
+    await authorized.waitFor({ state:'hidden' });
+    await page.getByRole('listbox', {name:'引用', exact:true}).waitFor();
+    await draft.fill('/branch');
+    await page.getByRole('option', { name: /创建会话分支/ }).waitFor();
+    await draft.press('Escape');
+    await draft.fill(savedDraft);
+    console.log('✓ 助理开头点名、全角输入、键盘选择、正文不改派');
     offer = { id: 'offer-a', label: '整理本周进度' };
     await refresh();
     await toolbar.getByText(offer.label).waitFor();
     await toggle.click();
-    await page.reload({ waitUntil: 'networkidle' });
+    await page.reload();
     await toolbar.getByText(offer.label).waitFor({ state: 'attached' });
     assert.equal(await toolbar.isVisible(), false, 'same suggestion stays collapsed across reloads');
     items = [{ id: 'q1', sessionId: 'worker', kind: 'question', title: '需要回复' }];

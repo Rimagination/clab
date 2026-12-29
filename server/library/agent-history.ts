@@ -10,6 +10,8 @@ import { getMeta, isDeletedLibraryConversation, libraryDb, setMeta, upsertConver
 import { acpEntries, readAcpHistory, type AcpHistoryAgent } from './acp-history.js';
 import { LocalReceipts, receiptsCurrent } from './local-usage.js';
 import { openChatmemDatabase } from './chatmem-source.js';
+import { rememberTranscript, transcript } from './thread-guard.js';
+import { importRegisteredHistories } from './structured-history.js';
 
 export async function agentHistorySources() {
   // Preserve the original marker paths when CODEX_HOME points to ~/.codex
@@ -25,7 +27,9 @@ export async function agentHistorySources() {
     { agent: 'codex', roots: ['sessions', 'archived_sessions'].map(dir => path.join(codex, dir)) },
     { agent: 'claude', roots: projects(process.env.CLAUDE_CONFIG_DIR, '.claude') },
     { agent: 'pi', roots: [path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent'), 'sessions')] },
-    { agent: 'qoder', roots: projects(process.env.QODER_CONFIG_DIR, '.qoder', '.qoder-cn') },
+    { agent: 'qoder', roots: projects(process.env.QODER_CONFIG_DIR, '.qoder')
+      .filter(root => path.relative(projects('.qoder-cn')[0], root) !== '') },
+    { agent: 'qoder-cn', roots: projects('.qoder-cn') },
     { agent: 'workbuddy', roots: projects('.workbuddy', '.workbuddy-ai') },
   ];
 }
@@ -82,6 +86,7 @@ async function readTranscript(filename: string, agent: string, fallbackId: strin
   const messages: LibraryMessage[] = [];
   const receipts = new LocalReceipts();
   let qoderRequest: string | undefined;
+  const qoder = agent === 'qoder' || agent === 'qoder-cn';
   const compressed = filename.endsWith('.zst');
   const decoder = compressed ? zlib.createZstdDecompress() : null;
   const file = createReadStream(filename);
@@ -130,10 +135,10 @@ async function readTranscript(filename: string, agent: string, fallbackId: strin
       updated = updated === null ? ts : Math.max(updated, ts);
     }
     if (message.role === 'user') {
-      const request = agent === 'qoder' ? row.requestSetId : agent === 'workbuddy' ? row.providerData?.conversationRequestId : undefined;
+      const request = qoder ? row.requestSetId : agent === 'workbuddy' ? row.providerData?.conversationRequestId : undefined;
       // Qoder inserts internal prompts in the middle of a request set.
       // Keep the transcript intact, but open only one billing slot per set.
-      if (agent === 'qoder' && typeof request === 'string' && request) qoderRequest = request;
+      if (qoder && typeof request === 'string' && request) qoderRequest = request;
       receipts.user(messages.length, ts, qoderRequest || (typeof request === 'string' ? request : undefined));
     }
     messages.push({ seq: messages.length, role: message.role, author: null, content: content.slice(0, 50000), ts });
@@ -143,8 +148,32 @@ async function readTranscript(filename: string, agent: string, fallbackId: strin
   return { id, cwd, title: (title.trim() || first.content.replace(/\s+/g, ' ')).slice(0, 150), created, updated, messages, receipts };
 }
 
+// Old releases scanned both roots as qoder. Only migrate a directly imported
+// record when its exact CN file marker AND its stored transcript agree. Never
+// merge by title, ID alone, or a collision with a real international session.
+function migrateQoderCN(id: string, marker: string, rows: LibraryMessage[]) {
+  const db = libraryDb();
+  const old = 'qoder:' + id, key = 'qoder-cn:' + id;
+  if (!getMeta(marker) || transcript(old) || isDeletedLibraryConversation(key) ||
+      db.prepare('SELECT 1 FROM conv WHERE conv_key=?').get(key)) return;
+  const prev = db.prepare('SELECT message_count FROM conv WHERE conv_key=? AND source=?').get(old,'qoder');
+  if (!prev || Number(prev.message_count) > rows.length) return;
+  const messages = db.prepare('SELECT role,content FROM msg WHERE conv_key=? ORDER BY seq').all(old);
+  if (!messages.length || !messages.every((m,i)=>m.role === rows[i]?.role && m.content === rows[i]?.content)) return;
+  db.exec('SAVEPOINT region_fix');
+  try {
+    db.prepare("UPDATE conv SET conv_key=?,source='qoder-cn',agent='qoder-cn' WHERE conv_key=?").run(key,old);
+    db.prepare('UPDATE msg SET conv_key=? WHERE conv_key=?').run(key,old);
+    db.prepare('UPDATE local_usage SET conv_key=? WHERE conv_key=?').run(key,old);
+    db.exec('RELEASE region_fix');
+  } catch (error) {
+    db.exec('ROLLBACK TO region_fix; RELEASE region_fix');
+    throw error;
+  }
+}
+
 export async function importAgentHistories(usageOnly = false, initialize = false, review = false,
-  selected?: { agent: string; filename: string }) {
+  selected?: { agent: string; filename: string; id?: string }) {
   const mirrored = mirroredSessions();
   const existing = libraryDb().prepare('SELECT updated_at, created_at, title, project_dir, message_count FROM conv WHERE conv_key = ?');
   const totals = [];
@@ -180,12 +209,21 @@ export async function importAgentHistories(usageOnly = false, initialize = false
           const receiptVersion = agent === 'pi' ? version : `${agent === 'codex' || agent === 'claude' ? 'v3' : 'v2'}:${version}:${bill.version ?? ''}`;
           const marker = `agent-transcript:${createHash('sha1').update(filename).digest('hex')}`;
           const current = known && (compressed || initialize || getMeta(marker) === version);
+          // Establish provenance for older indexed files on their next refresh.
+          if (current && getMeta(marker) === version && !transcript(key)) {
+            const last = libraryDb().prepare('SELECT role FROM msg WHERE conv_key=? ORDER BY seq DESC LIMIT 1').get(expected);
+            rememberTranscript(key, expected, filename, version, String(last?.role ?? ''));
+          }
+          if (agent === 'qoder-cn' && !known && getMeta(marker) && isDeletedLibraryConversation('qoder:' + id)) {
+            skipped++;
+            continue;
+          }
           if ((current || usageOnly) && receiptsCurrent(expected, receiptVersion)) {
             skipped++;
             continue;
           }
           const parsed = await readTranscript(filename, agent, id);
-          if (compressed && parsed && parsed.id !== id) {
+          if (parsed && ((compressed && parsed.id !== id) || (selected?.id && parsed.id !== selected.id))) {
             skipped++;
             continue;
           }
@@ -203,6 +241,7 @@ export async function importAgentHistories(usageOnly = false, initialize = false
           }
           const nativeKey = `${agent}:${parsed.id}`;
           const archiveKey = mirrored.get(nativeKey);
+          if (agent === 'qoder-cn' && !archiveKey) migrateQoderCN(parsed.id, marker, parsed.messages);
           const convKey = archiveKey ?? nativeKey;
           if (initialize && convKey !== expected && existing.get(convKey)) {
             parsed.receipts.save(convKey, parsed.messages, receiptVersion, parsed.id === id ? bill.receipts : undefined);
@@ -236,6 +275,7 @@ export async function importAgentHistories(usageOnly = false, initialize = false
             updated_at: updated,
           }, parsed.messages);
           parsed.receipts.save(convKey, parsed.messages, receiptVersion, parsed.id === id ? bill.receipts : undefined);
+          rememberTranscript(nativeKey, convKey, filename, version, parsed.messages.at(-1)?.role);
           setMeta(marker, version);
           imported += 1;
         } catch {
@@ -248,17 +288,20 @@ export async function importAgentHistories(usageOnly = false, initialize = false
   if (selected) return totals;
   recoverCodexIndex(mirrored);
   totals.push(...await importAcpHistories(os.homedir(), mirrored, usageOnly, initialize));
+  if (!usageOnly) totals.push(...await importRegisteredHistories(mirrored));
   return totals;
 }
 
 // A targeted refresh never touches other history sources or Clab chats.
-export async function importAcpHistories(home = os.homedir(), mirrored = mirroredSessions(), usageOnly = false, initialize = false) {
+export async function importAcpHistories(home = os.homedir(), mirrored = mirroredSessions(), usageOnly = false, initialize = false,
+    selected?: {agent: AcpHistoryAgent; id: string}) {
   const previous = libraryDb().prepare('SELECT updated_at, created_at, message_count FROM conv WHERE conv_key=?');
   const results = [];
   for (const agent of ['antigravity','deepseek-harness'] as AcpHistoryAgent[]) {
+    if (selected && selected.agent !== agent) continue;
     let imported = 0, skipped = 0, failed = 0;
     try {
-      for (const entry of acpEntries(agent, home)) {
+      for (const entry of acpEntries(agent, home, selected?.id)) {
         try {
           const key = agent + ':' + entry.id;
           // An existing ChatMem mirror keeps its own source, name and full message history.
@@ -287,6 +330,7 @@ export async function importAcpHistories(home = os.homedir(), mirrored = mirrore
             created_at: typeof existing?.created_at === 'number' ? existing.created_at : data.created ?? file.birthtimeMs,
             updated_at: updated }, data.messages);
           data.receipts.save(key, data.messages, version);
+          rememberTranscript(key, key, entry.filename, file.size + ':' + file.mtimeMs, data.messages.at(-1)?.role);
           setMeta(marker, version);
           imported++;
         } catch { failed++; }

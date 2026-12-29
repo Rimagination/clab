@@ -28,7 +28,7 @@ function configuredAuth(file: string): unknown[] {
 /** The vendor's auth override applies at user scope. System and project settings take precedence. */
 export function prepareGeminiKeyEnvironment(env: NodeJS.ProcessEnv, cwd: string) {
   const key = env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim();
-  if (!key) throw new Error(`未配置 API Key。${recoveryHintFor('gemini')}`);
+  if (!key) throw new Error(`未配置 API 密钥。${recoveryHintFor('gemini')}`);
 
   const systemPath = path.resolve(cwd, systemSettingsPath(env));
   const defaultsPath = path.resolve(cwd, env.GEMINI_CLI_SYSTEM_DEFAULTS_PATH ||

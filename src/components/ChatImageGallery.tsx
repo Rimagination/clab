@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ImageOff, Maximize2 } from 'lucide-react';
 import { AttachmentViewer, useAttachmentMenu, type AttachmentTarget } from './AttachmentMenu';
 import { api } from '../api';
+import type { AnswerImageLayout } from '../answer/renderPlan';
 import { useTranslation } from '../i18n';
 import '../answer/reading.css';
 
@@ -68,8 +69,9 @@ export function useChatImageAssets(images: readonly ChatImage[], attempt = 0) {
   return { frame, visible, tiles };
 }
 
-export function ChatImageGallery({ images, title, caption, standalone = false, errorLabel, errorAction }: {
+export function ChatImageGallery({ images, title, caption, layout, standalone = false, errorLabel, errorAction }: {
   images: readonly ChatImage[];
+  layout?: AnswerImageLayout;
   title?: string;
   caption?: ReactNode;
   standalone?: boolean;
@@ -95,16 +97,20 @@ export function ChatImageGallery({ images, title, caption, standalone = false, e
     setViewed(undefined);
     requestAnimationFrame(() => focusReturn.current?.focus({ preventScroll: true }));
   };
+  const table = layout === 'table';
+  const mode = table ? images.length >= 5 ? 'compact' : 'regular' : layout;
   return (
-    <figure ref={frame} className={standalone ? 'tc-answer-figure' : 'tc-chat-image-gallery'} data-chat-image-gallery>
+    <figure ref={frame} className={standalone || layout ? 'tc-answer-figure' : 'tc-chat-image-gallery'}
+      data-chat-image-gallery data-image-layout={mode}>
       {title && <div className="tc-chat-image-heading">{title}</div>}
-      <div className={standalone ? undefined : 'tc-chat-image-grid'}>
+      <div className={layout ? 'tc-answer-image-group' : standalone ? undefined : 'tc-chat-image-grid'}>
         {tiles.map((image, item) => {
           const name = image.alt || t('chat.answer.figure');
           const url = image.url;
           const failed = url === null || (url != null && invalid.has(url));
           return (
             <div key={item} className="tc-chat-image-tile">
+              {table && <span className="tc-chat-image-heading">{image.note}</span>}
               {url && !failed ? <button type="button" className="tc-answer-figure-open"
                 onContextMenu={event => menu.context(event, target(image, url))}
                 onClick={event => { focusReturn.current = event.currentTarget; setViewed(item); }}
@@ -114,15 +120,17 @@ export function ChatImageGallery({ images, title, caption, standalone = false, e
                 <span className="tc-answer-figure-expand" aria-hidden="true"><Maximize2 size={15} /></span>
               </button> : <div className="tc-answer-figure-state">
                 <ImageOff size={16} aria-hidden="true" />
-                <span role="status">{failed ? errorLabel || t('chat.answer.missingFigure') : t('chat.answer.loadingFigure')}</span>
+                <span role="status">{failed
+                  ? errorLabel || t(image.citation ? 'chat.answer.imageUnavailable' : 'chat.answer.missingFigure')
+                  : t('chat.answer.loadingFigure')}</span>
                 {failed && (image.request || image.src) && <button type="button" onClick={() => {
                   setInvalid(new Set());
                   setAttempt(value => value + 1);
                 }}>{t('chat.answer.retryFigure')}</button>}
                 {failed && errorAction}
               </div>}
-              {!standalone && (image.alt || image.note) &&
-                <span title={name} className="tc-chat-image-caption">{image.note || name}</span>}
+              {!standalone && !table && image.note &&
+                <span title={image.note} className="tc-chat-image-caption">{image.note}</span>}
             </div>
           );
         })}

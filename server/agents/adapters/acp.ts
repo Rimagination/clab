@@ -18,6 +18,7 @@
 
 import { ACTIVE_TURN_HARD_CAP_MS, MODEL_IDLE_TIMEOUT_MS } from '../../../shared/timing.js';
 import { activeRuntime } from '../runtimeFiles.js';
+import { nativeWindow, type WindowReading } from '../../../shared/chat-meter.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { randomUUID } from 'crypto';
 import fs from 'fs';
@@ -43,6 +44,7 @@ import type {
   PermissionDecision,
   SendContext,
 } from '../types.js';
+import { withoutNativeSession } from '../types.js';
 import { decideAcpToolAccess, singleUseOption, toolApprovalMode } from '../toolPolicy.js';
 import { evaluateToolCall } from '../permission-gate.js';
 import { currentPermissionRules } from '../../permission-rules.js';
@@ -53,8 +55,8 @@ import { dataDirPath } from '../../paths.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
 import { checkDesktopWriters, reserveDesktopThread } from '../antigravity-desktop-thread.js';
 import { desktopInstallations as findDesktops } from '../desktopInstallations.js';
-import { ANTIGRAVITY_GOOGLE_CONNECTION_ERROR, antigravityNetworkEnv, googleLoginUnreachable, loadAntigravityProxySettings } from '../antigravityNetwork.js';
-import type { AntigravityProxySettings } from '../../../shared/antigravity-proxy.js';
+import { ANTIGRAVITY_GOOGLE_CONNECTION_ERROR, agentNetworkEnv, googleLoginUnreachable, loadAgentProxySettings } from '../agentNetwork.js';
+import { supportsAgentProxy, type AgentProxySettings } from '../../../shared/agent-proxy.js';
 import { withAnswerLanguage } from '../../answer-language.js';
 import type { ScenarioTool } from '../../../shared/scenarios.js';
 import {
@@ -333,7 +335,7 @@ class AcpPromptCancelledError extends Error {}
 
 type Json = Record<string, unknown>;
 
-class AntigravityProxyPendingError extends Error {}
+class AgentProxyPendingError extends Error {}
 
 type PromptActivity =
   | { type: 'thinking' | 'reply' | 'progress' }
@@ -674,7 +676,7 @@ export class AcpAdapter implements AgentProvider {
   private starting: Promise<JsonRpcStdio> | null = null;
   private readonly antigravityEnvs = new WeakMap<JsonRpcStdio, NodeJS.ProcessEnv>();
   private readonly antigravityNetworkChecks = new WeakMap<JsonRpcStdio, Promise<boolean>>();
-  private antigravityProxySignature?: string;
+  private proxySignature?: string;
   private sendsInProgress = 0;
   private desktopTurn?: { sessionId: string; adapter: AcpAdapter };
   private desktopLease?: Awaited<ReturnType<typeof reserveDesktopThread>>;
@@ -683,6 +685,7 @@ export class AcpAdapter implements AgentProvider {
   private acpSessions = new Map<string, { id: string; historySearchTool: boolean; clabTools: boolean; defaultModel?: string; effort?: ReturnType<typeof reportedEffort> }>();
   /** ACP sessionId → 当前正在消费的事件队列 */
   private streams = new Map<string, AsyncQueue<AgentEvent>>();
+  private readonly windows = new WeakMap<AsyncQueue<AgentEvent>, WindowReading>();
   private suggestionSources = new Map<string, NonNullable<SendContext['promptSuggestion']>>();
   /**
    * ACP sessionId → 该轮对话的工具权限。
@@ -702,6 +705,9 @@ export class AcpAdapter implements AgentProvider {
   private agentInfo: { name?: string; version?: string } | null = null;
   private readonly resumable = new WeakSet<JsonRpcStdio>();
   private readonly loadable = new WeakSet<JsonRpcStdio>();
+  private readonly listable = new WeakSet<JsonRpcStdio>();
+  private readonly closeable = new WeakSet<JsonRpcStdio>();
+  private readonly replaying = new Map<string, (update: Json) => void>();
   private readonly steerable = new WeakSet<JsonRpcStdio>();
   /** session/new 返回的模型清单，供前端选择（Hermes availableModels + DSH configOptions） */
   private models: AcpModelOption[] = [];
@@ -826,23 +832,23 @@ export class AcpAdapter implements AgentProvider {
         this.discoveredAt = 0;
       }
     }
-    let antigravityProxy: AntigravityProxySettings | undefined;
-    if (this.descriptor.id === 'antigravity') {
-      antigravityProxy = loadAntigravityProxySettings();
-      const signature = JSON.stringify(antigravityProxy.mode === 'custom' ? antigravityProxy : antigravityProxy.mode);
-      if (signature !== this.antigravityProxySignature) {
+    let proxy: AgentProxySettings | undefined;
+    if (supportsAgentProxy(this.descriptor.id)) {
+      proxy = loadAgentProxySettings(this.descriptor.id);
+      const signature = JSON.stringify(proxy.mode === 'custom' ? proxy : proxy.mode);
+      if (signature !== this.proxySignature) {
         if ((this.starting && !this.rpc) || (this.rpc &&
           (this.sendsInProgress > Number(sending) || this.rpc.hasPendingRequests || this.streams.size || this.discovery))) {
-          return Promise.reject(new AntigravityProxyPendingError('Antigravity CLI 正在处理请求，结束后即可使用新的网络代理。'));
+          return Promise.reject(new AgentProxyPendingError(`${this.descriptor.name} 正在处理请求，结束后即可使用新的网络代理。`));
         }
         this.destroyConnection();
-        this.antigravityProxySignature = signature;
+        this.proxySignature = signature;
       }
     }
     if (this.rpc && !this.rpc.isClosed) return Promise.resolve(this.rpc);
     if (this.starting) return this.starting;
 
-    this.starting = this.startRpcWithRetry(antigravityProxy);
+    this.starting = this.startRpcWithRetry(proxy);
 
     // 失败后允许重试
     this.starting.catch(() => {
@@ -861,10 +867,10 @@ export class AcpAdapter implements AgentProvider {
    * session/new。第二次仍超时，报 SESSION_TIMEOUT_EXHAUSTED_MESSAGE。
    * 预算耗尽时的非超时错误（如进程秒退）原样上抛，走「进程退出」文案。
    */
-  private async startRpcWithRetry(antigravityProxy?: AntigravityProxySettings): Promise<JsonRpcStdio> {
+  private async startRpcWithRetry(proxy?: AgentProxySettings): Promise<JsonRpcStdio> {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.startRpcOnce(antigravityProxy);
+        return await this.startRpcOnce(proxy);
       } catch (err) {
         if (!(err instanceof AcpRequestTimeoutError)) throw err;
         if (attempt >= this.retryBudget) {
@@ -878,7 +884,7 @@ export class AcpAdapter implements AgentProvider {
   }
 
   /** 单次「spawn + initialize」。失败时回收这次拉起的进程（超时挂死进程不回收 = 每次重试都再拖满超时）。 */
-  private async startRpcOnce(antigravityProxy?: AntigravityProxySettings): Promise<JsonRpcStdio> {
+  private async startRpcOnce(proxy?: AgentProxySettings): Promise<JsonRpcStdio> {
     const binPath = resolveAcpBin(this.def);
     if (!binPath) throw new Error(`未找到 ${this.def.descriptor.command}`);
 
@@ -914,7 +920,7 @@ export class AcpAdapter implements AgentProvider {
       FORCE_COLOR: '0',
     };
     for (const key of this.def.acp?.deleteEnv ?? []) delete spawnEnv[key];
-    const env = antigravityProxy ? await antigravityNetworkEnv(spawnEnv, antigravityProxy) : spawnEnv;
+    const env = supportsAgentProxy(this.descriptor.id) ? await agentNetworkEnv(this.descriptor.id, spawnEnv, proxy) : spawnEnv;
     const overlay = this.dshProvider && dshProviderPatch(this.dshProvider);
     let child;
     try {
@@ -990,9 +996,11 @@ export class AcpAdapter implements AgentProvider {
 
       this.agentInfo = (result.agentInfo as { name?: string; version?: string }) ?? null;
       // A resume capability does not imply support for Clab's stdio MCP mounts.
-      const capabilities = result.agentCapabilities as { sessionCapabilities?: { resume?: unknown }; loadSession?: boolean } | undefined;
+      const capabilities = result.agentCapabilities as { sessionCapabilities?: { resume?: unknown; list?: unknown; close?: unknown }; loadSession?: boolean } | undefined;
       if (this.def.acp?.resumeSessions || capabilities?.sessionCapabilities?.resume) this.resumable.add(rpc);
       if (capabilities?.loadSession === true) this.loadable.add(rpc);
+      if (capabilities?.sessionCapabilities?.list) this.listable.add(rpc);
+      if (capabilities?.sessionCapabilities?.close) this.closeable.add(rpc);
       const meta = result._meta as { steering?: { supported?: boolean } } | undefined;
       if (meta?.steering?.supported === true) this.steerable.add(rpc);
       this.rpc = rpc;
@@ -1051,6 +1059,8 @@ export class AcpAdapter implements AgentProvider {
     const sessionId = params?.sessionId;
     const update = params?.update;
     if (!sessionId || !update) return;
+    const replay = this.replaying.get(sessionId);
+    if (replay) return replay(update);
 
     if (update.sessionUpdate === 'prompt_suggestions_update') {
       const list = Array.isArray(update.suggestions) ? update.suggestions : [];
@@ -1064,6 +1074,11 @@ export class AcpAdapter implements AgentProvider {
     if (!queue) return;
 
     // 只给当前会话的任务进度续期，额度、配置等通知不足以证明任务还在执行。
+    if (update.sessionUpdate === 'usage_update') {
+      const reading = nativeWindow(update.used, update.size);
+      if (reading) this.windows.set(queue, reading);
+      else this.windows.delete(queue);
+    }
     const activity = promptActivity(update);
     if (activity) this.rpc?.noteActivity('session/prompt', sessionId, undefined, activity);
 
@@ -1289,7 +1304,17 @@ export class AcpAdapter implements AgentProvider {
     if (resumeToken && (this.resumable.has(rpc) || load)) {
       // session/load replays prior updates. Register the live stream only after it completes.
       const method = this.resumable.has(rpc) ? 'session/resume' : 'session/load';
-      const resumed = await rpc.request(method, { ...params, sessionId: resumeToken }, this.requestTimeoutMs) as Json;
+      const open = (name: string) => rpc.request(name, { ...params, sessionId: resumeToken }, this.requestTimeoutMs) as Promise<Json>;
+      let resumed: Json;
+      try { resumed = await open(method); }
+      catch (err) {
+        // Only an explicit "method not found" is safe to negotiate down.
+        // Neither call submits a prompt. A timeout or a missing thread is final.
+        if (method !== 'session/resume' || this.desktopLease || !(err instanceof AcpRpcError) || err.code !== -32601) throw err;
+        this.resumable.delete(rpc);
+        if (!load) throw err;
+        resumed = await open('session/load');
+      }
       if ((this.desktopLease || resumed?.sessionId) && resumed?.sessionId !== resumeToken) throw new Error('ACP 返回了不同的会话编号，已停止续接。');
       return { ...resumed, sessionId: resumeToken };
     }
@@ -1345,11 +1370,11 @@ export class AcpAdapter implements AgentProvider {
         statusDetail: checkedSession ? '已通过 ACP 创建测试会话' : '凭据未校验；会话创建未验证',
       };
     } catch (err) {
-      if (err instanceof AntigravityProxyPendingError && this.status) return this.status;
+      if (err instanceof AgentProxyPendingError && this.status) return this.status;
       const message = await this.explainSessionFailure(err, rpc);
       const failure = classifyFailure(message);
       const needsAuth = this.def.acp?.probeSession && failure === 'auth';
-      const network = this.descriptor.id === 'antigravity' && failure === 'network';
+      const network = supportsAgentProxy(this.descriptor.id) && failure === 'network';
       const timedOut = err instanceof AcpRequestTimeoutError;
       if ((needsAuth || network) && this.rpc === rpc && !this.streams.size && !this.sendsInProgress &&
           !this.acpSessions.size && !this.pendingPerms.size) this.destroyConnection();
@@ -1374,6 +1399,101 @@ export class AcpAdapter implements AgentProvider {
   }
 
   // ============= 调用 =============
+
+  canResumeLocal() {
+    if (!this.rpc) return this.def.acp?.resumeSessions || undefined;
+    return this.resumable.has(this.rpc) || this.loadable.has(this.rpc);
+  }
+
+  // Explicit send may negotiate with the selected host. No session/new or prompt.
+  async checkLocalResume() {
+    if (this.def.acp?.resumeSessions) return true;
+    const rpc = await this.ensureRpc();
+    this.releaseUnusedLater(rpc);
+    return this.resumable.has(rpc) || this.loadable.has(rpc);
+  }
+
+  async *historyIndex(projects: readonly string[] = []) {
+    // An unscoped list may mean "only the server's current directory".
+    // Cursors belong to a single query. Never reuse them across workspaces.
+    if (this.sendsInProgress || this.desktopTurn || !this.rpc && this.status?.availability !== 'ready') return;
+    const rpc = await this.ensureRpc();
+    this.releaseUnusedLater(rpc);
+    if (!this.listable.has(rpc) || !this.canResumeLocal() || this.sendsInProgress) return;
+    const emitted = new Set<string>();
+    const deadline = Date.now() + 15000;
+    let errors = 0;
+    for (const cwd of [undefined, ...projects]) {
+      const cursors = new Set<string>();
+      let cursor: string | undefined;
+      try {
+        do {
+          if (this.rpc !== rpc || this.sendsInProgress || this.desktopTurn) return;
+          const remaining = deadline - Date.now();
+          if (remaining < 100) throw new Error('历史列表读取超时');
+          const args = { ...(cwd && {cwd}), ...(cursor && {cursor}) };
+          const result = await rpc.request('session/list', args, Math.min(5000, remaining)) as Json;
+          if (this.rpc !== rpc || !Array.isArray(result?.sessions)) return;
+          for (const s of result.sessions) {
+            if (typeof s?.sessionId !== 'string' || typeof s.cwd !== 'string' ||
+                s.parentSessionId || s.archived || s.status === 'running' || emitted.has(s.sessionId)) continue;
+            emitted.add(s.sessionId);
+            const title = typeof s.title === 'string' && s.title.trim() || this.descriptor.name + ' · ' + s.sessionId.slice(-8);
+            yield { id: s.sessionId, cwd: s.cwd, title, updated: Date.parse(s.updatedAt) || 0, replay: this.loadable.has(rpc) };
+          }
+          if (typeof result.nextCursor !== 'string' || !result.nextCursor || cursors.has(result.nextCursor)) break;
+          cursor = result.nextCursor;
+          cursors.add(cursor);
+        } while (cursors.size < 100);
+      } catch (err) {
+        if (err instanceof AcpRpcError && err.code === -32601) {
+          this.listable.delete(rpc);
+          return;
+        }
+        // A failed workspace must not discard earlier pages or hide other projects.
+        if (err instanceof AcpRequestTimeoutError || Date.now() + 100 >= deadline) throw err;
+        if (cwd && err instanceof AcpRpcError && err.code === -32602) break;
+        errors++;
+      }
+    }
+    if (errors) throw new Error('部分项目的会话列表暂时无法读取');
+  }
+
+  async historyReplay(id: string, cwd: string) {
+    const rpc = await this.ensureRpc();
+    this.releaseUnusedLater(rpc);
+    if (!this.loadable.has(rpc) && this.resumable.has(rpc)) return [];
+    if (!this.loadable.has(rpc) || this.replaying.has(id) ||
+        this.streams.has(id) || [...this.acpSessions.values()].some(s => s.id === id)) {
+      throw new Error('请连接原助手，或等待原会话空闲后再读取。');
+    }
+    const rows: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+    let size = 0;
+    this.replaying.set(id, update => {
+      const role = update.sessionUpdate === 'user_message_chunk' ? 'user'
+        : update.sessionUpdate === 'agent_message_chunk' ? 'assistant' : undefined;
+      const part = update.content as Json | undefined;
+      if (!role || part?.type !== 'text' || typeof part.text !== 'string') return;
+      size += part.text.length;
+      if (size > 16_000_000) return;
+      const last = rows.at(-1);
+      if (last?.role === role) last.text += part.text;
+      else rows.push({ role, text: part.text });
+    });
+    try {
+      // No session/prompt, live approval queue, tools or Clab MCP mounts.
+      const result = await rpc.request('session/load', { sessionId: id, cwd, mcpServers: [] }, 15000) as Json;
+      if (this.rpc !== rpc || (result?.sessionId && result.sessionId !== id) || size > 16_000_000) {
+        throw new Error('无法完整核对这条原生会话。');
+      }
+      if (this.closeable.has(rpc)) {
+        await rpc.request('session/close', {sessionId: id}, 5000).catch(() => undefined);
+      }
+      return rows;
+    } finally {
+      this.replaying.delete(id);
+    }
+  }
 
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
     this.sendsInProgress++;
@@ -1467,7 +1587,8 @@ export class AcpAdapter implements AgentProvider {
     // 取得（或新建）ACP 会话
     const temporary = ctx.conversationOnly || (ctx.chatKind === 'group' && !ctx.groupMember);
     const cached = temporary ? undefined : this.acpSessions.get(ctx.sessionId);
-    const canLoad = () => !!ctx.groupMember && this.loadable.has(rpc);
+    const managed = !!(ctx.groupMember || ctx.directSession);
+    const canLoad = () => managed && this.loadable.has(rpc);
     const historySearchTool = !!(ctx.historySearchTool && !ctx.conversationOnly && this.def.acp?.resumeSessions);
     const clabSpec = ctx.clabTools && !ctx.conversationOnly && this.def.acp?.resumeSessions
       ? clabMcpServerSpec(ctx.sessionId)
@@ -1478,7 +1599,7 @@ export class AcpAdapter implements AgentProvider {
     let selectedModel: string | undefined;
     let resumeToken = ctx.resumeToken === undefined ? acpSessionId : ctx.resumeToken;
     const cwd = ctx.cwd || process.cwd();
-    if (acpSessionId && (ctx.chatKind === 'group' || this.resumable.has(rpc)) &&
+    if (acpSessionId && (managed || ctx.chatKind === 'group' || this.resumable.has(rpc)) &&
         (resumeToken !== acpSessionId || historySearchTool !== cached?.historySearchTool || clabTools !== cached?.clabTools)) {
       this.acpSessions.delete(ctx.sessionId);
       await rpc.request('session/close', { sessionId: acpSessionId }, 5_000).catch(() => undefined);
@@ -1515,12 +1636,12 @@ export class AcpAdapter implements AgentProvider {
         try {
           // Some ACP hosts only support a live session. Once the connection
           // goes away, a new session must get the complete bounded transcript.
-          if (ctx.groupMember && resumeToken && !this.resumable.has(rpc) && !canLoad()) {
-            ctx = { ...ctx, resumeToken: null, prompt: ctx.groupMember.fullPrompt };
+          if (managed && !this.desktopLease && !ctx.requireNativeResume && !ctx.localThread && resumeToken && !this.resumable.has(rpc) && !canLoad()) {
+            ctx = withoutNativeSession(ctx);
             resumeToken = null;
           }
-          if (ctx.requireNativeResume && (!resumeToken || !this.resumable.has(rpc))) {
-            throw new Error('当前 Agent 无法续接原会话，任务仍保留为中断。');
+          if ((ctx.requireNativeResume || ctx.localThread) && (!resumeToken || (!this.resumable.has(rpc) && !canLoad()))) {
+            throw new Error('当前助手无法续接原会话，已停止发送。');
           }
           const res = await this.openSession(rpc, { cwd, mcpServers }, resumeToken, canLoad());
           if (typeof res?.sessionId !== 'string' || !res.sessionId) throw new Error('ACP 未返回有效会话 ID');
@@ -1542,9 +1663,9 @@ export class AcpAdapter implements AgentProvider {
           break;
         } catch (err) {
           const timeout = err instanceof AcpRequestTimeoutError;
-          if (ctx.groupMember && resumeToken && !timeout && !ctx.signal?.aborted && !this.desktopLease &&
+          if (managed && !ctx.requireNativeResume && !ctx.localThread && resumeToken && !timeout && !ctx.signal?.aborted && !this.desktopLease &&
               /unknown session|no such session|session.*(not found|expired|missing|does not exist)/i.test((err as Error).message)) {
-            ctx = { ...ctx, resumeToken: null, prompt: ctx.groupMember.fullPrompt };
+            ctx = withoutNativeSession(ctx);
             resumeToken = null;
             continue;
           }
@@ -1774,6 +1895,7 @@ export class AcpAdapter implements AgentProvider {
         queue.push({
           type: 'done',
           durationMs: Date.now() - started,
+          meter: this.windows.has(queue) ? { window: this.windows.get(queue) } : undefined,
           // ACP 只给 token 数，不给钱 —— 放进 tokens，别塞进 cost
           tokens: typeof usage?.totalTokens === 'number' ? (usage.totalTokens as number) : undefined,
           outputTokens: typeof usage?.outputTokens === 'number' ? usage.outputTokens : undefined,

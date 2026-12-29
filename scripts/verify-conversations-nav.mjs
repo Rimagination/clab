@@ -201,7 +201,8 @@ try {
       els.map(el => el.getAttribute('aria-label')));
     ok(labels[0] === '会话', '导航首项为「会话」', JSON.stringify(labels));
     ok(!labels.includes('聊天') && !labels.includes('项目'), '不再有「聊天」「项目」入口');
-    ok(labels.length === 8, '导航共八个入口', `实得 ${labels.length}`);
+    const expected = ['会话', '需要我', '通讯录', '记忆', '用量与性能', '扩展', '共享模型', '知识库', '设置'];
+    ok(JSON.stringify(labels) === JSON.stringify(expected), '导航入口名称和顺序一致', JSON.stringify(labels));
     ok(errors.length === 0, '控制台与页面无错误', errors.slice(0, 2).join(' | '));
     await page.screenshot({ path: join(OUT, '01-light-home.png') });
     const row = page.locator('[data-conversation-item="s1"]');

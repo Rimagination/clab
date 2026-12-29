@@ -28,6 +28,7 @@
 import { effortLabel, nativeEffort } from '../../shared/model-effort.js';
 import type { ModelOption } from './modelCatalog.js';
 import type { DeclaredModels } from './wbProductConfig.js';
+import { windowSize } from '../context-budget.js';
 
 /** SDK `getAvailableModelsRaw()` 单条里我们用得到的字段（其余忽略） */
 export interface SdkRawModel {
@@ -175,6 +176,7 @@ export function mapSdkModels(raw: unknown[], declared?: DeclaredModels | null): 
       modelId: id,
       name: `${m.name || id}${suffix ? ` (${suffix})` : ''}`,
       description: describeSdkModel(m),
+      contextWindow: windowSize(m.maxInputTokens, m.maxAllowedSize),
       ...(m.supportsReasoning === false || levels?.length === 0 ? { supportsReasoning: false }
         : levels ? { reasoning: { levels, defaultLevel: m.reasoning?.effort } } : {}),
       tag: credits === null ? undefined : credits === 0 ? '限时免费' : '付费',

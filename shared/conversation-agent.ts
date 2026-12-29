@@ -13,7 +13,7 @@ export function conversationAgent(agent?: string | null, source?: string | null)
 }
 
 const AGENT_LABELS: Readonly<Record<string, string>> = {
-  claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini', qoder: 'Qoder',
+  claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini', qoder: 'Qoder', 'qoder-cn': 'Qoder CN',
   workbuddy: 'WorkBuddy', pi: 'Pi', opencode: 'OpenCode', zcode: 'ZCode', cursor: 'Cursor', antigravity: 'Antigravity', 'deepseek-harness': 'DeepSeek Harness',
 };
 

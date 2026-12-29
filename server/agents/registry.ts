@@ -9,6 +9,7 @@
  * 显式调用 probeAll(true) 才强制刷新。
  */
 
+import { claimThread, nativeThreadBusy } from '../library/thread-guard.js';
 import { AGENT_DEFS, RETIRED_AGENT_IDS, findDef, eventSourceOf } from './definitions.js';
 import type { AgentDefinition } from './definitions.js';
 import { createProvider, AcpAdapter, CliAdapter, HttpAdapter } from './adapters/index.js';
@@ -28,7 +29,7 @@ import { resolveVendorComponentBinary } from './vendorComponents.js';
 import { modeUnavailable, permissionSupportFor } from './permissions.js';
 import { fullAccessReply } from './toolPolicy.js';
 import { currentPermissionRules } from '../permission-rules.js';
-import { toAgentInfo, unknownStatus } from './types.js';
+import { toAgentInfo, unknownStatus, withoutNativeSession } from './types.js';
 // A160：Agent 自定义 Logo（用户上传）。映射在 data/agent-appearance.json，
 // 不改定义表 —— 恢复默认 = 删映射。
 import { getAgentLogoUrl } from '../avatar-store.js';
@@ -294,6 +295,7 @@ class AgentRegistry {
     // P2：已核实的登录命令原样下发（UI 据此画「打开登录」；没核实就没字段，不画假按钮）
     const localClaude = id === 'claude' && status.transport === 'cli';
     const login = id !== 'claude' || localClaude ? findDef(id)?.login : undefined;
+    const credential = findDef(id)?.credential;
     // A160：自定义 Logo 只挂**有值**的；缺字段 = 用内置 icon，与老响应兼容。
     const logoUrl = getAgentLogoUrl(id);
     return {
@@ -301,6 +303,7 @@ class AgentRegistry {
       ...(localClaude ? { apiKeyOnly: false, authScope: 'claude-code', authScopeName: 'Claude Code 账号' } : {}),
       ...(sdkProvider && descriptor.kind === 'sdk' ? { sdkProvider } : {}),
       ...(login ? { login } : {}),
+      ...(credential ? { apiAccess: { customEndpoint: Boolean(credential.baseUrlEnv) } } : {}),
       ...(logoUrl ? { logoUrl } : {}),
       ...(hosts && hosts.length > 0 ? { endpointHosts: hosts } : {}),
       ...(peers.length > 0 ? { familyPeers: peers } : {}),
@@ -936,7 +939,8 @@ class AgentRegistry {
   recordError(id: string, message: string): void {
     // 原生会话不存在只影响这一条会话（换新会话即可），不代表 Agent 本身出了故障；
     // 不写回名册，避免把一次可恢复的会话问题显示成 Agent 异常。
-    if (isNativeSessionMissingError(message) || modelRejected(message)) return;
+    if (isNativeSessionMissingError(message) || modelRejected(message) ||
+        /不同的会话编号|尚未核实原会话编号|原会话正在处理中/.test(message)) return;
     forgetVerification(id);
     const prev = this.statuses.get(id);
     if (!prev) return;
@@ -1024,6 +1028,10 @@ class AgentRegistry {
     if (ctx.groupMember && !ctx.pureMode && ctx.goodMotion) {
       ctx.groupMember.fullPrompt = withGoodMotion(ctx.groupMember.fullPrompt, localFiles);
     }
+    if (ctx.directSession && !ctx.pureMode && ctx.goodMotion) {
+      const full = ctx.directSession.fullPrompt;
+      ctx.directSession.fullPrompt = () => withGoodMotion(full(), localFiles);
+    }
     // C3 / 1.1c：全通道首字护栏（外层兜底）。只守首字前，超时交给 turn-runner
     // 的既有 catch/finish 发 error + run_end。CLAB_REGISTRY_FIRST_TOKEN_GUARD=0
     // 批量回传推理的 ACP 在首个可见事件前也可能静默。探测仍沿用独立的短预算。
@@ -1036,10 +1044,32 @@ class AgentRegistry {
   }
 
   private async *sendWithFallback(id: string, provider: AgentProvider, ctx: SendContext): AsyncIterable<AgentEvent> {
+    const token = ctx.resumeToken;
+    // Codex has its own writer-conflict branch protocol. Never preempt it
+    // based on an inferred file status. Internal sends still share the lease.
+    const busy = token && id !== 'codex' && nativeThreadBusy(id, token);
+    const release = token && !busy ? claimThread(id + ':' + token) : undefined;
+    if (token && !release) {
+      yield { type: 'error', message: '原会话正在处理中，请稍后再试。' };
+      return;
+    }
+    let releaseNew: (() => void) | undefined;
     this.activeSends.set(id, (this.activeSends.get(id) ?? 0) + 1);
     try {
-      yield* this.sendToProvider(id, provider, ctx);
+      for await (const event of this.sendToProvider(id, provider, ctx)) {
+        if (event.type === 'init' && event.resumeToken && event.resumeToken !== token && !releaseNew) {
+          releaseNew = claimThread(id + ':' + event.resumeToken);
+          if (!releaseNew) {
+            provider.abort(ctx.sessionId);
+            yield { type: 'error', message: '助手返回的会话正在使用，已停止本轮。' };
+            return;
+          }
+        }
+        yield event;
+      }
     } finally {
+      releaseNew?.();
+      release?.();
       const remaining = (this.activeSends.get(id) ?? 1) - 1;
       if (remaining) this.activeSends.set(id, remaining);
       else this.activeSends.delete(id);
@@ -1052,10 +1082,15 @@ class AgentRegistry {
       const fallback = await this.fallbackModelFor(id);
       if (fallback) ctx = { ...ctx, model: sharedModelValue(id, fallback), sharedProviderFallbackId: fallback.id };
     }
-    const member = ctx.groupMember;
+    const member = ctx.groupMember ?? ctx.directSession;
     if (member) {
       if (ctx.resumeToken && member.fallbackId !== ctx.sharedProviderFallbackId) {
-        ctx = { ...ctx, resumeToken: null, prompt: member.fullPrompt };
+        if (ctx.requireNativeResume || ctx.localThread) {
+          yield { type: 'error', message: '服务绑定已变更，已停止续接。' };
+          return;
+        }
+        if (ctx.directSession) await provider.resetSession?.(ctx.sessionId);
+        ctx = withoutNativeSession(ctx);
       }
       member.fallbackId = ctx.sharedProviderFallbackId;
     }
@@ -1063,7 +1098,32 @@ class AgentRegistry {
     // Intercept before projection, notifications and the replay buffer. Route
     // the decision only to the provider that owns this exact request.
     const seenRequests = new Set<string>();
+    let confirmed = false;
+    const localCli = ctx.localThread && provider.descriptor.kind === 'cli' ? ctx.directSession : undefined;
+    if (localCli) localCli.unconfirmed = true;
     for await (const event of provider.send(ctx)) {
+      // Validate before projection, token persistence and automatic approvals.
+      // A deliberate pre-submit detach or a verified Codex fork has its own binding.
+      if (ctx.resumeToken && !member?.detached) {
+        const reported = event.type === 'init' && event.resumeToken;
+        const fork = id === 'codex' && ctx.codexSync?.link;
+        const mismatch = reported && reported !== ctx.resumeToken &&
+          !(fork && fork.source === ctx.resumeToken && fork.branch === reported);
+        if (reported) confirmed = true;
+        if (localCli && reported === ctx.resumeToken) localCli.unconfirmed = false;
+        const missing = !confirmed && provider.descriptor.custom && provider.descriptor.kind === 'cli' &&
+          ['permission_request', 'tool', 'text', 'done'].includes(event.type);
+        if (mismatch || missing) {
+          provider.abort(ctx.sessionId);
+          yield { type: 'error', message: mismatch
+            ? '助手返回了不同的会话编号，已停止续接。请先在原客户端核对本轮状态。'
+            : '自定义 CLI 未先返回原会话编号，已停止续接。请核对 JSONL 输出。' };
+          return;
+        }
+      }
+      if (event.type === 'done' && localCli?.unconfirmed) {
+        yield { type: 'note', level: 'warn', text: '助手没有回传会话编号，本轮未更新续接位置。请在原客户端核对。' };
+      }
       if (event.type === 'permission_request') {
         if (seenRequests.has(event.requestId)) continue;
         seenRequests.add(event.requestId);

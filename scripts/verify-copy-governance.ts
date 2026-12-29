@@ -18,6 +18,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { en } from '../src/i18n/en.js';
+import { zh } from '../src/i18n/zh.js';
 
 const probe = (() => {
   const eq = process.argv.find(a => a.startsWith('--probe='));
@@ -85,18 +87,6 @@ function check(name: string, fn: () => void): void {
   }
 }
 
-/** 读取 i18n 文件的全部键值对（单引号字符串，与 i18n 文件格式一致） */
-function readI18nValues(rel: string): Array<{ key: string; value: string }> {
-  const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-  const out: Array<{ key: string; value: string }> = [];
-  const re = /'([\w.]+)':\s*'((?:[^'\\]|\\.)*)'/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(src))) {
-    out.push({ key: m[1], value: m[2] });
-  }
-  return out;
-}
-
 /** 组件文件的禁词扫描：剥掉注释行后按禁词表查 */
 function scanComponents(banned: string[]): Array<{ file: string; line: number; word: string }> {
   const dir = path.join(ROOT, 'src', 'components');
@@ -123,13 +113,15 @@ function scanComponents(banned: string[]): Array<{ file: string; line: number; w
 function contracts(mutatedBanned?: string[]): boolean {
   const banned = mutatedBanned ?? BANNED_WORDS;
 
-  const zh = readI18nValues('src/i18n/zh.ts');
-  const en = readI18nValues('src/i18n/en.ts');
+  // 直接读取界面用的词典，覆盖带连字符的键、不同引号、转义字符和共享常量。
+  const messages = Object.entries({ zh, en }).flatMap(([locale, dict]) =>
+    Object.entries(dict).map(([key, value]) => ({ locale, key, value }))
+  );
 
   check('禁词扫描：i18n（zh+en）零命中', () => {
-    for (const { key, value } of [...zh, ...en]) {
+    for (const { locale, key, value } of messages) {
       const hits = findBanned(value, banned);
-      assert.equal(hits.length, 0, `${key} 命中禁词：${hits.join('、')}`);
+      assert.equal(hits.length, 0, `${locale} ${key} 命中禁词：${hits.join('、')}`);
     }
   });
 
@@ -149,16 +141,16 @@ function contracts(mutatedBanned?: string[]): boolean {
   if (!probe) {
     check('长度棘轮：i18n 超过 60 字的条数 ≤ 基线', () => {
       const exempt = (key: string) => LENGTH_EXEMPT_PREFIXES.some(p => key.startsWith(p));
-      const longZh = zh.filter(v => v.value.length > 60 && !exempt(v.key));
-      const longEn = en.filter(v => v.value.length > 60 && !exempt(v.key));
-      const total = longZh.length + longEn.length;
-      assert.ok(
-        total <= LONG_VALUE_BASELINE,
-        `超长文案 ${total} 条 > 基线 ${LONG_VALUE_BASELINE}：${[...longZh, ...longEn]
-          .slice(0, 5)
-          .map(v => v.key)
-          .join('、')}…（每条应 ≤60 字；更长请移入 InfoHint/帮助中心）`
-      );
+      const long = messages.filter(m => !exempt(m.key) && m.value.length > 60);
+      const zhCount = long.filter(m => m.locale === 'zh').length;
+      console.log(`  共检查 ${messages.length} 条，超过 60 字的有 ${long.length} 条（中文 ${zhCount}，英文 ${long.length - zhCount}），上限 ${LONG_VALUE_BASELINE} 条`);
+      if (long.length > LONG_VALUE_BASELINE) {
+        // 先列出最接近上限的文案，方便定位可以精简的提示。
+        for (const { locale, key, value } of long.sort((a, b) => a.value.length - b.value.length)) {
+          console.error(`    ${locale}  ${value.length}  ${key}`);
+        }
+        assert.fail(`超出基线 ${long.length - LONG_VALUE_BASELINE} 条，请精简提示并保留必要的风险说明`);
+      }
     });
   }
   return missedSample;

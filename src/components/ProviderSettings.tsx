@@ -379,7 +379,7 @@ export function ProviderSettings({ item, onChanged, onCancel }: ProviderSettings
               className="mb-1 block text-xs"
               style={{ color: 'var(--td-text-color-placeholder)' }}
             >
-              API Key{item?.baseUrl === draft.baseUrl.trim() ? t('settings.provider.keyConfiguredHint') : ''}
+              {t('service.apiKeyMethod')}{item?.baseUrl === draft.baseUrl.trim() ? t('settings.provider.keyConfiguredHint') : ''}
             </label>
             <Input
               type="password"

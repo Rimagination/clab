@@ -77,6 +77,7 @@ interface ModelOption {
 
 interface AgentCredentialEditorProps {
   agentId: string;
+  quickAccess?: 'official' | 'compatible';
   /** 保存/清除成功后通知父级刷新名册等 */
   onSaved?: () => void;
   onStartChat?: (agent: RegisteredAgent) => void;
@@ -102,7 +103,7 @@ const MODEL_ACCESS_RESULT: Record<string, string> = {
   'upstream-error': '服务商暂时无法返回模型清单',
 };
 
-export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCredentialEditorProps) {
+export function AgentCredentialEditor({ agentId, onSaved, onStartChat, quickAccess }: AgentCredentialEditorProps) {
   const { t } = useTranslation();
   const [item, setItem] = useState<CredentialView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -175,7 +176,7 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
       const found = list.find(c => c.agentId === agentId);
       setItem(found ?? null);
       if (found) {
-        setDraftBaseUrl(found.baseUrl || '');
+        setDraftBaseUrl(quickAccess ? '' : found.baseUrl || '');
         setDraftKey('');
       }
     } catch (err) {
@@ -183,7 +184,7 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
     } finally {
       setLoading(false);
     }
-  }, [agentId, t]);
+  }, [agentId, t, quickAccess]);
 
   useEffect(() => {
     void load();
@@ -200,6 +201,8 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
           // 空串 = 不改动已保存的 Key（只改接入地址时不该把 Key 清掉）
           ...(draftKey.trim() ? { key: draftKey.trim() } : {}),
           baseUrl: draftBaseUrl.trim(),
+          ...(quickAccess && (item.configured || item.baseUrl)
+            ? { name: t(quickAccess === 'compatible' ? 'login.api.compatible' : 'service.apiKeyMethod') + ' ' + crypto.randomUUID().slice(0, 6) } : {}),
         }),
       });
       const data = await res.json();
@@ -499,6 +502,23 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
   const adding = claudePanel === 'add';
   const showForm = !claude || adding || claudePanel === 'edit';
   const showChecks = canProbe && !claude;
+  if (quickAccess) return (
+    <form className="grid gap-4 text-body" onSubmit={e => { e.preventDefault(); if (!busy && draftKey.trim()) void save(); }}>
+      {item.configured && <p className="tc-hint">{t('login.api.profile')}</p>}
+      {quickAccess === 'compatible' && <label className="grid gap-2">
+        {t('login.api.address')}
+        <input className="tc-input h-8 min-w-0 px-3" type="url" required pattern="https?://.+" autoComplete="off"
+          value={draftBaseUrl} onChange={e => { setDraftBaseUrl(e.target.value); setDraftKey(''); }} />
+      </label>}
+      <label className="grid gap-2">{t('service.apiKeyMethod')}
+        <input className="tc-input h-8 min-w-0 px-3" type="password" autoComplete="new-password"
+          data-credential-key={agentId} value={draftKey} required onChange={e => setDraftKey(e.target.value)} />
+      </label>
+      <button type="submit" className="tc-btn-brand justify-self-end" disabled={!!busy || !draftKey.trim()}>
+        {t('login.api.use')}
+      </button>
+    </form>
+  );
   const showClaudeCheck = canProbe && claude && claudePanel === 'checks';
   const checkingClaude = probe.loading || verification.loading;
   const checkedModelAccess = verification.result;
@@ -659,8 +679,8 @@ export function AgentCredentialEditor({ agentId, onSaved, onStartChat }: AgentCr
           className="mb-1 block text-xs"
           style={{ color: 'var(--td-text-color-placeholder)' }}
         >
-          <span className="text-body text-[var(--td-text-color-primary)]">{agentId === 'gemini' ? 'Google AI Studio API Key' : 'API Key'}</span>
-          {!claude && !configured && !item.fromEnv && item.hint && <InfoHint label={item.name + ' API Key'} text={item.hint} />}
+          <span className="text-body text-[var(--td-text-color-primary)]">{agentId === 'gemini' ? 'Google AI Studio ' : ''}{t('service.apiKeyMethod')}</span>
+          {!claude && !configured && !item.fromEnv && item.hint && <InfoHint label={item.name + ' ' + t('service.apiKeyMethod')} text={item.hint} />}
           <span className="ml-2 break-all">{item.keyEnvs.join(' / ')}</span>
         </label>
         <Input

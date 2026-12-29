@@ -1,3 +1,4 @@
+import { CompactButton } from './CompactButton';
 /**
  * 模型选择浮层（A73）。
  *
@@ -571,13 +572,13 @@ export function ModelSelectPopup({
         <div className="flex flex-wrap gap-1">
           {(['all', 'free', 'paid', 'unknown'] as const).map(group =>
             (group === 'all' || allModels.some(m => m.enabled !== false && priceGroup(m) === group)) &&
-            <button type="button" key={group} data-price={group} aria-pressed={filter === group}
-              className="rounded-md px-2 py-1 text-caption hover:bg-[var(--tc-fill-hover)]"
+            <CompactButton theme="default" variant="text" key={group} data-price={group} aria-pressed={filter === group}
+              className="rounded-md px-2"
               style={filter === group ? {backgroundColor: 'var(--td-bg-color-component)', fontWeight: 600} : undefined}
               onClick={() => { setPrice(group); listRef.current?.scrollTo(0, 0); }}>
               {t(group === 'all' ? 'chat.input.priceAll' : group === 'paid' ? 'chat.input.pricePaid'
                 : group === 'free' ? 'chat.input.priceFree' : 'chat.input.priceUnknown')}
-            </button>)}
+            </CompactButton>)}
         </div>
         <p className="px-1 py-1 text-caption text-[var(--td-text-color-secondary)]">{t('chat.input.priceNote')}</p>
       </div>}

@@ -80,7 +80,7 @@ export function PersonalFollowups({ onOpen, onChange }: { onOpen: (id: string) =
     const { id, version } = item;
     const done = item.state === 'done';
     const disabled = busy || !!editing;
-    return <div key={id} data-personal-item={id} className="flex flex-wrap items-center gap-2 border-b border-[var(--tc-divider)] py-2">
+    return <div key={id} data-personal-item={id} className="flex flex-wrap items-center gap-2 border-b border-[var(--tc-edge)] py-3">
       <div className="min-w-0 flex-[1_1_210px]">
         <div className="break-words text-body font-medium">{item.title}</div>
         <div className="mt-1 flex flex-wrap gap-x-2 text-caption text-[var(--td-text-color-secondary)]">

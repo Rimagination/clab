@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import type { PersonalLearning } from '../../shared/personal-agent';
+import { ChevronDown, ChevronRight, Lightbulb, MessageCircle, PencilLine } from 'lucide-react';
+import { MessagePlugin, Popconfirm } from 'tdesign-react';
+import { discussionDraft, isLearningDiscussion, type LearnedPattern, type PersonalLearning } from '../../shared/personal-agent';
+import type { Message } from '../types';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
 import { CompactButton } from './CompactButton';
+import { SettingDisclosure } from './SettingDisclosure';
+import './assistant-learning.css';
 
 const path = '/api/assistant/personal/learning';
 
@@ -51,6 +56,8 @@ export function useLearningBadge(running: number, enabled: boolean, viewing: boo
 
 export function useAssistantLearning(open: boolean, revision: number, onDraft: (text: string) => void) {
   const [view, setView] = useState<PersonalLearning>();
+  const [reloadId, setReloadId] = useState(0);
+  const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<AbortController>();
@@ -65,34 +72,79 @@ export function useAssistantLearning(open: boolean, revision: number, onDraft: (
       void api.get(path, { signal: req.signal, cache: 'no-store' }).then(async res => {
         if (!res.ok) throw new Error();
         const result = await res.json();
-        if (!req.signal.aborted) setView(result);
-      }).catch(() => { if (!req.signal.aborted) setView(undefined); });
+        if (!req.signal.aborted) { setView(result); setFailed(false); }
+      }).catch(() => { if (!req.signal.aborted) setFailed(true); });
     };
     read();
     const timer = window.setInterval(read, open ? 5000 : 60000);
     document.addEventListener('visibilitychange', read);
     return () => { request.current?.abort(); window.clearInterval(timer); document.removeEventListener('visibilitychange', read); };
-  }, [open, revision, busy]);
+  }, [open, revision, busy, reloadId]);
 
-  async function change(action: string, id?: string, preference?: string) {
+  async function change(action: string, id?: string, preference?: string, expectedLabel?: string) {
     if (busy) return;
     request.current?.abort();
     setBusy(true);
     setError('');
     try {
-      const response = await api.post(path, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, id, preference }) });
+      const response = await api.post(path, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, id, preference, expectedLabel }) });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error);
       setView(result);
+      setFailed(false);
       if (action === 'draft' && view?.offer) onDraft(view.offer.draft);
+      const feedback: Record<string, string> = en
+        ? { correct: 'Private preference saved', dismiss: 'Ignored for 90 days', forget: 'Inference forgotten', clear: 'Learning history cleared' }
+        : { correct: '已保存为私有偏好', dismiss: '90 天内不再使用这条判断', forget: '已忘记这条判断', clear: '已清空学习记录' };
+      if (feedback[action]) void MessagePlugin.success(feedback[action]);
       return true;
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
   }
-  return { view, change, busy, error, en };
+  return { view, change, busy, error, en, failed, reload: () => setReloadId(n => n + 1) };
 }
 
 type Learning = ReturnType<typeof useAssistantLearning>;
+
+// A suggestion is editable text only. Only a local click on the form can save it.
+export function DiscussionPreference({ learning, messages, discussion, onClose }: {
+  learning: Learning;
+  messages: Message[];
+  discussion: { id: string; label: string; after?: string };
+  onClose: () => void;
+}) {
+  const { view, en, busy, change, error } = learning;
+  const [edited, setEdited] = useState<string>();
+  const last = messages.at(-1);
+  if (!view?.enabled || !last || last.role !== 'assistant' || last.isStreaming || last.error || learning.failed) return null;
+  const current = view.patterns.find(item => item.id === discussion.id && item.label === discussion.label);
+  if (!current) return null;
+  // Only offer a save on a fresh reply to this discussion or its short follow-up.
+  const recent = messages.slice(-8);
+  const start = discussion.after ? recent.findIndex(m => m.id === discussion.after) : -1;
+  if (discussion.after && start < 0) return null;
+  if (!recent.slice(start + 1).some(m => m.role === 'user' && isLearningDiscussion(m.content) && m.content.includes(current.label))) return null;
+  const proposed = last.content.trim().match(/(?:^|\n)(?:建议记住\s*「([^「」\n]{1,120})」|Suggest remembering\s*“([^“”\n]{1,120})”)[。.]?$/i);
+  const suggestion = (proposed?.[1] || proposed?.[2])?.trim();
+  if (!suggestion) return null;
+  const value = edited ?? suggestion;
+  return <form className="tc-chat-column learning-confirm tc-card" data-learning-confirm onSubmit={async event => {
+    event.preventDefault();
+    if (value.trim() && await change('correct', current.id, value.trim(), current.label)) onClose();
+  }}>
+    <label className="block text-secondary">
+      <span className="block truncate" title={current.label}>{en ? 'Replace this inference with a private preference' : '保存后将替代这条判断'}「{current.label}」</span>
+      <input className="tc-input mt-1 w-full px-2" maxLength={120} value={value} disabled={busy}
+        onChange={event => setEdited(event.currentTarget.value)} />
+    </label>
+    {error && <p role="alert" className="text-secondary text-[var(--td-error-color)]">{error}</p>}
+    <div className="learning-row mt-2 justify-end">
+      <CompactButton variant="text" disabled={busy} onClick={onClose}>{en ? 'Skip' : '暂不保存'}</CompactButton>
+      <CompactButton type="submit" theme="primary" disabled={busy || !value.trim()}>{en ? 'Save private preference' : '保存为私有偏好'}</CompactButton>
+    </div>
+  </form>;
+}
+
 function ReviewControls({ learning }: { learning: Learning }) {
   const { view, change, busy, en } = learning;
   const review = view?.review;
@@ -102,162 +154,210 @@ function ReviewControls({ learning }: { learning: Learning }) {
   const date = (at: number) => new Date(at).toLocaleString(en ? 'en' : 'zh-CN', {
     month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
   });
-  return <div className="my-2 space-y-1 border-y border-[var(--tc-divider)] py-2" data-codex-review>
-    <div className="flex flex-wrap items-center gap-2">
-      <span className="mr-auto text-body font-medium">{en ? 'Daily review with ' + review.reviewer : review.reviewer + ' 每日复盘'}</span>
-      {review.enabled ? <>
-        <CompactButton variant="outline" disabled={busy || review.running || budget.used} onClick={() => void change('reviewNow')}>
-          {review.running ? (en ? 'Reviewing' : '复盘中') : (en ? 'Review now' : '立即复盘')}
-        </CompactButton>
-        <CompactButton variant="text" disabled={busy} onClick={() => void change('stopReview')}>
-          {en ? 'Turn off' : '关闭复盘'}
-        </CompactButton>
-      </> : <CompactButton variant="outline" disabled={busy} onClick={() => void change('startReview')}>
-        {en ? 'Enable review' : '开启复盘'}
-      </CompactButton>}
-    </div>
-    <p className="tc-hint">{en
-      ? `Clab filters chats locally. Only selected, redacted excerpts go to ${review.reviewer} without tools. One attempt a day, up to ${number(budget.maxChars)} characters including instructions. Manual and failed attempts count.`
-      : `先在本机筛选，有值得复盘的内容才将脱敏片段交给 ${review.reviewer}。每天最多 1 次，含指令在内最多 ${number(budget.maxChars)} 字符。手动和失败都计次，使用账号额度，不调用工具。`}</p>
-    {(review.enabled || budget.used) && <div data-review-budget className="flex flex-wrap gap-x-3 gap-y-1 text-secondary">
-      <span>{en ? `Reviews today ${budget.calls}` : `今日复盘 ${budget.calls} 次`}</span>
-      {budget.chars != null && <span>{en ? `Input ${number(budget.chars)} characters` : `输入 ${number(budget.chars)} 字符`}</span>}
-      {budget.used && <span>{budget.tokens != null ? `${number(budget.tokens)} tokens` :
-        en ? 'Token usage unavailable' : '未收到 token 用量'}</span>}
-      {budget.used && <span>{en ? 'Resets ' : '次数重置 '}{date(budget.resets)}</span>}
-    </div>}
-    {review.enabled && <div role="status" className="flex flex-wrap gap-x-3 gap-y-1 text-secondary">
-      <span>{en ? `Clab reviewed ${review.reviewed} turns, ${review.pending} pending` : `Clab 已复盘 ${review.reviewed} 轮，待筛选 ${review.pending} 轮`}</span>
-      {review.last > 0 && <span>{en ? 'Last ' : '上次 '}{date(review.last)}</span>}
-      {!review.running && review.next > Date.now() && <span>{en ? 'Next check ' : '下次检查 '}{date(review.next)}</span>}
-      {review.error && <span className="text-[var(--td-error-color)]">{review.error}</span>}
-    </div>}
-    {(review.enabled || native.enabled) && <>
-      <div className="flex flex-wrap items-center gap-2 pt-1">
-        <span className="mr-auto text-body">{en ? 'Other agents on this device' : '本机其他 Agent 的历史'}</span>
+  return <div className="grid min-w-0 gap-3" data-codex-review>
+    <section className="tc-card tc-card--lg learning-card">
+      <div className="learning-row">
+        <h3>{en ? 'Daily review with ' + review.reviewer : review.reviewer + ' 每日复盘'}</h3>
+        {review.enabled ? <>
+          <CompactButton variant="outline" disabled={busy || review.running || budget.used} onClick={() => void change('reviewNow')}>
+            {review.running ? (en ? 'Reviewing' : '复盘中') : (en ? 'Review now' : '立即复盘')}
+          </CompactButton>
+          <CompactButton variant="outline" disabled={busy} onClick={() => void change('stopReview')}>
+            {en ? 'Turn off' : '关闭复盘'}
+          </CompactButton>
+        </> : <CompactButton theme="primary" disabled={busy} onClick={() => void change('startReview')}>
+          {en ? 'Enable review' : '开启复盘'}
+        </CompactButton>}
+      </div>
+      <p className="learning-note">{en
+        ? `Only selected, redacted excerpts go to ${review.reviewer}. No tools are used. Manual and failed attempts count toward one call a day, up to ${number(budget.maxChars)} characters including instructions. Uses account quota.`
+        : `Clab 在本机筛选后，只把脱敏片段交给 ${review.reviewer}，不调用工具。每天最多 1 次，手动和失败都计次。每次最多 ${number(budget.maxChars)} 字符（含指令），使用账号额度。`}</p>
+      {(review.enabled || budget.used) && <div className="learning-stats" data-review-budget>
+        <strong>{en ? `Reviews today ${budget.calls}` : `今日复盘 ${budget.calls} 次`}</strong>
+        {budget.chars != null && <span>{en ? `Input ${number(budget.chars)} characters` : `输入 ${number(budget.chars)} 字符`}</span>}
+        {budget.used && <span>{budget.tokens != null ? `${number(budget.tokens)} tokens` :
+          en ? 'Token usage unavailable' : '未收到 token 用量'}</span>}
+        {budget.used && <span>{en ? 'Limit resets ' : '次数重置于 '}{date(budget.resets)}</span>}
+      </div>}
+      {review.enabled && <div role="status" className="learning-stats">
+        <strong>{en ? `Clab reviewed ${number(review.reviewed)} turns, ${number(review.pending)} pending` : `Clab 已复盘 ${number(review.reviewed)} 轮，待筛选 ${number(review.pending)} 轮`}</strong>
+        {review.last > 0 && <span>{en ? 'Last ' : '上次复盘 '}{date(review.last)}</span>}
+        {!review.running && review.next > Date.now() && <span>{en ? 'Next check ' : '下次检查 '}{date(review.next)}</span>}
+        {review.error && <span className="text-[var(--td-error-color)]">{review.error}</span>}
+      </div>}
+    </section>
+    {(review.enabled || native.enabled) && <section className="tc-card tc-card--lg learning-card">
+      <div className="learning-row">
+        <h3>{en ? 'Other agents on this device' : '本机其他 Agent 的历史'}</h3>
         <CompactButton variant="outline" disabled={busy} onClick={() => void change(native.enabled ? 'disableNative' : 'enableNative')}>
           {native.enabled ? (en ? 'Exclude history' : '移出复盘') : (en ? 'Include history' : '纳入复盘')}
         </CompactButton>
       </div>
-      <p className="tc-hint">{en
+      <p className="learning-note">{en
         ? 'Includes local Codex and Claude Code history, including archived imports. All sources share the daily limit.'
-        : '包含 Codex、Claude Code 等客户端的本机记录及已归档的外部历史。所有来源共用每天 1 次额度。'}</p>
-      {native.enabled && <p className="text-secondary" data-native-history>{!native.scanned
-        ? (en ? 'Waiting for local indexing' : '等待本机整理')
-        : en ? `Scanned ${number(native.conversations)} chats, ${number(native.pairs)} unique turns. Reviewed ${number(native.reviewed)} of ${number(native.candidates)} selected turns.`
-        : `本机已整理 ${number(native.conversations)} 条会话，去重后 ${number(native.pairs)} 轮。候选 ${number(native.candidates)} 轮，模型已复盘 ${number(native.reviewed)} 轮。`}
-        {native.partial && (en ? ' Some sources could not be read.' : ' 部分来源未能读取。')}</p>}
-    </>}
+        : '包括 Codex、Claude Code 等客户端的本机记录和已归档的外部会话。所有来源共用每日额度。移出后助理将停用相关判断。'}</p>
+      {native.enabled && <div data-native-history>
+        {native.scanned ? <dl className="learning-metrics">
+          {([[en ? 'Chats' : '已整理会话', native.conversations], [en ? 'Unique turns' : '去重后轮数', native.pairs],
+            [en ? 'Selected turns' : '候选轮数', native.candidates], [en ? 'Reviewed turns' : '模型已复盘轮数', native.reviewed]
+          ] as const).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{number(value)}</dd></div>)}
+        </dl> : <p className="learning-note">{en ? 'Waiting for local indexing' : '等待本机整理'}</p>}
+        {native.partial && <p className="learning-note">{en ? 'Some sources could not be read.' : '部分来源未能读取。'}</p>}
+      </div>}
+    </section>}
   </div>;
 }
 
-export function LearningPanel({ learning, onOpen, onLibrary, onLater }: {
+export function LearningPanel({ learning, settings, onOpen, onLibrary, onLater, onDiscuss }: {
+  onDiscuss: (item: LearnedPattern, prompt: string) => void;
+  settings: boolean;
   onLater: (id: string) => void;
   onLibrary: (key: string) => void;
   learning: Learning; onOpen: (session: string, message: string) => void;
 }) {
-  const { view, change, busy, error, en } = learning;
-  const [edit, setEdit] = useState<{ id: string; action: 'correct' | 'forget'; value: string }>();
-  const [clear, setClear] = useState(false);
-  const [expanded, setExpanded] = useState(!!view?.offer);
+  const { view, change, busy, error, en, failed } = learning;
+  const [edit, setEdit] = useState<{ id: string; value: string }>();
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [manual, setManual] = useState<string>();
   const names = en ? { correction: 'Correction', habit: 'Habit', work: 'Recent work', sequence: 'Usual next step' }
-    : { correction: '纠正', habit: '习惯', work: '近期工作', sequence: '常做的下一步' };
-  if (!view) return null;
-  return <section data-learning className="border-b border-[var(--tc-divider)] py-2">
-    <div className="flex flex-wrap items-center gap-2">
-      <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
-        className="min-w-0 flex-1 text-left text-body font-medium">
-        {en ? 'Learning from your chats' : '主动学习'}
-        <span className="ml-2 text-secondary font-normal text-[var(--td-text-color-secondary)]">
-          {view.enabled ? (expanded ? (en ? 'Collapse' : '收起') : (en ? 'Review' : '查看判断与来源')) : (en ? 'Paused' : '已暂停')}
-        </span>
-      </button>
-      <CompactButton variant="outline" disabled={busy} onClick={() => void change(view.enabled ? 'pause' : 'resume')}>
-        {view.enabled ? (en ? 'Pause learning' : '暂停学习') : (en ? 'Resume learning' : '恢复学习')}
-      </CompactButton>
-    </div>
-    {expanded && <>
-      <p className="tc-hint py-2">{en
-        ? 'Skips pure mode, excluded chats, archived Clab chats, groups and known background jobs. Inferences never authorize actions.'
-        : '跳过纯净模式、已排除会话、Clab 内的归档会话、群聊和已知后台任务。推断只供助理参考。'}</p>
-      <ReviewControls learning={learning} />
-      {view.unavailable && <p role="status" className="tc-hint">{en ? 'Unable to verify chat access.' : '暂时无法核实可用会话，已跳过学习。'}</p>}
-      {view.offer && <div className="flex flex-wrap items-center gap-2 pb-2" data-learning-offer>
-        <p className="min-w-0 flex-[1_1_16rem] break-words text-body">{view.offer.label}</p>
-        <CompactButton disabled={busy} theme="primary" onClick={() => void change('draft', view.offer!.id)}>
-          {en ? 'Add to draft' : '加入草稿'}
-        </CompactButton>
-        <CompactButton disabled={busy} variant="outline" onClick={() => onLater(view.offer!.id)}
-          title={en ? 'Keep this in Follow-ups without another alert' : '保留在「跟进」里，不再主动提醒这条建议'}>
-          {en ? 'Later' : '稍后再看'}
-        </CompactButton>
-        <CompactButton disabled={busy} variant="text" onClick={() => void change('dismiss', view.offer!.id)}
-          title={en ? 'Ignore this pattern for 90 days' : '90 天内忽略这条判断'}>
-          {en ? 'Dismiss' : '忽略'}
-        </CompactButton>
-      </div>}
-      {view.patterns.map(item => <div key={item.id} className="border-t border-[var(--tc-divider)] py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-caption">{item.origin && (en ? 'Review ' : '复盘')}{names[item.kind]}
-            {item.localOnly && <span title={en ? 'Excluded from automatic chat context' : '不会自动带入助理对话'}>{en ? ' (Local only)' : '（仅本机）'}</span>}
-          </span>
-          <span className="min-w-0 flex-1 break-words text-body">{item.label}</span>
-          <span className="text-caption">{item.count}{item.origin ? (en ? ' turns' : ' 轮对话') : (en ? ' times' : ' 次')}</span>
-          <CompactButton variant="text" disabled={busy} onClick={() => setEdit({ id: item.id, action: 'correct', value: '' })}>
-            {en ? 'Correct' : '更正'}
+    : { correction: '你曾纠正过', habit: '工作习惯', work: '近期工作', sequence: '常做的下一步' };
+  const dismiss = (id: string) => <CompactButton variant="text" theme="default" disabled={busy}
+    onClick={() => void change('dismiss', id)}>{en ? 'Ignore for 90 days' : '忽略 90 天'}</CompactButton>;
+  const issue = error || (failed && (en ? 'Could not refresh learning. Try refreshing again.' : '无法读取学习记录，请点击右上角刷新。'));
+  if (!view) return <p role="status" className="learning-note">{issue || (en ? 'Loading…' : '正在读取学习记录…')}</p>;
+  const { offer } = view;
+  const basis = offer && view.patterns.find(item => item.id === offer.id);
+  const discuss = (item: LearnedPattern, suggestion?: string) =>
+    <CompactButton variant="outline" theme="primary" disabled={busy} data-learning-discuss={item.id}
+      icon={<MessageCircle size={14} aria-hidden="true" />}
+      title={en ? 'Draft a question to review before sending' : '把这条内容和问题带到输入框，你可以修改后再发送'}
+      onClick={() => onDiscuss(item, discussionDraft(item, en, suggestion))}>
+      {suggestion ? (en ? 'Discuss first' : '先聊聊建议') : (en ? 'Discuss' : '和助理聊聊')}
+    </CompactButton>;
+  return <section data-learning className="learning-panel">
+    {issue && <p role="alert" className="text-secondary text-[var(--td-error-color)]">{issue}</p>}
+    {settings ? <>
+      <section className="tc-card tc-card--lg learning-card">
+        <div className="learning-row">
+          <h3>{en ? 'Learn from conversations' : '从对话中学习'}</h3>
+          <CompactButton variant="outline" disabled={busy} onClick={() => void change(view.enabled ? 'pause' : 'resume')}>
+            {view.enabled ? (en ? 'Pause learning' : '暂停学习') : (en ? 'Resume learning' : '恢复学习')}
           </CompactButton>
-          <CompactButton variant="text" disabled={busy} onClick={() => setEdit({ id: item.id, action: 'forget', value: '' })}>
-            {en ? 'Forget' : '忘记'}
-          </CompactButton>
-          {item.id !== view.offer?.id && <CompactButton variant="text" disabled={busy} onClick={() => void change('dismiss', item.id)}>
-            {en ? 'Dismiss' : '忽略'}
-          </CompactButton>}
         </div>
-        {edit?.id === item.id && <div className="flex flex-wrap items-center gap-2 py-2">
-          {edit.action === 'correct' ? <>
+        <p className="learning-note">{view.enabled ? (en
+          ? 'Skips pure mode, excluded chats, archived Clab chats, groups and background jobs. Pausing stops collection and use of inferences.'
+          : '跳过纯净模式、已排除或归档的 Clab 会话、群聊和后台任务。暂停后不再收集线索，也不使用已有判断。')
+          : (en ? 'Paused. Resume to collect and use inferences again.' : '学习已暂停。恢复后助理才能继续学习和参考已有判断。')}</p>
+      </section>
+      <ReviewControls learning={learning} />
+      <div className="learning-row">
+        <Popconfirm placement="top-left" theme="danger" confirmBtn={en ? 'Confirm reset' : '确认清空'} cancelBtn={en ? 'Cancel' : '取消'}
+          content={en ? 'Clear learning history and ignored items? Chats and saved preferences will remain.' : '清空学习记录和忽略项？原对话和已保存的偏好会保留。'}
+          onConfirm={() => void change('clear')}>
+          <CompactButton variant="text" theme="danger" disabled={busy}>{en ? 'Reset learning' : '清空学习记录'}</CompactButton>
+        </Popconfirm>
+      </div>
+    </> : <>
+      {view.unavailable && <p role="status" className="learning-note">{en ? 'Unable to verify chat access.' : '暂时无法核实可用会话，已跳过学习。'}</p>}
+      {!view.enabled && <div className="learning-row">
+        <span className="mr-auto text-body">{en ? 'Learning is paused.' : '主动学习已暂停，助理不会参考已有判断。'}</span>
+        <CompactButton variant="outline" disabled={busy} onClick={() => void change('resume')}>{en ? 'Resume learning' : '恢复学习'}</CompactButton>
+      </div>}
+      {offer && <section className="tc-card tc-card--lg learning-card learning-offer" data-learning-offer>
+        <h3><Lightbulb size={16} aria-hidden="true" />{en ? 'Suggested next step' : '助理建议'}</h3>
+        <p className="learning-text">{offer.label}</p>
+        <p className="learning-note">{en ? 'Discuss the plan first, or draft the task. You can edit both before sending.' : '不确定怎么做，可以先和助理商量。想直接交办就加入草稿，发送后才会执行。'}</p>
+        <div className="learning-row">
+          {basis && discuss(basis, offer.label)}
+          <CompactButton disabled={busy} theme="primary" onClick={() => void change('draft', offer.id)}>
+            {en ? 'Add to draft' : '加入草稿'}
+          </CompactButton>
+          <CompactButton disabled={busy} variant="outline" onClick={() => onLater(offer.id)}
+            title={en ? 'Keep this suggestion here without another alert' : '保留在「主动学习」里，不再主动提醒这条建议'}>
+            {en ? 'Later' : '稍后再看'}
+          </CompactButton>
+          {dismiss(offer.id)}
+        </div>
+        <SettingDisclosure label={en ? 'Preview draft' : '预览草稿'} key={offer.id}>
+          <p className="learning-text whitespace-pre-wrap">{offer.draft}</p>
+        </SettingDisclosure>
+      </section>}
+      {view.enabled && !view.unavailable && <div>
+        <h3>{en ? 'Assistant inferences' : '助理的判断'} <span className="learning-count">{view.patterns.length}</span></h3>
+        <p className="learning-note mt-1">{view.patterns.length ? (en
+          ? 'Choose an inference to discuss. Edit the question in chat before sending it.'
+          : '选一条和助理聊聊。问题会放进输入框，你可以补充情况，发送后再一起判断。')
+          : (en ? 'No patterns yet.' : '还在了解你。明确纠正或跨会话、跨天重复的做法会出现在这里。')}</p>
+      </div>}
+      {view.patterns.map(item => {
+        const editing = edit?.id === item.id;
+        const showing = expanded.has(item.id);
+        const count = item.count + (item.origin ? (en ? ' turns' : ' 轮对话') : (en ? ' times' : ' 次'));
+        return <article key={item.id} className="tc-card tc-card--lg learning-card" data-learning-item={item.id}>
+          <div className="learning-meta">
+            <strong>{names[item.kind]}</strong>
+            <span>{item.origin ? (en ? 'Daily review' : '每日复盘') : (en ? 'Local analysis' : '本机整理')}</span>
+            <span>{count}</span>
+            {item.localOnly && <span>{en ? 'Local only, excluded from chat context' : '仅本机，不自动带入对话'}</span>}
+          </div>
+          <p className="learning-text">{item.label}</p>
+          <div className="learning-row">
+            {!!item.sources.length && <CompactButton theme="default" variant="text" className="learning-sources"
+              aria-expanded={showing} onClick={() => setExpanded(prev => {
+                const next = new Set(prev);
+                if (showing) next.delete(item.id); else next.add(item.id);
+                return next;
+              })}>
+              {showing ? (en ? 'Hide sources' : '收起来源') : (en ? 'View sources' : '查看来源')}
+              <ChevronDown size={14} aria-hidden="true" className={showing ? 'rotate-180' : undefined} />
+            </CompactButton>}
+            <div className="learning-row ml-auto">
+              {discuss(item)}
+              <CompactButton variant="text" theme="default" aria-expanded={manual === item.id}
+                disabled={busy} onClick={() => { setManual(manual === item.id ? undefined : item.id); setEdit(undefined); }}>
+                {manual === item.id ? (en ? 'Close' : '收起') : (en ? 'Manage' : '自己处理')}
+                <ChevronDown size={14} aria-hidden="true" className={manual === item.id ? 'rotate-180' : undefined} />
+              </CompactButton>
+            </div>
+          </div>
+          {manual === item.id && !editing && <div className="learning-row border-t border-[var(--tc-edge)] pt-2">
+              <p className="learning-note w-full">{en ? 'Correct to save a private preference. Ignore temporarily or forget an outdated inference.'
+                : '更正会保存为私有偏好。暂时不想用可以忽略，过时的判断可以忘记。'}</p>
+              <CompactButton variant="outline" disabled={busy} icon={<PencilLine size={14} aria-hidden="true" />}
+                onClick={() => setEdit({ id: item.id, value: '' })}>{en ? 'Correct' : '更正'}</CompactButton>
+              {dismiss(item.id)}
+              <Popconfirm placement="top-right" theme="danger" confirmBtn={en ? 'Forget' : '确认忘记'} cancelBtn={en ? 'Cancel' : '取消'}
+                content={en ? 'Forget this inference? Chats and saved preferences stay. New messages can teach it again.' : '忘记这条判断？保留原对话和已保存的偏好，今后只从新消息重新学习。'}
+                onConfirm={() => void change('forget', item.id)}>
+                <CompactButton variant="outline" theme="default" disabled={busy}>{en ? 'Forget' : '忘记'}</CompactButton>
+              </Popconfirm>
+          </div>}
+          {showing && <div className="learning-evidence" data-learning-sources>
+            {item.sources.map(source => <button type="button" key={source.sessionId + ':' + source.messageId} title={source.title}
+              onClick={() => source.libraryKey ? onLibrary(source.libraryKey) : onOpen(source.sessionId, source.messageId)}>
+              <span className="min-w-0 truncate">{source.agentId}　{source.title}</span>
+              {!!source.at && <time>{new Date(source.at).toLocaleString(en ? 'en' : 'zh-CN', {
+                month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+              })}</time>}
+              <ChevronRight size={14} aria-hidden="true" />
+            </button>)}
+          </div>}
+          {editing && <form className="learning-row" onSubmit={async event => {
+            event.preventDefault();
+            if (edit.value.trim() && await change('correct', item.id, edit.value.trim(), item.label)) setEdit(undefined);
+          }}>
             <label className="w-full text-secondary">
-              {en ? 'Replace this inference with a private preference for your assistant.' : '写下你的偏好。保存后，助理将用这条私有偏好替代原判断。'}
-              <input className="tc-input mt-1 w-full" maxLength={120} value={edit.value} disabled={busy}
+              {en ? 'What should the assistant remember instead?' : '你希望助理以后怎么做？保存后，私有偏好会替代这条判断。'}
+              <input autoFocus className="tc-input mt-2 w-full px-2" maxLength={120} value={edit.value} disabled={busy}
                 onChange={event => setEdit({ ...edit, value: event.currentTarget.value })} />
             </label>
-            <CompactButton theme="primary" disabled={busy || !edit.value.trim()}
-              onClick={async () => { if (await change('correct', item.id, edit.value.trim())) setEdit(undefined); }}>
+            <CompactButton variant="outline" className="ml-auto" disabled={busy} onClick={() => setEdit(undefined)}>{en ? 'Cancel' : '取消'}</CompactButton>
+            <CompactButton type="submit" theme="primary" disabled={busy || !edit.value.trim()}>
               {en ? 'Save private preference' : '保存为私有偏好'}
             </CompactButton>
-          </> : <>
-            <span className="w-full text-secondary">{en ? 'Forget this pattern and learn it again from new chats only. Keep chats and saved preferences.' : '忘记这条判断，今后只依据新消息重新学习。保留对话和已保存的偏好。'}</span>
-            <CompactButton disabled={busy} onClick={async () => { if (await change('forget', item.id)) setEdit(undefined); }}>
-              {en ? 'Confirm' : '确认忘记'}
-            </CompactButton>
-          </>}
-          <CompactButton variant="text" disabled={busy} onClick={() => setEdit(undefined)}>{en ? 'Cancel' : '取消'}</CompactButton>
-        </div>}
-        <details open={!item.origin || undefined}>
-          <summary className="cursor-pointer text-secondary">{en ? 'View sources' : '查看来源'}</summary>
-          <div className="flex flex-wrap gap-x-3 gap-y-1 py-1">
-            {item.sources.map(source => <button type="button" key={source.messageId} title={source.title}
-              className="max-w-full truncate text-left text-secondary underline underline-offset-2"
-              onClick={() => source.libraryKey ? onLibrary(source.libraryKey) : onOpen(source.sessionId, source.messageId)}>
-              {source.at && new Date(source.at).toLocaleString(en ? 'en' : 'zh-CN', {
-                month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
-              })} {source.agentId}　{source.title}
-            </button>)}
-          </div>
-        </details>
-      </div>)}
-      {view.enabled && !view.unavailable && !view.patterns.length &&
-        <p className="tc-hint">{en ? 'No patterns yet.' : '还在了解你。明确纠正或跨会话、跨天重复的做法会出现在这里。'}</p>}
-      <div className="flex flex-wrap items-center gap-2 pt-2">
-        {clear && <>
-          <span className="text-secondary">{en ? 'Keep chats and saved preferences?' : '只清空学习记录和忽略项，保留对话和已保存的偏好。'}</span>
-          <CompactButton variant="outline" onClick={() => setClear(false)}>{en ? 'Cancel' : '取消'}</CompactButton>
-        </>}
-        <CompactButton variant="text" theme={clear ? 'danger' : 'default'} disabled={busy} onClick={() => {
-          if (clear) void change('clear');
-          setClear(!clear);
-        }}>{clear ? (en ? 'Confirm reset' : '确认清空') : (en ? 'Reset learning' : '清空学习记录')}</CompactButton>
-      </div>
+          </form>}
+        </article>;
+      })}
     </>}
-    {error && <p role="alert" className="text-secondary text-[var(--td-error-color)]">{error}</p>}
   </section>;
 }

@@ -409,7 +409,7 @@ try {
   for (const id of ['doubao', 'kimicode']) {
     const result = await json(await fetch(`${fixtureBase}/api/agents/${id}/models`));
     ok(result.source === 'unknown' && !result.models.length && !result.defaultModel &&
-      !result.selectable && result.note.includes('API Key'),
+      !result.selectable && result.note.includes('API 密钥'),
       `[2] ${id} 未授权时说明凭据要求，不显示旧预设`);
   }
 

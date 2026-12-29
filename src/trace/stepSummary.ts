@@ -1,3 +1,4 @@
+import { mediaTool } from '../../shared/media';
 import type { ToolBlock } from '../../shared/blocks';
 import { baseName, toolPathOf } from '../../shared/trace';
 import type { MessageKey, useTranslation } from '../i18n';
@@ -37,7 +38,8 @@ const COMMAND_PREFIXES = [
 
 /** Keep launchers and command arguments out of the collapsed activity line. */
 export function liveToolLabel(block: ToolBlock, t: Translate): string {
-  if (block.name?.toLowerCase() === 'imagegeneration') return t('chat.status.image');
+  const media = mediaTool(block.name);
+  if (media) return t(`chat.status.${media}`);
   const description = text(block.input?.description).replace(/\s+/g, ' ');
   if (description) return description;
   const command = text(block.input?.command ?? block.input?.cmd);
@@ -94,6 +96,8 @@ function describeCommand(command: string, t: Translate): string {
 }
 
 export function describeToolStep(block: ToolBlock, command: string, t: Translate): string {
+  const media = mediaTool(block.name);
+  if (media) return t(`chat.trace.verb.${media}`);
   const input = block.input;
   const description = text(input?.description).replace(/\s+/g, ' ');
   if (description) return description;

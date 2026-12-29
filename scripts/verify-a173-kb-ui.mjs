@@ -715,7 +715,7 @@ try {
   const emptyPage = await openSettings('empty');
   ok(await emptyPage.locator('[data-kb-empty]').isVisible(), '空态不是空白页');
   const emptyText = await emptyPage.locator('[data-kb-empty]').innerText();
-  ok(emptyText.includes('还没有建立索引') && emptyText.includes('先建索引'), '空态说明并提供建索引动作');
+  ok(emptyText.includes('尚未建立索引') && (await emptyPage.locator('[data-kb-empty-action]').innerText()).trim() === '建立索引', '空态说明并提供建立索引操作');
   await emptyPage.locator('[data-kb-empty-action]').click();
   await emptyPage.waitForSelector('[data-kb-feedback]');
   const emptyFeedback = await emptyPage.locator('[data-kb-feedback]').innerText();
@@ -746,7 +746,7 @@ try {
   await policyPage.locator('[data-kb-policy="project"] [data-kb-policy-action]').click();
   await policyPage.waitForSelector('[data-kb-scope-notice="project"]');
   const noticeText = await policyPage.locator('[data-kb-scope-notice="project"]').innerText();
-  ok(noticeText.includes('其他会话内容可能被检索'), '开启提示写明其他会话内容可被检索');
+  ok(noticeText.includes('检索范围将包含当前项目及相关子目录中的其他会话'), '开启提示写明其他会话内容可被检索');
   ok((await patchCount()) === 0, '点范围本身不会静默改写策略');
   await policyPage.locator('[data-kb-scope-notice="project"]').getByRole('button', { name: '取消' }).click();
   await policyPage.locator('[data-kb-scope-notice="project"]').waitFor({ state: 'detached' });
@@ -918,7 +918,7 @@ try {
     window.__kbCalls.filter(c => c.url.indexOf('/knowledge/sources') >= 0 && c.method !== 'GET'));
   ok((await mutations()).length === 1 && (await mutations())[0].body.path === 'D:/Papers/review',
     '绑定资料源不会自行建立索引');
-  ok((await sourcesPage.locator('[data-kb-source-feedback]').innerText()).includes('点「建立索引」后即可检索'),
+  ok((await sourcesPage.locator('[data-kb-source-feedback]').innerText()).includes('建立索引后即可检索'),
     '添加后有明确下一步提示');
   await added.getByRole('button', { name: '建立索引' }).click();
   await added.getByText('4 条证据', { exact: false }).waitFor();
@@ -998,7 +998,7 @@ try {
   await rag.waitFor();
   ok(await sourcesPage.evaluate(() => !window.ragCalls.length), '查看扩展详情不自动启动 EasyRAG');
   await rag.getByText('检查连接').click();
-  ok((await rag.innerText()).includes('你仍可在 Clab'), '未安装插件时说明基础检索仍可用');
+  ok((await rag.innerText()).includes('仍可在 Clab 中添加资料、建立索引和检索原文'), '未安装插件时说明基础检索仍可用');
   await rag.getByText('重新检查').click();
   await rag.locator('summary').click();
   ok((await rag.innerText()).includes('Zotero') && (await rag.innerText()).includes('17 份文档'), '检查后按软件展示插件索引');
@@ -1025,7 +1025,7 @@ try {
   ok(autoText.includes('索引写入失败：SQLITE_BUSY'), '自动停保留真实错误');
   await autoRow.locator('[data-kb-session-action]').click();
   await autoPage.waitForSelector('[data-kb-session-feedback]');
-  ok((await autoPage.locator('[data-kb-session-feedback]').innerText()).includes('已恢复「重构权限中间件」的索引资格'),
+  ok((await autoPage.locator('[data-kb-session-feedback]').innerText()).includes('已允许「重构权限中间件」重新建立索引'),
     '恢复索引后有反馈');
   const restoreCall = await autoPage.evaluate(() =>
     window.__kbCalls.find(c => c.url.indexOf('/api/kb/sessions/') >= 0 && c.method === 'PATCH'));
@@ -1039,7 +1039,7 @@ try {
   ok((await manualPage.locator('[data-kb-session="s1"]').getAttribute('data-kb-stop-reason')) === 'user',
     '手动关使用 user 语义');
   const manualText = await manualPage.locator('[data-kb-excluded-section]').innerText();
-  ok(manualText.includes('你手动关') && manualText.includes('你手动关闭了这条会话的索引'), '手动关有独立标签与说明');
+  ok((await manualPage.locator('[data-kb-session="s1"] .kb-badge').innerText()) === '手动停用' && manualText.includes('此会话的索引已手动停用'), '手动停用有独立标签与说明');
   ok(manualText.includes('恢复索引'), '手动关同样提供恢复入口');
   await manualPage.close();
 

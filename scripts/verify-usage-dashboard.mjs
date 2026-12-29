@@ -231,11 +231,45 @@ try {
     assert.equal(await page.getByRole('columnheader', { name: '请求模型' }).count(), 0);
     await columns.click();
     await page.getByRole('columnheader', { name: '请求模型' }).waitFor();
+    await page.getByRole('cell', { name: '单聊', exact: true }).first().waitFor();
     await columns.click();
     assert.equal(await page.getByRole('columnheader', { name: '请求模型' }).count(), 0);
     await page.getByRole('cell', { name: '余额不足', exact: true }).waitFor();
     await page.locator('[data-usage-kpi="cache"]').getByText('75%', { exact: true }).waitFor();
     await page.locator('[data-usage-plot="bar"] canvas').waitFor();
+    // Switch themes without remounting the canvas. Its marks and the DOM legend must agree.
+    const plot = page.locator('.usage-trend');
+    const original = await page.evaluate(() => document.documentElement.dataset.accentPreset);
+    const palette = new Set();
+    for (const dark of [false, true]) {
+      for (const preset of ['graphite','wechat','tsinghua','claude','ocean']) {
+        const primary = await plot.evaluate(async (el, { preset, dark }) => {
+          const root = document.documentElement;
+          root.dataset.accentPreset = preset;
+          root.classList.toggle('dark',dark);
+          root.setAttribute('theme-mode',dark ? 'dark' : 'light');
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const canvas = el.querySelector('canvas');
+          const pixels = canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
+          const color = getComputedStyle(el.querySelector('.usage-breakdown-label i')).backgroundColor;
+          const [r,g,b] = color.match(/\d+/g).map(Number);
+          for (let i=0; i<pixels.length; i+=4) {
+            if (pixels[i+3]===255 && pixels[i]===r && pixels[i+1]===g && pixels[i+2]===b) return color;
+          }
+          throw Error('Missing legend color in canvas: '+color);
+        }, {preset, dark});
+        palette.add(primary);
+        if (process.env.CLAB_METER_SHOTS) await plot.screenshot({animations:'disabled',
+          path:join(process.env.CLAB_METER_SHOTS,'usage-'+preset+(dark?'-dark':'')+'.png')});
+      }
+    }
+    assert.equal(palette.size,10);
+    await page.evaluate(preset => {
+      const root=document.documentElement;
+      root.classList.remove('dark');
+      root.setAttribute('theme-mode','light');
+      root.dataset.accentPreset=preset ?? 'graphite';
+    },original);
     await page.locator('[data-usage-coverage]').filter({hasText:/共 8 条记录.*Token.*已报费用/}).waitFor();
     for (const [label, period] of [['按周','week'], ['按月','month'], ['按日','day'], ['自动分组',null]]) {
       await page.getByRole('combobox', {name:'统计周期'}).click();
@@ -304,7 +338,11 @@ try {
     writeFileSync(join(archive, id + '.jsonl.zst'), zstdCompressSync(native));
     const sessions = () => db.prepare('SELECT count(*) AS n FROM sessions').get().n;
     const beforeSetup = sessions();
-    await page.getByText(/对话副本仅保存在/).waitFor();
+    const privacy = page.locator('.usage-initialize [role="status"]');
+    await privacy.getByText(/不保存对话正文/).waitFor();
+    const notice = await privacy.innerText();
+    assert.match(notice, /对话副本只存「本机」.*不上传.*不加入单聊/);
+    assert.match(notice, /Kimi.*Hermes.*不保存对话正文/);
     const setup = page.getByRole('button', { name: '初始化本机统计' });
     await setup.waitFor();
     assert.equal((await read('scope=local')).total, 0);

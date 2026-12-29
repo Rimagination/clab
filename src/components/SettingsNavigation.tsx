@@ -1,6 +1,7 @@
+import { SearchField } from './SearchField';
 import { useEffect, useRef, useState } from 'react';
-import { Archive, Network, Cable, ChevronLeft, Database, FlaskConical, Info, KeyRound, Lightbulb, MessageSquare,
-  MonitorSmartphone, Palette, PanelsTopLeft, Search, Settings2, Shield, X, type LucideIcon } from 'lucide-react';
+import { Archive, Network, Cable, CalendarClock, ChevronLeft, Database, FlaskConical, Info, KeyRound, Lightbulb, MessageSquare,
+  MonitorSmartphone, Palette, PanelsTopLeft, Settings2, Shield, X, type LucideIcon } from 'lucide-react';
 import { useTranslation, type MessageKey } from '../i18n';
 import { EnumSelect } from './EnumSelect';
 import { useOverflowY } from '../hooks/useOverflowY';
@@ -14,8 +15,8 @@ function target(label: MessageKey, selector: string, terms: string): Target {
 // Index labels and public keywords only. Never index account values, tokens or chat content.
 type SectionLabel = Extract<MessageKey, `settings.section.${string}`>;
 type Key = { [L in SectionLabel]: L extends `settings.section.${infer K}` ? `settings.section.${K}Hint` extends SectionLabel ? K : never : never }[SectionLabel];
-function section<K extends Key>(key: K, Icon: LucideIcon, targets: Target[] = []) {
-  return { key, Icon, label: `settings.section.${key}` as MessageKey, hint: `settings.section.${key}Hint` as MessageKey, targets };
+function section<K extends Key>(key: K, Icon: LucideIcon, targets: Target[] = [], terms = '') {
+  return { key, Icon, label: `settings.section.${key}` as MessageKey, hint: `settings.section.${key}Hint` as MessageKey, targets, terms };
 }
 const groups = [
   { key: 'general', items: [
@@ -49,10 +50,10 @@ const groups = [
     ]),
     section('workspace', PanelsTopLeft, [
       target('settings.panes', '[data-pane-widths]', '面板 侧栏 列表 宽度 sidebar width layout'),
-      target('sched.title', '[data-schedules-entry]', '定时 计划 自动化 schedule cron automation'),
       target('nav.extensions', '[data-extensions-entry]', '技能 插件 工具 skills mcp tools extensions EasyRAG 研究工作台'),
       target('organize.automatic', '[data-auto-organize]', '会话 自动归档 空闲 工作树 清理 PR settle archive cleanup'),
     ]),
+    section('schedules', CalendarClock, [], '定时 计划 自动化 最近运行 schedule cron automation'),
     section('archived', Archive),
   ] },
   { key: 'models', items: [
@@ -141,7 +142,7 @@ export function SettingsNavigation({ current, onSelect, onClose, onBack }: {
       }
       return matches([label, t(row.label), row.terms].join(' '));
     });
-    if (matches(label) || (!hits.length && matches(t(item.hint)))) results.push({ item });
+    if (matches(label) || (!hits.length && matches([label, t(item.hint), item.terms].join(' ')))) results.push({ item });
     for (const hit of hits) {
       if (hit.label !== item.label && (t(hit.label) !== label || !matches(label))) results.push({ item, target: hit });
     }
@@ -181,21 +182,16 @@ export function SettingsNavigation({ current, onSelect, onClose, onBack }: {
         <ChevronLeft size={16} />
       </button>}
       <h1>{t('settings.title')}</h1>
-      <div className="settings-find">
-        <Search size={14} aria-hidden />
-        <input ref={input} type="text" role="combobox" aria-autocomplete="list" aria-expanded={!!text}
-          aria-label={t('settings.search')} placeholder={t('settings.search')} aria-controls={text ? 'settings-results' : undefined}
+      <SearchField className="settings-find" inputRef={input} type="text" role="combobox" aria-autocomplete="list" aria-expanded={!!text}
+          label={t('settings.search')} aria-controls={text ? 'settings-results' : undefined}
           aria-activedescendant={text && active >= 0 ? 'settings-hit-' + active : undefined}
-          value={query} onChange={e => { setQuery(e.target.value); setIndex(0); }}
+          value={query} onChange={value => { setQuery(value); setIndex(0); }}
           onKeyDown={e => {
             if (!text || e.nativeEvent.isComposing || active < 0) return;
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
               e.preventDefault(); setIndex((active + (e.key === 'ArrowDown' ? 1 : -1) + results.length) % results.length);
             } else if (e.key === 'Enter') { e.preventDefault(); select(results[active]); }
           }} />
-        {query && <button className="tc-icon-btn size-8" type="button" title={t('settings.clearSearch')} aria-label={t('settings.clearSearch')}
-          onClick={() => { clear(); input.current?.focus(); }}><X size={14} /></button>}
-      </div>
       {onClose && <button type="button" className="tc-icon-btn size-8" aria-label={t('settings.close')} title={t('settings.close')}
         onClick={onClose} data-settings-close><X size={16} /></button>}
     </div>

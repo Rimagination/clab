@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { dataDirPath } from '../paths.js';
 import type { ScheduleTask } from '../scheduler.js';
 import { ASSISTANT_SESSION_ID as owner } from '../../shared/assistant-session.js';
-import type { LearnedPattern, PersonalLearning } from '../../shared/personal-agent.js';
+import { isLearningDiscussion, type LearnedPattern, type PersonalLearning } from '../../shared/personal-agent.js';
 import db, { getSession, withTransaction } from '../db.js';
 import { eligible, settings } from './learning-access.js';
 import { askReviewer, cleanExcerpt, reviewPrompt, reviewAgent, reviewerName } from './review-model.js';
@@ -157,7 +157,7 @@ function planReview(now: number, allow: ReturnType<typeof eligible>) {
   const local = candidates.flatMap(row => {
     const { question, work } = row;
     const score = valueScore(question) || (work && repeated.get(work)! > 1 ? 2 : 0);
-    if (!score) { skipped.push(row); return []; }
+    if (!score || isLearningDiscussion(question)) { skipped.push(row); return []; }
     return [{ ...row, question, score }];
   }).sort((a,b) => b.score - a.score || b.at - a.at);
   const native = nativeBatch(allow, now);

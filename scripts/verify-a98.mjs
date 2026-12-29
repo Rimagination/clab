@@ -213,7 +213,7 @@ await page.waitForTimeout(700);
 
 const coreTitle = () => page.locator('h3', { hasText: '核心记忆' }).first().textContent();
 const coreValue = async () => (await page.locator('textarea').first().inputValue());
-const scope = page.getByRole('combobox', { name: '选择作用域' });
+const scope = page.getByRole('combobox', { name: '选择适用范围' });
 
 // ── [1] 默认全局 ──────────────────────────────────────────────────
 console.log('\n[1] 默认作用域');

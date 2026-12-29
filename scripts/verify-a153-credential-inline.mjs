@@ -2,7 +2,7 @@
  * A153：Agent 详情页就地凭据配置（不再弹去设置页）。
  *
  * 守的是四件事：
- *   1. key 类 Agent 的详情页**就地**展开凭据编辑器，不再有「填写 API Key」
+ *   1. key 类 Agent 的详情页**就地**展开凭据编辑器，不再有「填写 API 密钥」
  *      跳转按钮（之前那个按钮把人扔到设置页的外观区，是个 bug）。
  *   2. 编辑器的完整闭环：填 Key → 保存 → 显示掩码 + 「检测连通性」「获取模型」
  *      按钮出现 → 点连通性出真实状态 → 点获取模型出清单。
@@ -132,7 +132,7 @@ try {
   );
   ok(
     (await d.page.locator('[data-agent-install] [data-install-open-settings]').count()) === 0,
-    '[2] 不再有「填写 API Key」跳转按钮'
+    '[2] 不再有「填写 API 密钥」跳转按钮'
   );
   // 外层 [data-agent-credential-inline] 出现 ≠ 输入框已挂载：编辑器首帧走的是
   // 「加载中」占位分支（AgentCredentialEditor 的 loading），Input 要等 /account

@@ -14,6 +14,11 @@ delete process.env.CLAB_LOCAL_TOKEN;
 const db = await import('../server/db.ts');
 const { registry } = await import('../server/agents/registry.ts');
 const { startServer } = await import('../server/index.ts');
+const { ensureAssistantSession } = await import('../server/assistant-session.ts');
+const assistantId = ensureAssistantSession().id;
+db.updateSession(assistantId, {agent_id:'codex', model:'gpt-5.4', permission_mode:'plan'});
+const assistantTurns = [];
+const appendix = Promise.withResolvers();
 const id = 'pause-fixture';
 const acpId = 'pause-acp-fixture';
 const queueId = 'followups-fixture';
@@ -56,6 +61,23 @@ registry.prewarm = () => {};
 registry.probeAll = async () => agents;
 registry.needsProbe = () => false;
 registry.stream = async function* (agentId, context) {
+  if (context.sessionId === assistantId) {
+    const turn = assistantTurns.push(context);
+    yield { type: 'init', resumeToken: context.resumeToken || 'assistant-' + turn };
+    context.steering.submit = async text => { context.steered = text; };
+    if (turn === 1) {
+      yield { type: 'text', content: '助理已整理开头。' };
+      if (!context.signal.aborted) await once(context.signal, 'abort');
+      return;
+    }
+    if (turn === 3) {
+      yield { type: 'text', content: '正在整理第一份附录。' };
+      await appendix.promise;
+    }
+    yield { type: 'text', content: ['助理已继续完成。', '第一份已交付。', '第二份已交付。'][turn - 2] };
+    yield { type: 'done' };
+    return;
+  }
   if (context.sessionId === renderId) {
     yield { type: 'init', resumeToken: 'render-token' };
     yield { type: 'tool', id: 'render', name: 'Bash', input: { command: 'python render.py' } };
@@ -105,7 +127,8 @@ registry.stream = async function* (agentId, context) {
   if (context.sessionId === queueId) {
     const turn = queueCalls.push(context.prompt);
     if (turn === 1) context.steering.submit = async () => 'unavailable';
-    yield { type: 'init', resumeToken: `queue-${turn}` };
+    // A resumed provider reports the same thread, including on a failed turn.
+    yield { type: 'init', resumeToken: context.resumeToken || `queue-${turn}` };
     if (turn === 7) {
       yield { type: 'error', message: 'model_not_found' };
       return;
@@ -643,13 +666,12 @@ try {
   await page.goto(base + '/chat/' + renderId);
   await enter('渲染进度联测');
   const live = page.locator('[data-stream-status] [data-flow-summary]');
-  await page.locator('[data-run-watch=active]').getByText(/等待 1 项结果/).waitFor();
   await live.filter({ hasText: 'python render.py' }).waitFor();
   await page.getByText('已提交预览任务。', { exact: true }).first().waitFor();
   assert.equal(await page.locator('.pf-caret, .clab-caret, .animate-cursor-blink').count(), 0);
   await enter('保留可编辑的动画源文件');
   await guide.waitFor();
-  await status.locator('[data-live-tps]').waitFor();
+  await page.locator('[data-panel-header-actions] [data-live-tps]').waitFor();
   await status.locator('[data-quota-hint]').waitFor();
   assert.equal(await page.locator('[data-chat-composer] :is([data-run-watch],[data-live-tps],[data-quota-hint])').count(), 0);
   for (const width of [1280, 820, 460]) {
@@ -659,9 +681,14 @@ try {
     const scroll = await page.locator('[data-chat-scroll]').boundingBox();
     assert.ok(header.height <= 36 && header.y + header.height <= scroll.y + 1);
     assert.ok(await status.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
-    assert.equal(await status.locator('[data-quota-hint]').isVisible(), header.width > 560);
-    assert.equal(await status.locator('[data-live-tps]').isVisible(), header.width > 400);
-    await status.getByRole('button', { name: '查看过程' }).click({ trial: true });
+    assert.equal(await status.locator('[data-run-watch]').count(), 0);
+    assert.doesNotMatch(await status.innerText(), /工具进度|查看过程|等待 \d+ 项结果/);
+    assert.ok(await status.locator('[data-quota-hint]').isVisible());
+    assert.ok(await page.locator('[data-panel-header-actions] [data-live-tps]').isVisible());
+    await live.click();
+    await page.locator('[data-stream-status] [data-flow-steps]').filter({ hasText: 'python render.py' }).waitFor();
+    await live.click();
+    assert.equal(await live.getAttribute('aria-expanded'), 'false');
     if (process.env.CLAB_COMPOSER_SHOTS) {
       await page.mouse.move(0, 0);
       await page.screenshot({ path: join(process.env.CLAB_COMPOSER_SHOTS, 'guidance-' + width + '.png') });
@@ -670,8 +697,8 @@ try {
   await queued.getByRole('button', { name: '移除待发送的补充说明' }).click();
   await queued.waitFor({ state: 'hidden' });
   renderFinished.resolve();
-  await page.locator('[data-run-watch=quiet]').waitFor();
   await live.filter({ hasText: '等待下一步' }).waitFor();
+  assert.equal(await status.locator('[data-run-watch]').count(), 0);
   assert.equal(await live.locator('[data-phase-moving]').count(), 0);
   renderChecked.resolve();
   await page.getByText(/预览检查通过/).first().waitFor();
@@ -738,6 +765,43 @@ try {
   assert.equal(db.getMessagesBySession(legacyId).at(-1).content, usage);
   assert.equal(calls.length, count);
   console.log('PASS OpenCode usage, skip, drafts, reload and history');
+
+  await page.goto(`${base}/chat/${assistantId}`);
+  await enter('整理助理测试稿');
+  await replies.getByText('助理已整理开头。').waitFor();
+  await enter('保留脚注');
+  await guide.click();
+  await replies.getByText('保留脚注', { exact: true }).waitFor();
+  assert.equal(assistantTurns[0].steered, '保留脚注');
+  await enter('撰写第一份附录');
+  await row('撰写第一份附录').waitFor();
+  await enter('撰写第二份附录');
+  await row('撰写第二份附录').waitFor();
+  await page.reload();
+  await row('撰写第一份附录').waitFor();
+  await pause.click();
+  await resume.waitFor();
+  assert.equal(assistantTurns.length, 1);
+  await page.reload();
+  await row('撰写第二份附录').waitFor();
+  await resume.click();
+  await replies.getByText('助理已继续完成。').waitFor();
+  await pause.waitFor({ state: 'hidden' });
+  for (const text of ['整理助理测试稿', '保留脚注', '助理已整理开头。']) assert.ok(assistantTurns[1].prompt.includes(text));
+  assert.equal(db.getSession(assistantId).paused_message_id, null);
+  await queued.getByRole('button', { name: '继续队列' }).click();
+  await replies.getByText('正在整理第一份附录。').waitFor();
+  await enter('补全页码');
+  await row('补全页码').getByRole('button', { name: '引导', exact: true }).click();
+  await replies.getByText('补全页码', { exact: true }).waitFor();
+  assert.equal(assistantTurns[2].steered, '补全页码');
+  appendix.resolve();
+  await replies.getByText('第二份已交付。').waitFor();
+  await queued.waitFor({ state: 'hidden' });
+  assert.deepEqual(db.getMessagesBySession(assistantId).filter(m => m.role === 'user').map(m => m.content),
+    ['整理助理测试稿', '保留脚注', '继续任务', '撰写第一份附录', '补全页码', '撰写第二份附录']);
+  assert.equal(assistantTurns.length, 4);
+  console.log('PASS assistant steering, reconnect, paused task after reload and explicit FIFO resume');
 } catch (error) {
   failed = true;
   console.error(error);

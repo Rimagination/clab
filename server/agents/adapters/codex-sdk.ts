@@ -77,9 +77,13 @@ import { recoveryHintFor } from '../recovery.js';
 import { withAnswerLanguagePrefix } from '../../answer-language.js';
 import { boundProvider, providerForTurn } from '../../shared-providers.js';
 import { readCodexTurnMetadata } from '../codexTurnReceipt.js';
+import type { CallMeter } from '../../../shared/chat-meter.js';
 import { sampleCodex } from '../codex-prompt-sample.js';
 import { predictionPrompt } from '../prompt-sample.js';
-import { CodexWorkerPool } from './codex-worker.js';
+import { branchBusy } from '../codex-branch.js';
+import { CodexWorkerPool, codexBusyNote, codexMcpConfig, codexWriterConflict } from './codex-worker.js';
+import { CodexImages } from './codex-images.js';
+import { withoutNativeSession } from '../types.js';
 import type {
   AgentDescriptor,
   AgentEvent,
@@ -245,12 +249,7 @@ async function* temporaryGroupEvents(binary: string | null, prompt: string, opti
   if (options.modelReasoningEffort) config.push('model_reasoning_effort=' + JSON.stringify(options.modelReasoningEffort));
   if (options.webSearchMode) config.push('web_search=' + JSON.stringify(options.webSearchMode));
   if (options.networkAccessEnabled === false) config.push('sandbox_workspace_write.network_access=false');
-  if (mcp) {
-    config.push('mcp_servers.clab.command=' + JSON.stringify(mcp.command),
-      'mcp_servers.clab.args=' + JSON.stringify(mcp.args),
-      'mcp_servers.clab.env_vars=' + JSON.stringify(Object.keys(mcp.secretEnv)));
-    for (const [key, value] of Object.entries(mcp.env)) config.push('mcp_servers.clab.env.' + key + '=' + JSON.stringify(value));
-  }
+  if (mcp) config.push(...codexMcpConfig(mcp));
   const child = spawn(command, [...prefixArgs, 'exec', '--ephemeral', '--json', '--skip-git-repo-check',
     ...(options.sandboxMode ? ['--sandbox', options.sandboxMode] : []),
     ...(options.model ? ['--model', options.model] : []),
@@ -338,6 +337,36 @@ export function resolveCodexCredential(
             )}）`
           : '已检测到 OpenAI 凭据（未校验）',
       };
+  }
+}
+
+// exec has no fork API. Only a confirmed initialization failure before
+// the first event can be replaced; the replacement itself is never retried.
+export async function* codexExecEvents(ctx: SendContext, signal: AbortSignal,
+  open: (ctx: SendContext) => Promise<AsyncIterable<ThreadEvent>>, busy: boolean,
+  notify: () => void): AsyncGenerator<ThreadEvent> {
+  if (!busy) {
+    let received = false;
+    try {
+      for await (const event of await open(ctx)) {
+        received = true;
+        yield event;
+      }
+      return;
+    } catch (error) {
+      if (received || !ctx.resumeToken || !codexWriterConflict(error, ctx.resumeToken, 'exec')) throw error;
+    }
+  }
+  signal.throwIfAborted();
+  if (ctx.codexSync?.link || ctx.codexSync?.legacyFirst?.()) throw new Error(branchBusy);
+  if (ctx.requireNativeResume || ctx.localThread || !(ctx.groupMember || ctx.directSession)) {
+    throw new Error('原 Codex 会话正在其他进程中使用。已保留原会话，请在该进程释放会话后重试。');
+  }
+  const recovered = withoutNativeSession(ctx);
+  let announced = false;
+  for await (const event of await open(recovered)) {
+    yield event;
+    if (!announced && event.type === 'thread.started') { announced = true; notify(); }
   }
 }
 
@@ -539,6 +568,7 @@ export class CodexSdkAdapter implements AgentProvider {
     let exitError: string | undefined;
     // 每轮新建映射器：累积文本的游标不能跨会话串味
     const mapper = createCodexLineageMapper('Codex');
+    const images = new CodexImages();
     let threadId: string | undefined;
     const emitNativeReceipt = () => {
       if (!threadId) return;
@@ -555,7 +585,8 @@ export class CodexSdkAdapter implements AgentProvider {
         const binary = await this.locateBinary();
         const clabSpec = ctx.clabTools && !ctx.conversationOnly ? clabMcpServerSpec(ctx.sessionId) : undefined;
         const prompt = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
-        const complete = (total: number, turnId?: string, breakdown?: { input: number; generated: number; cachedInput?: number }) => {
+        const complete = (total: number, turnId?: string, breakdown?: { input: number; generated: number; cachedInput?: number },
+          meter?: CallMeter) => {
           doneSent = true;
           const native = emitNativeReceipt();
           if (ctx.promptSuggestion) {
@@ -571,25 +602,26 @@ export class CodexSdkAdapter implements AgentProvider {
           queue.push({ type: 'done', durationMs: Date.now() - started,
             ...(tokens > 0 ? { tokens } : {}),
             outputTokens: native?.text?.tokens, textSpanMs: native?.text?.durationMs,
-            tokenBreakdown: native?.tokenBreakdown ?? breakdown });
+            meter: meter ?? native?.meter, tokenBreakdown: native?.tokenBreakdown ?? breakdown });
         };
-        // Keep provider overrides, scoped tool credentials and special-purpose runs on their original SDK path.
-        if (ctx.chatKind && binary && !shared && !clabSpec && !ctx.pureMode && !ctx.conversationOnly &&
+        let writerBusy = false;
+        // Scoped assistant tools use a fresh app-server so the active turn can receive steering.
+        if (ctx.chatKind && binary && !shared && (!clabSpec || ctx.chatKind === 'direct') && !ctx.pureMode && !ctx.conversationOnly &&
             !ctx.liveWebSearch && !ctx.requireNativeResume && process.env.CLAB_CODEX_WORKERS !== '0') {
           const completed = await this.workers.run(binary, ctx, prompt, controller.signal, event => {
             if (event.type === 'init') threadId = event.resumeToken ?? undefined;
             queue.push(event);
-          });
-          if (completed) {
+          }, clabSpec);
+          if (completed === 'writer-busy') writerBusy = true;
+          else if (completed) {
             const u = completed.usage;
             complete(u ? u.inputTokens + u.outputTokens : 0, completed.turnId,
-              u && { input: u.inputTokens, generated: u.outputTokens, cachedInput: u.cachedInputTokens });
+              u && { input: u.inputTokens, generated: u.outputTokens, cachedInput: u.cachedInputTokens }, completed.meter);
             return;
           }
         }
-        // Falling back to exec must never turn a transport failure into another
-        // persistent conversation. Resume the same ID or report the failure.
-        if (ctx.groupMember?.restoreDefault && ctx.resumeToken) {
+        // A generic transport failure cannot authorize changing the thread.
+        if (!writerBusy && ctx.groupMember?.restoreDefault && ctx.resumeToken) {
           throw new Error('无法确认 Codex 默认模型，已保留原会话。请指定模型后再试。');
         }
         controller.signal.throwIfAborted();
@@ -639,10 +671,13 @@ export class CodexSdkAdapter implements AgentProvider {
         if (ctx.chatKind === 'group' && !ctx.groupMember && !ctx.resumeToken) {
           events = temporaryGroupEvents(binary, prompt, threadOptions, controller.signal, shared, clabSpec);
         } else {
-          const thread = ctx.resumeToken
-            ? codex.resumeThread(ctx.resumeToken, threadOptions)
-            : codex.startThread(threadOptions);
-          events = (await thread.runStreamed(prompt, { signal: controller.signal })).events;
+          events = codexExecEvents(ctx, controller.signal, async ctx => {
+            const thread = ctx.resumeToken
+              ? codex.resumeThread(ctx.resumeToken, threadOptions)
+              : codex.startThread(threadOptions);
+            const input = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
+            return (await thread.runStreamed(input, { signal: controller.signal })).events;
+          }, writerBusy, () => queue.push({ type: 'note', level: 'info', text: codexBusyNote }));
         }
 
         for await (const event of events) {
@@ -671,10 +706,12 @@ export class CodexSdkAdapter implements AgentProvider {
           }
           if (event.type === 'turn.completed') {
             const u = event.usage;
+            await images.deliver(event => queue.push(event));
             // P5 修1：turn.completed = 语义整轮结束（usage 已在手）——done
             // **在这里推**，不等事件流排干。实测网关拖着不关流时，正文已
             // 显示、计时还在虚跑 10 秒+。turn 之后的事件（如果有）丢弃。
-            complete(Number(u.input_tokens ?? 0) + Number(u.output_tokens ?? 0));
+            complete(Number(u.input_tokens ?? 0) + Number(u.output_tokens ?? 0), undefined,
+              { input: u.input_tokens, generated: u.output_tokens, cachedInput: u.cached_input_tokens });
             break;
           }
           // 未知事件走原生旁路，保证「不折损」
@@ -687,6 +724,7 @@ export class CodexSdkAdapter implements AgentProvider {
             }
             continue;
           }
+          if (event.type === 'item.completed') images.collect(event.item);
           const mapped = mapper(event as unknown);
           if (Array.isArray(mapped)) {
             for (const ev of mapped) {

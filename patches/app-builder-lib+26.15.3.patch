@@ -1,0 +1,61 @@
+diff --git a/node_modules/app-builder-lib/templates/nsis/installSection.nsh b/node_modules/app-builder-lib/templates/nsis/installSection.nsh
+--- a/node_modules/app-builder-lib/templates/nsis/installSection.nsh
++++ b/node_modules/app-builder-lib/templates/nsis/installSection.nsh
+@@ -49,6 +49,10 @@
+   ${endIf}
+ ${endif}
+ 
++!ifmacrodef customStageApplication
++  !insertmacro customStageApplication
++!endif
++
+ !insertmacro uninstallOldVersion SHELL_CONTEXT
+ !insertmacro handleUninstallResult SHELL_CONTEXT
+ 
+@@ -57,6 +61,9 @@
+   !insertmacro handleUninstallResult HKEY_CURRENT_USER
+ ${endIf}
+ 
++!ifmacrodef customInstallApplication
++  !insertmacro customInstallApplication
++!else
+ SetOutPath $INSTDIR
+ 
+ !ifdef UNINSTALLER_ICON
+@@ -64,6 +71,7 @@
+ !endif
+ 
+ !insertmacro installApplicationFiles
++!endif
+ !insertmacro registryAddInstallInfo
+ !insertmacro addStartMenuLink $keepShortcuts
+ !insertmacro addDesktopLink $keepShortcuts
+diff --git a/node_modules/app-builder-lib/templates/nsis/include/installUtil.nsh b/node_modules/app-builder-lib/templates/nsis/include/installUtil.nsh
+--- a/node_modules/app-builder-lib/templates/nsis/include/installUtil.nsh
++++ b/node_modules/app-builder-lib/templates/nsis/include/installUtil.nsh
+@@ -206,7 +206,11 @@
+     StrCpy $0 "$0 --updated"
+   ${endif}
+ 
+-  StrCpy $uninstallerFileNameTemp "$PLUGINSDIR\old-uninstaller.exe"
++  !ifdef CUSTOM_UNINSTALLER_DIR
++    StrCpy $uninstallerFileNameTemp "${CUSTOM_UNINSTALLER_DIR}\old-uninstaller.exe"
++  !else
++    StrCpy $uninstallerFileNameTemp "$PLUGINSDIR\old-uninstaller.exe"
++  !endif
+   !insertmacro copyFile "$uninstallerFileName" "$uninstallerFileNameTemp"
+ 
+   # Retry counter
+@@ -216,7 +220,11 @@
+     IntOp $R5 $R5 + 1
+ 
+     ${if} $R5 > 5
+-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY OneMoreAttempt
++      !ifmacrodef customUninstallRetry
++        !insertmacro customUninstallRetry
++      !else
++        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY OneMoreAttempt
++      !endif
+       Return
+     ${endIf}
+ 

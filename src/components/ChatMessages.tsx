@@ -31,7 +31,9 @@ import { useUserProfile } from '../userProfile';
 import { ImageBubble } from './ImageBubble';
 import { UserMessageAttachments } from './UserMessageAttachments';
 import { splitChatAttachmentPaths } from '../../shared/pasted-image';
+import { mediaTool, qoderVideoTasks, type VideoTask } from '../../shared/media';
 import { AnswerFigure, AnswerMarkdown } from './AnswerMarkdown';
+import { HandoffDetails } from './HandoffDetails';
 import { ChatImageGallery } from './ChatImageGallery';
 import { hostOf, readAnswerDocument, sanitizeHttpUrl } from '../answer/renderPlan';
 import { chatFileTarget } from '../../shared/chat-files';
@@ -98,10 +100,10 @@ function hasInlineProcess(blocks: readonly Block[] = []) {
  *
  * A111 的初衷是「映射不到 ≠ 丢掉」：适配器认不出的原生事件不能静默消失。
  * 那部分**全部保留**，只是落点不在消息流里了：
- *   · `RunProjector` 仍然把它们聚合成 `raw` 块，随消息一起落库；
- *   · 用户侧要查时，`data/chat.db` 的 blocks 里原样在。
+ *    `RunProjector` 仍然把它们聚合成 `raw` 块，随消息一起落库；
+ *    用户侧要查时，`data/chat.db` 的 blocks 里原样在。
  *
- * 为什么撤掉展示：用户实测反馈那一行 `原生事件 7 条 sc/system/status · sid=…`
+ * 为什么撤掉展示：用户实测反馈那一行 `原生事件 7 条 sc/system/status  sid=…`
  * 紧贴在 Agent 头像下面，是整条消息的第一行 —— 它是一句**调试信息**，
  * 而绝大多数会话里它长得像「这条消息出错了」。展示成本恒定、收益只在
  * 排查那一次，所以从消息流里拿掉；块本身不动，将来要做一个「开发者面板」
@@ -119,10 +121,10 @@ function hasInlineProcess(blocks: readonly Block[] = []) {
  *
  * 指示器采用**星轨粒子环**（ParticleStatusOrb，16px 盒 / 12 颗）：
  * 空心窄环 + 局部亮弧，与 13px 状态文案同层级。三态：
- *   · working —— 灰色星轨缓慢流转 + 轻呼吸，阶段文案 + 「用时 N 秒」每秒跳动；
- *   · silent  —— 静默 >60s（C8 看门狗，信号即 reconnecting）粒子转橙 +
+ *    working —— 灰色星轨缓慢流转 + 轻呼吸，阶段文案 + 「用时 N 秒」每秒跳动；
+ *    silent  —— 静默 >60s（C8 看门狗，信号即 reconnecting）粒子转橙 +
  *                「已等待 N 秒（未收到内容）」，不假装还在正常生成；
- *   · done    —— 回合结束（完成 / 停止）后本行多留 ~800ms：粒子向外扩散
+ *    done    —— 回合结束（完成 / 停止）后本行多留 ~800ms：粒子向外扩散
  *                淡出，文案定格「已处理 X 秒」，随后整行交还操作行。
  *                总耗时口径不动（S1-2 单口径）：优先 message.durationMs
  *                （服务端 run_end 盖章，与消息头部同一个
@@ -159,8 +161,9 @@ function StreamStatus({
   const activity = imageMode ? 'image' : runActivity(blocks ?? []);
   const waiting = activity === 'idle' && !blocks?.some(b => b.type !== 'raw' && b.type !== 'note');
   const tool = activity === 'tool' && [...(blocks ?? [])].reverse().find(b => b.type === 'tool');
+  const media = tool && tool.type === 'tool' && mediaTool(tool.name);
   const stage = waiting ? t('chat.status.firstOutput') : activity === 'thinking' ? t('chat.status.thinking')
-    : tool && tool.type === 'tool' ? (tool.name === 'ImageGeneration' ? t('chat.status.image') : t('chat.status.calling', { name: tool.name }))
+    : tool && tool.type === 'tool' ? (media ? t(`chat.status.${media}`) : t('chat.status.calling', { name: tool.name }))
     : activity === 'idle' ? t('chat.status.processing') : undefined;
   const label = imageMode
     ? t('chat.status.image')
@@ -307,9 +310,9 @@ function TurnStatusSlot({
  *
  * 也就是说 **选区本身算不出任何矩形**。而旧代码里有一条
  * `if (rect.width === 0 && rect.height === 0) setPos(null)`，于是：
- *   · 左键拖选：每一次 selectionchange 都被判成「没有选区」，工具条根本
+ *    左键拖选：每一次 selectionchange 都被判成「没有选区」，工具条根本
  *     不出现（真实窗口里表现为「闪一下就没了」）；
- *   · 右键：onContextMenu 用 e.clientX/clientY 定位，能出来；但紧跟其后的
+ *    右键：onContextMenu 用 e.clientX/clientY 定位，能出来；但紧跟其后的
  *     mouseup 又跑一遍 measure → 矩形仍是 0 → 立刻收起 —— **这就是那次闪烁**。
  *
  * 修法三条：
@@ -413,9 +416,9 @@ function messageTextContainer(node: Node | null): HTMLElement | null {
  *
  * Blink 对 shadow 内容的选区，`anchorNode/focusNode` 上报的是**宿主层的
  * 元素端点**（真实窗口实测：`DIV` offset 0 → `DIV` offset 0），于是：
- *   · `range.getBoundingClientRect()` → 0×0，`getClientRects()` → 空；
- *   · `rectOfSelection` 只能靠端点元素框或指针坐标兜底，工具条贴不准；
- *   · 选区高亮按块盒子渲染，可能把块间空白一并画蓝（用户报的「选取溢出」）。
+ *    `range.getBoundingClientRect()` → 0×0，`getClientRects()` → 空；
+ *    `rectOfSelection` 只能靠端点元素框或指针坐标兜底，工具条贴不准；
+ *    选区高亮按块盒子渲染，可能把块间空白一并画蓝（用户报的「选取溢出」）。
  *
  * ## 做法
  *
@@ -434,11 +437,11 @@ function messageTextContainer(node: Node | null): HTMLElement | null {
  *
  * ## 边界
  *
- *   · 只在**整个选区都在同一个 shadow root 里**时整形；跨出影子边界
+ *    只在**整个选区都在同一个 shadow root 里**时整形；跨出影子边界
  *     （例如拖到消息底部的时间戳行）的选区原样保留，不碰。
- *   · 任一段落按序找不到 → 放弃整形，**保住原生选区**，绝不把用户
+ *    任一段落按序找不到 → 放弃整形，**保住原生选区**，绝不把用户
  *     选中的东西弄丢。
- *   · light DOM（用户消息气泡）里的选区浏览器自己就是精确的，直接返回 false。
+ *    light DOM（用户消息气泡）里的选区浏览器自己就是精确的，直接返回 false。
  */
 function normalizeSelection(sel: Selection | null): boolean {
   if (!sel || sel.rangeCount === 0) return false;
@@ -856,8 +859,8 @@ function renderNoteRow(message: Message): React.ReactNode {
  * 让几十条历史消息跟着重算。
  *
  * 两个按钮、两条硬边界：
- *   · 支持浏览器授权的 SDK 可以按需启动登录流，探测返回的 authUrl 仅作兼容。
- *   · 其余连接按已有入口打开登录配置，缺少入口时允许重新探测。
+ *    支持浏览器授权的 SDK 可以按需启动登录流，探测返回的 authUrl 仅作兼容。
+ *    其余连接按已有入口打开登录配置，缺少入口时允许重新探测。
  *
  * 尺寸走 32 档 `.tc-btn-brand` / `.tc-btn-secondary`（A124 定档）而不是
  * 24 档：这一行是**卡片级的主恢复动作**（本修复的产品核心就是让用户
@@ -1004,6 +1007,8 @@ interface MessageRowProps {
   /** 最新一条助手消息：只有它的思考块默认展开 */
   isLastAssistant: boolean;
   retryKey?: string;
+  videos?: VideoTask[];
+  onRetrieveVideo?: (id: string) => void;
   userProfile: ReturnType<typeof useUserProfile>;
   verifications: ReturnType<typeof useVerifications>['rows'];
   hasReviewSnapshot: boolean;
@@ -1064,6 +1069,8 @@ const MessageRow = memo(function MessageRow({
   renderContent,
   activeRun,
   groupMode = false,
+  videos,
+  onRetrieveVideo,
   onShowAgentDetail,
   onEditMessage,
   onRegenerate,
@@ -1229,6 +1236,18 @@ const MessageRow = memo(function MessageRow({
         />
       )}
 
+      {videos?.map(({ id, state }) => (
+        <div key={id} className="flex flex-wrap items-center gap-2 text-caption text-[var(--td-text-color-secondary)]"
+          data-video-task={id} role="status">
+          <span>{t(`media.${state}`)}</span>
+          <code className="select-text break-all">{id}</code>
+          {(state === 'pending' || state === 'retry') && !message.isStreaming && (
+            <CompactButton variant="text" disabled={!onRetrieveVideo} title={t('media.lookupHint')}
+              onClick={() => onRetrieveVideo?.(id)}>{t('media.lookup')}</CompactButton>
+          )}
+        </div>
+      ))}
+
       {!failureOnly && showFooter && currentSessionId && message.id && !imageMode &&
         (hasReviewSnapshot || verifications.some(row => row.message_id === message.id)) && (
         <TurnReviewButton key={`${currentSessionId}:${message.id}`} sessionId={currentSessionId} messageId={message.id}
@@ -1330,6 +1349,8 @@ interface ChatMessagesProps {
   getAgent?: (id: string) => RegisteredAgent | undefined;
   /** 会话绑定的 Agent，作为反查不到时的兜底 */
   agent?: RegisteredAgent;
+  /** 仅允许在原单聊中取回已提交的视频。 */
+  onRetrieveVideo?: (id: string) => void;
   /** 群聊模式：在气泡上方显示作者名，并渲染编排叙述行 */
   groupMode?: boolean;
   researchMode?: boolean;
@@ -1394,6 +1415,7 @@ export function ChatMessages({
   getAgent,
   agent,
   groupMode = false,
+  onRetrieveVideo,
   researchMode = false,
   researchReportId,
   renderResearchActivity,
@@ -1895,33 +1917,45 @@ export function ChatMessages({
           {modelSwitch
             ? <ModelAvatar agentId={agentId ?? undefined} id={modelId} name={catalog?.name ?? label} provider={catalog?.providerName} size={18} />
             : <AgentAvatar id={agentId ?? undefined} name={label} tileSize={18} showTooltip={false} />}
-          <span className="min-w-0 truncate text-body text-[var(--td-text-color-primary)]">{label}</span>
+          <span className={'min-w-0 truncate text-body' + (isFrom && !modelSwitch ? '' : ' text-[var(--td-text-color-primary)]')}>{label}</span>
         </span>
       );
     };
+    const label = t('chat.switch.aria', { kind: kindLabel, from: fromLabel, to: toLabel });
+    const { handoffSummary: text, handoffPreview: info } = event;
+    const endpoints = <>
+      {renderEndpoint('from', fromLabel)}
+      <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--td-text-color-secondary)]" />
+      {renderEndpoint('to', toLabel)}
+    </>;
+    // A manual model choice can follow an Agent change at the same point in
+    // the timeline. Keep the carried handoff accessible on that single row.
+    const hasDetails = !modelSwitch || !!text || !!info;
     return (
-      <section
-        key={`switch-${event.id}`}
-        data-session-switch-row
-        data-switch-kind={event.kind}
-        data-switch-id={event.id}
-        role="group"
-        aria-label={t('chat.switch.aria', { kind: kindLabel, from: fromLabel, to: toLabel })}
-        className="flex min-h-[38px] min-w-0 flex-wrap items-center gap-x-2 gap-y-1 py-1.5 text-secondary"
-      >
-        <ArrowLeftRight size={14} strokeWidth={1.75} aria-hidden="true"
-          className="shrink-0 text-[var(--td-text-color-secondary)]" />
-        <span className="shrink-0 font-medium text-[var(--td-text-color-secondary)]">{kindLabel}</span>
-        <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
-          {renderEndpoint('from', fromLabel)}
-          <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true"
-            className="shrink-0 text-[var(--td-text-color-secondary)]" />
-          {renderEndpoint('to', toLabel)}
-        </span>
+      <section key={`switch-${event.id}`} data-session-switch-row data-switch-kind={event.kind} data-switch-id={event.id}
+        role="group" aria-label={label} className="min-w-0 text-secondary text-[var(--td-text-color-secondary)]">
+        {hasDetails ? (
+          <HandoffDetails event={event} label={label}>{endpoints}</HandoffDetails>
+        ) : (
+          <div className="flex min-h-[38px] min-w-0 flex-wrap items-center gap-x-2 gap-y-1 py-1.5">
+            <ArrowLeftRight size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+            <span className="shrink-0 font-medium">{kindLabel}</span>
+            <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">{endpoints}</span>
+          </div>
+        )}
       </section>
     );
   };
 
+  const videoRows = useMemo(() => {
+    const rows = new Map<string, VideoTask[]>();
+    if (!groupMode && agent?.id === 'qoder') {
+      for (const task of qoderVideoTasks(messages).values()) {
+        rows.set(task.messageId, [...(rows.get(task.messageId) ?? []), task]);
+      }
+    }
+    return rows;
+  }, [messages, groupMode, agent?.id]);
   const latest = onEditMessage ? lastTurn(messages) : undefined;
   const editablePrompt = latest && !latest.prompt.images?.length &&
     !latest.replies.some(row => row.images?.length || row.imageGeneration) ? latest.prompt : undefined;
@@ -1930,6 +1964,8 @@ export function ChatMessages({
       key={message.id}
       message={message}
       researchReport={message.id === researchReportId && message.role === 'assistant'}
+      videos={videoRows.get(message.id)}
+      onRetrieveVideo={videoRows.has(message.id) ? onRetrieveVideo : undefined}
       isLastAssistant={message.id === lastAssistantId}
       retryKey={message.id === lastAssistantId ? JSON.stringify([retryModel, retryBusy, skippedReply, messages.at(-1)?.id]) : undefined}
       userProfile={userProfile}
@@ -1952,7 +1988,7 @@ export function ChatMessages({
         run.sessionId === currentSessionId && run.messageId === message.id) : undefined}
       onShowAgentDetail={onShowAgentDetail}
       onEditMessage={message === editablePrompt ? onEditMessage : undefined}
-      onRegenerate={message.id === messages.at(-1)?.id && !chatFailureOf(message) ? onRegenerate : undefined}
+      onRegenerate={!videoRows.has(message.id) && message.id === messages.at(-1)?.id && !chatFailureOf(message) ? onRegenerate : undefined}
       onBranch={onBranch}
       onForward={onForward}
     />
@@ -2003,8 +2039,9 @@ export function ChatMessages({
       const previous = visible[last];
       if (item.kind === 'switch' && previous?.kind === 'switch') {
         // 换人后可能紧接着手选模型。状态行仍只展示最后一次切换，另保留对应的交接快照。
-        visible[last] = item.event.kind === 'model' && previous.event.handoffSummary
-          ? { ...item, event: { ...item.event, handoffSummary: previous.event.handoffSummary } }
+        visible[last] = item.event.kind === 'model' && (previous.event.handoffSummary || previous.event.handoffPreview)
+          ? { ...item, event: { ...item.event, handoffSummary: previous.event.handoffSummary,
+            handoffPreview: previous.event.handoffPreview } }
           : item;
       } else visible.push(item);
     }
@@ -2082,22 +2119,7 @@ export function ChatMessages({
             start={start} firstPinned={Math.max(0, Math.min(chunkSize, history.firstPinned - start))}
             listeners={history.listeners} />;
         }) : timeline.map(item => item.kind === 'switch' ? (
-          <Fragment key={item.event.id}>
-            {renderSwitchRow(item.event)}
-            {item.event.handoffSummary && (
-              <details data-handoff-summary className="group -mt-6 min-w-0 pl-5 text-caption text-[var(--td-text-color-secondary)]">
-                <summary className="flex min-h-8 w-fit cursor-pointer items-center gap-1 rounded focus-visible:shadow-[var(--tc-focus-shadow)]">
-                  <ChevronRight size={14} className="group-open:rotate-90" aria-hidden="true" />
-                  {t('chat.switch.handoff')}
-                  {item.event.handoffSummary.startsWith('【附件交接】') && item.event.handoffSummary.split('\n\n', 1)[0].includes('未交接') &&
-                    <span>{en ? ' · Some attachments unavailable' : ' · 有附件未交接'}</span>}
-                </summary>
-                <div className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words text-body [overflow-wrap:anywhere]">
-                  {item.event.handoffSummary}
-                </div>
-              </details>
-            )}
-          </Fragment>
+          renderSwitchRow(item.event)
         ) : (
           <Fragment key={Array.isArray(item.row) ? item.row[0].id : item.row.id}>
             {Array.isArray(item.row)

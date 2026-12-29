@@ -4,6 +4,7 @@ import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
 import { retryableTask, type AssistantTask, type AssistantTaskAction, type AssistantTaskSnapshot } from '../../shared/assistant-tasks';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
+import { useOverflowY } from '../hooks/useOverflowY';
 import { DelegationTimeline } from './CommunicationTimeline';
 import { ActivityAvatar } from './ActivityAvatar';
 import { AgentAvatar } from './AgentAvatar';
@@ -11,7 +12,8 @@ import { CompactButton } from './CompactButton';
 import { EnumSelect } from './EnumSelect';
 import { FeatureDialog } from './FeatureDialog';
 import { PersonalFollowups } from './PersonalFollowups';
-import { LearningPanel, useAssistantLearning, useSeenOffer } from './AssistantLearning';
+import { DiscussionPreference, LearningPanel, useAssistantLearning, useSeenOffer } from './AssistantLearning';
+import type { Message } from '../types';
 import { AssistantRouting } from './AssistantRouting';
 import { ForwardList, useConversationForwards } from './ConversationForwardLinks';
 import { SettingDisclosure } from './SettingDisclosure';
@@ -47,7 +49,7 @@ function useAssistantToolbar(events: Set<string>) {
   return { expanded, toggle, fold, manual, folded };
 }
 
-export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary, onRefresh, openRequest, onDraft, revision, refreshMessages,
+export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary, onRefresh, openRequest, onDraft, messages, refreshMessages,
   renderHeader, inbox, onInbox }: {
   renderHeader: (toggle: ReactNode) => ReactNode;
   inbox: AssistantInbox;
@@ -57,7 +59,7 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
   onOpenSession: (id: string, message?: string) => void;
   upsertGroupMessage: TeamMessageUpdate;
   onDraft: (text: string) => void;
-  revision: number;
+  messages: Message[];
   onRefresh: () => Promise<unknown>;
   openRequest?: number;
 }) {
@@ -66,6 +68,9 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
   const pastForwards = forwards.filter(link => link.status !== 'running');
   const [snapshot, setSnapshot] = useState<AssistantTaskSnapshot>({ tasks: [], agents: [] });
   const [open, setOpen] = useState(false);
+  const [section, setSection] = useState<'tasks' | 'learning' | 'review'>('tasks');
+  const scroll = useOverflowY<HTMLDivElement>();
+  useEffect(() => { if (scroll.el) scroll.el.scrollTop = 0; }, [section, scroll.el]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [offline, setOffline] = useState(false);
@@ -74,7 +79,7 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
   const reading = useRef<AbortController>();
   const sending = useRef(false);
   useEffect(() => {
-    if (openRequest) setOpen(true);
+    if (openRequest) { setSection('tasks'); setOpen(true); }
   }, [openRequest]);
   const refresh = useCallback(async () => {
     reading.current?.abort();
@@ -117,8 +122,9 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
       approval: '等待审批', question: '等待答复', thinking: '思考中', tool: '使用工具', writing: '正在回复',
     })[key];
   };
-  const close = () => { setOpen(false); setEditor(undefined); setStopTargets(undefined); setError(''); };
-  const learning = useAssistantLearning(open, revision, text => { close(); onDraft(text); });
+  const close = () => { setOpen(false); setSection('tasks'); setEditor(undefined); setStopTargets(undefined); setError(''); };
+  const [discussion, setDiscussion] = useState<{ id: string; label: string; after?: string }>();
+  const learning = useAssistantLearning(open, messages.length, text => { close(); onDraft(text); });
   const offer = learning.view?.offer;
   const { pending, events } = assistantAttention(inbox, tasks);
   if (offer) events.add('offer:' + offer.id);
@@ -156,8 +162,8 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
   };
   const heading = en ? 'Follow-ups and tasks' : '跟进与任务';
   const count = snapshot.personalCount ?? 0;
-  const numbers = en ? `${count} follow-ups, ${active.length} running, ${waiting.length} waiting`
-    : `${count} 项跟进，${active.length} 项执行中，${waiting.length} 项等待处理`;
+  const sections = en ? { tasks: 'Tasks', learning: 'Learning', review: 'Review settings' }
+    : { tasks: '跟进任务', learning: '主动学习', review: '复盘设置' };
   const summary = offline ? (en ? 'Could not refresh tasks' : '任务刷新失败') : [
     count && (en ? `${count} follow-ups` : `${count} 项跟进`),
     active.length && (en ? `${active.length} running` : `${active.length} 项执行中`),
@@ -185,7 +191,7 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
         const current = editor?.task.id === task.id ? editor : undefined;
         const disabled = busy || offline || !!stopTargets || task.status === 'starting';
         return <li key={task.id} data-assistant-task={task.id} data-state={task.status}>
-          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--tc-divider)] py-2">
+          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--tc-edge)] py-3">
             <button type="button" className="flex min-w-0 max-w-full flex-[1_1_220px] items-center gap-2 rounded text-left"
               title={task.prompt || task.title} onClick={() => go(task)}>
               {depth > 0 && <CornerDownRight size={14} aria-hidden="true" className="shrink-0 text-[var(--td-text-color-secondary)]" />}
@@ -271,38 +277,59 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
         </div>
       </div>
       {offer && <button type="button" className="assistant-suggestion" data-learning-preview hidden={!showOffer}
-        title={offer.label} onClick={() => setOpen(true)}>
+        title={offer.label} onClick={() => { setSection('learning'); setOpen(true); }}>
         <span className="assistant-bulb"><Lightbulb size={15} aria-hidden="true" /></span>
         <span className="assistant-suggestion-text">{offer.label}</span>
         <span className="assistant-review">{en ? 'Review' : '看看建议'}<ChevronRight size={14} aria-hidden="true" /></span>
       </button>}
     </div>
     </section>
-    {open && <FeatureDialog title={heading} subtitle={numbers} width={740} height={550} anchor="data-assistant-tree-dialog"
-      onClose={close} actions={<button type="button" className="tc-icon-btn size-8" onClick={() => void refresh()}
+    {discussion && <DiscussionPreference key={messages.at(-1)?.id} learning={learning} messages={messages}
+      discussion={discussion} onClose={() => setDiscussion(undefined)} />}
+    {open && <FeatureDialog title={heading} width={740} height={620} anchor="data-assistant-tree-dialog"
+      onClose={close} actions={<button type="button" className="tc-icon-btn size-8" disabled={learning.busy}
+        onClick={() => { void refresh(); learning.reload(); }}
         aria-label={en ? 'Refresh' : '刷新'} title={en ? 'Refresh' : '刷新'}><RotateCw size={16} /></button>}>
-      <div className="clab-feature-body flex-1">
-        <LearningPanel learning={learning} onOpen={(id, message) => { close(); onOpenSession(id, message); }}
+      <div className="assistant-sections" role="group" aria-label={heading}>
+        {(['tasks', 'learning', 'review'] as const).map(id =>
+          <button type="button" key={id} data-assistant-section={id} aria-pressed={section === id}
+            onClick={() => setSection(id)}>
+            {id === 'learning' && offer && <Lightbulb size={14} aria-hidden="true" />}
+            {sections[id]}
+          </button>)}
+      </div>
+      <div className="clab-feature-body tc-scroll-fade flex-1" ref={scroll.ref} data-fade={scroll.overflowing ? '1' : undefined}>
+        <div hidden={section === 'tasks'}>
+        <LearningPanel learning={learning} settings={section === 'review'} onOpen={(id, message) => { close(); onOpenSession(id, message); }}
+          onDiscuss={(item, prompt) => {
+            setDiscussion({ id: item.id, label: item.label, after: messages.at(-1)?.id });
+            if (offer?.id === item.id) fold(['offer:' + item.id]);
+            close();
+            onDraft(prompt);
+          }}
           onLater={id => { fold(['offer:' + id]); close(); }}
           onLibrary={key => { close(); onLibrary(key); }} />
+        </div>
+        <div hidden={section !== 'tasks'}>
+        {summary && !offline && <p className="mb-2 text-secondary text-[var(--td-text-color-secondary)]">{summary}</p>}
         <PersonalFollowups onChange={refresh} onOpen={id => { close(); onOpenSession(id); }} />
         {pastForwards.length > 0 && <SettingDisclosure label={en ? 'Forwarding history' : '转发记录'} data-forward-history>
           <ForwardList history sessionId={ASSISTANT_SESSION_ID} links={pastForwards}
             openSession={(id, message) => { close(); onOpenSession(id, message); }} />
         </SettingDisclosure>}
         <h3 className="py-2 text-body font-medium">{en ? 'Delegated tasks' : '委派任务'}</h3>
-        {!!tasks.length && <details className="mb-2" data-delegation-timeline>
-          <summary className="cursor-pointer py-2 text-body">{en ? 'Communication timeline' : '通信时间线'}</summary>
+        {!!tasks.length && <SettingDisclosure label={en ? 'Communication timeline' : '通信时间线'} className="mb-2" data-delegation-timeline>
           <div className="flex h-80 flex-col"><DelegationTimeline tasks={tasks} communications={snapshot.communications}
             open={(id, message) => { close(); onOpenSession(id, message); }} /></div>
-        </details>}
+        </SettingDisclosure>}
         {branch(ASSISTANT_SESSION_ID, 0)}
         {!tasks.length && <p className="tc-hint">{en ? 'No delegated tasks' : '还没有委派任务'}</p>}
+        </div>
       </div>
-      {(error || offline) && <p role="alert" className="max-h-20 overflow-y-auto break-words px-5 py-2 text-caption text-[var(--td-error-color)]">
+      {section === 'tasks' && (error || offline) && <p role="alert" className="max-h-20 overflow-y-auto break-words px-5 py-2 text-caption text-[var(--td-error-color)]">
         {error || (en ? 'Could not refresh tasks' : '任务刷新失败')}
       </p>}
-      {!!(stopTargets || stoppable.length) && <div className="clab-feature-footer flex-wrap">
+      {section === 'tasks' && !!(stopTargets || stoppable.length) && <div className="clab-feature-footer flex-wrap">
         {stopTargets ? <>
           <span className="mr-auto text-caption">{en ? 'Stop selected tasks and their delegated work?' : '停止所选任务及其派发的下级任务？'}</span>
           <CompactButton variant="outline" onClick={() => setStopTargets(undefined)}>{cancel}</CompactButton>

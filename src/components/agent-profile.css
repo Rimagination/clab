@@ -1,5 +1,5 @@
 /* The available width depends on the contact list and any open workspace panes. */
-.profile-column { container: profile / inline-size; }
+.profile-column { --tc-page-max: 800px; container: profile / inline-size; }
 .profile-column [data-profile-hero] { color: var(--td-text-color-primary); }
 .profile-heading {
   display: flex;
@@ -9,7 +9,6 @@
   padding: 8px 4px 20px;
 }
 .profile-heading > .min-w-0 { flex: 1 1 230px; }
-.profile-heading h2 { line-height: 1.35; }
 .profile-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .profile-actions:empty { display: none; }
 .profile-column [data-gemini-access] { padding: 0 4px 16px; }

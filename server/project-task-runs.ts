@@ -2,13 +2,12 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Express } from 'express';
-import db, { createSession, getMessage, getMessagesBySession, getProject, getProjectTask, getSession, listProjects,
+import db, { createSession, getMessage, getProject, getProjectTask, getSession, listProjects,
   setSessionArchived, updateSession,
   type DbProjectTask, type DbSession } from './db.js';
 import { registry } from './agents/registry.js';
 import { listPendingPermissionMeta } from './agents/permissionMeta.js';
-import { agentHandoffSummary } from './handoff-attachments.js';
-import { handoffEvidence } from './turn-records.js';
+import { directHandoff } from './direct-member-sessions.js';
 import { dataDirPath } from './paths.js';
 import { isSessionWorkActive, runHub } from './run-hub.js';
 import { turnFiles } from './turn-files.js';
@@ -183,9 +182,10 @@ async function taskWorkspace(source: string, taskId: string, agentId: string, ba
   return workspace;
 }
 
-function continuePrompt(task: DbProjectTask, history: StoredRun[], note: string) {
+function continuePrompt(task: DbProjectTask, history: StoredRun[], note: string, handedOff: boolean) {
   const previous = history[0];
-  const retained = history.find(run => run.result && run.result !== run.error) ?? previous;
+  // An agent change already supplies the previous delivery in the handoff.
+  const retained = handedOff ? undefined : history.find(run => run.result && run.result !== run.error) ?? previous;
   const files = retained?.session_id && retained.run_id ? turnFiles(retained.session_id, retained.run_id).changes : [];
   const context = previous && [
     previous.error && `上一轮状态：${previous.error}`,
@@ -231,9 +231,8 @@ async function execute(row: StoredRun, task: DbProjectTask, source: string, hist
       updateSession(session.id, {
         agent_id: row.agent_id, cwd: workspace,
         ...(switchingAgent ? {
-          model: '', reasoning_effort: null, sdk_session_id: null, sdk_thread_permission: null,
-          handoff_context: agentHandoffSummary(getMessagesBySession(session.id), workspace,
-            registry.getProvider(row.agent_id)?.descriptor.kind !== 'http', handoffEvidence(session.id)) || null,
+          model: '', reasoning_effort: null,
+          ...directHandoff(session, row.agent_id, registry.getProvider(row.agent_id)?.descriptor.kind, workspace),
         } : {}),
       });
     } else {
@@ -254,7 +253,7 @@ async function execute(row: StoredRun, task: DbProjectTask, source: string, hist
     const response = await fetch(`${address}/api/chat`, {
       method: 'POST', headers, redirect: 'error',
       body: JSON.stringify({ sessionId, requireExistingSession: true, agentId: row.agent_id,
-        message: continuePrompt(task, history, note), resumeChoice: 'continue' }),
+        message: continuePrompt(task, history, note, !!session && session.agent_id !== row.agent_id), resumeChoice: 'continue' }),
     });
     if (!response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) {
       const body = await response.json().catch(() => null) as { error?: unknown } | null;

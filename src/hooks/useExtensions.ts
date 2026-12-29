@@ -13,6 +13,7 @@ import type {
   ExtensionTargetState,
 } from '../types';
 import { api } from '../api';
+import type { ExtensionReview, ExtensionReviewAction } from '../../shared/extension-review';
 
 /**
  * 扩展库（Agent 技能 + MCP 服务）的数据 hook。
@@ -461,35 +462,46 @@ export function useExtensionDrift() {
    * 报告盖回去，表现正是「应用成功了，徽章还挂着」。这与 A162 修的
    * 「两个触发点 GET 乱序落地」是同一类缺陷（自增序号，最后发起者胜）。
    */
-  const apply = useCallback(
-    async (
-      entries: Array<{ kind: string; name: string }>
-    ): Promise<ExtensionDriftApplyResult[] | null> => {
-      if (entries.length === 0) return null;
+  const pending = useRef(false);
+  const submit = useCallback(
+    async (operation: 'apply' | 'resolve', payload: object) => {
+      if (pending.current) return null;
+      pending.current = true;
       setApplying(true);
       setError(null);
       try {
-        const res = await api.post('/api/extensions/drift/apply', {
+        const res = await api.post(`/api/extensions/drift/${operation}`, {
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ entries }),
+          body: JSON.stringify(payload),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
-        const body = data as { results?: ExtensionDriftApplyResult[]; report?: ExtensionDriftReport };
+        const body = data as { results?: ExtensionDriftApplyResult[]; report?: ExtensionDriftReport; error?: string };
         if (body.report) {
           seqRef.current += 1; // 作废在飞的轮询，否则它落地时会把这份新报告盖回旧快照
+          setLoading(false);
           setReport(body.report);
         }
-        return Array.isArray(body.results) ? body.results : [];
+        if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+        if (!body.report) throw new Error('未收到最新清单，请刷新后核对。');
+        return body;
       } catch (e) {
         setError((e as Error).message || '应用变化失败');
         return null;
       } finally {
+        pending.current = false;
         setApplying(false);
       }
     },
     []
   );
+
+  const apply = useCallback(async (entries: Array<{ kind: string; name: string }>) => {
+    if (!entries.length) return null;
+    return (await submit('apply', { entries }))?.results ?? null;
+  }, [submit]);
+
+  const resolve = useCallback(async (action: ExtensionReviewAction, review: ExtensionReview) =>
+    !!(await submit('resolve', { action, review })), [submit]);
 
   useEffect(() => {
     void load();
@@ -497,5 +509,5 @@ export function useExtensionDrift() {
     return () => clearInterval(timer);
   }, [load]);
 
-  return { report, loading, applying, error, reload: load, apply };
+  return { report, loading, applying, error, reload: load, apply, resolve };
 }

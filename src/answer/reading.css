@@ -597,22 +597,74 @@
 
 .tc-chat-image-tile { min-width: 0; }
 
-/* A screenshot belongs to the reading column. Keep the thumbnail grid for sets
-   and user attachments, and give an individual figure its own aspect ratio. */
-:is([data-answer-markdown], [data-answer-image]) .tc-answer-figure,
-[data-answer-markdown] .tc-chat-image-gallery:has(.tc-chat-image-tile:only-child) {
+/* Keep the caption in the reading column, but size the clickable border to the image. */
+:is([data-answer-markdown], [data-answer-image]) .tc-answer-figure {
   width: 100%;
   max-width: 46rem;
   margin-block: var(--space-3) var(--space-6);
 }
 :is([data-answer-markdown], [data-answer-image]) .tc-answer-figure:first-child { margin-block-start: 0; }
 :is([data-answer-markdown], [data-answer-image]) .tc-answer-figure:last-child { margin-block-end: 0; }
-[data-answer-markdown] .tc-chat-image-tile:only-child .tc-answer-figure-open { aspect-ratio: auto; }
-:is([data-answer-markdown], [data-answer-image]) .tc-chat-image-tile:only-child .tc-answer-figure-open img {
-  width: 100%;
+.tc-answer-figure .tc-answer-figure-open {
+  width: fit-content;
+  max-width: 100%;
+}
+.tc-answer-figure .tc-answer-figure-open img {
+  width: auto;
   height: auto;
+  max-height: var(--answer-image-height, 10rem);
+}
+.tc-answer-image-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+}
+.tc-answer-image-group .tc-chat-image-tile {
+  max-width: 100%;
+}
+.tc-answer-figure:is([data-image-layout="inline"], [data-image-layout="regular"]) {
+  --answer-image-height: 12.5rem;
+}
+.tc-answer-figure:is([data-image-layout="inline"], [data-image-layout="regular"]) .tc-answer-figure-open {
+  max-width: min(100%, 12.5rem);
+}
+/* A one-row image table keeps each column heading attached to its image. */
+.tc-answer-figure:is([data-image-layout="regular"], [data-image-layout="compact"]) .tc-answer-image-group {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  align-items: stretch;
+}
+.tc-answer-figure:is([data-image-layout="regular"], [data-image-layout="compact"]) .tc-chat-image-tile {
+  display: grid;
+  grid-row: span 2;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: subgrid;
+  align-items: start;
+  row-gap: 4px;
+}
+.tc-answer-image-group .tc-chat-image-heading {
+  align-self: end;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+[data-image-layout="regular"] .tc-answer-image-group {
+  column-gap: 0;
+}
+[data-image-layout="regular"] .tc-chat-image-tile {
+  padding-inline-end: 1.5rem;
+}
+[data-image-layout="compact"] {
+  --answer-image-height: 16rem;
+}
+/* The workspace is already a dedicated viewer. */
+[data-answer-image]:not([data-artifact]) > .tc-answer-figure .tc-answer-figure-open {
+  width: 100%;
+  max-width: 100%;
+}
+[data-answer-image]:not([data-artifact]) > .tc-answer-figure .tc-answer-figure-open img {
+  width: 100%;
   max-height: min(70vh, 46rem);
-  object-fit: contain;
 }
 
 .tc-chat-image-grid :is(.tc-answer-figure-open, .tc-answer-figure-state) { aspect-ratio: 16 / 9; }

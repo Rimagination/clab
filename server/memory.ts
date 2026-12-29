@@ -27,9 +27,11 @@
  */
 
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import db from './db';
 import { dataDirPath } from './db';
+import { releaseMilestones, scopeCore } from './memstore/fields.js';
 import { projectKey } from './project-key.js';
 
 export const MEMORY_DIR = path.join(dataDirPath, 'memory');
@@ -382,7 +384,91 @@ function writeFile(target: string, text: string, budget: number): WriteResult {
  * 项目层与全局层共用同一个预算常量：项目记忆是该项目的「必须知道的事」，
  * 和全局记忆是同一性质的内容，只是作用域更窄，没有理由给更大的额度。
  */
-export function writeCoreMemory(text: string, cwd?: string | null): WriteResult {
+export function writeCoreMemory(text: string, cwd?: string | null, expectedRevision?: string) {
+  const scope = projectScope(cwd);
+  if (cwd?.trim() && !scope) throw new Error('无法识别项目目录。');
+  const key = coreKey(scope);
+  ensureRevisions();
+  db.exec('SAVEPOINT save_core_memory');
+  try {
+    // Reserve a database writer before comparing. Include a digest for edits
+    // made directly to MEMORY.md outside the application.
+    db.prepare('INSERT OR IGNORE INTO core_revisions (scope, seq) VALUES (?, 0)').run(key);
+    const current = readCoreSnapshot(cwd);
+    if (expectedRevision !== undefined && expectedRevision !== current.revision && text !== current.core) {
+      throw new MemoryConflict();
+    }
+    if (text !== current.core) {
+      db.prepare('UPDATE core_revisions SET seq = seq + 1, updated_at = ? WHERE scope = ?')
+        .run(new Date().toISOString(), key);
+    }
+    const written = persistCore(text, cwd);
+    memoryContextCache.clear();
+    const { revision, updatedAt } = readCoreSnapshot(cwd);
+    if (scope && text !== current.core) updateMilestone(key, current, text, revision);
+    db.exec('RELEASE save_core_memory');
+    return { ...written, revision, updatedAt };
+  } catch (err) {
+    db.exec('ROLLBACK TO save_core_memory; RELEASE save_core_memory');
+    throw err;
+  }
+}
+
+export class MemoryConflict extends Error {
+  constructor() { super('记忆已在别处更新。请先复制草稿，重新打开后核对最新版再保存。'); }
+}
+
+// Keep generations, never copies of deleted or superseded text. A to B and
+// back to A must invalidate stale drafts as well.
+function ensureRevisions() {
+  db.exec('CREATE TABLE IF NOT EXISTS core_revisions (scope TEXT PRIMARY KEY, seq INTEGER NOT NULL, updated_at TEXT)');
+  db.exec('CREATE TABLE IF NOT EXISTS core_milestones (scope TEXT PRIMARY KEY, revision TEXT NOT NULL, first_hash TEXT NOT NULL)');
+}
+
+function milestoneHash(key: string, value: string) {
+  return createHash('sha256').update(key).update('\0').update(value).digest('hex');
+}
+
+// Keep only a fingerprint. Removing the milestone, changing its date or editing
+// MEMORY.md outside Clab breaks the link. Never replay an earlier draft.
+function updateMilestone(key: string, current: { revision: string; core: string }, text: string, revision: string) {
+  const prior = db.prepare('SELECT first_hash FROM core_milestones WHERE scope=? AND revision=?').get(key, current.revision);
+  const next = releaseMilestones(text);
+  const previous = releaseMilestones(current.core);
+  const hash = previous.first && !previous.ambiguous ? milestoneHash(key, previous.first) : prior?.first_hash;
+  const first = next.first ?? [...next.headings].find(id => milestoneHash(key, id) === hash);
+  if (first && !next.ambiguous) {
+    db.prepare('INSERT OR REPLACE INTO core_milestones(scope,revision,first_hash) VALUES (?,?,?)')
+      .run(key, revision, milestoneHash(key, first));
+  } else {
+    db.prepare('DELETE FROM core_milestones WHERE scope=?').run(key);
+  }
+}
+
+function projectContext(cwd: string) {
+  const { core, revision } = readCoreSnapshot(cwd);
+  const scoped = truncateToBudget(core, CORE_MEMORY_BUDGET);
+  const key = coreKey(projectScope(cwd));
+  const saved = db.prepare('SELECT first_hash FROM core_milestones WHERE scope=? AND revision=?').get(key, revision);
+  if (!saved || scoped.truncated) return scoped;
+  const { first, headings, ambiguous } = releaseMilestones(scoped.text);
+  if (first || ambiguous) return scoped;
+  const milestone = [...headings].find(id => milestoneHash(key, id) === saved.first_hash);
+  if (!milestone) return scoped;
+  const text = scoped.text + '\n\n项目进度沿革（历史记录）：首批记录的版本为 ' + milestone + '。';
+  return estimateTokens(text) <= CORE_MEMORY_BUDGET ? { text, truncated: false } : scoped;
+}
+
+export function readCoreSnapshot(cwd?: string | null) {
+  ensureRevisions();
+  const key = coreKey(projectScope(cwd));
+  const row = db.prepare('SELECT seq, updated_at FROM core_revisions WHERE scope = ?').get(key);
+  const core = readCoreMemory(cwd);
+  const digest = createHash('sha256').update(key).update('\0').update(core).digest('hex');
+  return { core, revision: String(row?.seq ?? 0) + '-' + digest, updatedAt: row?.updated_at ?? null };
+}
+
+function persistCore(text: string, cwd?: string | null): WriteResult {
   const scope = projectScope(cwd);
   if (scope) {
     const r = writeFile(scope.corePath, text, CORE_MEMORY_BUDGET);
@@ -644,7 +730,8 @@ export function assembleMemoryContext(
   if (cached && cached.stamp === stampOf()) return cached.text;
 
   ensureDirs();
-  const core = truncateToBudget(readCoreMemory(), CORE_MEMORY_BUDGET);
+  const scoped = scope ? projectContext(opts.cwd!) : null;
+  const core = truncateToBudget(scopeCore(readCoreMemory(), scoped?.text ?? ''), CORE_MEMORY_BUDGET);
   const parts: string[] = [];
   if (core.text.trim()) parts.push('## 用户长期记忆（跨项目生效，只读，来自 Clab 记忆层）', '', core.text);
   if (includeUser) {
@@ -658,17 +745,8 @@ export function assembleMemoryContext(
   // ⚠️ 必须先判 scope 再读。`readCoreMemory(undefined)` 读到的是**全局**
   // 记忆，直接传下去会把全局内容当成项目内容再注入一遍（标题还是
   // 「当前项目记忆」）。这条是写验证脚本时抓出来的。
-  if (scope) {
-    const projectCore = readCoreMemory(opts.cwd);
-    if (projectCore.trim()) {
-      const scoped = truncateToBudget(projectCore, CORE_MEMORY_BUDGET);
-      parts.push(
-        '',
-        '## 当前项目记忆（只作用于当前工作目录，优先级高于上面的通用记忆）',
-        '',
-        scoped.text
-      );
-    }
+  if (scoped?.text.trim()) {
+    parts.push('', '## 当前项目记忆（只作用于当前工作目录，优先级高于上面的通用记忆）', '', scoped.text);
   }
 
   const text = parts.join('\n').trimStart();

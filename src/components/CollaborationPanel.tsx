@@ -143,10 +143,10 @@ const INCOMING_TASK_STATE: Partial<Record<number, string>> = {
 };
 
 const PERMISSION_MODES = [
-  { value: 'default', labelKey: 'settings.collab.permissionAsk' },
-  { value: 'acceptEdits', labelKey: 'settings.collab.permissionEdit' },
-  { value: 'plan', labelKey: 'settings.collab.permissionPlan' },
-  { value: 'bypassPermissions', labelKey: 'settings.collab.permissionBypass' },
+  { value: 'default', labelKey: 'chat.permission.default' },
+  { value: 'acceptEdits', labelKey: 'chat.permission.acceptEdits' },
+  { value: 'plan', labelKey: 'chat.permission.plan' },
+  { value: 'bypassPermissions', labelKey: 'chat.permission.bypass' },
 ] as const;
 
 function Field({

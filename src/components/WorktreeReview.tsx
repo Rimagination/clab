@@ -182,7 +182,7 @@ export function WorktreeReview({ owner, id, agentName, running = false, latestMe
         {changes.truncated && <p>部分差异已截断，可打开工作树查看完整改动。</p>}
         {selected.status === 'ready' && <>
           {!!changes.stagedFiles.length && <div className="space-y-2">
-            <label className="block text-caption">提交信息
+            <label className="block text-secondary">提交信息
               <input className="tc-input mt-1 block w-full px-2 py-1" value={message} maxLength={256}
                 onChange={event => setMessage(event.currentTarget.value)} />
             </label>
@@ -220,13 +220,13 @@ export function WorktreeReview({ owner, id, agentName, running = false, latestMe
       onCancel={() => { if (!busy) { setError(''); setPullRequest(undefined); } }} onConfirm={() => void act('pr')}>
       <div className="space-y-3">
         <p className="text-caption">推送已提交的改动到 {changes?.github?.repository}，并从 {selected?.branch} 创建 PR。</p>
-        <label className="block text-caption">目标分支<input className="tc-input mt-1 block w-full px-2 py-1" value={pullRequest.base}
+        <label className="block text-secondary">目标分支<input className="tc-input mt-1 block w-full px-2 py-1" value={pullRequest.base}
           onChange={event => setPullRequest({ ...pullRequest, base: event.currentTarget.value })} /></label>
-        <label className="block text-caption">PR 标题<input className="tc-input mt-1 block w-full px-2 py-1" value={pullRequest.title}
+        <label className="block text-secondary">PR 标题<input className="tc-input mt-1 block w-full px-2 py-1" value={pullRequest.title}
           onChange={event => setPullRequest({ ...pullRequest, title: event.currentTarget.value })} maxLength={256} /></label>
-        <label className="block text-caption">PR 说明<textarea className="tc-input mt-1 block w-full px-2 py-1" rows={5} value={pullRequest.body}
+        <label className="block text-secondary">PR 说明<textarea className="tc-input mt-1 block w-full px-2 py-1" rows={5} value={pullRequest.body}
           onChange={event => setPullRequest({ ...pullRequest, body: event.currentTarget.value })} /></label>
-        <label className="flex items-center gap-2 text-caption"><input type="checkbox" checked={pullRequest.draft}
+        <label className="flex items-center gap-2 text-secondary"><input type="checkbox" checked={pullRequest.draft}
           onChange={event => setPullRequest({ ...pullRequest, draft: event.currentTarget.checked })} />创建草稿 PR</label>
         {error && <p role="alert" className="text-[var(--td-text-color-error)]">{error}</p>}
       </div>

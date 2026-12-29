@@ -1,8 +1,10 @@
+import { SearchField } from '../SearchField';
+import { PageShell, PageScroll, PageBack, PageInner, PageTitle } from '../PageShell';
 import { EnumSelect } from '../EnumSelect';
-import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
-  ArrowDownToLine, ArrowLeft, ArrowUpRight, BookmarkCheck, BookMarked, ChevronRight,
-  CircleAlert, ClipboardCheck, FileText, Folder, ListFilter, Lock, Search, User, X,
+  ArrowDownToLine, ArrowUpRight, BookmarkCheck, BookMarked, ChevronRight,
+  CircleAlert, ClipboardCheck, FileText, Folder, ListFilter, Lock, Search, User,
 } from 'lucide-react';
 import { ASSISTANT_MEMORY_LIMIT, ASSISTANT_SESSION_ID } from '../../../shared/assistant-session';
 import { api } from '../../api';
@@ -117,22 +119,6 @@ function refreshMemory() {
   window.dispatchEvent(new Event(REFRESH));
 }
 
-function SearchField({ value, onChange, label, inputRef, maxLength }: {
-  value: string; onChange: (next: string) => void; label: string; inputRef?: RefObject<HTMLInputElement>; maxLength?: number;
-}) {
-  const fallbackRef = useRef<HTMLInputElement>(null);
-  const input = inputRef ?? fallbackRef;
-  return (
-    <div className="mem-search">
-      <Search size={16} aria-hidden="true" />
-      <input ref={input} aria-label={label} placeholder={label} value={value} maxLength={maxLength} onChange={e => onChange(e.target.value)} />
-      {value && <button type="button" className="mem-icon-button" aria-label={'清空' + label} onClick={() => {
-        onChange(''); input.current?.focus();
-      }}><X size={14} aria-hidden="true" /></button>}
-    </div>
-  );
-}
-
 function Loading({ label = '正在读取记忆' }: { label?: string }) {
   return <div className="mem-skeleton" role="status" aria-label={label}><span /><span /><span /></div>;
 }
@@ -161,7 +147,7 @@ function ProjectPicker({ directories, activeProject, onSelect, onClose }: {
   const matching = directories.filter(directory => directory.toLowerCase().replace(/\\/g, '/').includes(query));
   return <FeatureDialog title="查找项目" width={480} onClose={onClose} onOpened={() => searchInput.current?.focus()}>
     <div className="mem-project-picker">
-      <SearchField value={search} onChange={setSearch} label="搜索项目名或路径" inputRef={searchInput} />
+      <SearchField className="mem-search" value={search} onChange={setSearch} label="搜索项目名或路径" inputRef={searchInput} />
       <div className="mem-project-results">
         {matching.length ? matching.map(directory => <ProjectLink key={directory} directory={directory}
           active={directory === activeProject} onSelect={onSelect} showPath />)
@@ -247,29 +233,36 @@ export function MemoryDetail({ selection, onBack, onSelect, onOpenConversation, 
     user: '你希望 Clab 了解的背景和偏好。',
     local: '查看各 Agent 已保存在本机的记忆文件。',
   } as Record<string, string>)[selection];
-  const [drafts, setDrafts] = useState<Partial<Record<'core' | 'user', string>>>({});
-  const setDraft = (type: 'core' | 'user', text?: string) => setDrafts(current => ({ ...current, [type]: text }));
+  const [drafts, setDrafts] = useState<Partial<Record<'core' | 'user', MemoryDraft>>>({});
+  const setDraft = (type: 'core' | 'user', text?: MemoryDraft) => setDrafts(current => ({ ...current, [type]: text }));
 
   return (
-    <div className="mem-detail" data-memory-detail key={selection}>
-      <div className="mem-page">
-        {onBack && <button className="mem-back" type="button" onClick={onBack}><ArrowLeft size={16} aria-hidden="true" />记忆</button>}
-        <header className="mem-page-header">
-          <div className="mem-page-heading"><h1>{title}</h1><p title={project || undefined}>{desc}</p></div>
-          {!assistantOnly && (selection.startsWith('govern:') || project) && <CollectionActions project={project ?? undefined} />}
-        </header>
-        {selection === 'govern:conflicts' ? <ConflictList onOpenConversation={onOpenConversation} />
-          : assistantOnly || selection === 'govern:active' || selection === 'govern:candidate' ? (
-            <MemoryList status={selection === 'govern:candidate' ? 'candidate' : 'active'} assistantOnly={assistantOnly}
-              onOpenConversation={onOpenConversation} onOpenReview={assistantOnly ? undefined : () => onSelect('govern:candidate')} />
-          ) : project ? (
-            <ProjectMemory project={project} onOpenConversation={onOpenConversation} onOpenProjectHistory={onOpenProjectHistory} />
-          ) : selection === 'local' ? <LocalMemory />
-          : selection === 'core' || selection === 'user' ? (
-            <OwnMemory kind={selection} draft={drafts[selection]} onDraft={text => setDraft(selection, text)} />
-          ) : null}
-      </div>
-    </div>
+    <PageShell className="mem-detail" data-memory-detail key={selection}>
+      <PageScroll>
+        <PageInner className="mem-page">
+          <header className="mem-page-header">
+            <div className="mem-page-heading">
+              <div className="flex items-center gap-2">
+                {onBack && <PageBack label="记忆" onClick={onBack} />}
+                <PageTitle>{title}</PageTitle>
+              </div>
+              <p title={project || undefined}>{desc}</p>
+            </div>
+            {!assistantOnly && (selection.startsWith('govern:') || project) && <CollectionActions project={project ?? undefined} />}
+          </header>
+          {selection === 'govern:conflicts' ? <ConflictList onOpenConversation={onOpenConversation} />
+            : assistantOnly || selection === 'govern:active' || selection === 'govern:candidate' ? (
+              <MemoryList status={selection === 'govern:candidate' ? 'candidate' : 'active'} assistantOnly={assistantOnly}
+                onOpenConversation={onOpenConversation} onOpenReview={assistantOnly ? undefined : () => onSelect('govern:candidate')} />
+            ) : project ? (
+              <ProjectMemory project={project} onOpenConversation={onOpenConversation} onOpenProjectHistory={onOpenProjectHistory} />
+            ) : selection === 'local' ? <LocalMemory />
+            : selection === 'core' || selection === 'user' ? (
+              <OwnMemory kind={selection} draft={drafts[selection]} onDraft={text => setDraft(selection, text)} />
+            ) : null}
+        </PageInner>
+      </PageScroll>
+    </PageShell>
   );
 }
 
@@ -422,7 +415,7 @@ function MemoryList({ status, project, assistantOnly = false, onOpenConversation
   return (
     <section aria-label={candidate ? '待确认记忆' : '已保存记忆'} className="mem-collection">
       <div className="mem-toolbar">
-        <SearchField value={query} inputRef={inputRef} label={preview ? '输入提问，例如「这次请用英文回答」' : '搜索记忆内容'}
+        <SearchField className="mem-search" value={query} inputRef={inputRef} label={preview ? '输入提问，例如「这次请用英文回答」' : '搜索记忆内容'}
           maxLength={preview ? 1500 : undefined} onChange={value => { setQuery(value); clearSelection(); }} />
         {!preview && <EnumSelect label="记忆类型" size="compact" value={type} onChange={value => { setType(value); clearSelection(); }}
           options={[{ value: '', label: '全部类型', Icon: ListFilter },
@@ -462,7 +455,7 @@ function MemoryList({ status, project, assistantOnly = false, onOpenConversation
                         <span className="mem-claim">{memory.claim}</span>
                         {memory.preview && <span className="mem-note block">
                           {!memory.preview.effective ? '本次不带入' : memory.preview.effective === memory.claim
-                            ? '本次带入' : '本次只带入「' + memory.preview.effective + '」'} · {memory.preview.reason}
+                            ? '本次带入' : '本次只带入「' + memory.preview.effective + '」'}，{memory.preview.reason}
                         </span>}
                         <Meta memory={memory} />
                       </span>
@@ -616,8 +609,10 @@ function ConflictCard({ row, busy, onResolve, onOpenConversation }: {
   );
 }
 
-function OwnMemory({ kind, draft, onDraft }: { kind: 'core' | 'user'; draft?: string; onDraft: (text?: string) => void }) {
-  const source = useMemoryData<Partial<Record<'core' | 'user', string>>>('/api/memory', true);
+type MemoryDraft = { text: string; revision?: string };
+
+function OwnMemory({ kind, draft, onDraft }: { kind: 'core' | 'user'; draft?: MemoryDraft; onDraft: (value?: MemoryDraft) => void }) {
+  const source = useMemoryData<Partial<Record<'core' | 'user' | 'revision', string>>>('/api/memory', true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<string>();
   const [feedback, setFeedback] = useState<Feedback>();
@@ -631,9 +626,9 @@ function OwnMemory({ kind, draft, onDraft }: { kind: 'core' | 'user'; draft?: st
     setFeedback(undefined);
     try {
       const result = await readJson<{ core?: { overBudget?: boolean }; user?: { overBudget?: boolean } }>(
-        api.put('/api/memory', jsonBody({ [kind]: draft })), '保存失败，请重试。',
+        api.put('/api/memory', jsonBody({ [kind]: draft.text, expectedRevision: draft.revision })), '保存失败，请重试。',
       );
-      setSaved(draft);
+      setSaved(draft.text);
       onDraft(undefined);
       setFeedback({ text: result[kind]?.overBudget ? '已保存。内容较长，使用时可能只读取前面的部分。' : '已保存' });
       refreshMemory();
@@ -649,15 +644,15 @@ function OwnMemory({ kind, draft, onDraft }: { kind: 'core' | 'user'; draft?: st
     <section className="mem-document">
       {editing ? (
         <form onSubmit={e => { e.preventDefault(); void save(); }}>
-          <textarea autoFocus aria-label={name} value={draft} disabled={saving} onChange={e => onDraft(e.target.value)} />
+          <textarea autoFocus aria-label={name} value={draft.text} disabled={saving} onChange={e => onDraft({ ...draft, text: e.target.value })} />
           <div className="mem-actions">
-            <button className="tc-btn-brand" type="submit" disabled={saving || draft === text}>{saving ? '正在保存…' : '保存'}</button>
+            <button className="tc-btn-brand" type="submit" disabled={saving || draft.text === text}>{saving ? '正在保存…' : '保存'}</button>
             <button className="mem-text-button" type="button" disabled={saving} onClick={() => { onDraft(undefined); setFeedback(undefined); }}>取消</button>
           </div>
         </form>
       ) : (
         <>
-          <button className="tc-btn-secondary" type="button" onClick={() => { onDraft(text); setFeedback(undefined); }}>
+          <button className="tc-btn-secondary" type="button" onClick={() => { onDraft({ text, revision: kind === 'core' ? source.data?.revision : undefined }); setFeedback(undefined); }}>
             {text.trim() ? '编辑' : '添加内容'}
           </button>
           {text.trim() ? <pre>{text}</pre> : <p className="mem-note">这里还没有内容。</p>}
@@ -678,7 +673,7 @@ function LocalMemory() {
   if (!documents.length) return <DetailEmptyState message="暂无本机记忆" description="Agent 在本机保存的记忆文件会出现在这里。" />;
   return (
     <section>
-      {documents.length > 3 && <div className="mem-toolbar"><SearchField value={query} onChange={setQuery} label="查找 Agent 或文件" /></div>}
+      {documents.length > 3 && <div className="mem-toolbar"><SearchField className="mem-search" value={query} onChange={setQuery} label="查找 Agent 或文件" /></div>}
       {matching.length ? <LocalMemoryDocuments documents={matching} />
         : <EmptyState compact icon={Search} title="没有匹配的文件" action="清除搜索" onAction={() => setQuery('')} />}
     </section>

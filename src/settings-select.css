@@ -430,13 +430,13 @@
   min-height: 32px !important;
   padding: 0 12px !important;
   border-radius: 6px !important;
-  font-size: 12px !important;
+  font-size: var(--text-secondary) !important;
   line-height: 18px !important;
   min-width: 0 !important;
 }
 
 .clab-refresh-login .t-button__text {
-  font-size: 12px !important;
+  font-size: var(--text-secondary) !important;
 }
 
 .clab-refresh-login .t-button__icon svg,

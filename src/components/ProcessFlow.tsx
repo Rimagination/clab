@@ -38,6 +38,8 @@ const VERB_KEY: Record<string, MessageKey> = {
   '查看': 'chat.trace.verb.view',
   '使用技能': 'chat.trace.verb.skill',
   '生成图像': 'chat.trace.verb.image',
+  '生成视频': 'chat.trace.verb.video',
+  '查询视频结果': 'chat.trace.verb.retrieve',
   '调用': 'chat.trace.verb.call',
 };
 

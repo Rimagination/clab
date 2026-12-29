@@ -74,6 +74,10 @@ try {
   open.accept({ type: 'tool_result', toolId: 'parent' });
   assert(!open.pending);
   const safe = checkpoint();
+  const initial = randomUUID();
+  safe.track.accept({type:'init',resumeToken:initial});
+  db.updateSession(safe.sessionId,{sdk_session_id:initial,sdk_thread_permission:'default'});
+  safe.track.accept({type:'text',content:'first reply'});
   checkpoint().controller.abort();
   checkpoint().track.accept({ type: 'tool', id: 'pending', name: 'Shell' });
   checkpoint().track.accept({ type: 'done' });
@@ -85,6 +89,7 @@ try {
   await resumeInterruptedTurns({ port, host });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].sessionId, safe.sessionId);
+  assert.equal(calls[0].resumeToken,initial);
   assert.equal(calls[0].requireNativeResume, true);
   assert.equal(calls[0].resumeToken, db.getSession(safe.sessionId).sdk_session_id);
   assert(!calls[0].prompt.includes('NEVER-REPEAT'));

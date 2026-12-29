@@ -215,6 +215,7 @@ export type AgentCapability =
   | 'write'     // 长文本写作
   | 'tools'     // 可读写文件 / 执行命令
   | 'image'     // 可生成图像
+  | 'video'     // 可生成视频
   | 'search';   // 可联网检索
 
 /**
@@ -279,6 +280,7 @@ const SKILL_META: Record<AgentCapability, { name: string; description: string }>
   write: { name: '写作', description: '撰写或编辑长短文本' },
   tools: { name: '工具操作', description: '使用 Agent 自身支持的工具完成任务' },
   image: { name: '图像生成', description: '根据提示生成图像' },
+  video: { name: '视频生成', description: '使用账号已开通的原生工具生成视频' },
   search: { name: '联网检索', description: '检索并综合在线信息' },
 };
 
@@ -449,6 +451,7 @@ export interface AgentDescriptor {
   authScopeName?: string;
   /** 此接入使用 API Key，即使 Agent 运行在本地 CLI 或 SDK 中。 */
   apiKeyOnly?: boolean;
+  apiAccess?: { customEndpoint: boolean };
   /**
    * 运行时请求打到哪些主机（不含协议）。
    *
@@ -517,6 +520,8 @@ export interface AgentStatus {
   /** 本地配置变化时刷新模型清单，不把凭据文件信息传入前端。 */
   catalogRevision?: number;
   availability: AgentAvailability;
+  /** 单聊和群聊分别配置时，单独报告群聊目标是否可用。 */
+  groupReady?: boolean;
   /** 是否在本机找到可执行文件 */
   installed: boolean;
   /** 可执行文件绝对路径 */
@@ -707,6 +712,7 @@ export interface ActiveSteering {
 }
 
 export interface SendContext {
+  mediaAction?: import('../../shared/media.js').MediaAction;
   steering?: ActiveSteering;
   /** Local only. Predictions never enter the agent message stream or transcript. */
   promptSuggestion?: import('../prompt-suggestions.js').SuggestionSource;
@@ -756,7 +762,10 @@ export interface SendContext {
   /** Only interactive chat opts into reusable runtimes. */
   chatKind?: 'group' | 'direct';
   /** Private checkpoint for a regular group reply. Fall back only before submission. */
-  groupMember?: { fullPrompt: string; fallbackId?: string; restoreDefault?: boolean };
+  groupMember?: { fullPrompt: string; detached?: boolean; fallbackId?: string; restoreDefault?: boolean };
+  /** Mutable route shared across adapter copies. Rebuild history lazily only when resume is impossible before submission. */
+  codexSync?: import('./codex-branch.js').CodexSync;
+  directSession?: { fullPrompt: () => string; fallbackId?: string; detached?: boolean; unconfirmed?: boolean };
   /** Current user message explicitly requests a text answer without tools. Not an authorization decision. */
   textOnlyRequest?: boolean;
   /** A one-shot model request for material-only review, with no tools or context injection. */
@@ -776,6 +785,8 @@ export interface SendContext {
   resumeToken?: string | null;
   /** Restart continuations must never silently start another session. */
   requireNativeResume?: boolean;
+  /** The imported native thread is the only authorized destination. */
+  localThread?: boolean;
   /** Derived only from the persisted local thread link, never from a request body. */
   antigravityDesktop?: boolean;
   /**
@@ -818,10 +829,30 @@ export interface SendContext {
   signal?: AbortSignal;
 }
 
+// Used only before a prompt has been submitted. A native delta must never
+// become the initial prompt of a replacement thread.
+export function withoutNativeSession(ctx: SendContext): SendContext {
+  const direct = ctx.directSession;
+  if (direct) direct.detached = true;
+  if (ctx.groupMember) ctx.groupMember.detached = true;
+  const prompt = direct?.fullPrompt() ?? ctx.groupMember?.fullPrompt ?? ctx.prompt;
+  return { ...ctx, resumeToken: null, codexSync: undefined, prompt };
+}
+
 // ============= Provider 接口 =============
 
+export type NativeHistoryEntry = {
+  id: string; cwd: string; title: string; updated: number; created?: number; replay?: boolean;
+};
+
 export interface AgentProvider {
+  /** Read-only discovery. An unknown handshake is never proof of resume support. */
+  canResumeLocal?(): boolean | undefined;
+  checkLocalResume?(id: string, cwd: string): Promise<boolean>;
+  historyIndex?(projects?: readonly string[]): AsyncIterable<NativeHistoryEntry>;
+  historyReplay?(id: string, cwd: string): Promise<Array<{ role: 'user' | 'assistant'; text: string }>>;
   readonly descriptor: AgentDescriptor;
+  contextWindow?(model?: string): number | undefined;
   /** 探测本机可用性。应快速返回，不发起真实 LLM 调用。 */
   probe(): Promise<AgentStatus>;
   /** 发起一次调用，返回统一事件流。 */
@@ -879,7 +910,7 @@ export function toAgentInfo(
         ...SKILL_META[capability],
         tags: [capability],
         inputModes: ['text/plain'],
-        outputModes: capability === 'image' ? ['text/plain', 'image/*'] : ['text/plain'],
+        outputModes: capability === 'image' || capability === 'video' ? ['text/plain', `${capability}/*`] : ['text/plain'],
       }));
   const candidates: Diagnostic[] = [];
   const canary = status.lastCanary;

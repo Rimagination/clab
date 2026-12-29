@@ -412,7 +412,7 @@ export function SharedProviderSettings({ targetId, onSaved, onLogin, initialSour
             <span>{t('service.managed')}</span>
             <span>{[item.contactModels && t('service.direct'), agentNames(used)].filter(Boolean).join(', ') || t('service.unused')}</span>
           </div>}
-          <div className="ms-info"><span>API Key</span><span>{t('service.noKey')}</span></div>
+          <div className="ms-info"><span>{t('service.apiKeyMethod')}</span><span>{t('service.noKey')}</span></div>
           {direct(item) && <div className="ms-info"><span>{t('service.directModels')}</span><span>{modelName(item)}</span></div>}
         </div>
         {direct(item) ? <p className="tc-hint">{t('service.directHint')}</p> : <>

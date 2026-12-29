@@ -1,0 +1,46 @@
+/* Data marks only. The first series follows the preset, while adjacent
+   series stay distinct. Keep UI chrome and semantic status tokens separate. */
+:root {
+  --tc-chart-slate: #486b89;
+  --tc-chart-jade: #248577;
+  --tc-chart-iris: #8561ad;
+  --tc-chart-clay: #b55e43;
+  --tc-chart-blue: #416fc0;
+  --tc-chart-rose: #ad537c;
+  --tc-chart-gold: #ad791e;
+  --tc-chart-other: #7a8592;
+
+  --tc-chart-1: var(--tc-chart-slate);
+  --tc-chart-2: var(--tc-chart-jade);
+  --tc-chart-3: var(--tc-chart-clay);
+  --tc-chart-4: var(--tc-chart-iris);
+  --tc-chart-5: var(--tc-chart-gold);
+  --tc-chart-6: var(--tc-chart-other);
+}
+:root.dark {
+  --tc-chart-slate: #93b6d4;
+  --tc-chart-jade: #5bc4ab;
+  --tc-chart-iris: #bb9ce8;
+  --tc-chart-clay: #e99a78;
+  --tc-chart-blue: #82acfa;
+  --tc-chart-rose: #df91b2;
+  --tc-chart-gold: #dfb25d;
+  --tc-chart-other: #9aa3ae;
+}
+:root[data-accent-preset='tsinghua'] {
+  --tc-chart-1: var(--tc-chart-iris);
+  --tc-chart-4: var(--tc-chart-blue);
+}
+:root[data-accent-preset='wechat'] {
+  --tc-chart-1: var(--tc-chart-jade);
+  --tc-chart-2: var(--tc-chart-blue);
+  --tc-chart-4: var(--tc-chart-iris);
+}
+:root[data-accent-preset='claude'] {
+  --tc-chart-1: var(--tc-chart-clay);
+  --tc-chart-3: var(--tc-chart-blue);
+}
+:root[data-accent-preset='ocean'] {
+  --tc-chart-1: var(--tc-chart-blue);
+  --tc-chart-4: var(--tc-chart-rose);
+}

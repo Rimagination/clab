@@ -61,7 +61,7 @@ import { TitleBar } from './components/TitleBar';
 import { CursorGlow } from './components/CursorGlow';
 import { ConversationList } from './components/ConversationList';
 import { chatFailureOf } from './utils/chatFailure';
-import { ScheduleDialog } from './components/ScheduleDialog';
+import { ScheduleManager } from './components/ScheduleDialog';
 import { ConversationActions, type ConversationMenuTarget, type ConversationMenuTrigger,
   type LocalConversation, type LocalConversationPatch } from './components/ConversationActions';
 import { HandoffDialog, type ForwardRecipient } from './components/HandoffDialog';
@@ -81,6 +81,7 @@ import { ClabCrabOutline } from './components/ClabCrabOutline';
 import { IdCard, Search } from 'lucide-react';
 import { AgentDetailPanel } from './components/AgentDetailPanel';
 import { ChatHeader } from './components/ChatHeader';
+import { ChatMeterButton } from './components/ChatMeterButton';
 import type { ComposerDraftExtras } from './components/ChatInput';
 import { discardDraftItems } from './draftStorage';
 import { LocalConversationComposer, useLocalContinuation } from './components/library/LocalConversationComposer';
@@ -304,11 +305,11 @@ function AppContent() {
     const params = new URLSearchParams({ agent: agentId });
     if (section) params.set('setup', section);
     if (viewLocation.pathname === '/contacts' && viewLocation.search === `?${params}`) return;
-    const contactsListIndex = location.pathname === '/contacts' && !detailAgentId
+    const contactsListIndex = (location.pathname === '/contacts' && !detailAgentId) || chatArchiveKey
       ? window.history.state?.idx
       : location.state?.contactsListIndex;
     navigate(`/contacts?${params}`, { state: { contactsListIndex, draftId } });
-  }, [navigate, detailAgentId, location, viewLocation.pathname, viewLocation.search]);
+  }, [navigate, detailAgentId, location, viewLocation.pathname, viewLocation.search, chatArchiveKey]);
   const closeAgentDetail = useCallback(() => {
     const from = location.state?.contactsListIndex;
     const current = window.history.state?.idx;
@@ -2365,7 +2366,7 @@ function AppContent() {
     if (writable.kind !== 'group') {
       quickCommands.push('workspace');
       if (createWorktree) quickCommands.push('worktree');
-      if (writable.messages.length && writable.id !== ASSISTANT_SESSION_ID) quickCommands.push('branch');
+      if (writable.messages.length) quickCommands.push('branch');
     }
   }
   quickCommands.push('settings');
@@ -2467,6 +2468,9 @@ function AppContent() {
   }, [currentSessionId, viewLocation.pathname]);
 
   const detailsAction = writable && !detailAgent && (
+    <>
+    <ChatMeterButton key={'meter:' + writable.id} session={writable} getAgent={registry.getAgent}
+      busy={activeSessionIds.includes(writable.id)} runs={activeRuns.filter(run => run.sessionId === writable.id)} />
     <ConversationDetailsButton key={writable.id} session={writable} childHub={childHub}
       onGit={() => { setRequestedReview(undefined); setGitTarget(writable.id); void openWorkspace(); }}
       onSchedules={() => setScheduleTarget({ id: writable.id, title: writable.title, kind: writable.kind ?? 'direct' })}
@@ -2476,6 +2480,7 @@ function AppContent() {
         navigate({ pathname: '/chat/' + encodeURIComponent(writable.id), search: location.search,
           hash: '#msg-' + encodeURIComponent(id) }, { replace: true });
       }} />
+    </>
   );
   const renderChatHeader = (assistantTools?: ReactNode) => currentSession && currentSession.kind !== 'group' && (
     <ChatHeader assistantTools={assistantTools} detailsAction={detailsAction}
@@ -2784,7 +2789,9 @@ function AppContent() {
                         onOpenPaper={isKnowledgeSearch ? id => openKnowledgeResult(`paper:${id}`) : undefined}
                       />
                       {local.choice && !linkedChat && <LocalConversationComposer
-                        choice={local.choice} agents={registry.agents}
+                        choice={local.choice} agents={registry.agents} onPlan={plan => local.change({ plan })}
+                        hidden={registry.hiddenAgents.some(item => item.id === local.choice?.agentId)}
+                        restore={handleShowBuiltinAgent}
                         select={agentId => { setSelectedModel(''); local.change({ agentId }); }}
                         onSetup={openAgentDetail} onOpen={openLocalChat}
                         models={activeModels} selectedModel={selectedModel} modelSource={activeModelSource}
@@ -2916,7 +2923,7 @@ function AppContent() {
                       <GuestNotice sessionId={currentSession.id} />
                       {currentSession.id === ASSISTANT_SESSION_ID
                         ? <AssistantTaskTree upsertGroupMessage={upsertGroupMessage} openRequest={taskRequest} onLibrary={handleSelectChatArchive}
-                            revision={currentSession.messages.length} onDraft={text => insertQuote(ASSISTANT_SESSION_ID, text)}
+                            messages={currentSession.messages} onDraft={text => insertQuote(ASSISTANT_SESSION_ID, text)}
                             renderHeader={renderChatHeader} inbox={workInbox} onInbox={() => navigate('/attention')}
                             onOpenSession={openWorkSession} onRefresh={fetchSessions} refreshMessages={loadSessionMessages} />
                         : renderChatHeader()}
@@ -3123,11 +3130,8 @@ function AppContent() {
               窗口按钮和拖动区仍然可用 —— 全屏 fixed 会把它们盖住。
             · 遮罩点击 = 关闭（次要出口），右上角 × 是主出口（Esc 也行）。
             · 尺寸用 min() 夹住：窗口再大也不会把弹窗撑成第二块全屏页面。 */}
-        {scheduleTarget && <ScheduleDialog open session={scheduleTarget !== 'all' && scheduleTarget.kind === 'direct' ? scheduleTarget : null}
-          onOpenSession={openWorkSession}
-          group={scheduleTarget !== 'all' && scheduleTarget.kind === 'group' ? scheduleTarget : undefined}
-          sessions={sessions.filter(session => !session.isLocal && !session.archivedAt)}
-          onClose={() => setScheduleTarget(null)} />}
+        {scheduleTarget && <ScheduleManager sessions={sessions} onOpenSession={openWorkSession}
+          scope={scheduleTarget} onClose={() => setScheduleTarget(null)} />}
         {isSettingsPage && (
           <div
             className="absolute inset-0 z-40 flex items-center justify-center p-3 sm:p-6"
@@ -3175,7 +3179,8 @@ function AppContent() {
               <SettingsPage
                 sessions={sessions}
                 archivedChats={renderConversationList(true)}
-                onSchedules={() => { handleCloseSettings(); setScheduleTarget('all'); }}
+                scheduleSettings={<ScheduleManager sessions={sessions} onOpenSession={openWorkSession}
+                  scope="settings" onClose={handleCloseSettings} />}
                 registeredAgents={registry.agents}
                 hiddenAgents={registry.hiddenAgents}
                 onViewAgent={openAgentDetail}
