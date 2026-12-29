@@ -13,6 +13,34 @@
     "retired": "脚本自述已退役，被测 UI 已不存在，保留仅作历史记录。"
   },
   "entries": {
+    "verify:first-task": {
+      "category": "needs-built-app",
+      "reason": "首次任务引导需要本机浏览器和已构建的前端，在隔离环境里测试。"
+    },
+    "verify:p1": {
+      "category": "composite",
+      "reason": "手动组合任务看板、助理、附件交接、移动端和工作树等专项检查。"
+    },
+    "verify:task-board": {
+      "category": "needs-built-app",
+      "reason": "看板命令含界面检查，使用构建产物和本机浏览器，已由 verify:p1 调用。"
+    },
+    "verify:conversation-tools": {
+      "category": "needs-built-app",
+      "reason": "会话工具检查需要在本地启动临时服务，并用浏览器验证操作。"
+    },
+    "verify:workspace-quote": {
+      "category": "needs-built-app",
+      "reason": "需构建前端，在浏览器中验证工作区引用及输入框交互。"
+    },
+    "verify:phone-recovery": {
+      "category": "needs-built-app",
+      "reason": "手机端恢复检查使用实际浏览器和隔离的本地连接环境。"
+    },
+    "verify:native-followup": {
+      "category": "needs-built-app",
+      "reason": "本机会话续聊专项检查依赖浏览器、临时用户目录与模拟终端。"
+    },
     "verify:group-browser": {
       "category": "needs-built-app",
       "reason": "需构建前端和 Electron 主进程，在隔离桌面窗口验证群聊内置浏览器、会话切换和元素反馈。"
