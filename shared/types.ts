@@ -36,6 +36,13 @@ export interface ToolWhitelistSupport {
  * 声明它而不是默默忽略，是因为「忽略」会让用户以为约束已生效。
  * 具体数值由 `server/agents/permissions.ts` 维护，且每条都要有实测依据。
  */
+/**
+ * 会话切换权限对正在执行的一轮的作用。
+ * live = 后续工具调用立即按新权限处理，turn = 下一条消息起生效，
+ * fixed = 本轮权限由流程规定（如只读评审），不跟随会话。
+ */
+export type RunPermissionScope = 'live' | 'turn' | 'fixed';
+
 export interface PermissionSupport {
   /** 具备实际执行路径的模式，其他显式模式在调用前拦截。 */
   enforced: PermissionMode[];

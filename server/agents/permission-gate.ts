@@ -5,7 +5,7 @@
  *
  * 完整的权限管道一般是**四层**：
  *   ① 规则匹配 → ② Bash 分类器（22+ 类危险操作）→ ③ transcript 分类器 → ④ 独立模型判定
- * 这里做 ①②③ —— ③ 是「路径是否越出工作区」，纯几何判断，不需要模型。
+ * 这里做 ①②③ —— ③ 是「路径是否越出工作区、是否是凭据文件」，不需要模型。
  * 唯独 ④（再调一次模型做裁决）没做：它要多花一次 token 与一次延迟，
  * 而前两层已经能挡住绝大多数事故。**没做的就是没做**，这一点在 UI 上如实标注，
  * 不要让人以为有四层。
@@ -20,6 +20,10 @@
  * 3. **分级而不是二值**：`risky` 仍然要人审批（照常弹窗），`dangerous` 直接拒。
  *    全变成「直接拒」会把 `git push` 这种日常操作也堵死。
  */
+
+import type { PermissionGate } from '../../shared/permissions.js';
+import { commandOf, inspectFileUse, isWithin, resolvePath, type FileAccess, type FileTarget } from './file-access.js';
+import type { PermissionMode } from './types.js';
 
 /** 风险分级。safe = 不用管；risky = 照常找人确认；dangerous = 直接拒。 */
 export type RiskLevel = 'safe' | 'risky' | 'dangerous';
@@ -114,8 +118,18 @@ export interface PermissionRule {
   note?: string;
 }
 
+/** 需要用户就文件范围单独表态的调用。工具级的规则与授权都不能代答。 */
+export interface FileAsk {
+  /** outside = 工作目录外的文件；credential = 凭据文件，每次都要确认 */
+  kind: PermissionGate;
+  access: FileAccess;
+  targets: readonly FileTarget[];
+}
+
 export interface ToolVerdict {
-  decision: 'allow' | 'deny';
+  /** ask = 不能自动放行，要按 `files` 问用户 */
+  decision: 'allow' | 'deny' | 'ask';
+  files?: FileAsk;
   risk: RiskLevel;
   rule?: string;
   reason?: string;
@@ -126,6 +140,8 @@ export interface ToolVerdict {
    * （它是用来在弹窗上解释「凭什么问这一句」的），两者语义不同。
    */
   auto?: boolean;
+  /** 只读取用户在本会话发过的附件：发送即同意，不再弹窗 */
+  attachment?: boolean;
 }
 
 export interface ToolCallContext {
@@ -134,6 +150,14 @@ export interface ToolCallContext {
   /** 当前工作目录，用于判断路径是否越界 */
   cwd?: string;
   rules?: readonly PermissionRule[];
+  /** 当前实际生效的权限档。缺省按默认模式，从严处理 */
+  mode?: PermissionMode;
+  /** 协议明确给出的操作类型（ACP 的 kind）。缺省按工具名推断 */
+  access?: FileAccess;
+  /** 客户端在参数之外上报的路径（ACP 的 locations） */
+  locations?: readonly string[];
+  /** 用户在本会话里发过的附件，只免除读取时的目录确认 */
+  attachments?: () => readonly string[];
 }
 
 function toolMatches(pattern: string, toolName: string): boolean {
@@ -154,59 +178,14 @@ function pathsOf(input: Record<string, unknown> | undefined): string[] {
   return out;
 }
 
-/**
- * 路径是否越出工作区。
- *
- * 判据是**归一化后的绝对路径**不以 cwd 开头 —— 这样 `../../etc/passwd`、
- * `$HOME/x`、绝对路径 `/c/Windows/...` 都会被抓住，而 `./src/a.ts` 与
- * `src/../src/a.ts` 这类等价写法不会误报。
- *
- * 两个细节（都来自实测漏判）：
- *   1. **必须解析 `..` 段**：只折叠 `/./` 的话，`C:/work/clab/../../etc`
- *      字符串上仍以 `C:/work/clab` 开头，字符串前缀判断会放行它。
- *   2. **边界要按目录比**：`p === base` 才算「就在工作区里」，
- *      `p.startsWith(base)` 不够 —— `C:/work/clabfoo` 会被当成子目录。
- */
+/** 第一个不在工作目录内的路径。没给工作目录时不做判断。 */
 export function escapesCwd(paths: readonly string[], cwd: string | undefined): string | null {
   if (!cwd) return null;
-  const base = normalize(cwd);
-  if (!base) return null;
-  const isInside = (p: string) => p === base || p.startsWith(base.endsWith('/') ? base : `${base}/`);
-  for (const raw of paths) {
-    const p = normalize(raw);
-    if (!p) continue;
-    // 相对路径：解析成绝对再比
-    if (!/^[a-z]:[\\/]|^\//i.test(p)) {
-      const abs = normalize(base.replace(/\/+$/, '') + '/' + raw.replace(/^\.\//, ''));
-      if (isInside(abs)) continue;
-      return raw;
-    }
-    if (!isInside(p)) return raw;
-  }
-  return null;
+  const root = resolvePath(cwd);
+  return paths.find(raw => raw.trim() && !isWithin(resolvePath(raw, cwd), root)) ?? null;
 }
 
-function normalize(p: string): string {
-  const raw = p
-    .replace(/\$HOME|~/g, '')
-    .replace(/\\/g, '/')
-    .replace(/\/+/g, '/')
-    .toLowerCase()
-    .trim();
-  if (!raw) return '';
-  const segs = raw.split('/');
-  const isAbs = segs[0] === ''; // Unix 绝对路径：开头的空段必须留住
-  const out: string[] = isAbs ? [''] : [];
-  for (const seg of segs) {
-    if (seg === '.' || seg === '') continue;
-    if (seg === '..') {
-      out.pop();
-      continue;
-    }
-    out.push(seg);
-  }
-  return out.join('/');
-}
+const ACCESS_LABEL: Record<FileAccess, string> = { read: '读取', write: '修改', run: '命令访问', other: '访问' };
 
 /**
  * 三层门禁（规则 → 分类器 → 路径越界）合成一次工具调用的裁决。
@@ -218,7 +197,8 @@ function normalize(p: string): string {
  * 现在的顺序：
  *   ① 用户 deny 规则 → 命中即拒（deny 优先于 allow）
  *   ② 内置分类器 dangerous 一档 → 命中即拒，**用户 allow 规则也压不动**
- *   ③ 路径越界 → 同上，dangerous 一视同仁
+ *   ③ 文件范围 → 完全访问不检查。其他模式下，凭据文件和工作目录外的
+ *      文件都要问用户，**用户 allow 规则也不能代答**
  *   ④ 用户 allow 规则 → 到这一步已经没有高危嫌疑了，可以跳过弹窗
  *   ⑤ 分类器 risky 一档 → 放行，但要人确认
  *
@@ -250,7 +230,7 @@ export function evaluateToolCall(ctx: ToolCallContext): ToolVerdict {
   // ---- ② Bash 分类器 ----
   let riskyVerdict: BashVerdict | undefined;
   if (ctx.toolName === 'Bash' || ctx.toolName === 'Terminal') {
-    const v = classifyBashCommand(String(input.command ?? ''));
+    const v = classifyBashCommand(commandOf(input));
     if (v.risk === 'dangerous') {
       return { decision: 'deny', risk: 'dangerous', rule: v.rule, reason: v.reason };
     }
@@ -259,15 +239,27 @@ export function evaluateToolCall(ctx: ToolCallContext): ToolVerdict {
     if (v.risk === 'risky') riskyVerdict = v;
   }
 
-  // ---- ③ 路径越界 ----
-  const escaped = escapesCwd(pathsOf(input), ctx.cwd);
-  if (escaped) {
-    return {
-      decision: 'deny',
-      risk: 'dangerous',
-      rule: '路径越出工作区',
-      reason: `目标「${escaped}」不在当前工作目录内，已拦截。`,
-    };
+  // ---- ③ 文件范围 ----
+  if (ctx.mode !== 'bypassPermissions') {
+    const use = inspectFileUse({ ...ctx, input });
+    if (ctx.mode === 'plan' && use.access === 'write') {
+      return { decision: 'deny', risk: 'risky', rule: '只读模式', reason: '当前会话为只读，不能修改文件。' };
+    }
+    if (use.credential !== undefined) {
+      return {
+        decision: 'ask', risk: 'risky', rule: '凭据文件',
+        reason: `「${use.credential}」可能包含密钥或登录凭据，每次访问都需要确认。`,
+        files: { kind: 'credential', access: use.access, targets: [] },
+      };
+    }
+    if (use.outside.length) {
+      return {
+        decision: 'ask', risk: 'risky', rule: `${ACCESS_LABEL[use.access]}工作目录外的文件`,
+        reason: `「${use.outside[0].raw}」不在当前工作目录内。`,
+        files: { kind: 'outside', access: use.access, targets: use.outside },
+      };
+    }
+    if (use.attached) return { decision: 'allow', risk: 'safe', rule: '本会话附件', auto: true, attachment: true };
   }
 
   // ---- ④ 用户 allow 规则：到这里已无高危嫌疑，可以免弹窗 ----

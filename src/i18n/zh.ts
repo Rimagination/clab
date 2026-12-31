@@ -570,6 +570,8 @@ export const zh = {
   'permission.action.agent': '永久允许',
   'permission.queue.more': '还有 {n} 条待授权，答复后依次处理',
   'permission.list.waiting': '等待授权：{detail}',
+  'permission.gate.credential': '文件中可能有密钥或登录凭据，每次访问都需要确认。',
+  'permission.gate.outside': '文件不在当前工作目录内。「本会话允许」只对同一目录的同类操作有效，命令只对同一条有效，切换权限后失效。',
   'permission.scope.title': '选择授权范围，点一次即生效：',
   'permission.scope.agentHint': '仅对该 Agent 的这个工具跨会话生效。可在「设置 → 权限与审批 → 持久授权」撤销。高危操作仍会被拦截。',
 
@@ -2511,9 +2513,11 @@ export const zh = {
   'chat.permission.acceptEdits': '自动编辑',
   'chat.permission.acceptEditsDesc': '自动允许文件编辑操作',
   'chat.permission.bypass': '完全访问',
-  'chat.permission.bypassDesc': '自动批准本轮允许的操作，包括可能有危险的命令。场景限制和禁止规则仍然生效',
+  'chat.permission.bypassDesc': '可读写工作目录外的文件和凭据文件，自动批准本轮允许的操作，包括可能有危险的命令。场景限制和禁止规则仍然生效',
   'chat.permission.default': '默认模式',
   'chat.permission.liveChange': '本轮后续审批已按新权限处理，已弹出的请求仍需确认。',
+  'chat.permission.pending': '本轮仍为「{current}」，下一条消息起为「{next}」。',
+  'chat.permission.pendingGroup': '{names} 本轮仍为「{current}」，下一条消息起为「{next}」。',
   'chat.permission.saveFailed': '权限未保存，已恢复原设置。',
   'chat.permission.defaultDesc': '使用客户端默认的审批策略',
   'chat.permission.plan': '只读',
@@ -2990,7 +2994,7 @@ export const zh = {
   // T3-1：拆组后的组一标题
   'settings.permission.groupRules': '自定义规则',
   // T3-2：机制说明缩成 1 行 intro，deny/scope 全文收进 ⓘ（T3-3 同步改分区名引用）
-  'settings.permission.intro': '所有权限模式均拦截高危命令。自定义规则仅适用于其他操作。',
+  'settings.permission.intro': '所有权限模式均拦截高危命令。除完全访问外，访问工作目录外的文件和凭据文件需要确认。',
   'settings.permission.introDetail': 'Clab 只审批 WorkBuddy、Claude Code 和 ACP 客户端上报的操作，其余由客户端管理。ACP 命令、编辑、读取依次匹配 Bash、Edit、Read。禁止规则和高危拦截优先。',
   'settings.permission.empty': '暂无自定义规则。系统按内置规则评估操作，对需要审批的操作逐次请求确认。',
   'settings.permission.footerNote': '规则文件：data/permission-rules.json，最多 50 条',

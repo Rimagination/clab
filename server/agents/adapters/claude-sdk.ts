@@ -95,7 +95,7 @@ import { withMemoryContext } from '../../memory.js';
 import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
 import { SDK_PERMISSION_OPTIONS } from '../../../shared/permissions.js';
-import { createCanUseToolBridge, SessionApprovals } from './sdkApproval.js';
+import { ASK_HOST, createCanUseToolBridge, hostApprovedMode, needsHostApproval, SessionApprovals } from './sdkApproval.js';
 import {
   createStreamTextState,
   isDuplicateWholeMessage,
@@ -173,8 +173,10 @@ interface ClaudeWarmEntry {
 class ClaudeSteering {
   private pending: string[] = [];
   private channel?: SendContext['steering'];
-  bind(channel: SendContext['steering']) {
-    this.channel = channel;
+  private turn?: SendContext;
+  bind(turn: SendContext) {
+    this.turn = turn;
+    const channel = this.channel = turn.steering;
     if (channel) channel.submit = async text => { this.pending.push(text); };
   }
   close() {
@@ -184,6 +186,8 @@ class ClaudeSteering {
     return '用户刚刚在本轮补充了要求，请按新要求接着处理，保留已有权限限制。\n' + this.pending.splice(0).join('\n\n');
   }
   readonly hooks: ClaudeOptions['hooks'] = {
+    PreToolUse: [{ hooks: [async input => input.hook_event_name === 'PreToolUse' && this.turn &&
+      needsHostApproval(this.turn, input.tool_name, input.tool_input) ? ASK_HOST : {}] }],
     PostToolUse: [{ hooks: [async input => {
       if (input.agent_id || !this.pending.length) return {};
       return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: this.take() } };
@@ -260,25 +264,6 @@ function claudeKeyStatus(): Pick<AgentStatus, 'availability' | 'message' | 'stat
   return (configured.ANTHROPIC_API_KEY?.trim() || (configured.ANTHROPIC_BASE_URL && configured.ANTHROPIC_AUTH_TOKEN?.trim()))
     ? { availability: 'ready', message: '已配置 Claude API 密钥（未校验）', statusSummary: '已配置 Claude API 密钥', statusDetail: '未校验' }
     : { availability: 'needs-auth', message: CLAUDE_KEY_REQUIRED };
-}
-
-/** 权限模式 → Claude SDK 的 `PermissionMode` */
-function claudePermissionMode(ctx: SendContext): {
-  permissionMode: 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
-  allowDangerouslySkipPermissions?: boolean;
-} {
-  switch (ctx.permissionMode) {
-    case 'plan':
-      return { permissionMode: 'plan' };
-    case 'acceptEdits':
-      return { permissionMode: 'acceptEdits' };
-    case 'bypassPermissions':
-      // SDK 要求 bypass 必须显式确认，否则直接拒绝启动；
-      // 这里的「确认」不是绕过门禁：canUseTool 里高危检查仍在 bypass 之前
-      return { permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true };
-    default:
-      return { permissionMode: 'default' };
-  }
 }
 
 export class ClaudeSdkAdapter implements AgentProvider {
@@ -565,13 +550,13 @@ export class ClaudeSdkAdapter implements AgentProvider {
             warmController = warmEntry.controller;
             claimed = warmEntry;
             steering = warmEntry.steering;
-            steering.bind(ctx.steering);
+            steering.bind(ctx);
             q = spare.query(ctx.prompt);
           }
         }
 
         if (!q) {
-          steering.bind(ctx.steering);
+          steering.bind(ctx);
           q = sdk.query({
             prompt: ctx.prompt,
             options: this.claudeOptions(ctx, extraPrompt, binary, configured, controller, canUseTool, steering, data => {
@@ -835,7 +820,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
       nativeEffort('claude', ctx.reasoningEffort) || '',
       ctx.resumeToken || '',
       ctx.chatKind === 'group' && !ctx.groupMember ? 'temporary' : '',
-      ctx.permissionMode || 'default',
+      hostApprovedMode(ctx.permissionMode),
       ...(ctx.historySearchTool ? ['history'] : []),
       ...(ctx.clabTools ? ['clab'] : []),
       ...(wantsSuggestions(ctx) ? ['promptSuggestions'] : []),
@@ -874,7 +859,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
       effort: nativeEffort('claude', ctx.reasoningEffort),
       ...(ctx.resumeToken ? { resume: ctx.resumeToken } : {}),
       ...(ctx.chatKind === 'group' && !ctx.groupMember && !ctx.resumeToken ? { persistSession: false } : {}),
-      ...claudePermissionMode(ctx),
+      permissionMode: hostApprovedMode(ctx.permissionMode),
       ...(binary ? { pathToClaudeCodeExecutable: binary } : {}),
       abortController,
       canUseTool,

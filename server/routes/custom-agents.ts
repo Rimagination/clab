@@ -880,7 +880,9 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
       unverified,
       provenance:
         list.length > 0
-          ? (definition?.http && definition.models?.length
+          ? agentId === 'claude'
+            ? agentModelsProvenance('本机 Claude Code', '由当前登录的客户端上报，实际权限以调用结果为准')
+            : (definition?.http && definition.models?.length
               ? agentModelsProvenance(
                   definition.descriptor.install?.url ?? "Clab 模型配置",
                   "预设模型，账号可用范围由服务方决定"

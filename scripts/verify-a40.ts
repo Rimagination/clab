@@ -121,7 +121,9 @@ ok(g.escapesCwd(['anything'], undefined) === null, '没给 cwd 时不做判断�
 ok(g.escapesCwd(['ls -la'], CWD) === null, 'command 内容不是路径时不误判');
 {
   const v = g.evaluateToolCall({ toolName: 'Write', input: { file_path: '../../etc/passwd' }, cwd: CWD });
-  ok(v.decision === 'deny' && v.risk === 'dangerous', 'Write 越界路径整体判拒', v.rule ?? '');
+  ok(v.decision === 'ask' && v.files?.kind === 'outside', 'Write 越界路径要询问用户', v.rule ?? '');
+  const full = g.evaluateToolCall({ toolName: 'Write', input: { file_path: '../../etc/passwd' }, cwd: CWD, mode: 'bypassPermissions' });
+  ok(full.decision === 'allow', '完全访问不按目录拦截', full.rule ?? '');
 }
 
 // ── [4] evaluateToolCall：dangerous 压过 allow（本轮修的真实漏洞）────────
@@ -131,7 +133,7 @@ const v1 = g.evaluateToolCall({ toolName: 'Bash', input: { command: 'rm -rf /' }
 ok(v1.decision === 'deny', '「允许 Bash」也拦不住 rm -rf /', v1.rule ?? '');
 {
   const v2 = g.evaluateToolCall({ toolName: 'Write', input: { file_path: 'C:/Windows/x' }, cwd: CWD, rules: [{ tool: 'Write', decision: 'allow' }] });
-  ok(v2.decision === 'deny', '「允许 Write」也拦不住越界路径', v2.rule ?? '');
+  ok(v2.decision === 'ask' && !v2.auto, '「允许 Write」不能代答越界路径', v2.rule ?? '');
 }
 {
   const v3 = g.evaluateToolCall({ toolName: 'Bash', input: { command: 'git status' }, cwd: CWD, rules: wideOpen });

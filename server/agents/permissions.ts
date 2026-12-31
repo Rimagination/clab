@@ -128,10 +128,11 @@ const MATRIX: Record<string, PermissionSupport> = {
   },
 
   // agy 1.5.18 ACP reports default / accept-edits / auto / plan via session config.
+  // Its plan mode still writes. Newer versions run read-only with deny rules, see antigravity-readonly.ts.
   antigravity: {
     enforced: ['default', 'acceptEdits', 'bypassPermissions'],
     deviates: ['plan'],
-    limitation: 'Antigravity 的计划模式无法保证只读',
+    limitation: '只读需要 Antigravity CLI 1.6.6 或更高兼容版本',
     toolWhitelist: {
       enforced: true,
       limitation: '仅对发起 session/request_permission 的工具生效',
@@ -189,6 +190,18 @@ export function permissionSupportFor(agentId: string, version?: string, nativeAu
     };
   }
   return { enforced: [], limitation: '未知 Agent，不声称支持任何强制' };
+}
+
+/**
+ * 运行中切换权限，对这一轮后续的工具调用是否生效。
+ *
+ * 只有逐次交给 Clab 审批的客户端做得到。以原生只读启动的客户端自己拦截写入，
+ * Antigravity 的自动编辑也由它自己放行，这两种要到下一条消息才变。
+ */
+export function followsLiveMode(agentId: string, ctx: Pick<SendContext, 'liveApproval' | 'permissionMode' | 'conversationOnly' | 'antigravityDesktop'>): boolean {
+  if (!ctx.liveApproval || ctx.conversationOnly || ctx.antigravityDesktop || ctx.permissionMode === 'plan') return false;
+  if (agentId === 'antigravity') return ctx.permissionMode !== 'acceptEdits';
+  return agentId === 'claude' || agentId === 'workbuddy' || findDef(agentId)?.descriptor.kind === 'acp';
 }
 
 /** 该 Agent 能否真的强制某个权限模式 */

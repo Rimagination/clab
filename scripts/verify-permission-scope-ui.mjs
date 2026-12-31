@@ -156,6 +156,7 @@ async function newPage(frames, opts = {}) {
       }
       return json({ grants: [] });
     }
+    if (url.includes('/api/runs/active')) return json({ runs: opts.runs ?? [] });
     if (url.includes('/api/permission-rules')) return json({ rules: [], note: '' });
     if (url.includes('/api/chat')) return route.fulfill({ status: 200, contentType: 'text/event-stream', body: streamBody });
     if (url.includes('/api/agents/probe')) return json({ agents: AGENTS });
@@ -393,8 +394,48 @@ console.log('\n[5] 设置 → 权限与审批 → 持久授权：授权行、撤
   }
 }
 
-// ============= [6] 控制台 =============
-console.log('\n[6] 控制台');
+// ============= [6] 文件权限：目录外与凭据 =============
+console.log('\n[6] 目录外与凭据文件的审批卡');
+{
+  const reject = { id: 'reject_once', kind: 'reject_once', label: '拒绝' };
+  const once = { id: 'allow_once', kind: 'allow_once', label: '允许一次' };
+  const session = { id: 'allow_always', kind: 'allow_always', label: '本会话允许' };
+  for (const [gate, options] of [['outside', [reject, once, session]], ['credential', [reject, once]]]) {
+    const { ctx, page, posts } = await newPage([permissionEvent({ gate, options, toolName: 'Read', input: { file_path: 'D:/other/a.txt' } })]);
+    await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
+    await page.waitForTimeout(900);
+    await sendMessage(page);
+    eq(await page.locator('[data-permission-option]').allInnerTexts(), options.map(option => option.label), gate + '：只有服务端给的选项');
+    eq(await page.locator('[data-permission-action="agent"]').count(), 0, gate + '：没有「永久允许」');
+    eq(await page.locator(`[data-permission-gate="${gate}"]`).count(), 1, gate + '：说明为什么询问');
+    await page.screenshot({ path: join(OUT, `gate-${gate}.png`), fullPage: false });
+    await page.locator('[data-permission-option]').last().click();
+    await page.waitForTimeout(400);
+    eq([posts.length, posts[0]?.optionId, posts[0]?.persistAgent], [1, options.at(-1).id, undefined], gate + '：答复不带永久授权');
+    await ctx.close();
+  }
+}
+
+// ============= [7] 本轮实际生效的权限 =============
+console.log('\n[7] 切换权限要等下一条消息时，写明本轮仍在使用的权限');
+{
+  for (const [scope, count] of [['turn', 1], ['live', 0], ['fixed', 0]]) {
+    const run = { runId: 'r1', sessionId: 's1', agentId: 'workbuddy', startedAt: Date.now(), permissionMode: 'plan', permissionScope: scope };
+    const { ctx, page } = await newPage([], { runs: [run] });
+    await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
+    await page.waitForTimeout(1500);
+    const notice = page.locator('[data-permission-gap="pending-permission"]');
+    eq(await notice.count(), count, scope + (count ? '：显示提示' : '：不提示'));
+    if (count) {
+      eq((await notice.innerText()).trim(), '本轮仍为「只读」，下一条消息起为「默认模式」。', '写明当前与之后的权限');
+      await page.screenshot({ path: join(OUT, 'pending-permission.png'), fullPage: false });
+    }
+    await ctx.close();
+  }
+}
+
+// ============= [8] 控制台 =============
+console.log('\n[8] 控制台');
 {
   const real = consoleErrors.filter(e => !/favicon|Download the React DevTools/i.test(e));
   ok(real.length === 0, '无控制台错误', real.slice(0, 3).join(' | ') || '0');

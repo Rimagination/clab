@@ -64,6 +64,9 @@ import { getScenario, isPermissionMode } from '../../shared/scenarios.js';
 import { parsePermissionBody } from '../../shared/permissions.js';
 import { runHub, publishRunEvent, isSessionWorkActive, hasActiveWork } from '../run-hub.js';
 import { sessionMoving, withWorkspaceWork, stopWorkspaceRequest } from '../workspace-activity.js';
+import { followsLiveMode } from '../agents/permissions.js';
+import { fileAccessFor, rememberUserAttachments } from '../attachment-access.js';
+import { clearFileGrants } from '../agents/file-grants.js';
 import { parseChatInvite } from '../../shared/chat-invite.js';
 import { beginRunTiming, isFirstContentEvent, noteFirstContent, observeTurnText, takeRunTiming } from '../agents/runTimingMeta.js';
 import { classifyProviderFailure, mergeProviderReceipt, retainProviderFailure, type TurnProviderReceipt } from '../../shared/turn-provider-receipt.js';
@@ -600,7 +603,7 @@ app.post("/api/permission-response", (req, res) => {
     return res.status(404).json({ error: "权限请求不存在或已超时" });
   }
 
-  const persisted = decision.behavior === 'allow' && parsed.persistAgent && meta?.agentId === hit
+  const persisted = decision.behavior === 'allow' && parsed.persistAgent && meta?.agentId === hit && !meta.gate
     && addGrant(meta.agentId, meta.toolName);
 
   res.json({ success: true, agentId: hit, ...(persisted ? { persisted: true } : {}) });
@@ -945,7 +948,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     // 所以只要前端显式带了值就覆盖（含 null = 回到 CLI 默认），
     // 而不是 cwd 那种「只在为空时补」。
     if (reasoningEffort !== undefined) patch.reasoning_effort = reasoningEffort || null;
-    if (requestedPermissionMode && requestedPermissionMode !== session.permission_mode) patch.permission_mode = requestedPermissionMode;
+    if (requestedPermissionMode && requestedPermissionMode !== session.permission_mode) {
+      patch.permission_mode = requestedPermissionMode;
+      clearFileGrants(session.id);
+    }
     if (!session.scenario_id && scenarioId) patch.scenario_id = scenarioId;
     if (!session.system_prompt && systemPrompt) patch.system_prompt = systemPrompt;
     if (Object.keys(patch).length > 0) {
@@ -1321,6 +1327,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     });
   }
 
+  if (!backgroundTurn && !projectTaskRun && !regenerate && !pausedTask) rememberUserAttachments(session.id, message);
+
   // Only discard a parked binding once the fresh user turn has been accepted.
   if (saved && !resumeToken) forgetDirectMember(session.id, agentId);
 
@@ -1376,11 +1384,16 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     abortRun();
     return true;
   } : undefined);
+  const antigravityDesktop = agentId === 'antigravity' && !!resumeToken &&
+    db.isAntigravityDesktopThread(session.id, resumeToken);
+  const runLiveApproval = memberTurn || (backgroundTurn && !assistant) || scheduledRequest || projectTaskRun ? undefined : liveApproval;
   const projector = new RunProjector({
     runId,
     sessionId: session.id,
     messageId: assistantMessageId,
     permissionMode: effectivePermissionMode,
+    permissionScope: followsLiveMode(agentId,
+      { permissionMode: effectivePermissionMode, liveApproval: runLiveApproval, antigravityDesktop }) ? 'live' : 'turn',
     agentId,
     model: selectedModel,
     /* P1：把「真正生效的模型」显式盖章给前端回显。`selectedModel` 就是
@@ -1536,8 +1549,6 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   let newResumeToken: string | null = null;
   // 原生会话不存在只作废该会话的续接令牌与池条目，不改 Agent 健康状态；
   // 下一条消息（或「用新会话重试」）会新建原生会话，Clab 聊天记录保留。
-  const antigravityDesktop = agentId === 'antigravity' && !!resumeToken &&
-    db.isAntigravityDesktopThread(session.id, resumeToken);
   const clearMissingNativeSession = (text: string): boolean => {
     if (antigravityDesktop) return false;
     if (!isNativeSessionMissingError(text)) return false;
@@ -1620,8 +1631,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     // A controller can also be running after a handoff or a remote message.
     // Only its own live tool calls follow the composer. Keep independent
     // jobs and their delegation permissions scoped to the original turn.
-    liveApproval: memberTurn || (backgroundTurn && !assistant) || scheduledRequest || projectTaskRun
-      ? undefined : liveApproval,
+    liveApproval: runLiveApproval,
+    fileAccess: fileAccessFor(session.id),
     allowedTools: allowedToolsFor(scenarioId, session.scenario_id),
     signal: ac.signal,
   } satisfies Parameters<typeof registry.stream>[1];
@@ -3469,6 +3480,9 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       } else if (!resuming && (!workerItem || !db.getMessage(userMessageId))) {
         db.createMessage(userMessage);
       }
+      if (!backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER) && !resuming && !invitation && !workerItem) {
+        rememberUserAttachments(session.id, message);
+      }
     } catch (dbError: any) {
       console.error(`[GroupChat] 保存用户消息失败:`, dbError);
       return res.status(500).json({
@@ -3638,6 +3652,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       reasoningEffort: reasoningEffort || session.reasoning_effort || undefined,
       // A123：每一棒也要吃会话里存的权限档（请求体没带时兜住），与一对一同一口径
       permissionMode: orchestration === 'research' ? 'plan' : isAiCross ? crossPermission : turnPermission || undefined,
+      fixedPermission: orchestration === 'research' || isReview,
       liveApproval: orchestration === 'research' || isReview || backgroundTurn || (teamCheck && !teamCheck.head)
         ? undefined : liveApproval,
       scenarioId,

@@ -10,6 +10,7 @@ import type { AgentDescriptor, AgentEvent, AgentInstall, SendContext } from './t
 import type { VendorComponentId } from './vendorComponents.js';
 import { CLAUDE_SDK_INSTALL_HINT, CLAUDE_SDK_PACKAGE } from './claudeSdkLocator.js';
 import { CLAUDE_STDIO_APPROVAL_ARGS } from './adapters/claude-control.js';
+import { CLAUDE_CREDENTIAL_SETTINGS } from './file-access.js';
 import type { ScenarioTool } from '../../shared/scenarios.js';
 import { nativeMedia } from '../../shared/media.js';
 import type { EventSource } from '../../shared/blocks.js';
@@ -2057,6 +2058,8 @@ cli: {
         if (bidi) {
           // Keep vendor rules and user allowlists from skipping the Clab permission bridge.
           args.push(...CLAUDE_STDIO_APPROVAL_ARGS);
+          // Claude reads files inside the workspace without asking. Send credential files to Clab.
+          args.push('--settings', JSON.stringify(CLAUDE_CREDENTIAL_SETTINGS));
         }
         args.push('--permission-mode', claudeApproval(bidi && ctx.permissionMode !== 'plan' ? 'default' : ctx.permissionMode));
         if (ctx.systemPrompt) args.push('--append-system-prompt', ctx.systemPrompt);

@@ -491,6 +491,7 @@ function createEventStreamSession(opts: {
             timestamp: Date.now(),
             risk: data.risk,
             rule: data.rule,
+            gate: data.gate,
             // P4：群聊卡片同样按服务端下发的目录渲染
             options: Array.isArray(data.options) ? data.options : undefined,
             expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : undefined,

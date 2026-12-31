@@ -2125,9 +2125,13 @@ function AppContent() {
       if (!currentSession || mode === permissionMode) return;
       const saved = await setSessionPermissionMode(currentSession.id, mode);
       if (saved === false) MessagePlugin.warning(t('chat.permission.saveFailed'));
-      if (saved && activeSessionIds.includes(currentSession.id)) MessagePlugin.info(t('chat.permission.liveChange'));
+      // A turn that keeps its old permission is explained next to the selector.
+      const runs = activeRuns.filter(run => run.sessionId === currentSession.id);
+      if (saved && activeSessionIds.includes(currentSession.id) && runs.some(run => run.permissionScope === 'live')) {
+        MessagePlugin.info(t('chat.permission.liveChange'));
+      }
     },
-    [currentSession, permissionMode, activeSessionIds, setSessionPermissionMode]
+    [currentSession, permissionMode, activeSessionIds, activeRuns, setSessionPermissionMode]
   );
 
   /**

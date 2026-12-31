@@ -45,6 +45,7 @@ import {
 } from '../library/evidence.js';
 import { queryKnowledge, type KnowledgeScope } from '../knowledge/gateway.js';
 import { getPaper, getSpan } from '../library/store.js';
+import { WEB_READ_ENV, WEB_READ_PROXY_KEYS } from '../web-read.js';
 
 /** MCP server 名（Claude/腾讯 SDK 用它拼工具全名 `mcp__kb__...`） */
 export const KB_MCP_SERVER_NAME = 'kb';
@@ -130,6 +131,13 @@ export function kbMcpServerSpec(sessionId?: string, agentId?: string): KbMcpServ
   if (sessionId) env[KB_MCP_SESSION_ENV] = sessionId;
   if (agentId) env[KB_MCP_AGENT_ENV] = agentId;
   return { command: launch.command, args: launch.args, env };
+}
+
+/** 只读网页工具，见 server/web-read.ts。`network` 是客户端自己的代理环境。 */
+export function webReadServerSpec(network: NodeJS.ProcessEnv = {}): KbMcpServerSpec {
+  const { command, args, env } = resolveKbMcpLaunch();
+  const proxy = WEB_READ_PROXY_KEYS.flatMap(key => network[key] ? [[key, network[key]!] as const] : []);
+  return { command, args, env: { ELECTRON_RUN_AS_NODE: '1', [WEB_READ_ENV]: '1', ...Object.fromEntries(proxy), ...env } };
 }
 
 /** 支持 `--mcp-config` 且已实测/同构的 CLI Agent */

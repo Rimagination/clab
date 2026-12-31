@@ -958,6 +958,21 @@ export function ChatPage({
   const jumpRunning = loading || currentSession?.messages.at(-1)?.isStreaming;
   const sessionRuns = currentSession ? activeRuns?.filter(run => run.sessionId === currentSession.id) ?? [] : [];
 
+  // What the running turn really uses. Only differs from the selector when the change waits for the next message.
+  const pendingPermission = (() => {
+    const waiting = sessionRuns.filter(run => run.permissionScope === 'turn' && run.permissionMode &&
+      run.permissionMode !== effectivePermissionMode);
+    if (!waiting.length) return null;
+    const next = t(PERMISSION_MODE_TEXT[effectivePermissionMode]);
+    return [...new Set(waiting.map(run => run.permissionMode!))].map(mode => {
+      const names = waiting.filter(run => run.permissionMode === mode)
+        .map(run => groupMembers.find(member => member.id === run.agentId)?.name ?? run.agentId ?? '');
+      const current = t(PERMISSION_MODE_TEXT[mode]);
+      return isGroup ? t('chat.permission.pendingGroup', { names: [...new Set(names)].join(t('contacts.memberSeparator')), current, next })
+        : t('chat.permission.pending', { current, next });
+    }).join(' ');
+  })();
+
   // A team's assignments belong after the question, before the replies they explain.
   const assignments = !isResearch && (orchestration === 'leader' || orchestration === 'supervisor' ||
     group.progress?.assignments === true);
@@ -1336,6 +1351,7 @@ export function ChatPage({
             groupControls={isGroup ? { mode: orchestration, owner: replyOwner, members: coordinatorOptions, assistant: groupAssistant, models: groupModels,
               disabled: loading || savingGroup, onOwnerChange: changeCoordinator, onSettings: () => openCollaboration.current?.() } : undefined}
             permissionGap={livePermissionGap}
+            pendingPermission={pendingPermission}
             permissionSupport={isGroup ? undefined : currentAgent?.permissionSupport}
             // A73：模型浮层底部的「添加模型」—— 去设置页刷新模型清单
             onAddModel={() => navigate('/settings?section=providers&sources=1')}

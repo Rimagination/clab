@@ -115,6 +115,29 @@ export const CLI_PERMISSION_OPTIONS: readonly PermissionOption[] = [
   { id: 'allow_once', kind: 'allow_once', label: '允许' },
 ];
 
+/**
+ * 文件范围审批（工作目录外的文件、凭据文件）。
+ *
+ * 这类审批由 Clab 自己记忆，不改客户端的授权，所以三个入口用同一套选项。
+ * 只针对具体的目录和操作，不提供「该 Agent 永久」。
+ */
+export type PermissionGate = 'outside' | 'credential';
+
+export const CREDENTIAL_PERMISSION_OPTIONS: readonly PermissionOption[] = [
+  { id: 'reject_once', kind: 'reject_once', label: '拒绝' },
+  { id: 'allow_once', kind: 'allow_once', label: '允许一次' },
+];
+
+export const OUTSIDE_PERMISSION_OPTIONS: readonly PermissionOption[] = [
+  ...CREDENTIAL_PERMISSION_OPTIONS,
+  {
+    id: 'allow_always',
+    kind: 'allow_always',
+    label: '本会话允许',
+    note: '本会话内，对同一目录的同类操作不再询问。切换权限后失效。',
+  },
+];
+
 export function isPermissionOptionKind(value: unknown): value is PermissionOptionKind {
   return value === 'allow_once' || value === 'allow_always'
     || value === 'reject_once' || value === 'reject_always';

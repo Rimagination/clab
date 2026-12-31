@@ -49,6 +49,8 @@ import { getScenario } from '../shared/scenarios.js';
 import { errorTextOfBlocks, textOfBlocks, toolCallsOfBlocks, type RunEvent } from '../shared/blocks.js';
 // auth 类错误（401/凭据失效）的自动善后：对该 Agent 立刻 re-probe 一次，
 // 让名册尽快反映「需要登录」而不是继续挂「在线」。单聊走 /api/chat 的同款调用。
+import { followsLiveMode } from './agents/permissions.js';
+import { fileAccessFor } from './attachment-access.js';
 import { maybeReprobeOnAuthError } from './agents/auth-recovery.js';
 import { classifyProviderFailure, mergeProviderReceipt, retainProviderFailure, type TurnProviderReceipt } from '../shared/turn-provider-receipt.js';
 import type { TurnUsageReport } from '../shared/turn-usage.js';
@@ -89,6 +91,8 @@ export interface TurnRunnerDeps {
   /** 权限模式，原样交给适配器 */
   permissionMode?: PermissionMode;
   liveApproval?: SendContext['liveApproval'];
+  /** The flow sets the permission of every step. Session changes never apply. */
+  fixedPermission?: boolean;
   /** 场景 id：优先级高于会话绑定的 scenario_id */
   scenarioId?: string | null;
   /** 触发这一轮的原始用户输入 —— A39 技能沉淀靠它判断「这是不是一个可复用手法」 */
@@ -217,6 +221,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     const runId = randomUUID();
     const promptSuggestion = visible ? deps.promptSuggestions?.start(runId, messageId, agentId, phase, resolvedModel) : undefined;
     const agentSessionId = isolatedReview || peer ? runId : assistant?.sessionId ?? session.id;
+    const memberPermission = isolatedReview || crossReadOnly ? 'plan' as const : deps.permissionMode || 'default';
     const projector = new RunProjector({
       runId,
       sessionId: session.id,
@@ -229,6 +234,9 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       // P2：能力档按 (引擎 · 模型 · 网关) 记，每一棒单独算 —— 群聊成员
       // 用的是同一个网关但不同模型，折叠成一个档就分不清是谁的问题。
       capabilities: runProfileOf(agentId, resolvedModel),
+      permissionMode: memberPermission,
+      permissionScope: deps.fixedPermission || isolatedReview || crossReadOnly || deps.researchTrial ? 'fixed'
+        : followsLiveMode(agentId, { permissionMode: memberPermission, liveApproval: deps.liveApproval }) ? 'live' : 'turn',
     });
     if (visible) {
       runHub.create(runId);
@@ -359,7 +367,8 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       // A225：群聊隔离时每个成员各用各的检出；未命中回落共享目录
       cwd: worktree || deps.cwd || process.cwd(),
       reasoningEffort: assistant ? assistant.reasoningEffort : (deps.memberEfforts?.[agentId] ?? deps.reasoningEffort) || undefined,
-      permissionMode: isolatedReview || crossReadOnly ? 'plan' : deps.permissionMode || 'default',
+      permissionMode: memberPermission,
+      fileAccess: fileAccessFor(session.id),
       liveApproval: isolatedReview || crossReadOnly || deps.researchTrial ? undefined : deps.liveApproval,
       liveWebSearch: phase === 'research-search' || phase === 'research-source-refresh' ||
         (phase === 'work' && !!deps.lookupOnline && (!allowedTools || allowedTools.includes('tools') || allowedTools.includes('search'))),

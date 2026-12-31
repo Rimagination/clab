@@ -6,6 +6,7 @@ import { parseOrchestrationMode, usesGroupModelDefaults } from '../shared/orches
 import { extractMentioned } from '../shared/group-addressing.js';
 import { CHAT_ATTACHMENT_ONLY_PROMPT, splitChatAttachmentPaths } from '../shared/pasted-image.js';
 import { registry } from './agents/registry.js';
+import { rememberUserAttachments } from './attachment-access.js';
 import { currentPolicy } from './assistant/policy.js';
 import { addressedMember } from './assistant/routing.js';
 import type { ActiveSteering } from './agents/types.js';
@@ -174,6 +175,8 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
     const done = new Promise<void>(resolve => { release = resolve; });
     steering.set(sessionId, { id: item.id, done });
     try {
+      // The Agent can open the file as soon as the instruction arrives.
+      rememberUserAttachments(sessionId, item.message);
       const error = await apply(item.message, item.scope);
       // A definitive non-delivery leaves the row and its FIFO position intact.
       if (error === 'queued') return error;

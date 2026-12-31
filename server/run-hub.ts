@@ -25,7 +25,7 @@ import { isPendingPermission } from './agents/permissionMeta.js';
 import type { AgentEvent } from './agents/types.js';
 import { applyRunEvent, runActivity } from '../shared/blocks.js';
 import type { Block, RunEvent } from '../shared/blocks.js';
-import type { PermissionMode } from '../shared/types.js';
+import type { PermissionMode, RunPermissionScope } from '../shared/types.js';
 import type { Request, RequestHandler, Response } from 'express';
 
 /** 单个 run 保留的最大事件数 */
@@ -69,6 +69,8 @@ export interface ActiveRun {
   sessionId?: string;
   agentId?: string;
   startedAt: number;
+  permissionMode?: PermissionMode;
+  permissionScope?: RunPermissionScope;
 }
 
 class RunHub {
@@ -300,6 +302,8 @@ class RunHub {
         sessionId: run.sessionId,
         agentId: run.agentId,
         startedAt: run.createdAt,
+        permissionMode: run.start?.permissionMode,
+        permissionScope: run.start?.permissionScope,
         liveTps: run.outputRate.read(Date.now()),
       });
     }

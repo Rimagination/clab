@@ -27,6 +27,8 @@ import fs from 'fs';
 import { AsyncQueue, PendingReplies, linkAbort } from '../channel.js';
 import { decideToolAccess, isFileEdit, toolApprovalMode } from '../toolPolicy.js';
 import { evaluateToolCall } from '../permission-gate.js';
+import { commandOf } from '../file-access.js';
+import { fileApproval } from '../file-grants.js';
 import { currentPermissionRules } from '../../permission-rules.js';
 import { hasPiSession } from '../../dangling.js';
 import { clabControlChildEnv } from '../../assistant-control.js';
@@ -1346,7 +1348,8 @@ export class CliAdapter implements AgentProvider {
      * 判定顺序与 SdkAdapter.canUseTool **逐条一致**（顺序即安全）：
      *   ① 场景白名单（排他语义，最先判 —— bypass 只是「不弹窗」，
      *      不是「白名单作废」；反过来的话「问答」场景配全放行就等于没限制）
-     *   ② 权限门禁（规则匹配 + Bash 分类器 + 路径越界；deny 任何模式都拦）
+     *   ② 权限门禁（规则匹配 + Bash 分类器，deny 任何模式都拦；
+     *      工作目录外与凭据文件在完全访问以外的模式下要问用户）
      *   ③ bypassPermissions 直接放行（用户已经表态）
      *   ④ 用户规则明示允许（auto）
      *   ⑤ 其余 → 弹给用户，超时按拒绝计
@@ -1384,11 +1387,14 @@ export class CliAdapter implements AgentProvider {
         return;
       }
 
+      const mode = toolApprovalMode(ctx);
       const verdict = evaluateToolCall({
         toolName: ask.toolName,
         input: ask.input,
         cwd: ctx.cwd,
         rules: currentPermissionRules(),
+        mode,
+        attachments: ctx.fileAccess?.attachments,
       });
       if (verdict.decision === 'deny') {
         console.log(`[CLI:bidi] 门禁拦截 ${ask.toolName}: ${verdict.rule} — ${verdict.reason ?? ''}`);
@@ -1399,9 +1405,12 @@ export class CliAdapter implements AgentProvider {
         return;
       }
 
-      const mode = toolApprovalMode(ctx);
-      if (mode === 'bypassPermissions' || verdict.auto ||
-          (mode === 'acceptEdits' && isFileEdit(ask.toolName))) {
+      const file = verdict.decision === 'ask' && verdict.files
+        ? fileApproval(ctx, this.descriptor.id, mode,
+          { toolName: ask.toolName, command: commandOf(ask.input), cwd: ctx.cwd }, verdict.files)
+        : undefined;
+      if (mode === 'bypassPermissions' || file?.granted || (!file && (verdict.auto ||
+          (mode === 'acceptEdits' && isFileEdit(ask.toolName))))) {
         respond({ behavior: 'allow', updatedInput: ask.input });
         return;
       }
@@ -1413,7 +1422,7 @@ export class CliAdapter implements AgentProvider {
       // 注意：CLI 的选项目录只有 allow/deny，弹不出范围选择器，所以这里
       // 正常情况下不会有新授权产生 —— 检查放在公共路径上，是为了历史
       // 授权（或未来其它入口写入的授权）在同一把尺子下生效。
-      if (hasAgentGrant(this.descriptor.id, ask.toolName)) {
+      if (!file && hasAgentGrant(this.descriptor.id, ask.toolName)) {
         console.log(`[CLI:bidi] 持久授权命中，自动放行: ${this.descriptor.id} · ${ask.toolName}`);
         queue.push({
           type: 'note',
@@ -1424,6 +1433,9 @@ export class CliAdapter implements AgentProvider {
         return;
       }
 
+      // 双向协议只有 allow / deny 两种答复，工具级审批只摆这两档。
+      // 文件范围的「本会话允许」由 Clab 自己记，仍按单次 allow 回给 CLI。
+      const choices = file?.options ?? CLI_PERMISSION_OPTIONS;
       const requestId = randomUUID();
       queue.push({
         type: 'permission_request',
@@ -1435,11 +1447,11 @@ export class CliAdapter implements AgentProvider {
         // 弹窗上要显示「为什么问这一句」，否则用户只看到一堵墙
         risk: verdict.risk,
         rule: verdict.rule,
+        gate: verdict.files?.kind,
         // A132：把服务端的兜底时刻如实带下去，前端才能画倒计时而不是自己猜。
         // 三家都有 PERMISSION_TIMEOUT；ACP 没有，所以 acp.ts 不带这个字段。
         expiresAt: Date.now() + PERMISSION_TIMEOUT,
-        // 双向协议只有 allow / deny 两种答复，只摆这两档
-        options: [...CLI_PERMISSION_OPTIONS],
+        options: [...choices],
       });
 
       // 挂起，直到前端 POST /api/permission-response（或超时按拒绝）
@@ -1450,12 +1462,11 @@ export class CliAdapter implements AgentProvider {
         replyScope,
         () => ({ behavior: 'deny', reasonCode: 'cancelled' })
       );
+      const chosen = decision.optionId ? choices.find(o => o.id === decision.optionId) : undefined;
       if (decision.behavior === 'allow') {
+        if (chosen?.kind === 'allow_always') file?.remember();
         respond({ behavior: 'allow', updatedInput: ask.input });
       } else {
-        const chosen = decision.optionId
-          ? CLI_PERMISSION_OPTIONS.find(o => o.id === decision.optionId)
-          : undefined;
         const code =
           (chosen && reasonCodeOfKind(chosen.kind)) || decision.reasonCode || 'user_rejected';
         respond({

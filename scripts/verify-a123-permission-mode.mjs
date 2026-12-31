@@ -395,8 +395,8 @@ async function main() {
     const t2 = await chatOnce(base, bypassSid, 'deny');
     ok(!t2.asked, '[3] 完全访问会话：不再弹权限窗（请求体没带档位，只靠会话里存的值）', t2.types.join(' → ').slice(0, 90));
     ok(
-      lastPermissionModeArg() === 'bypassPermissions',
-      '[3] 会话里存的档位真的走到了子进程命令行',
+      lastPermissionModeArg() === 'default',
+      '[3] 完全访问由 Clab 逐次放行，不交给客户端，中途切回才能立即生效',
       `--permission-mode ${lastPermissionModeArg()}`
     );
     ok(
@@ -404,6 +404,14 @@ async function main() {
       '[3] 完全访问那一轮自己跑完了（不是挂住或报错）',
       t2.types.slice(-2).join(' → ')
     );
+
+    const setPlain = permissionMode => fetch(`${base}/api/sessions/${plainSid}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ permissionMode }),
+    });
+    await setPlain('plan');
+    await chatOnce(base, plainSid, 'deny');
+    ok(lastPermissionModeArg() === 'plan', '[3] 会话里存的档位真的走到了子进程命令行', `--permission-mode ${lastPermissionModeArg()}`);
+    await setPlain('default');
   }
 
   // ── [4] 界面层：芯片显示会话的值、改档落库、刷新后仍在 ──────────
