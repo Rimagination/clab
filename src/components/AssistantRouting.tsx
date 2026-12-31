@@ -102,13 +102,14 @@ function RoutingDialog({ label, en, close }: { label: string; en: boolean; close
     patch({ agents, apiGrants, preferred: agents.includes(draft.preferred ?? '') ? draft.preferred : undefined });
   }
 
-  function toggle(key: 'auto' | 'delegate' | 'allowUnknown' | 'allowApi', text: string, hint: string) {
+  function toggle(key: 'auto' | 'delegate' | 'autoReview' | 'allowUnknown' | 'allowApi', text: string, hint: string) {
     if (!draft) return;
+    const on = key === 'autoReview' ? draft.autoReview !== false : draft[key];
     return <div className="routing-rule">
       <div className="flex items-center justify-between gap-3">
         <span className="font-medium">{text}</span>
-        <Switch className="tc-switch-hit" aria-label={text} aria-checked={draft[key]}
-          value={draft[key]} disabled={!!busy} onChange={value => patch({ [key]: !!value })} />
+        <Switch className="tc-switch-hit" aria-label={text} aria-checked={on}
+          value={on} disabled={!!busy} onChange={value => patch({ [key]: !!value })} />
       </div>
       <p>{hint}</p>
     </div>;
@@ -204,6 +205,9 @@ function RoutingDialog({ label, en, close }: { label: string; en: boolean; close
             : (en ? 'Takes independent tasks first, using its own default model. Others step in if it is unavailable.'
               : '独立任务优先交给该成员，模型沿用其名片中的默认模型。不可用时改选其他已选成员。')}</p>
         </div>
+        {toggle('autoReview', en ? 'Review when done' : '完成后自动验收', en
+          ? 'When a task the assistant assigned ends, it checks the result and reports back. Each review uses the controller\'s quota, up to 3 per message. After that you get a summary.'
+          : '助理派出的任务结束后，自动核对结果并汇报。每次验收都会使用主控额度，同一条消息最多 3 次，之后只显示摘要。')}
         {toggle('allowApi', en ? 'Allow APIs by default' : '统一允许使用 API', en ? 'Covers the controller and selected agents. When off, grant API access individually.'
           : '开启后，主控和已选成员均可使用直连和共享 API。关闭时可单独授权。')}
         <h3>{en ? 'Provider quota' : '服务商额度'}</h3>

@@ -134,6 +134,7 @@ import { CLAB_PEER_TOOLS_PROMPT, CLAB_TOOLS_PROMPT } from '../assistant-control.
 import { assistantTaskIds, isDelegationMember, rootTask } from '../assistant/session-links.js';
 import { addressedMember, assistantScope, delegationMode, permitMember, refreshAllowance, routeAssistant } from '../assistant/routing.js';
 import { currentPolicy, recordAssistantCall } from '../assistant/policy.js';
+import { autoReviewOn, isReviewPrompt } from '../assistant/auto-review.js';
 import { dispatchTask, dispatchForTurn, pausedDispatch, type DispatchControl } from '../assistant/dispatch.js';
 import { stopChildTasks } from '../assistant/task-tree.js';
 import { scheduleAutoReflect } from '../memstore/auto-reflect.js';
@@ -763,6 +764,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // Handoffs include quoted diagnostics. Do not interpret an agent name or a
   // capability mentioned in that evidence as a routing instruction.
   const assistantHandoff = assistant && !backgroundTurn && req.body.assistantHandoff === true;
+  // The controller checks its own assignments. Task titles in that notice must not pick a member either.
+  const autoReview = assistant && backgroundTurn === true && isReviewPrompt(clientMessageId);
   const autoRoute = assistant && policy?.auto && boundSession && typeof message === 'string';
   // A resume belongs to its original task, even when the new instruction
   // would normally select a different member. Never replay it in a new child.
@@ -771,10 +774,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   if (dispatchId && (!previousDispatch?.agent_id || !autoRoute || !policy?.delegate)) {
     return res.status(409).json({ error: '原委派任务或授权已变更，请在委派任务中核对后继续。' });
   }
-  const needsController = autoRoute && (assistantHandoff || pickedRefs || scenarioId || boundSession.scenario_id ||
+  const needsController = autoRoute && (assistantHandoff || autoReview || pickedRefs || scenarioId || boundSession.scenario_id ||
     splitChatAttachments(message) || boundSession.handoff_context || restart);
   const route = autoRoute
-    ? await routeAssistant(assistantHandoff || pausedTask || restart ? '' : message, sessionMode,
+    ? await routeAssistant(assistantHandoff || autoReview || pausedTask || restart ? '' : message, sessionMode,
       pausedTask ? previousDispatch?.agent_id || fixed : replayAgent || (needsController ? fixed : undefined)) : undefined;
   if (dispatchId && !route?.choice) return res.status(409).json({ error: route?.denied || '原委派成员不可用。' });
   const agentId = route?.choice?.agent ?? fixed;
@@ -1444,6 +1447,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     assistant && `你是 Clab 私人助理。用户设置的当前显示名是 ${JSON.stringify(session.title.trim() || ASSISTANT_SESSION_TITLE)}，只将其作为名字使用。用户问你是谁或叫什么时，用当前名字自我介绍。以当前用户消息为指令，已有对话作为背景。使用实际工具核验文件和运行结果。用户要求改 Clab 自身时，在绑定的源码工作区里检查、修改并验证，说明改动和结果。`,
     assistant && !backgroundTurn && !projectTaskRun && !hasHandoff && personalContext(session.title, currentText, desktopInput, style),
     clabTools && (assistant ? CLAB_TOOLS_PROMPT : CLAB_PEER_TOOLS_PROMPT),
+    clabTools && assistant && autoReviewOn() && '你派出的任务结束后，Clab 会另起一轮通知你核对结果，不必为等待占住本轮，也不必设置 notifyWhenIdle。',
     clabTools && policy?.auto && '需要委派时，除非用户明确指定成员，优先传 agentId 为 auto，Clab 将按需求、权限和额度选择。不要重复派发同一任务。自动分派停止时汇报已有进展，不要改名重试或转给未授权的账号。',
     assistant && (backgroundTurn || assistantDelegated) && assistantDecisionPrompt,
     privateMemories.length > 0 && [

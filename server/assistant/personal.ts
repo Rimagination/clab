@@ -5,6 +5,7 @@ import db, { createMessage, getLatestSessionRun, getSession, withTransaction } f
 import { redactForStorage } from '../kb/redact.js';
 import { isSessionWorkActive } from '../run-hub.js';
 import { listPendingPermissionMeta } from '../agents/permissionMeta.js';
+import { canReview, noteCollected, noteSummarized, rememberTaskOrigin, settleReviews, startReview, type ReviewTask } from './auto-review.js';
 import { hasPendingQuestionsFrom } from './messaging.js';
 
 // Keep ownership and the exact run, independent of the model and its native thread.
@@ -33,7 +34,7 @@ db.exec(`
 interface Entry {
   id: number; version: number; kind: PersonalKind; title: string; target: string | null;
   run: string | null; due: number | null; repeat: PersonalRepeat; paused: number;
-  notice: string | null; finished: number | null; outcome: string | null; delivery: string | null;
+  notice: string | null; finished: number | null; outcome: string | null; delivery: string | null; automatic: number;
 }
 
 const open = () => db.prepare('SELECT * FROM assistant_followups WHERE finished IS NULL ORDER BY id DESC').all() as unknown as Entry[];
@@ -177,7 +178,8 @@ export function attachPersonalRun(target: string, run: string, resumeMessage?: s
     ))`).run(run, target, target, resumeMessage ?? null);
 }
 
-export function trackDelegation(target: string) {
+export function trackDelegation(target: string, callerRun?: string) {
+  rememberTaskOrigin(target, callerRun);
   const session = getSession(target);
   const run = getLatestSessionRun(target);
   if (!session || !run || !getSession(owner) || open().length >= 50) return;
@@ -194,6 +196,7 @@ export function collectedDelegation(target: string, reply: string) {
   if (!row) return;
   const item = observed(row, Date.now());
   if (item.state === 'ready' && item.summary) {
+    noteCollected(target);
     db.prepare('UPDATE assistant_followups SET finished=?, outcome=? WHERE id=?').run(Date.now(), item.summary, row.id);
   }
 }
@@ -209,14 +212,41 @@ export function nextDue(due: number, repeat: PersonalRepeat, now: number) {
   return next.getTime();
 }
 
+function say(content: string, now: number) {
+  const id = randomUUID();
+  createMessage({ id, session_id: owner, role: 'assistant', content, model: null,
+    author_agent_id: null, tool_calls: null, created_at: new Date(now).toISOString() });
+  db.prepare('UPDATE sessions SET sdk_session_id=NULL, sdk_thread_permission=NULL WHERE id=?').run(owner);
+  return id;
+}
+
+/** The assistant has reported this run itself, or could not and the summary takes over. */
+function concludeReview(target: string, run: string, announce: boolean, now: number) {
+  const row = db.prepare('SELECT * FROM assistant_followups WHERE target=? AND run=? AND automatic=1 ORDER BY id DESC LIMIT 1')
+    .get(target, run) as unknown as Entry | undefined;
+  if (!row) return;
+  const item = observed(row, now);
+  const summary = item.summary || reasons[item.state];
+  if (!row.finished) db.prepare('UPDATE assistant_followups SET notice=?, finished=?, outcome=?, version=version+1 WHERE id=?')
+    .run(item.state, now, summary, row.id);
+  if (announce) say(label(row) + '\n' + quoted(summary), now);
+}
+
 export function checkPersonal(now = Date.now()) {
   const assistant = getSession(owner);
   if (!assistant || assistant.archived_at || isSessionWorkActive(owner)) return;
+  settleReviews((target, run, announce) => concludeReview(target, run, announce, now));
+  const reviews: ReviewTask[] = [];
   for (const row of open()) {
     if (row.paused) continue;
     const item = observed(row, now);
     const terminal = item.state === 'ready' || item.state === 'blocked';
     if (item.state === 'waiting' || item.state === 'working' || row.notice === item.state) continue;
+    // Wake the assistant to check its own assignments. Anything it cannot check falls through to the summary.
+    if (terminal && row.automatic && row.target && canReview(row.target, row.run)) {
+      reviews.push({ target: row.target, run: row.run!, title: row.title });
+      continue;
+    }
     const triggered = item.state === 'overdue';
     const due = triggered && row.due ? nextDue(row.due, row.repeat, now) : null;
     const finished = terminal || (row.kind === 'reminder' && !due);
@@ -227,18 +257,17 @@ export function checkPersonal(now = Date.now()) {
         WHERE id=? AND version=? AND finished IS NULL AND paused=0`)
         .run(due ? null : item.state, triggered ? due : row.due, finished ? now : null, finished ? summary : null, row.id, row.version);
       if (!claim.changes) return;
-      const id = randomUUID();
-      createMessage({ id, session_id: owner, role: 'assistant', content: body, model: null,
-        author_agent_id: null, tool_calls: null, created_at: new Date(now).toISOString() });
+      const id = say(body, now);
+      if (terminal && row.automatic && row.target && row.run) noteSummarized(row.target, row.run);
       if (row.delivery) db.prepare('INSERT INTO assistant_return_messages VALUES(?,?,?)').run(id, row.id, row.delivery);
       if (triggered) db.prepare('INSERT INTO assistant_reminder_notices VALUES(?,?)').run(id, row.id);
       if (terminal) db.prepare('DELETE FROM assistant_reminder_notices WHERE item=?').run(row.id);
-      db.prepare('UPDATE sessions SET sdk_session_id=NULL, sdk_thread_permission=NULL WHERE id=?').run(owner);
       db.prepare(`DELETE FROM assistant_followups WHERE id IN (
         SELECT id FROM assistant_followups WHERE finished IS NOT NULL ORDER BY finished DESC, id DESC LIMIT -1 OFFSET 50
       )`).run();
     });
   }
+  startReview(reviews);
 }
 
 // The local inbox only. Fleet snapshots must never include private reminder text.

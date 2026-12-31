@@ -28,6 +28,7 @@ import { projectIdForCwd } from '../project-ownership.js';
 import { isSessionWorkActive, runHub } from '../run-hub.js';
 import { registerAssistantTaskRoutes } from '../assistant/task-tree.js';
 import { collectedDelegation, trackDelegation } from '../assistant/personal.js';
+import { noteCollected } from '../assistant/auto-review.js';
 import { deliverConversationTurn } from '../conversation-turn.js';
 import { AUTO_SESSION_TITLE } from '../../shared/session-title.js';
 import { errorTextOfBlocks, textOfBlocks, type Block } from '../../shared/blocks.js';
@@ -338,10 +339,12 @@ export function registerAssistantControlRoutes(app: Express): void {
       }
 
       const result = snapshot();
+      const reviewed = caller.isAdmin && !result.running && !!result.lastRunStatus && !result.pendingQuestions.length;
       if (caller.isAdmin && !result.running && result.lastRunStatus === 'finished' &&
           result.reply?.afterLastUser && typeof result.reply.id === 'string' && !result.pendingQuestions.length) {
         collectedDelegation(sessionId, result.reply.id);
       }
+      if (reviewed) noteCollected(sessionId);
       res.json(result);
     } catch (error) {
       console.error('[AssistantControl] 读取会话结果失败:', error);
@@ -447,7 +450,7 @@ export function registerAssistantControlRoutes(app: Express): void {
         onAccepted: () => {
           accepted = true;
           settle(true);
-          if (callerId === ASSISTANT_SESSION_ID && ownerRun) trackDelegation(session.id);
+          if (callerId === ASSISTANT_SESSION_ID && ownerRun) trackDelegation(session.id, ownerRun.runId);
         },
       }).then(outcome => {
         if (outcome.error) {

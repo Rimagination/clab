@@ -23,6 +23,7 @@ import { registry } from '../agents/registry.js';
 import { deliverConversationTurn } from '../conversation-turn.js';
 import { errorTextOfBlocks, textOfBlocks, type Block } from '../../shared/blocks.js';
 import { getAssistantControlHost } from '../assistant-control.js';
+import { inheritOrigin, noteCollected, rememberTaskOrigin, reviewCovers } from './auto-review.js';
 import { assistantScope, delegationMode, permitMember, refreshAllowance } from './routing.js';
 import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
 import { assistantTaskIds, parentOf, relatedSessionIds, setDelegationLink } from './session-links.js';
@@ -181,6 +182,7 @@ function startDelivery(session: DbSession, item: QueuedDelivery): void {
   if (!host) throw new Error('宿主控制通道尚未就绪');
   delivering.add(session.id);
   chainHop.set(session.id, { hop: item.hop, touchedAt: Date.now() });
+  if (session.id === ASSISTANT_SESSION_ID) inheritOrigin(item.id, item.fromSessionId);
   let accepted = false;
   const markNotDelivering = () => {
     if (!accepted) delivering.delete(session.id);
@@ -295,6 +297,9 @@ function tick(): void {
     watches.delete(key);
     const target = getSession(sub.targetSessionId);
     if (!target) continue;
+    // The assistant's own assignments are reviewed when they end, once per run.
+    if (reviewCovers(sub.watcherSessionId, sub.targetSessionId)) continue;
+    if (sub.watcherSessionId === ASSISTANT_SESSION_ID) noteCollected(sub.targetSessionId);
     const watcher = getSession(sub.watcherSessionId);
     if (!watcher || watcher.kind !== 'direct' || watcher.archived_at) continue;
     try {
@@ -528,6 +533,7 @@ export async function sendSessionMessage(input: SendSessionMessageInput): Promis
   }
 
   const hop = assertHopAllowed(input.callerSessionId);
+  if (input.callerSessionId === ASSISTANT_SESSION_ID) rememberTaskOrigin(toSessionId);
   const result = dispatchOrQueue(toSessionId, {
     id: uuidv4(),
     fromSessionId: input.callerSessionId,
