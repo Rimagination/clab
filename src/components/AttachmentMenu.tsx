@@ -4,7 +4,7 @@ import { chatFileUrl } from '../../shared/chat-files';
 import { chatAttachmentImageUrl, PASTED_IMAGE_EXTENSIONS } from '../../shared/pasted-image';
 import { api } from '../api';
 import { hasInAppBrowser, requestOpenFileInWorkspace, requestOpenInWorkspace } from '../answer/linkRouter';
-import { ATTACH_CHAT_FILE, type ChatFileLocation } from '../answer/media';
+import { ATTACH_CHAT_FILE, locateChatFile, readChatImage, type ChatFileLocation } from '../answer/media';
 import { copyText } from '../clipboard';
 import { useTranslation } from '../i18n';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
@@ -102,16 +102,15 @@ function AttachmentMenu({ x, y, file, close, afterOpen }: {
       return png(url);
     }
     const response = await api.get(request);
+    if (citation && (response.status === 403 || response.status === 404)) return readChatImage(citation);
     if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) throw Error();
     return response.blob();
   }
   async function attach() {
     let blob = image ? await read() : undefined;
     let detail: ChatFileLocation;
-    if (endpoint) {
-      const response = await api.get(endpoint + '&locate=1');
-      if (!response.ok) throw Error();
-      detail = await response.json();
+    if (endpoint && citation) {
+      detail = await locateChatFile(endpoint, citation);
     } else {
       if (!sessionId) return;
       let path = local;

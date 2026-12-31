@@ -23,14 +23,64 @@ export function retryStart<T>(replies: readonly T[], failed: (reply: T) => boole
   return Math.max(0, start);
 }
 
+const regionUnavailable = /\b(?:this |the )?model is (?:not available|unavailable) in your (?:country|region)\b/i;
+
 export function modelRejected(message: string): boolean {
-  return /\b(?:model_not_found|unsupported_model|invalid_model|unknown model)\b|\bmodel\b.{0,100}(?:not found|not supported|does not exist|not available (?:for|to))|模型.{0,50}(?:不支持|不可用|不存在)|(?:未找到|找不到|无权访问|不支持).{0,20}模型/i.test(message);
+  return regionUnavailable.test(message) ||
+    /\b(?:model_not_found|unsupported_model|invalid_model|unknown model)\b|\bmodel\b.{0,100}(?:not found|not supported|does not exist|not available (?:for|to))|模型.{0,50}(?:不支持|不可用|不存在)|(?:未找到|找不到|无权访问|不支持).{0,20}模型/i.test(message);
 }
 
 // Advice may mention unrelated causes (login, quota, model selection).
 // It must never become evidence when an error passes through another layer.
 export function failureEvidence(message: string) {
   return message.split(/\s*。?怎么恢复\s*[：:]/u, 1)[0].trim();
+}
+
+export interface OpenCodeFailure {
+  kind: 'free-limit' | 'region' | 'provider';
+  reason: string;
+}
+
+/** A provider can embed a JSON envelope in the message itself. Only show its explanation. */
+export function openCodeErrorText(message: string): string {
+  const text = message.trim().replace(/^Error:\s*/i, '');
+  if (!text.startsWith('{')) return text;
+  try {
+    const data = JSON.parse(text);
+    const reason = [data?.error?.message, data?.message, data?.error, data?.error?.code, data?.error?.type]
+      .find(value => typeof value === 'string' && value.trim());
+    if (reason) return reason.trim();
+  } catch { /* A legacy diagnostic may have truncated the response. */ }
+  return 'OpenCode 未提供具体的错误信息。';
+}
+
+/** OpenCode 2.x reports a provider type. Older Clab replies wrapped the native
+ * message in CLI diagnostics, including guesses that aren't provider evidence. */
+export function openCodeFailure(message: string, providerCode?: string): OpenCodeFailure | undefined {
+  const evidence = failureEvidence(message);
+  const legacy = /^OpenCode 退出码[^\n]*\nCLI 未在 stderr 输出原因，最后一次结构化错误[：:]\s*([^\r\n]+)/i.exec(evidence);
+  const reason = legacy ? openCodeErrorText(legacy[1]) : evidence;
+  if (providerCode === 'provider.free-limit' || /^(?:FreeUsageLimitError\b|Free usage limit reached\b)/i.test(reason) ||
+      /^OpenCode 上游返回 429，当前模型的免费额度已用完/.test(reason)) {
+    return { kind: 'free-limit', reason };
+  }
+  if (regionUnavailable.test(reason)) return { kind: 'region', reason };
+  if (legacy || (typeof providerCode === 'string' && providerCode.startsWith('provider.')) || providerCode === 'APIError') {
+    return { kind: 'provider', reason };
+  }
+}
+
+/** Only a single error block proves the provider declined without partial work.
+ * Never infer this from the preview text, which can also be a user's message. */
+export function openCodeRefusalOnly(blocks: unknown): OpenCodeFailure | undefined {
+  if (typeof blocks === 'string') {
+    try { blocks = JSON.parse(blocks); } catch { return; }
+  }
+  if (!Array.isArray(blocks) || blocks.length !== 1) return;
+  const [block] = blocks;
+  if (block?.type !== 'error' || typeof block.message !== 'string') return;
+  const failure = openCodeFailure(block.message, block.providerCode);
+  if (failure?.kind === 'free-limit' || failure?.kind === 'region') return failure;
 }
 
 export function openCodeUsageStart(line: string) {

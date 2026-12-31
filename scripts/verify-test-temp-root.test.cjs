@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -23,6 +23,18 @@ test('npm verification uses the project temporary directory', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-temp-check-'));
   try { fs.writeFileSync(path.join(directory, 'check.txt'), 'ok'); }
   finally { fs.rmSync(directory, { recursive: true }); }
+});
+
+test('temporary workspaces do not inherit the checkout, but can have their own Git repository', () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'clab-git-check-'));
+  try {
+    const probe = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' });
+    assert.ifError(probe.error);
+    assert.equal(probe.status, 128, 'Unexpected parent repository: ' + probe.stdout.trim());
+    execFileSync('git', ['init', '--quiet'], { cwd });
+    const root = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' }).trim();
+    assert.equal(fs.realpathSync(root), fs.realpathSync(cwd));
+  } finally { fs.rmSync(cwd, { recursive: true }); }
 });
 
 test('verification children inherit the D drive directory after changing cwd', () => {

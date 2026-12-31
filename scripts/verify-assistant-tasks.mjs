@@ -132,7 +132,7 @@ try {
   await Promise.all([task(p, 'stopped'), task(c, 'stopped')]);
   console.log('✓ 暂停全部、保留上下文继续、运行中补充要求入队、停止全部');
   fail = true;
-  const bad = await delegate('失败成员', '执行回归测试');
+  const bad = await delegate('回归测试', '执行回归测试');
   const errored = await task(bad, 'failed');
   await act('retry', [errored]);
   const complete = await task(bad, 'finished');
@@ -247,8 +247,113 @@ try {
     await page.waitForURL('**/chat/' + c);
     assert.deepEqual(errors, []);
     console.log('✓ 浏览器层级、暂停、停止确认、补充表单和成员会话跳转');
+    await assistantRow.click();
+    await page.waitForURL('**/chat/' + ASSISTANT_SESSION_ID);
+    await starterDraft.fill('日常对话暂存');
+    await page.locator('[data-new-topic]').click();
+    await page.waitForURL('**/chat/clab-topic-*');
+    const paperId = page.url().split('/').at(-1);
+    const topicRow = page.locator('[data-assistant-topic="' + paperId + '"]');
+    await topicRow.waitFor();
+    assert.equal(await starterDraft.inputValue(),'');
+    await starterDraft.fill('论文返修');
+    await starterDraft.press('Enter');
+    await topicRow.getByText('论文返修').waitFor();
+    await starterDraft.fill('保留论文草稿');
+    await page.locator('[data-new-topic]').click();
+    await page.waitForURL(url=>url.pathname.includes('clab-topic-') && !url.pathname.endsWith(paperId));
+    assert.equal(await starterDraft.inputValue(),'');
+    await starterDraft.fill('杭州出差');
+    await starterDraft.press('Enter');
+    await page.locator('[data-assistant-topic]').getByText('杭州出差').waitFor();
+    assert.doesNotMatch(calls.at(-1).prompt,/论文返修|保留论文草稿/);
+    await topicRow.click();
+    await page.waitForURL('**/chat/' + paperId);
+    assert.equal(await starterDraft.inputValue(),'保留论文草稿');
+    await page.getByRole('combobox',{name:'切换助理对话'}).click();
+    await page.getByRole('option',{name:'日常对话'}).click();
+    await page.waitForURL('**/chat/' + ASSISTANT_SESSION_ID);
+    assert.equal(await starterDraft.inputValue(),'日常对话暂存');
+    await starterDraft.fill('');
+    await expandToolbar();
+    const dayButton=page.locator('[data-open-day]');
+    await dayButton.click();
+    const brief = dialog.locator('[data-assistant-day]');
+    await brief.waitFor();
+    await brief.locator('summary').click();
+    const watchedFile = join(root,'组会材料.md');
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(watchedFile,'不要显示我的正文');
+    await brief.getByRole('combobox',{name:'来源类型'}).click();
+    await page.getByRole('option',{name:'文档',exact:true}).click();
+    await brief.getByLabel('本机路径').fill(watchedFile);
+    await brief.getByText('开始关注').click();
+    await brief.getByText('停止关注').waitFor();
+    await writeFile(watchedFile,'同步修改后的版本，不要显示我的正文');
+    await dialog.getByRole('button',{name:'刷新',exact:true}).first().click();
+    await brief.getByText('文档有更新').waitFor();
+    assert.doesNotMatch(await brief.innerText(),/我的正文/);
+    await brief.locator('summary').click();
+    for (const width of [1260,390]) {
+      await page.setViewportSize({width,height:800});
+      await page.waitForTimeout(150);
+      assert.ok(await brief.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+      assert.ok(await dialog.locator('.assistant-sections button').evaluateAll(buttons=>buttons.every(b=>getComputedStyle(b).whiteSpace==='nowrap' && b.scrollWidth<=b.clientWidth+1)));
+      if(process.env.CLAB_PLAN_SCREENSHOTS) await dialog.screenshot({path:join(process.env.CLAB_PLAN_SCREENSHOTS,'brief-'+width+'.png')});
+    }
+    await brief.getByText('知道了').click();
+    await brief.getByText('文档有更新').waitFor({state:'hidden'});
+    await brief.locator('summary').click();
+    await brief.getByText('停止关注').click();
+    await brief.getByText('停止关注').waitFor({state:'hidden'});
+    await page.keyboard.press('Escape');
+    await page.locator('.t-message.t-is-info').first().waitFor({state:'hidden'});
+    for(const width of [390,1260]) {
+      await page.setViewportSize({width,height:800});
+      await page.waitForTimeout(180);
+      const head=page.locator('.assistant-chat-row');
+      assert.ok(await head.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+      assert.ok(await head.locator('.assistant-topic-picker .clab-select__value').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'日常对话 should fit without clipping');
+      if(process.env.CLAB_PLAN_SCREENSHOTS) await page.screenshot({path:join(process.env.CLAB_PLAN_SCREENSHOTS,'topics-'+width+'.png')});
+    }
+    console.log('✓ 切换独立对话、自动标题、草稿隔离、今日简报、本机文件关注与撤销');
     process.env.CLAB_AUTO_REFLECT = '1';
     const { observeTurn } = await import('../server/assistant/learning.ts');
+    const source = db.createSession({ ...rootSession, id:'plan-source', title:'周会材料', agent_id:'codex', pinned:0 });
+    const planText = '我明天上午九点要开组会，先帮我看看有什么准备工作。';
+    for (const [role, content] of [['user', planText], ['assistant', '主图可以用了。还缺新一轮的样本数。需要确认汇报时长。']]) {
+      db.createMessage({ id:'plan-' + role, role, session_id:source.id, content, author_agent_id:role === 'user' ? null : 'codex',
+        model:null, tool_calls:null, created_at:new Date().toISOString() });
+    }
+    observeTurn(source.id, 'plan-user', 'codex', planText, Date.now(), 'plan-assistant');
+    const planCalls = calls.length;
+    await page.goto(base + '/chat/' + source.id);
+    await page.locator('t-chat-sender textarea').first().fill('先留着原对话草稿');
+    await page.locator('[data-learning-badge]').waitFor();
+    await assistantRow.click();
+    const plan = page.locator('[data-plan-suggestion]');
+    await plan.getByText(/上次提到「还缺新一轮的样本数」/).waitFor();
+    await plan.getByText('看看准备项').click();
+    await plan.getByText('还缺新一轮的样本数', { exact:true }).waitFor();
+    for (const width of [1260,390]) {
+      await page.setViewportSize({width,height:800});
+      await page.waitForTimeout(150);
+      assert.ok(await plan.evaluate(el => el.scrollWidth <= el.clientWidth &&
+        [...el.querySelectorAll('button')].every(b => b.scrollWidth <= b.clientWidth+1 && b.getBoundingClientRect().right <= el.getBoundingClientRect().right+1)));
+      if (process.env.CLAB_PLAN_SCREENSHOTS) await page.locator('.assistant-toolbar').screenshot({
+        path:join(process.env.CLAB_PLAN_SCREENSHOTS, 'plan-' + width + '.png'),
+      });
+    }
+    await plan.getByText('预览草稿').click();
+    await plan.getByText(/简短提纲/).waitFor();
+    await page.setViewportSize({width:1260,height:800});
+    await plan.getByText('加入原对话草稿').click();
+    await page.waitForURL('**/chat/' + source.id);
+    const prepared = await page.locator('t-chat-sender textarea').first().inputValue();
+    assert.match(prepared,/先留着原对话草稿[\s\S]*开组会[\s\S]*简短提纲/);
+    assert.equal(calls.length,planCalls,'preparation must not call a model or send the draft');
+    console.log('✓ 临近安排、原话摘录、窄窗布局、保留原对话草稿且不自动发送');
+    await page.goto(base + '/chat/' + c);
     const { CodexSdkAdapter } = await import('../server/agents/adapters/codex-sdk.ts');
     let reviews = 0;
     CodexSdkAdapter.prototype.sendIsolatedReview = async function* (ctx) {

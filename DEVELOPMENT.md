@@ -129,6 +129,23 @@ run_start → block_* (多次) → [permission_request → 用户答复] → run
 
 不要退回全局布尔 + 单值句柄 —— 那会让「A 在回复」变成「B 发不出去」，而且停止键会停错人。凡是「正在跑的 X」，都要先问一句**属于谁**。
 
+### 从外部 Agent 调用桌面 Clab
+
+在仓库根目录运行 `npm run --silent clab -- status`。命令只连接已运行的桌面服务，默认在当前用户的 Clab 配置目录查找服务，显式设置的 `CLAB_DATA_DIR`、`CLAB_USER_DATA_DIR` 依次优先。连接失败时不会另建工作区。旧版返回 `liveSync: false` 时，切回桌面后可能需要刷新列表。
+
+通过标准输入传入 UTF-8 JSON。下面的 PowerShell 示例中，前三条写入真实会话。指定消息会实际调用所选 Agent，可能产生模型费用。只需建空会话时省略 `message`。
+
+```powershell
+$chat = '{"client":"codex","agentId":"claude","title":"审阅方案"}' | npm run --silent clab -- create | ConvertFrom-Json
+@{client='codex';sessionId=$chat.sessionId;message='列出还需确认的条件'} | ConvertTo-Json -Compress | npm run --silent clab -- send
+'{"client":"claude-code","agentIds":["codex","claude"],"orchestration":"broadcast","title":"交叉检查"}' | npm run --silent clab -- create
+'{"client":"codex","agentId":"claude","title":"创建与删除验证"}' | npm run --silent clab -- test
+```
+
+- `list` 列出最近的会话，`read` 用 `sessionId` 读取消息和操作。两者均可用 `limit` 限定条数，默认 20。使用 `rename` 时传入 `sessionId` 和 `title`。发送只回传本轮回复。普通调用失败时仍保留已保存的内容，重试前先检查会话。
+- `test` 只新建独立测试会话，结束时调用普通删除接口并验证会话已不存在，成功后返回 `testDeleted: true`。清理失败会报告会话 ID。不要用标题匹配或批量删除。构建前端后运行 `npm run verify:external-sessions` 可用模拟回复验证流程和打开中的页面。仅验证接口可运行 `node --import tsx scripts/verify-external-sessions.mjs`。
+- 直接使用桌面 API 的客户端可带 `x-clab-client`，取值为 `codex`、`claude-code` 或 `api`。这个字段只用于显示来源。桌面凭据只在本机请求头中传递，不写进会话、参数或日志。普通列表和侧栏轮询共用 `sessionRevision`，列表请求传 `since` 只取发生变化的会话和 `removedIds`。游标过期或服务重启时返回完整列表。
+
 ## 七、验证
 
 上下文回归用 `node --import tsx scripts/verify-context-policy.mjs --full` 遍历 30、160 和 1,000 轮合成对话中的更正位置。省略 `--full` 时千轮样例抽查 9 个位置。该测试检查送入上下文的内容。用 `node --import tsx scripts/verify-context-wire.mjs` 检查本地 HTTP 请求体与预算，用 `node --import tsx scripts/verify-handoff-attachments.mjs` 检查聊天路由、附件和换人后的回忆。

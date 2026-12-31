@@ -216,6 +216,27 @@ try {
   await revise((await get(legacy.id)).node,{sessionId:named});
   assert.ok((await namedRows()).some(n=>n.id===legacy.id && n.count===2));
   console.log('PASS no speech tasks, legacy speeches retained, pins, assignments and revisions remain visible');
+  const legacyRoom='legacy-research-sidebar';
+  db.createSession({id:legacyRoom,title:'旧研究',kind:'group',model:'',agent_id:null,agent_ids:JSON.stringify(agents),
+    orchestration:'research',created_at:now,updated_at:now});
+  await request('group-chat',{sessionId:legacyRoom,message:'核对原文',agentIds:agents,orchestration:'research',worktree:false});
+  const records=()=>db.default.prepare('SELECT * FROM child_tracks WHERE session=?').all(legacyRoom);
+  assert.equal(records().length,0);
+  const turns=db.default.prepare("SELECT prompt_id,message_id,agent_id FROM turn_usage WHERE session_id=? AND phase IN ('research-search','research-plan','research-review') AND message_id IS NOT NULL").all(legacyRoom);
+  assert.ok(turns.length);
+  turns.forEach((u,i)=>groupRecorder(legacyRoom,u.prompt_id)({id:'locked-turn-'+(i+1),subtask:'步骤',acceptance:'',dependsOn:[],requires:[]},
+    u.agent_id,'done',{messageId:u.message_id}));
+  const legacyStep=records()[0];
+  const steps=async()=>(await list()).filter(n=>n.sessionId===legacyRoom);
+  assert.equal((await steps()).length,0);
+  const retained=await get(legacyStep.id);
+  assert.ok(retained.entries.length>=2);
+  await act(retained.node,'pin',{pinned:true});
+  assert.ok((await steps()).some(n=>n.id===legacyStep.id && n.pinned));
+  await act((await get(legacyStep.id)).node,'pin',{pinned:false});
+  db.default.prepare('INSERT INTO child_display(id,message,title) VALUES (?,?,?)').run(legacyStep.id,legacyStep.origin,'自己改的标题');
+  assert.ok((await steps()).some(n=>n.title==='自己改的标题'));
+  console.log('PASS legacy research steps hidden without deleting records, pins or user titles');
 
   if(process.argv.includes('--ui')) {
     const {chromium}=await import('playwright-core');
@@ -228,7 +249,13 @@ try {
     await page.route('**/*',r=>r.request().url().startsWith(local+'/') ? r.continue() : r.abort());
     await page.route(/\/api\/(?:agents\/[^/]+\/)?models(?:\?|$)/,r=>r.fulfill({json:{models:[]}}));
     await page.goto(local+'/chat/'+group);
+    const mainRow=id=>page.locator('[data-conversation-item="'+id+'"] .tc-task-row');
+    const search=page.locator('[data-conversation-panel] .tc-sidebar-search input');
     const treeButton=id=>page.locator('[data-child-tree="'+id+'"] > button');
+    const reveal=async id=>{
+      await mainRow(id).hover();
+      await page.locator('[data-child-tree="'+id+'"] > button[aria-expanded="true"]').waitFor();
+    };
     const row=id=>page.locator('[data-child-row="'+id+'"] > button');
     const dialog=page.locator('[data-child-dialog]');
     const menuItem=key=>page.locator('[data-menu-item="'+key+'"]');
@@ -239,9 +266,10 @@ try {
       await page.locator('[data-remark-input]').fill(title);
       await page.locator('[data-remark-save]').click();
     };
-    await treeButton(root).waitFor();
-    assert.equal(await treeButton(root).getAttribute('aria-expanded'),'false');
-    await treeButton(root).locator('[data-child-unread="1"]').waitFor();
+    const summary=mainRow(root).locator('[data-child-unread="1"]');
+    await summary.waitFor();
+    assert.equal(await treeButton(root).count(),0);
+    assert.equal(await treeButton(group).count(),0);
     const checkBranch = async (id, expanded) => {
       const layout = await treeButton(id).evaluate(button => {
         const parent = button.parentElement.previousElementSibling;
@@ -260,11 +288,39 @@ try {
       assert.ok(layout.right >= 0 && layout.right <= 16, 'disclosure arrow remains on the right');
       assert.equal(layout.rotated, expanded);
     };
-    await checkBranch(root, false);
     assert.equal(await page.locator('[data-conversation-item="first"]').count(),0);
+    await reveal(root);
+    await checkBranch(root, true);
+    assert.ok(await summary.isHidden());
+    await row('first').hover();
+    await treeButton('first').locator('[data-child-unread="1"]').waitFor();
+    await page.mouse.move(0,0);
+    await summary.waitFor();
+    assert.equal(await treeButton(root).count(),0);
+    assert.ok(db.unreadReplies().some(r=>r.sessionId==='nested'));
+    await page.keyboard.press('Tab');
+    await mainRow(root).focus();
+    await treeButton(root).locator('[data-child-unread="1"]').waitFor();
+    await checkBranch(root, false);
+    await treeButton(root).press('Enter');
+    await row('first').press('Escape');
+    assert.ok(await mainRow(root).evaluate(el=>el===document.activeElement));
+    await search.focus();
+    await summary.waitFor();
+    await reveal(root);
+    await search.fill(await mainRow(root).locator('.tc-sidebar-row-title').innerText());
+    await treeButton(root).waitFor({state:'detached'});
+    await search.hover();
+    await search.fill('');
+    await summary.waitFor();
+    assert.equal(await treeButton(root).count(),0,'clearing a filter must not reopen a previous hover');
+    await reveal(root);
+    await treeButton(root).click();
+    await checkBranch(root, false);
     await treeButton(root).click();
     await treeButton('first').locator('[data-child-unread="1"]').waitFor();
     await checkBranch(root, true);
+    console.log('PASS hover shows subchats, crossing to a child keeps them open, leaving restores the unread summary, keyboard access and manual toggle');
     await checkBranch('first', false);
     await treeButton('first').click();
     await row('nested').locator('[data-child-unread="1"]').waitFor();
@@ -278,21 +334,25 @@ try {
       assert.equal(await menuItem(key).count(),1,key);
     if(process.env.CLAB_CHILD_MENU_CAPTURE) await page.screenshot({path:process.env.CLAB_CHILD_MENU_CAPTURE,animations:'disabled'});
     await rename('独立委派改名');
+    await reveal(root);
     await row('sibling').getByText('独立委派改名').waitFor();
     await row('sibling').press('Shift+F10');
     await menuItem('unread').click();
+    await reveal(root);
     await row('sibling').locator('[data-child-unread="1"]').waitFor();
     await row('sibling').click();
     await dialog.locator('[data-child-entry="siblingassistant"]').waitFor();
-    await row('sibling').locator('[data-child-unread]').waitFor({state:'detached'});
+    await summary.waitFor({state:'attached'});
     await page.keyboard.press('Escape');
     await dialog.waitFor({state:'hidden'});
     assert.ok(db.unreadReplies().some(r=>r.sessionId==='nested'));
+    await reveal(root);
     await rightClick('sibling');
     await menuItem('delete').click();
     await confirmation.getByText(/独立委派改名/).waitFor();
     await confirmation.getByRole('button',{name:'取消'}).click();
     assert.ok(db.getSession('sibling'));
+    await reveal(root);
     await rightClick('sibling');
     await menuItem('delete').click();
     await confirmation.getByRole('button',{name:'永久删除',exact:true}).click();
@@ -302,18 +362,19 @@ try {
     console.log('PASS delegated context menu, keyboard, rename, unread, cancel and isolated deletion');
     const rail=page.locator('[data-rail-count="messages"]');
     const beforeRead=Number(await rail.textContent());
+    await reveal(root);
     await row('nested').click();
     await dialog.locator('[data-child-entry="nestedassistant"]').waitFor();
-    await row('nested').locator('[data-child-unread]').waitFor({state:'detached'});
+    await summary.waitFor({state:'detached'});
     assert.ok(!db.unreadReplies().some(r=>r.sessionId==='nested'));
     await page.waitForFunction(expected => Number(document.querySelector('[data-rail-count="messages"]')?.textContent ?? 0)===expected, beforeRead-1);
     console.log('PASS folded and nested badges, foreground dialog clears only its own loaded reply, rail count updated');
     await dialog.locator('[data-child-open]').click();
     await page.locator('[data-child-links]').waitFor();
     await page.goto(local+'/chat/'+group);
+    await reveal(root);
     await row('nested').waitFor();
     assert.equal(await row('nested').locator('[data-child-unread]').count(),0);
-    const search=page.locator('[data-conversation-panel] .tc-sidebar-search input');
     await search.fill('生成初稿');
     assert.match(await page.locator('[data-child-matches] h2').innerText(), /^\d+ 个子对话$/);
     await page.locator('[data-child-matches] [data-child-row="'+b.id+'"] > button').click();
@@ -345,7 +406,7 @@ try {
     await dialog.waitFor({state:'hidden'});
     await page.locator('#msg-'+revised.entries[3].id).waitFor();
     await search.fill('');
-    await treeButton(group).click();
+    await reveal(group);
     await row(d.id).click();
     await dialog.locator('[data-child-correct]').click();
     await dialog.locator('textarea').fill('按最新版更新最后一项');
@@ -380,7 +441,7 @@ try {
     assert.deepEqual(db.getMessagesBySession(group).map(m=>m.id),originalIds);
     assert.ok((await get(b.id)).node);
     await search.fill('');
-    await treeButton('shared').click();
+    await reveal('shared');
     await row(read.id).click();
     await dialog.locator('[data-child-correct]').click();
     await dialog.locator('textarea').fill('核实第三项');
@@ -390,6 +451,7 @@ try {
     await sender.waitFor();
     assert.match(await sender.inputValue(),/核实第三项/);
     assert.equal(calls.length,callCount);
+    await reveal(root);
     await row('nested').click();
     await dialog.locator('[data-child-correct]').click();
     await dialog.locator('textarea').fill('只补充二级任务');
@@ -399,6 +461,7 @@ try {
     assert.ok(db.getMessagesBySession('nested').some(m=>m.content==='只补充二级任务'));
     assert.ok(!db.getMessagesBySession('first').some(m=>m.content==='只补充二级任务'));
     await page.goto(local+'/chat/shared');
+    await reveal('shared');
     await rightClick(read.id);
     await menuItem('share').click();
     const downloading = page.waitForEvent('download');
@@ -407,6 +470,7 @@ try {
     const markdown = await readFile(await download.path(),'utf8');
     assert.match(markdown,/核对完成/);
     assert.doesNotMatch(markdown,/parent-only|never-return-this|other-only|key-only/);
+    await reveal('shared');
     await rightClick(read.id);
     await menuItem('pin').click();
     await page.locator('[data-child-pinned] [data-child-row="'+read.id+'"]').waitFor();
@@ -415,6 +479,7 @@ try {
     await confirmation.getByRole('button',{name:'删除子对话'}).click();
     await row(read.id).waitFor({state:'detached'});
     await page.reload();
+    await reveal('shared');
     await row(native.find(n=>n.parentId===read.id).id).waitFor();
     assert.equal(await row(read.id).count(),0);
     assert.ok(db.getMessage('tools'));

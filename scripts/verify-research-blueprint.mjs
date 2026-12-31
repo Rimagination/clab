@@ -59,7 +59,7 @@ async function run(progress, { taskId, roster = members, delegated = false, onCa
       if (result) outcome = result;
     },
   }, {
-    displayName: id => id, isUsable: id => members.includes(id), canPlan: id => id !== denied,
+    displayName: id => id, isUsable: id => members.includes(id) && id !== denied, canPlan: () => false,
     capabilities: id => registry.get(id).capabilities, canSearch: id => id === 'gemini', note: text => notes.push(text),
     async runAgent(id, prompt, phase) {
       calls.push({ id, prompt, phase });
@@ -137,7 +137,7 @@ try {
     ...team.spec.roles, { title: '补充检索', duty: '复查边界', capability: 'search' },
   ] }, picks: [...team.picks, 'codex'] };
   for (const [snapshot, options, reason] of [
-    [fresh(), { denied: 'gemini' }, /只读/],
+    [fresh(), { denied: 'gemini' }, /不支持当前权限/],
     [fresh(), { roster: members.filter(id => id !== 'codex') }, /离群/],
     [fresh({ ...team, picks: ['codex', 'qoder'] }), {}, /能力不足/],
     [fresh({ ...team, picks: ['codex', 'gemini', 'gemini'] }), {}, /独立复核/],
@@ -186,7 +186,7 @@ try {
   assert.equal(next.blueprint.id, 'paper');
   assert.deepEqual(next.blueprint.stages, ['plan', 'search', 'review', 'report']);
   finishResearch('team', true);
-  console.log('Research blueprints passed: legacy, precedence, actual stages, live changes, read-only/independent review, limits, delegation, steering and resume.');
+  console.log('Research blueprints passed: legacy, precedence, actual stages, live changes, group permissions, independent review, limits, delegation, steering and resume.');
 } finally {
   server.close();
   db.close();

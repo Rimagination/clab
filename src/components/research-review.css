@@ -58,6 +58,26 @@
 .research-queue details[open] > summary > .research-chevron { transform: rotate(90deg); }
 .research-stop { position: absolute; z-index: 1; inset: 10px 10px auto auto; display: grid; width: 32px; height: 32px; place-items: center; }
 .research-queue[data-active] .research-summary { padding-inline-end: 50px; }
+.research-queue:not([data-active]) > details:not([open]) {
+  border-color: transparent;
+  background: transparent;
+}
+.research-queue:not([data-active]) .research-summary {
+  width: fit-content;
+  max-width: 100%;
+  padding: 4px 6px;
+  gap: 6px;
+  color: var(--td-text-color-secondary);
+}
+.research-queue:not([data-active]) .research-summary-icon {
+  flex-basis: 18px;
+  height: 18px;
+  background: transparent;
+}
+.research-queue:not([data-active]) .research-summary-copy strong {
+  font-size: var(--text-secondary);
+  font-weight: normal;
+}
 
 .research-detail { display: grid; gap: 12px; padding: 14px; border-top: 1px solid var(--tc-edge-strong); }
 .research-notes { display: grid; gap: 10px; overflow-wrap: anywhere; }

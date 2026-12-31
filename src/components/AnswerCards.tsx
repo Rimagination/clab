@@ -9,6 +9,7 @@
  * `--text-*` / `--font-mono`），浅深两套主题同一份样式，不写彩色。
  */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { forwardBoundaryWheel } from './conversationWheel';
 import { ArrowUpRight, Check, ChevronDown, Copy, FileText, Maximize2, X } from 'lucide-react';
 import type { AnswerChartData, AnswerTableSegment, TableAlign } from '../answer/renderPlan';
 import { isCitationLabel, MAX_TABLE_ROWS, sanitizeHttpUrl } from '../answer/renderPlan';
@@ -159,11 +160,24 @@ function renderCellText(text: string): ReactNode {
   ));
 }
 
-function renderCell(raw: string, refs: ReturnType<typeof useKbAnswerReferences>): ReactNode[] {
+function renderCell(raw: string, refs: ReturnType<typeof useKbAnswerReferences>, table?: AnswerTableSegment): ReactNode[] {
+  const files = table?.files?.get(raw);
+  if (files?.length) {
+    const pieces: ReactNode[] = [];
+    let cursor = 0;
+    for (const link of files) {
+      pieces.push(<span key={'before-' + link.from}>{renderCell(raw.slice(cursor, link.from), refs)}</span>);
+      pieces.push(<a key={link.from} className="tc-answer-table-link" href={link.href}
+        data-clab-file={link.index} data-file-line={link.line}>{renderCellText(link.label)}</a>);
+      cursor = link.to;
+    }
+    pieces.push(<span key="tail">{renderCell(raw.slice(cursor), refs)}</span>);
+    return pieces;
+  }
   const prose = (text: string) => kbCellText(text, refs, renderCellText);
   // 末尾的裸 URL 也要给可点面：表格里贴文档地址很常见，退化成纯文本等于
   // 比正文少一种能力。伪协议没有对应的分支，因此不会出现可点面。
-  const token = /\[([^\]]+)\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+["'][^"']*["'])?\s*\)|`([^`]+)`|\*\*([^*]+)\*\*|(https?:\/\/[^\s`|<>()]+)|(?<!\\)\*([^*\r\n]+)\*|(?<![\w\\])_([^_\r\n]+)_(?!\w)/g;
+  const token = /\[([^\]]+)\]\(\s*(<[^>]+>|(?:[^\s()<>]|\([^()\s]*\))+)(?:\s+["'][^"']*["'])?\s*\)|`([^`]+)`|\*\*([^*]+)\*\*|(https?:\/\/[^\s`|<>()]+)|(?<!\\)\*([^*\r\n]+)\*|(?<![\w\\])_([^_\r\n]+)_(?!\w)/g;
   const nodes: ReactNode[] = [];
   let last = 0;
   let key = 0;
@@ -253,7 +267,7 @@ function AnswerTableGrid({ table, rows, noteId }: { table: AnswerTableSegment; r
         <tr>
           {table.header.map((cell, ci) => (
             <th key={ci} scope="col" data-align={alignOf(table.align[ci])} data-numeric={table.numeric[ci] ? '1' : '0'}>
-              {renderCell(cell, refs)}
+              {renderCell(cell, refs, table)}
             </th>
           ))}
         </tr>
@@ -264,7 +278,7 @@ function AnswerTableGrid({ table, rows, noteId }: { table: AnswerTableSegment; r
             {row.map((cell, ci) => (
               <td key={ci} data-align={alignOf(table.align[ci])} data-numeric={table.numeric[ci] ? '1' : '0'}
                 data-first-col={ci === 0 ? '1' : undefined}>
-                {renderCell(cell, refs)}
+                {renderCell(cell, refs, table)}
               </td>
             ))}
           </tr>
@@ -371,7 +385,13 @@ export function AnswerTableCard({ table }: { table: AnswerTableSegment }) {
     observer.observe(element);
     observer.observe(grid);
     measureOverflow();
-    return () => observer.disconnect();
+    const body = element.closest<HTMLElement>('[data-chat-scroll], [data-conversation-scroll]');
+    const wheel = (event: WheelEvent) => forwardBoundaryWheel(event, element, body);
+    if (body) element.addEventListener('wheel', wheel, { passive: false });
+    return () => {
+      observer.disconnect();
+      element.removeEventListener('wheel', wheel);
+    };
   }, [measureOverflow]);
 
   return (

@@ -1,3 +1,4 @@
+import { AnswerChoices } from './AnswerChoices';
 import { EnumSelect } from './EnumSelect';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
@@ -51,11 +52,10 @@ function Reply({ submit, choices, busy, onSend, optional, limit = 1000 }: {
 }) {
   const [text, setText] = useState('');
   return <form className="grid min-w-0 gap-2" onSubmit={e => { e.preventDefault(); onSend(text.trim()); }}>
-    {choices?.length ? <div className="flex flex-wrap gap-2">{choices.map((choice, i) =>
-      <CompactButton key={i} variant="outline" disabled={busy} onClick={() => setText(choice)}>{choice}</CompactButton>)}</div> : null}
+    {choices ? <AnswerChoices options={choices} value={text} onChange={setText} maxLength={limit} busy={busy} label="答复" /> :
     <textarea rows={2} maxLength={limit} required={!optional} aria-label={limit > 1000 ? '补充要求' : '答复'}
       placeholder={limit > 1000 ? optional ? '补充要求（可选）' : '写下要修改的地方' : '填写答复'}
-      className="tc-input min-h-16 w-full px-2 py-1" value={text} onChange={e => setText(e.currentTarget.value)} />
+      className="tc-input min-h-16 w-full px-2 py-1" value={text} onChange={e => setText(e.currentTarget.value)} />}
     <CompactButton theme="primary" disabled={busy || !optional && !text.trim()} type="submit">{submit}</CompactButton>
   </form>;
 }

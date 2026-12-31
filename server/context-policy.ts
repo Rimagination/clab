@@ -498,7 +498,9 @@ export function packContext(lines: ContextLine[], opts: PackOptions): ContextLin
 
   // Keep the actual sentence and its speaker. Never convert a proposal into
   // a decision or silently merge identifiers belonging to different branches.
-  const fact = /(?:编号|单号|工单|批次|票据|封签|代号|分支|标记|凭据|铭牌|追踪号|索引|回退点|回滚点|验收|验证结果|未通过|已通过)|\b(?:[a-z][a-z0-9]*[-_]\d[\w.-]*|PASS|FAIL|BLOCKED)\b/i;
+  const statusOnly = /进度|做到哪|下一步|剩余|\bprogress\b/i.test(query) && !requestsRecall(query);
+  const fact = statusOnly ? progress :
+    /(?:编号|单号|工单|批次|票据|封签|代号|分支|标记|凭据|铭牌|追踪号|索引|回退点|回滚点|验收|验证结果|未通过|已通过)|\b(?:[a-z][a-z0-9]*[-_]\d[\w.-]*|PASS|FAIL|BLOCKED)\b/i;
   const factFloor = Math.max(0, free - Math.floor(budget * 0.22));
   for (let i = eligible.length - 1; i >= 0 && free > factFloor; i--) {
     const line = eligible[i];

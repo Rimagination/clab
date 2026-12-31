@@ -1,5 +1,7 @@
+import { isAssistantTopic } from '../shared/assistant-session.js';
 import { readHandoffPreview, type HandoffPreview } from '../shared/session-context.js';
 import { DatabaseSync } from 'node:sqlite';
+import { createSessionChanges } from './session-changes.js';
 import crypto from 'node:crypto';
 import path from 'path';
 import fs from 'fs';
@@ -21,6 +23,7 @@ import type {
 import { capabilityKeyString } from '../shared/capabilities.js';
 import { SCENARIOS } from '../shared/scenarios.js';
 import { conversationExcerpt } from '../shared/conversation-preview.js';
+import { openCodeRefusalOnly } from '../shared/failed-turn.js';
 
 // 路径推导已拆到 `paths.ts`（无副作用），这里只做 re-export：
 // 既有 `import { dataDirPath } from './db.js'` 的调用点无需改动，
@@ -523,6 +526,8 @@ ensureColumn('verifications', 'workspace_version', 'workspace_version TEXT');
  * NULL 才有地方放。`pinned` 那种布尔位才需要 NOT NULL。
  */
 ensureColumn('group_member_sessions', 'codex_sync', 'codex_sync TEXT');
+// Message IDs of complete deliveries acknowledged by this exact native thread.
+ensureColumn('group_member_sessions', 'received', 'received TEXT');
 ensureColumn('sessions', 'permission_mode', 'permission_mode TEXT');
 ensureColumn('messages', 'author_agent_id', 'author_agent_id TEXT');
 ensureColumn('messages', 'assistant_name', 'assistant_name TEXT');
@@ -1161,14 +1166,30 @@ export function getAllSessions(): DbSession[] {
   return stmt.all() as unknown as DbSession[];
 }
 
-export function getSessionsWithMessageCounts(includeArchived = false, includePreview = false) {
-  const preview = includePreview ? `, (SELECT substr(content, 1, 4096) FROM messages
-    WHERE session_id = sessions.id AND content <> '' ORDER BY created_at DESC, rowid DESC LIMIT 1) AS preview` : '';
+export const sessionChanges = createSessionChanges(db);
+
+export function getSessionsWithMessageCounts(includeArchived = false, includePreview = false, ids?: string[]) {
+  const preview = includePreview ? `, (SELECT id FROM messages WHERE session_id = sessions.id
+    ORDER BY created_at DESC, rowid DESC LIMIT 1) AS last_message_id, (SELECT substr(content, 1, 4096) FROM messages
+    WHERE session_id = sessions.id AND content <> '' ORDER BY created_at DESC, rowid DESC LIMIT 1) AS preview,
+    CASE WHEN sessions.agent_id='opencode' THEN (
+      SELECT CASE WHEN role='assistant' AND author_agent_id='opencode' AND tool_calls IS NULL THEN substr(blocks,1,4096) END
+      FROM messages WHERE session_id=sessions.id ORDER BY created_at DESC, rowid DESC LIMIT 1
+    ) END AS previewBlocks` : '';
   const rows = db.prepare(`SELECT sessions.*,
+    (SELECT source FROM session_client_actions WHERE session_id = sessions.id ORDER BY id DESC LIMIT 1) AS client_source,
     (SELECT COUNT(*) FROM messages WHERE session_id = sessions.id) AS messageCount${preview}
-    FROM sessions WHERE ? OR archived_at IS NULL ORDER BY updated_at DESC`
-  ).all(Number(includeArchived)) as unknown as Array<DbSession & { messageCount: number; preview?: string | null }>;
-  if (includePreview) for (const row of rows) row.preview = conversationExcerpt(row.preview);
+    FROM sessions WHERE (? OR archived_at IS NULL)
+    ${ids ? 'AND sessions.id IN (SELECT value FROM json_each(?))' : ''} ORDER BY updated_at DESC`
+  ).all(Number(includeArchived), ...(ids ? [JSON.stringify(ids)] : [])) as unknown as Array<DbSession & {
+    messageCount: number; preview?: string | null; client_source: string | null; previewBlocks?: string; previewFailure?: string;
+  }>;
+  if (includePreview) for (const row of rows) {
+    const failure = openCodeRefusalOnly(row.previewBlocks);
+    delete row.previewBlocks;
+    if (failure) row.previewFailure = failure.kind;
+    row.preview = conversationExcerpt(failure?.reason ?? row.preview);
+  }
   return rows;
 }
 
@@ -1230,7 +1251,8 @@ export function getRecentDirectories(limit = 8): string[] {
 }
 
 // 创建会话
-export function createSession(session: DbSession): DbSession {
+export function createSession(session: DbSession, options?: { assistantTopic: true }): DbSession {
+  if (isAssistantTopic(session.id) && !options?.assistantTopic) throw new Error('请从「我的助理」新建对话。');
   const stmt = db.prepare(`
     INSERT INTO sessions (
       id, title, model, agent_id, sdk_session_id,
@@ -1444,6 +1466,9 @@ export function deleteSession(id: string): boolean {
   db.exec('BEGIN');
   try {
     changed = toNumber(db.prepare('DELETE FROM sessions WHERE id = ?').run(id).changes) > 0;
+    // Older profiles may have a messages table without ON DELETE CASCADE.
+    // Keep cleanup scoped to a session we actually deleted in this transaction.
+    if (changed) db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
     for (const table of ['agent_messages', 'group_state', 'run_checkpoints', 'session_switches']) {
       db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(id);
     }

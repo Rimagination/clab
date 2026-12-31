@@ -18,6 +18,18 @@ function fixtures(n, pos) {
 }
 
 const text = messages => messages.map(m => m.content).join('\n');
+{
+  const body = 'UNIQUE_LONG_ANSWER ' + '完整内容'.repeat(38);
+  const same = fixtures(3,2);
+  same[1].content = same[3].content = body;
+  same[5].content = body + ' 已更正';
+  const packed = assembleHistory(same, { query:'继续' }).messages;
+  assert.equal(packed.length,6);
+  assert.equal(packed[1].content,body);
+  assert.match(packed[3].content,/第2条消息/);
+  assert.equal(packed[5].content,body+' 已更正');
+  assert.equal(assembleHistory(same,{query:'回查之前原文'}).messages[3].content,body);
+}
 function views(rows, query = '继续完成导出。') {
   return {
     http: text(assembleHistory(rows, { query }).messages),

@@ -77,6 +77,19 @@ try {
   const chain = await run([dependent,a], id => id + ' output');
   assert.deepEqual(chain.work.map(c => c.id), ['alice','bob']);
   assert.match(chain.work[1].prompt, /前置任务 a[\s\S]*alice output/);
+  const branches = await run([a, dependent, task('side','lead'),task('last','alice',{dependsOn:['b']})],
+    (_,prompt) => prompt.includes('本次只负责 a') ? '日志。\n'.repeat(3000)+'更正，使用单位 kg。\n来源 weights.csv'
+      : prompt.includes('本次只负责 side') ? 'SIBLING_OUTPUT' : prompt.includes('本次只负责 b') ? '仅有 B 的方法' : 'finished');
+  const last = branches.work.find(c=>c.prompt.includes('本次只负责 last'));
+  assert.match(last.prompt,/更正，使用单位 kg/);
+  assert.match(last.prompt,/weights.csv/);
+  assert.match(last.prompt,/仅有 B 的方法/);
+  assert.doesNotMatch(last.prompt,/SIBLING_OUTPUT/);
+  const oversized = await run([a,dependent], (_,__,phase) => phase==='team-review'
+    ? report([grade('a','evidence')]) : 'evidence', {}, {...supervised,prompt:'完整要求'.repeat(1700)});
+  assert.ok(oversized.incomplete);
+  assert.equal(oversized.work.length,1);
+  assert.ok(!oversized.calls.some(c=>c.phase==='team-review'));
   const failure = { status: 'error', text: 'invalid partial output', error: 'failed' };
   const failed = await run([a, dependent], () => failure);
   assert.deepEqual(failed.work.map(c => c.id), ['alice']);

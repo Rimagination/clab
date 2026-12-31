@@ -1,4 +1,12 @@
 {
+  "jimeng-canvas": {
+    "file": "jimeng-canvas.ico",
+    "source": "https://lf3-lv-buz.vlabstatic.com/obj/image-lvweb-buz/common/images/dreamina-v1.ico"
+  },
+  "jimeng-drama": {
+    "file": "jimeng-drama.png",
+    "source": "https://jimeng.jianying.com/tutorials/drama-cli"
+  },
   "volcengine": {
     "file": "volcengine.png",
     "source": "https://portal.volccdn.com/obj/volcfe/misc/favicon.png"

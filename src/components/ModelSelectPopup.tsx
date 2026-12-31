@@ -34,6 +34,8 @@ import { ArrowLeft, Brain, Check, ChevronRight, Infinity as InfinityIcon, Zap, I
 import { Switch, Tooltip } from 'tdesign-react';
 import type { Model, CliConfiguredModel } from '../types';
 import { modelTagKind } from '../../shared/model-tag';
+import { jimengAuto, jimengChoice, jimengKinds, type JimengKind } from '../../shared/jimeng';
+import { isJimeng } from '../../shared/media';
 import { useTranslation } from '../i18n';
 import { QuotaHint } from './QuotaPace';
 import { ModelAvatar } from './ModelAvatar';
@@ -169,6 +171,11 @@ export function ModelSelectPopup({
 }: ModelSelectPopupProps) {
   const { t } = useTranslation();
   const allModels = useMemo(() => uniqueCatalogModels(rawModels).map(displayModel), [rawModels]);
+  const jimeng = isJimeng(agentId ?? '');
+  const [category, setCategory] = useState<JimengKind | undefined>(() => jimengChoice(value)?.kind);
+  const categories = jimeng ? jimengKinds.filter(kind =>
+    allModels.some(m => jimengChoice(m.modelId)?.kind === kind)) : [];
+  const activeKind = category && categories.includes(category) ? category : categories[0];
   const [price, setPrice] = useState<'all' | 'free' | 'paid' | 'unknown'>('all');
   const showPrices = agentId === 'opencode' && !readonly && allModels.some(m => m.enabled !== false && modelTagKind(m.tag));
   const filter = showPrices && (price === 'all' || allModels.some(m => m.enabled !== false && priceGroup(m) === price)) ? price : 'all';
@@ -186,11 +193,13 @@ export function ModelSelectPopup({
   const [dragPosition, setDragPosition] = useState<number | null>(null);
   const showReasoning = (reasoningView ?? localReasoning) && !!reasoning;
   const models = useMemo(() => {
-    const enabled = allModels.filter(model => model.enabled !== false && (filter === 'all' || priceGroup(model) === filter));
+    const enabled = allModels.filter(model => model.enabled !== false && (filter === 'all' || priceGroup(model) === filter) &&
+      (!activeKind || model.modelId === jimengAuto || jimengChoice(model.modelId)?.kind === activeKind));
     if (inheritLabel && !readonly) enabled.unshift({ modelId: '', name: inheritLabel });
     return enabled;
-  }, [allModels, inheritLabel, readonly, filter]);
+  }, [allModels, inheritLabel, readonly, filter, activeKind]);
   const visibleCount = models.length + (readonly ? 0 : configuredModels.length);
+  const count = activeKind ? models.filter(m => jimengChoice(m.modelId)?.kind === activeKind).length : visibleCount;
   const sources = useMemo(() => modelSourceHints(models, readonly ? [] : configuredModels), [models, configuredModels, readonly]);
   const selectedKey = modelListKey(readonly ? currentId || '' : value);
 
@@ -564,10 +573,19 @@ export function ModelSelectPopup({
         {/* M-4（审查报告）：模型总数 ≤5 时不显示计数 —— 两个模型配一个「2」
             是分组开销大于信息量；>5 时计数才值得占一个角。 */}
         <span className="ml-auto text-caption tabular-nums" style={{ color: 'var(--td-text-color-secondary)' }}>
-          {visibleCount > 5 ? visibleCount : null}
+          {count > 5 ? count : null}
         </span>
       </div>}
 
+      {categories.length > 0 && <div className="flex shrink-0 flex-wrap gap-1 px-2 py-1" data-jimeng-types>
+        {categories.map(kind =>
+          <CompactButton theme="default" variant="text" key={kind} data-model-kind={kind}
+            aria-pressed={activeKind === kind} className="rounded-md px-2"
+            style={activeKind === kind ? {backgroundColor: 'var(--tc-fill-selected)', color: 'var(--td-text-color-primary)', fontWeight: 600} : undefined}
+            onClick={() => { setCategory(kind); setCursor(0); listRef.current?.scrollTo(0, 0); }}>
+            {t(`media.kind.${kind}`)}
+          </CompactButton>)}
+      </div>}
       {showPrices && !manual && <div className="shrink-0 px-2 py-1" data-model-prices>
         <div className="flex flex-wrap gap-1">
           {(['all', 'free', 'paid', 'unknown'] as const).map(group =>
@@ -584,7 +602,7 @@ export function ModelSelectPopup({
       </div>}
       <div ref={listRef} data-model-popup-list="" className="min-h-0 flex-1 overflow-y-auto"
         style={{ maxHeight: LIST_MAX_HEIGHT }}>
-      {!inline && !manual && visibleCount === 0 && (
+      {!jimeng && !inline && !manual && visibleCount === 0 && (
         <p className="px-3 py-3 text-caption text-[var(--td-text-color-secondary)]">
           {t(onSetModelEnabled ? 'chat.input.noEnabledModels' : 'chat.input.modelByAgentHint')}
         </p>
@@ -891,11 +909,11 @@ export function ModelSelectPopup({
               {t('chat.input.manageModels')}
             </button>
           )}
-          <button type="button" data-model-popup-add={!readonly && !manual ? '' : undefined} data-model-popup-configure
+          {!jimeng && <button type="button" data-model-popup-add={!readonly && !manual ? '' : undefined} data-model-popup-configure
             onClick={onAddModel} className="flex items-center gap-1.5 rounded-lg px-2 py-2 text-body hover:bg-[var(--tc-fill-hover)]">
             <Network size={14} aria-hidden="true" />
             {t('chat.input.configureSharedModels')}
-          </button>
+          </button>}
         </div>
       </div>
       </>}

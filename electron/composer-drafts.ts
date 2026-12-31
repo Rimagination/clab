@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { recordStartup, startupErrorFields } from './startup-log.js';
 
 const draftKey = /^clab\.(conversationDraft|savedDrafts|draftFiles|draftSession|turnEdit)\.[\w-]{1,120}$/;
+const storyboardKey = /^clab\.jimengBoard\.[\w-]{1,240}\.[\w-]{1,128}$/;
 const legacyKey = /^clab\.(conversationDraft|savedDrafts)\.[\w-]{1,120}$/;
 
 function previousPorts(dir: string): number[] {
@@ -73,7 +74,7 @@ export async function openComposerDrafts(dir: string) {
     return {
       entries: () => db.prepare('SELECT key, value FROM drafts').all().map(row => [row.key, row.value]),
       write(key: unknown, value: unknown) {
-        if (typeof key !== 'string' || (!draftKey.test(key) && key !== 'clab.skippedFailures.v1') || typeof value !== 'string') return false;
+        if (typeof key !== 'string' || (!draftKey.test(key) && !storyboardKey.test(key) && key !== 'clab.skippedFailures.v1') || typeof value !== 'string') return false;
         try {
           if (value) save.run(key, value);
           else remove.run(key);

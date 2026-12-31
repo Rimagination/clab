@@ -544,11 +544,12 @@ function AnswerMarkdownImpl({
     const content = planStreaming ? trimTrailingEmptyFence(shown) : shown;
     const saved = !!messageId && !live;
     const options = { streaming: planStreaming, figures: true, videos: saved,
+      desktopLinks: !userText && !!(window as Window & { clab?: { chatFileAction?: unknown } }).clab?.chatFileAction,
       localFiles: saved, inlineFilesOnly: !!messageId && (live || planStreaming), imageLinks: saved || !!archive };
     const all = planAnswer(content, options);
     const mentions = messageId ? all.flatMap(seg => seg.kind === 'links' ? seg.items.map(item => ({ messageId, item })) : []) : [];
     return { content, options, all, mentions };
-  }, [shown, planStreaming, live, messageId, archive]);
+  }, [shown, planStreaming, live, messageId, archive, userText]);
   const available = useFileMentions(plan.mentions);
   const segments = useMemo(() => {
     if (!messageId || plan.mentions.every(({ item }) => available(messageId, item.url))) return plan.all;
@@ -590,6 +591,7 @@ function AnswerMarkdownImpl({
         if (!file) return;
         event.preventDefault();
         event.stopPropagation();
+        link.closest('dialog')?.close();
         file.showMenu(event.clientX, event.clientY, Number(link.dataset.fileLine) || undefined);
       }}
       onClickCapture={event => {
@@ -599,6 +601,7 @@ function AnswerMarkdownImpl({
         event.stopPropagation();
         const index = link.dataset.clabFile;
         if (index && /^\d+$/.test(index)) {
+          link.closest('dialog')?.close();
           // Multiple line references share a single file card.
           fileLinks.current.get(Number(index))?.open(Number(link.dataset.fileLine) || undefined);
         }

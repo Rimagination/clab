@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
-import db from './db.js';
+import db, { withTransaction } from './db.js';
 import { assembleGroupTranscript, SUMMARY_TOKEN_BUDGET, type HistorySourceRow } from './history.js';
 import { agentHistoryBudget } from './model-cache.js';
 import { getRawCredential } from './agent-credentials.js';
@@ -10,10 +10,13 @@ import { codexSyncFor } from './codex-handoff.js';
 import { codexConfigStamps } from './agents/adapters/codex-worker.js';
 import { findDef } from './agents/definitions.js';
 import { kbToolSupported } from './kb/tool.js';
+import { replaceDelivery, type DeliveryContext } from './delivery-context.js';
 import type { AgentKind, AgentProvider, SendContext } from './agents/types.js';
 
 type Row = HistorySourceRow & { author_agent_id: string | null; assistant_name: string | null };
 export type Checkpoint = {
+  received?: string | null;
+  blocks?: string | null;
   scope: string; history_hash: string; prompt_id: string; reply_id: string | null;
   token: string | null; fallback_id: string | null; model: string | null; codex_sync?: string | null;
 };
@@ -46,11 +49,12 @@ function codexIdentity(files: ReturnType<typeof codexConfigStamps>) {
 }
 
 // Snapshot at dispatch, before any parallel replies arrive. A cursor at response
-// time would skip faster peers. Only the member's own acknowledged reply is known.
+// time would skip faster peers. Track the reply and proven full deliveries.
 export function memberSnapshot(rows: Row[], nameOf: (id: string) => string, request: string, full: string,
   hints: import('./history.js').HistoryHints = {}) {
   const ids = rows.map(row => row.id);
-  const hash = digest(ids);
+  const fingerprints = rows.map(row => digest([row.id, row.author_agent_id, row.role, row.content]));
+  const hash = digest(fingerprints);
   return {
     full, request, hash, promptId: ids.at(-1),
     bounded(tokenBudget: number) {
@@ -58,14 +62,18 @@ export function memberSnapshot(rows: Row[], nameOf: (id: string) => string, requ
       const transcript = assembleGroupTranscript(rows, nameOf, { ...hints, tokenBudget, query: request });
       return transcript ? `${transcript}\n\n【本次请求】\n${request}` : request;
     },
-    delta(previous: Checkpoint, budget: (checkpoint?: Row & { model?: string | null }) => number) {
+    delta(previous: Checkpoint, budget: (checkpoint?: Row & { model?: string | null }) => number, received?: Set<string>) {
       if (!previous.reply_id) return;
-      if (previous.prompt_id === ids.at(-1)) return request;
+      // Upgrade an older ID-only checkpoint once, without assuming it ever
+      // received peer messages. Newly saved checkpoints also bind content.
+      const matches = (count: number) => previous.history_hash === (count === ids.length ? hash : digest(fingerprints.slice(0, count))) ||
+        (!previous.received && digest(ids.slice(0, count)) === previous.history_hash);
+      if (previous.prompt_id === ids.at(-1)) return matches(ids.length) ? request : undefined;
       const cursor = ids.indexOf(previous.prompt_id);
       if (cursor < 0 || cursor >= ids.length - 1 || ids.indexOf(previous.reply_id, cursor + 1) < 0 ||
-          digest(ids.slice(0, cursor + 1)) !== previous.history_hash) return;
+          !matches(cursor + 1)) return;
       const transcript = assembleGroupTranscript(rows, nameOf, {
-        ...hints, since: { cursor, replyId: previous.reply_id }, query: request,
+        ...hints, since: { cursor, replyId: previous.reply_id }, query: request, received,
         tokenBudget: budget({ ...rows[ids.indexOf(previous.reply_id)], model: previous.model }),
       });
       return transcript ? `${transcript}\n\n【本次请求】\n${request}` : request;
@@ -79,8 +87,28 @@ function connection(provider: ReturnType<typeof boundProvider>) {
   return provider && [provider.id, provider.protocol, provider.authType, provider.baseUrl, provider.key];
 }
 
+// Publishing a verified draft updates its display in place. The generic edit
+// trigger invalidates the entire group, so keep only confirmed cursors from
+// this same prompt. Never restore unacknowledged or other rounds' tokens.
+export function preserveMemberCheckpoints(sessionId: string, promptId: string, publish: () => boolean) {
+  return withTransaction(() => {
+    const rows = db.prepare(`SELECT * FROM group_member_sessions WHERE session_id=? AND prompt_id=?
+      AND reply_id IS NOT NULL AND token IS NOT NULL`).all(sessionId, promptId);
+    const ok = publish();
+    if (ok && rows.length) {
+      const restore = db.prepare(`INSERT OR IGNORE INTO group_member_sessions
+        (session_id,agent_id,scope,prompt_id,reply_id,history_hash,token,fallback_id,codex_sync,received)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`);
+      for (const row of rows) restore.run(sessionId, row.agent_id, row.scope, promptId, row.reply_id,
+        row.history_hash, row.token, row.fallback_id, row.codex_sync, row.received);
+    }
+    return ok;
+  });
+}
+
 export function memberCheckpoint(sessionId: string, agent: string) {
-  return db.prepare(`SELECT s.*, m.model FROM group_member_sessions s LEFT JOIN messages m ON m.id=s.reply_id
+  return db.prepare(`SELECT s.*, m.model, CASE WHEN instr(m.blocks,'acp:usage_update') THEN m.blocks END AS blocks
+    FROM group_member_sessions s LEFT JOIN messages m ON m.id=s.reply_id
     WHERE s.session_id=? AND s.agent_id=?`)
     .get(sessionId, agent) as Checkpoint | undefined;
 }
@@ -129,7 +157,8 @@ export function describeMemberContext(ctx: SendContext, reported?: string | null
 // Native identity is established on init. Only a saved answer advances the
 // transcript cursor. Never retry a submitted request after an interruption.
 export function beginMemberTurn(snapshot: MemberSnapshot, agent: string, kind: AgentKind | undefined,
-  ctx: SendContext, prefix: string, provider?: AgentProvider, historyCap = Infinity) {
+  ctx: SendContext, prefix: string, provider?: AgentProvider, historyCap = Infinity,
+  incoming?: Pick<DeliveryContext, 'block' | 'full' | 'pack'> & { budget: number; lookup: boolean }) {
   const { sessionId, cwd } = ctx;
   if (!snapshot.promptId || !cwd || !kind) return;
   const fixed = ctx.prompt.replace(snapshot.full, () => snapshot.request);
@@ -151,9 +180,26 @@ export function beginMemberTurn(snapshot: MemberSnapshot, agent: string, kind: A
       ? previous.scope === legacyScope('codex-per-turn') ||
         previous.scope === legacyScope(previous.model ? 'explicit' : null)
       : previous.scope === legacyScope(previous.model)));
-    const delta = compatible && previous.token ? snapshot.delta(previous, budget) : undefined;
+    const received = new Set<string>();
+    let sameRequest = false;
+    if (compatible && previous.token && previous.reply_id && previous.received) {
+      try {
+        const ack = JSON.parse(previous.received);
+        if (Array.isArray(ack?.ids)) for (const id of ack.ids) if (typeof id === 'string') received.add(id);
+        sameRequest = previous.prompt_id === snapshot.promptId && ack.request === digest(snapshot.request);
+      } catch { /* A missing acknowledgement only costs a repeat. */ }
+    }
+    const delta = compatible && previous.token ? snapshot.delta(previous, budget, received) : undefined;
+    // ACP may report much less headroom in the resumed thread than in a
+    // fresh one. Rebuild with the fresh prompt if no delivery fits.
+    let packed;
+    if (incoming?.block && compatible && previous.token && delta !== undefined) {
+      const capacity = agentHistoryBudget(agent, ctx.model, SUMMARY_TOKEN_BUDGET,
+        replaceDelivery(fixed, incoming.block, ''), ctx.systemPrompt, previous, provider);
+      packed = incoming.pack(Math.min(incoming.budget, capacity), received, incoming.lookup);
+    }
     const interrupted = compatible && !previous.reply_id && !!previous.token;
-    const token = compatible && (delta !== undefined || interrupted) ? previous.token : null;
+    const token = compatible && (delta !== undefined || interrupted) && packed?.available !== false ? previous.token : null;
     if (nativeCodex && !previous?.fallback_id) ctx.codexSync = codexSyncFor(sessionId, token, previous?.codex_sync);
     db.prepare(`INSERT OR REPLACE INTO group_member_sessions(session_id,agent_id,scope,prompt_id,history_hash,token,fallback_id,codex_sync)
       VALUES(?,?,?,?,?,?,?,?)`).run(sessionId, agent, scope, snapshot.promptId, snapshot.hash,
@@ -167,6 +213,8 @@ export function beginMemberTurn(snapshot: MemberSnapshot, agent: string, kind: A
       prefix = hint + '\n\n' + prefix;
     }
     ctx.groupMember = { fullPrompt: ctx.prompt };
+    let sent = incoming?.full ?? [];
+    let reusedRequest = false;
     if (token && previous) {
       ctx.resumeToken = token;
       ctx.groupMember.fallbackId = previous.fallback_id ?? undefined;
@@ -175,8 +223,15 @@ export function beginMemberTurn(snapshot: MemberSnapshot, agent: string, kind: A
         ctx.prompt = '上一轮未确认完成，不要继续或重放之前的指令。仅处理下方这次新请求。\n\n' + ctx.prompt;
       } else if (delta !== undefined && bounded) {
         // Preserve wrappers added by the group role, relay or discussion.
-        const body = ctx.prompt.slice(prefix.length);
-        ctx.prompt = prefix + body.replace(bounded, () => delta);
+        let body = ctx.prompt.slice(prefix.length);
+        // Only a confirmed turn in this exact native thread can omit a body.
+        // Keep the fresh-session fallback intact even if resume is rejected.
+        if (incoming?.block && packed && body.includes(incoming.block)) {
+          body = replaceDelivery(body, incoming.block, packed.block);
+          sent = packed.full;
+        }
+        reusedRequest = sameRequest && !!incoming && snapshot.request.length > 600 && !ctx.historySearchTool;
+        ctx.prompt = prefix + body.replace(bounded, () => reusedRequest ? '沿用本轮用户的原始任务和全部约束。' : delta);
       }
     }
     memberRoutes.set(ctx, { fallbackId: ctx.groupMember.fallbackId });
@@ -184,9 +239,15 @@ export function beginMemberTurn(snapshot: MemberSnapshot, agent: string, kind: A
       if (token !== null && (token.length > 2048 || !token.trim())) return;
       const fallbackId = ctx.groupMember?.fallbackId ?? null;
       const next = scopeFor(fallbackId);
-      db.prepare(`UPDATE group_member_sessions SET reply_id=?, token=?, fallback_id=?, scope=?, codex_sync=?
+      const resumed = !!token && token === previous?.token && !ctx.groupMember?.detached &&
+        delta !== undefined && fallbackId === (previous?.fallback_id ?? null);
+      const ids = new Set(resumed ? [...received, ...sent] : ctx.groupMember?.detached ? incoming?.full : sent);
+      if (reply) ids.add(reply);
+      const request = resumed || !reusedRequest || ctx.groupMember?.detached ? digest(snapshot.request) : undefined;
+      const ack = reply && token ? JSON.stringify({ ids: [...ids].slice(-64), request }) : null;
+      db.prepare(`UPDATE group_member_sessions SET reply_id=?, token=?, fallback_id=?, scope=?, codex_sync=?, received=?
         WHERE session_id=? AND agent_id=? AND prompt_id=? AND scope=?`)
-        .run(reply, token, fallbackId, next, fallbackId ? null : savedLink(ctx.codexSync, token, reply),
+        .run(reply, token, fallbackId, next, fallbackId ? null : savedLink(ctx.codexSync, token, reply), ack,
           sessionId, agent, snapshot.promptId!, scope);
       scope = next;
     };

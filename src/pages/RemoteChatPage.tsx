@@ -8,7 +8,8 @@ import { RemoteAnswerSources } from '../components/kb/RemoteAnswerSources';
 import { DetailEmptyState } from '../components/DetailEmptyState';
 import { ResumeNotice } from '../components/ResumeNotice';
 import { SessionHistoryError } from '../components/SessionHistoryError';
-import { ResearchQueueBar } from '../components/ResearchQueueBar';
+import { ResearchQueueBar, ResearchQuestion } from '../components/ResearchQueueBar';
+import { lastTurn } from '../../shared/failed-turn';
 import { ResearchAssignmentPreview } from '../components/ResearchAssignmentPreview';
 import { GroupCollaborationPanel } from '../components/GroupCollaborationPanel';
 import { RemoteDevelopmentPanel, RemotePreview } from '../components/RemoteDevelopmentPanel';
@@ -241,6 +242,13 @@ function RemoteWorkspace({ onLogout, workspace, connectAvailable }: {
 
   async function send() {
     if (!canSend || !draft.trim()) return;
+    if (researchMode && !researchActive) {
+      const id = research.continuationFor(draft, lastTurn(currentSession?.messages ?? [])?.prompt.id);
+      if (id) {
+        if (await research.continueTask(id)) clearInputIfUnchanged(draft);
+        return;
+      }
+    }
     if (researchMode && (researchActive || research.queue?.paused || research.queue?.items.length || research.queue?.task?.decision)) {
       await submitResearch('queue');
       return;
@@ -370,7 +378,8 @@ function RemoteWorkspace({ onLogout, workspace, connectAvailable }: {
             <div className="remote-thread">
               <ChatMessages messages={currentSession.messages} models={[]} messagesEndRef={end}
                 getAgent={registry.getAgent} agent={agent} groupMode={groupMode} researchMode={researchMode} currentSessionId={routeId}
-                researchReportId={researchMode ? research.queue?.task?.reportMessageId : undefined}
+                researchTask={researchMode ? research.queue?.task : undefined}
+                groupFollowup={researchMode && <ResearchQuestion research={research} active={researchActive} />}
                 renderResearchActivity={researchMode ? process => <ResearchQueueBar key={routeId}
                   research={research} active={researchActive} draft={canSend ? draft : ''} process={process}
                   onStop={group.isLoading && !research.queue?.active ? group.stopRun : undefined}

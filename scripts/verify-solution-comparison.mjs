@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { closeTestDatabases } from './lib/close-test-databases.mjs';
 
 const parent = fs.realpathSync(tmpdir());
 const root = fs.mkdtempSync(path.join(parent, 'clab-solutions-'));
@@ -19,7 +20,6 @@ const { app } = await import('../server/index.ts');
 const { registry } = await import('../server/agents/registry.ts');
 const { setAssistantControlHost } = await import('../server/assistant-control.ts');
 const db = await import('../server/db.ts');
-const { memDb } = await import('../server/memstore/store.ts');
 const server = app.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const port = server.address().port;
@@ -140,10 +140,12 @@ try {
   db.deleteMessagesBySession(b.sessionId);
   assert.equal((await request(url)).variants[1].status, 'removed');
   await request(url + '/adopt', choose(b), 409);
+  db.updateSession('group', { orchestration: 'research', permission_mode: 'default' });
   const second = await request(pathFor('group'), { agentIds: allowed, prompt: 'ONE_FAILS', baseCommit: null }, 202);
   const path2 = pathFor('group') + '/' + second.id;
   const partial = await readUntil(path2, finished);
   assert.deepEqual(partial.variants.map(item => item.status), ['ready', 'failed']);
+  assert.ok(calls.slice(-2).every(call => db.getSession(call.sessionId).permission_mode === 'plan'));
   assert.equal(new Set(calls.slice(-2).map(call => call.cwd)).size, 2);
   await request(path2 + '/adopt', choose(partial.variants[1]), 409);
   assert.equal((await request(path2 + '/adopt', choose(partial.variants[0]))).adoptedId, partial.variants[0].id);
@@ -151,8 +153,7 @@ try {
 } finally {
   release.resolve();
   await new Promise(resolve => server.close(resolve));
-  memDb().close();
-  db.default.close();
+  await closeTestDatabases(path.join(root, 'data'));
   const target = fs.realpathSync(root);
   assert.equal(path.dirname(target), parent);
   assert.match(path.basename(target), /^clab-solutions-[A-Za-z0-9]+$/);

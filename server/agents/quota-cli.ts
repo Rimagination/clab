@@ -1,9 +1,11 @@
 import { createRequire } from 'node:module';
+import { lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { QuotaPool, QuotaReading, QuotaWindow } from '../../shared/agent-quota.js';
 import { quotaModels } from '../../shared/agent-quota.js';
+import { dataDirPath } from '../paths.js';
 import { bundledBinary as claudeSdkBinary } from './adapters/claude-sdk.js';
 import { claudeProfileEnv } from './claudeCredentials.js';
 import { expandPath, findAgentExecutable, findExecutable, resolveAnyLaunchTarget, runCapture, userAgentBinDirs } from './probe.js';
@@ -120,20 +122,39 @@ async function readClaudeSubscription(token: string): Promise<QuotaReading> {
 
 declare const __filename: string | undefined;
 const require = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);
-const qoderTrustPrompt = /do\s*you\s*trust\s*the\s*files\s*in\s*this/i;
+const qoderTrustPrompt = /do\s*you\s*trust\s*the\s*files\s*in\s*this|是否信任此文件夹/i;
+
+// Qoder remembers trust per folder. Never grant it to the system temp folder
+// or to the user's project. Keep each CLI in its own empty Clab directory.
+function qoderUsageDirectory(cn: boolean) {
+  try {
+    mkdirSync(dataDirPath, { recursive: true, mode: 0o700 });
+    const cwd = join(realpathSync.native(dataDirPath), cn ? 'qoder-cn-usage' : 'qoder-usage');
+    mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    if (lstatSync(cwd).isDirectory() && realpathSync.native(cwd) === cwd && !readdirSync(cwd).length) return cwd;
+  } catch { /* An inaccessible or redirected directory must not be trusted. */ }
+}
 
 // ConPTY startup or teardown can block a Node process on Windows. The quota
 // request owns a separate bounded process, so the Clab backend stays responsive.
 const nativeUsageScript = String.raw`
 const { stripVTControlCharacters } = require('node:util');
-const [pty, command, argsText, readyText, readyFlags, stopText, stopFlags] = process.argv.slice(1);
+const fs = require('node:fs');
+const [pty, command, argsText, cwd, trustText, readyText, stopText] = process.argv.slice(1);
+function safeDirectory() {
+  return process.cwd() === cwd && fs.lstatSync(cwd).isDirectory() &&
+    fs.realpathSync.native(cwd) === cwd && fs.readdirSync(cwd).length === 0;
+}
+if (!safeDirectory()) process.exit(1);
 const target = require(pty).spawn(command, JSON.parse(argsText), {
-  name: 'xterm-256color', cols: 140, rows: 42, cwd: process.cwd(),
+  name: 'xterm-256color', cols: Math.max(160, cwd.length * 2 + 40), rows: 42, cwd,
   env: { ...process.env, TERM: 'xterm-256color' },
 });
-const ready = new RegExp(readyText, readyFlags);
-const stop = new RegExp(stopText, stopFlags);
+const trust = new RegExp(trustText, 'i');
+const ready = new RegExp(readyText, 'i');
+const stop = new RegExp(stopText, 'i');
 let output = '';
+let confirmed = false;
 let sent = false;
 let finished = false;
 let focused = false;
@@ -154,7 +175,21 @@ target.onData(chunk => {
     setTimeout(() => { if (!finished) target.write('\x1b[I'); }, 300);
   }
   const text = stripVTControlCharacters(output).replace(/\r/g, '\n');
-  if (stop.test(text)) {
+  if (!sent && trust.test(text)) {
+    // Wait for the full menu, including the selected action. Do not submit
+    // Enter to a different prompt, a different path, or a second request.
+    const selected = /❯\s*1\.\s*Trust folder\s*2\.\s*Don['’]t trust and exit/i.exec(text);
+    // ConPTY can concatenate the end of the explanatory paragraph and the path.
+    const shown = selected && text.slice(0, selected.index).trimEnd().split(/\n|\)\./).pop().trim();
+    clearTimeout(idle);
+    if (!confirmed && shown === cwd && safeDirectory()) {
+      confirmed = true;
+      output = '';
+      target.write('\r');
+    } else {
+      idle = setTimeout(finish, 1200);
+    }
+  } else if (sent && stop.test(text)) {
     clearTimeout(idle);
     idle = setTimeout(finish, 400);
   } else if (!sent && ready.test(text)) {
@@ -164,24 +199,29 @@ target.onData(chunk => {
 });
 `;
 
-async function qoderNativeUsage(binary: string, cn: boolean): Promise<string> {
+async function qoderNativeUsage(binary: string, cn: boolean, cwd: string): Promise<string> {
   const target = resolveAnyLaunchTarget(binary);
   const helper = {
     command: process.execPath, prefixArgs: ['-e', nativeUsageScript], displayPath: binary,
     env: { ...target.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
   };
   const env = await withSystemHttpsProxy(process.env, new URL(cn ? 'https://qoder.com.cn' : 'https://qoder.com'));
-  const ready = /(?:\? for shortcuts|Type a message|输入消息|Ask anything)/i;
-  const credits = /(?:Plan Credits Used|套餐额度使用)[：:\s]+[\d,.]+\s*\/\s*[\d,.]+/i;
-  const args = [...target.prefixArgs, '--setting-sources', 'user', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+  const ready = /(?:\?\s*for\s*shortcuts|Type\s*a\s*message|输入消息|Ask\s*anything)/i;
+  const credits = /(?:Plan Credits Used|Add-on Credits Used|Org Resource Package|套餐额度使用|附加额度使用|组织资源包)[：:\s]+[\d,.]+\s*\/\s*[\d,.]+/i;
+  const args = [...target.prefixArgs, '--setting-sources', 'user', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+    '--settings', '{"disableAllHooks":true}'];
   const result = await runCapture(helper, [
-    require.resolve('node-pty'), target.command, JSON.stringify(args),
-    ready.source, ready.flags, `${qoderTrustPrompt.source}|${credits.source}`, 'i',
-  ], { cwd: tmpdir(), env, timeoutMs: 19_000 });
+    require.resolve('node-pty'), target.command, JSON.stringify(args), cwd,
+    qoderTrustPrompt.source, ready.source, credits.source,
+  ], { cwd, env, timeoutMs: 19_000 });
   return result.stdout.replace(/\r/g, '\n');
 }
 
-function parseQoderTerminal(output: string): QuotaReading {
+export function parseQoderTerminal(output: string): QuotaReading {
+  if (qoderTrustPrompt.test(output)) {
+    return { state: 'needs-workspace-trust', detail: '未能确认 Qoder 提示的是 Clab 专用空目录。请重试，或直接到官网查看用量。' };
+  }
+  const expiry = /Plan Expires At:\s*([A-Za-z]{3} \d{1,2}, \d{4}, \d\d:\d\d:\d\d GMT[+-]\d{1,2}(?::\d\d)?)/i.exec(output)?.[1];
   const creditFields = [
     ['套餐额度', /(?:Plan Credits Used|套餐额度使用)[：:\s]+([\d,.]+)\s*\/\s*([\d,.]+)/i],
     ['附加额度', /(?:Add-on Credits Used|附加额度使用)[：:\s]+([\d,.]+)\s*\/\s*([\d,.]+)/i],
@@ -192,11 +232,14 @@ function parseQoderTerminal(output: string): QuotaReading {
     if (!match) return [];
     const [used, total] = match.slice(1).map(value => Number(value.replace(/,/g, '')));
     if (total <= 0 || !Number.isFinite(used) || !Number.isFinite(total)) return [];
-    const window = quotaWindow((1 - used / total) * 100, null, null, label);
-    return window ? [{ id: 'qoder-' + i, name: label, windows: [window], credits: String(Math.max(0, total - used)) }] : [];
+    const window = quotaWindow(100 * (total - used) / total, null, i === 0 ? expiry : null, label);
+    if (!window) return [];
+    if (window.resetsAt) window.boundary = 'expires';
+    window.limitCount = total;
+    return [{ id: 'qoder-' + i, name: label, independent: true, windows: [window], credits: String(Math.max(0, total - used)) }];
   });
   return pools.length ? { state: 'available', pools } : {
-    state: 'read-failed', detail: 'Qoder CLI 已登录，但未读到 /usage 额度面板。CLI 启动后可能仍在等待工作区信任确认。',
+    state: 'read-failed', detail: 'Qoder CLI 已登录，但这次没有读到额度。请重试，或直接到官网查看用量。',
   };
 }
 
@@ -205,16 +248,18 @@ export async function readQoderCliQuota(cn: boolean): Promise<QuotaReading> {
   const dir = cn ? '~/.qoder-cn/bin' : '~/.qoder/bin';
   const binary = findAgentExecutable({ extraPaths: [dir + '/' + command, dir] }, command);
   if (!binary) return { state: 'missing-cli', detail: '可在对应版本的 Qoder CLI 登录后读取 /usage。' };
+  const cwd = qoderUsageDirectory(cn);
+  if (!cwd) return { state: 'read-failed', detail: 'Clab 无法使用专用空目录查询 Qoder 额度。请在官网查看用量。' };
   const target = resolveAnyLaunchTarget(binary);
-  const status = await runCapture(target, ['status', '--output', 'json'], { cwd: tmpdir(), timeoutMs: 9_000 });
+  const status = await runCapture(target, ['status', '--output', 'json'], { cwd, timeoutMs: 12_000 });
   const signedIn = /"logged_in"\s*:\s*(true|false)/i.exec(status.stdout)?.[1]?.toLowerCase();
   if (signedIn === 'false') return { state: 'needs-login', detail: 'Qoder CLI 当前未登录。桌面版和 CLI 各自保存登录状态。' };
   if (signedIn !== 'true') return { state: 'read-failed', detail: '无法确认 Qoder CLI 的登录状态。' };
-  const output = await qoderNativeUsage(binary, cn);
-  if (qoderTrustPrompt.test(output)) {
-    return { state: 'needs-workspace-trust', detail: 'Qoder CLI 已登录，打开 /usage 前要求确认工作目录的信任设置。' };
-  }
-  return parseQoderTerminal(output);
+  const reading = parseQoderTerminal(await qoderNativeUsage(binary, cn, cwd));
+  // During cold starts other CLI probes can delay the first interactive screen.
+  // Retry an unreadable panel once, never an unrecognized trust prompt.
+  if (reading.state !== 'read-failed' || qoderUsageDirectory(cn) !== cwd) return reading;
+  return parseQoderTerminal(await qoderNativeUsage(binary, cn, cwd));
 }
 
 function agyModels(name: string) {

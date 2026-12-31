@@ -919,10 +919,36 @@ check('从智能体协作进入实际分工配置', (await researchDialog.innerT
 await page.keyboard.press('Escape');
 await researchDialog.waitFor({ state: 'hidden' });
 check('关闭分工配置后回到聊天', await modeLink.isVisible() && !await settings.isVisible());
-check('研究聊天保留精简输入栏', !await page.locator('[data-permission-mode-select], [data-mention-name]').first().isVisible());
+const researchPermission = page.locator('[data-permission-mode-select]');
+check('切到深度研究保留协调人、模型、推理强度和本群权限', await page.locator('[data-coordinator-picker]').isVisible() &&
+  await page.locator('[data-coordinator-model]').isVisible() && await groupEffort.isVisible() &&
+  await researchPermission.locator('input').inputValue() === '完全访问');
+await researchPermission.locator('.clab-chip-select').click();
+const researchChoices = page.locator('.permission-select-popup:visible');
+const researchModes = ['默认模式','自动编辑','只读','完全访问'];
+for (const mode of researchModes) await researchChoices.getByText(mode, { exact: true }).waitFor();
+check('深度研究使用群聊的四档权限', await researchChoices.locator('.t-select-option:visible').count() === researchModes.length);
+await researchChoices.getByText('默认模式', { exact: true }).click();
+const permissionTip = page.locator('.t-tooltip').filter({ hasText: '使用客户端默认的审批策略' });
+await researchPermission.hover();
+await permissionTip.waitFor({ state: 'visible', timeout: 2000 });
+// Check at the deadline, including the popup's exit transition.
+await page.waitForTimeout(3000);
+check('切换权限后鼠标停在原处，说明气泡在 3 秒内消失',
+  !await permissionTip.isVisible() && await researchPermission.evaluate(el => el.matches(':hover')));
+await ta.hover();
+await researchPermission.hover();
+await permissionTip.waitFor({ state: 'visible', timeout: 2000 });
+await ta.fill('/');
+const actions = page.locator('[data-composer-actions="/"]');
+await actions.getByText('/reference',{exact:true}).waitFor();
+check('深度研究与普通群共用快捷操作', await actions.getByText('/template',{exact:true}).isVisible() &&
+  await actions.getByText('/compare',{exact:true}).isVisible());
+await page.keyboard.press('Escape');
+await ta.fill('');
 await settingsTrigger.click();
 await settings.getByRole('button', { name: '更多工具' }).click();
-check('研究模式没有快捷菜单，更多工具保留引用入口', await settings.getByText('引用其他会话').isVisible() &&
+check('研究模式的更多工具不重复快捷菜单', !await settings.getByText('引用其他会话').count() &&
   await settings.getByText('多方案对比').count() === 0);
 await settingsTrigger.click();
 await settings.waitFor({ state: 'hidden' });
@@ -937,7 +963,7 @@ await page.locator('t-chat-sender button, [class*="chat-input__actions"] button'
 const sourceLink = page.locator(`[data-clab-url="${RESEARCH_URL}"]`);
 await sourceLink.waitFor({ timeout: 5000 }).catch(() => {});
 check('界面保存模式并按深度研究发出请求', researchSaved && researchSent);
-check('研究轮次保留只读', sentPermission === 'plan');
+check('研究轮次使用切换后的权限', savedPermission === 'default' && sentPermission === 'default');
 check('报告来源指向原文', await sourceLink.getAttribute('href', { timeout: 1500 }).catch(() => null) === RESEARCH_URL);
 const task = page.locator('[data-research-task="u3"]');
 await task.waitFor();

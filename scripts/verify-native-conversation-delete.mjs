@@ -1,5 +1,6 @@
 import './lib/temp-data-dir.ts';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
@@ -17,6 +18,7 @@ const codexArchive = path.join(codexDir, 'archived_sessions');
 await Promise.all([cwd, claudeProject, codexArchive].map(dir => fs.mkdir(dir, { recursive: true })));
 process.env.CLAUDE_CONFIG_DIR = claudeDir;
 process.env.CODEX_HOME = codexDir;
+process.env.CODEX_SQLITE_HOME = codexDir;
 process.env.CHATMEM_DB_PATH = path.join(dataDir, 'fixture-chatmem.db');
 process.env.CLAB_LOCAL_TOKEN = randomUUID();
 process.env.PORT = '0';
@@ -58,8 +60,62 @@ const call = (route, method = 'GET', target) => fetch(base + route, {
   signal: AbortSignal.timeout(20000),
 });
 const nativeSession = id => '/api/sessions/' + id + '/native';
-const nativeHistory = key => '/api/library/conversations/' + encodeURIComponent(key) + '/native';
+const localHistory = key => '/api/library/conversations/' + encodeURIComponent(key);
+const nativeHistory = key => localHistory(key) + '/native';
 let browser;
+
+async function verifyCodexLock(id, nativeId, file) {
+  const key = 'codex:' + nativeId;
+  importCopy(key, 'codex', nativeId, 'codex');
+  const history = nativeHistory(key);
+  assert.equal((await (await call(history)).json()).target, key);
+  const locks = path.join(codexDir, 'thread-writer-locks');
+  await fs.mkdir(locks, { recursive: true });
+  const lock = path.join(locks, nativeId + '.lock');
+  const writer = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '$ErrorActionPreference="Stop"; $s=[IO.File]::Open($env:TEST_LOCK,"OpenOrCreate","ReadWrite","ReadWrite");' +
+    'try { $s.Lock(0,1); [Console]::WriteLine("locked"); [Console]::ReadLine() | Out-Null } finally { $s.Dispose() }'],
+    { windowsHide: true, env: { ...process.env, TEST_LOCK: lock }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const closed = once(writer, 'close');
+  let dialog;
+  try {
+    assert.equal(await Promise.race([once(writer.stdout, 'data').then(([data]) => data.toString().trim()), closed]), 'locked');
+    const options = await (await call(history)).json();
+    assert.equal(options.available, false);
+    assert.equal(options.reasonCode, 'codex_busy');
+    const conflict = await call(history, 'DELETE', key);
+    assert.equal(conflict.status, 409);
+    assert.match((await conflict.json()).error, /Codex 正在使用/);
+    assert.ok(getConversationMeta(key));
+    assert.equal((await call(localHistory(key), 'DELETE')).status, 200);
+    assert.equal(getConversationMeta(key), undefined);
+    assert.equal(isDeletedLibraryConversation(key), true);
+    await fs.access(file);
+    if (browser) {
+      const page = await browser.newPage({ extraHTTPHeaders: token, viewport: { width: 1300, height: 850 } });
+      await page.goto(base + '/chat/' + id);
+      await page.getByText('Codex lock fixture', { exact: true }).first().click({ button: 'right' });
+      await page.getByText('永久删除', { exact: true }).click();
+      dialog = page.getByRole('dialog', { name: '永久删除会话' });
+      await dialog.getByText(/Codex 正在使用原会话/).waitFor();
+      assert.equal(await dialog.getByRole('checkbox').count(), 0);
+      assert.ok(await dialog.getByRole('button', { name: '仅删除 Clab 副本' }).isEnabled());
+    }
+  } finally {
+    writer.stdin.end('\n');
+    await closed;
+  }
+  await fs.access(lock); // An unlocked file is not evidence of activity.
+  assert.equal((await (await call(nativeSession(id))).json()).target, key);
+  if (dialog) {
+    const checkbox = dialog.getByRole('checkbox', { name: /同时删除.*中的原会话/ });
+    await checkbox.waitFor({ state: 'attached', timeout: 8000 });
+    assert.equal(await checkbox.isChecked(), false);
+    await dialog.getByRole('button', { name: '取消' }).click();
+  }
+  assert.ok(getSession(id));
+  await fs.access(file);
+}
 
 try {
   const retained = await claudeFixture();
@@ -138,7 +194,8 @@ try {
         source: 'cli', cli_version: '0.150.0', model_provider: 'openai' } },
       { timestamp: time, type: 'event_msg', payload: { type: 'user_message', message: 'Disposable Codex transcript' } },
     ].map(row => JSON.stringify(row)).join('\n') + '\n');
-    const id = createClab('codex', nativeId);
+    const id = createClab('codex', nativeId, 'Codex lock fixture');
+    if (process.platform === 'win32') await verifyCodexLock(id, nativeId, file);
     const result = await call(nativeSession(id), 'DELETE', 'codex:' + nativeId);
     assert.equal(result.status, 200, await result.text());
     await assert.rejects(fs.access(file), { code: 'ENOENT' });

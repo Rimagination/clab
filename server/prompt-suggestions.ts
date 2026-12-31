@@ -120,7 +120,10 @@ export class SuggestionSource {
     const gap = !!turn.issues?.length;
     const allowed = () => !signal.aborted && (!this.currentAllowed || this.currentAllowed()) && loadPrefs().promptSuggestionsEnabled !== false &&
       (loadPrefs().promptSuggestionProviderId ?? 'auto') === this.choice;
-    if (!allowed() || (gap && !this.canPredictGap)) return null;
+    if (!allowed()) return null;
+    // A known file discrepancy needs no model call and must not go to a fallback provider.
+    if (turn.fileRecovery) return turn.fileRecovery.text;
+    if (gap && !this.canPredictGap) return null;
     const hasRoute = !!(this.fallback || this.#shared || this.#endpoint);
     const local = !gap && !hasRoute && !this.sample ? localSuggestion(user, answer) : null;
     // A member's native completion predates other failures and knows nothing about them.
@@ -172,6 +175,7 @@ function visibleReply(row: ReturnType<typeof getMessage>, gap: boolean) {
 interface Offer {
   issues?: TurnIssue[];
   paused?: boolean;
+  fileRecovery?: { taskId: string; text: string };
   sessionId: string;
   runId: string;
   messageId: string;
@@ -267,7 +271,8 @@ export function registerPromptSuggestions(app: Express) {
         run?.id === (group ? group.latestRunId : runId) &&
         (run?.status === 'finished' || (gap && (!run || run.status === 'failed' || run.status === 'stopped'))) &&
         session && !session.archived_at && samePrompt &&
-        session.model === offer.sessionModel && (offer.paused ? session.paused_message_id === userId : !session.paused_message_id) &&
+        session.model === offer.sessionModel && (offer.fileRecovery ? session.paused_message_id === offer.fileRecovery.taskId
+          : offer.paused ? session.paused_message_id === userId : !session.paused_message_id) &&
         (group ? session.kind === 'group' && session.agent_ids === group.members && session.orchestration === group.mode &&
           session.group_reply_owner === group.owner
           : session.kind === 'direct' && session.agent_id === offer.agentId);
@@ -292,7 +297,10 @@ export function registerPromptSuggestions(app: Express) {
       });
       const context = gap ? { issues, contributions: discussion ?? [] } : discussion;
       const text = await source.predict(offer, prompt, visibleReply(reply, gap), context);
-      if (!res.destroyed) res.json({ text: valid() && (!messageId || getMessage(messageId)) && text !== prompt.trim() ? text : null });
+      if (!res.destroyed) {
+        const ready = text && valid() && (!messageId || getMessage(messageId)) && text !== prompt.trim();
+        res.json(ready ? { text, resumePausedMessageId: offer.fileRecovery?.taskId } : { text: null });
+      }
     } catch {
       if (!res.destroyed) res.json({ text: null });
     } finally {

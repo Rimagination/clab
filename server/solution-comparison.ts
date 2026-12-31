@@ -104,7 +104,8 @@ async function execute(host: TurnServer, source: DbSession, base: Awaited<Return
       await mkdir(cwd, { recursive: true });
     }
     const current = getSession(source.id);
-    if (!current || current.archived_at || current.cwd !== source.cwd || current.permission_mode !== source.permission_mode) {
+    if (!current || current.archived_at || current.cwd !== source.cwd || current.permission_mode !== source.permission_mode ||
+        current.orchestration !== source.orchestration) {
       throw new Error('原会话已变更，未启动此方案。');
     }
     const now = new Date().toISOString();
@@ -113,7 +114,7 @@ async function execute(host: TurnServer, source: DbSession, base: Awaited<Return
         id, title: `${String.fromCharCode(65 + index)}  ${prompt.replace(/\s+/g, ' ').slice(0, 55)}`,
         model: resolveModelForAgent(agentId) ?? '', agent_id: agentId, sdk_session_id: null,
         kind: 'direct', agent_ids: null, orchestration: null, reasoning_effort: null, scenario_id: null,
-        permission_mode: source.permission_mode === 'plan' || source.id === ASSISTANT_SESSION_ID ? 'plan' : 'default',
+        permission_mode: source.permission_mode === 'plan' || source.orchestration === 'research' || source.id === ASSISTANT_SESSION_ID ? 'plan' : 'default',
         system_prompt: null, cwd, created_at: now, updated_at: now,
       });
       if (slot && base) {

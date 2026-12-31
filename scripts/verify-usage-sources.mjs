@@ -1,7 +1,7 @@
 import './lib/temp-data-dir.ts';
 import assert from 'node:assert/strict';
 import { quotaLeft } from '../server/assistant/routing.ts';
-import { parseAntigravityQuota, parseClaudeQuota } from '../server/agents/quota-cli.ts';
+import { parseAntigravityQuota, parseClaudeQuota, parseQoderTerminal } from '../server/agents/quota-cli.ts';
 import https from 'node:https';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
@@ -72,6 +72,19 @@ const pools = parseAntigravityQuota(JSON.stringify({command:{name:'usage',data:{
 assert.equal(quotaLeft(group(pools),now,'claude-opus'),82);
 assert.equal(quotaLeft(group(pools),now,'gemini'),0);
 assert.equal(parseAntigravityQuota('{"command":').state,'no-data');
+const qoder = parseQoderTerminal([
+  'Qoder CLI · Usage Status', 'Plan Expires At: Jan 12, 2027, 00:00:00 GMT+8',
+  'Plan Credits Used: 1,200/2,000', 'Add-on Credits Used: 20/100', 'Org Resource Package: N/A',
+].join('\n'));
+assert.equal(qoder.state, 'available');
+assert.deepEqual(qoder.pools.map(p => [p.credits, p.windows[0].limitCount, p.windows[0].remainingPercent]),
+  [['800', 2000, 40], ['80', 100, 80]]);
+assert.equal(qoder.pools[0].windows[0].boundary, 'expires');
+assert.equal(qoder.pools[0].windows[0].resetsAt, '2027-01-11T16:00:00.000Z');
+assert.equal(qoder.pools[1].windows[0].resetsAt, null);
+assert.equal(parseQoderTerminal('套餐额度使用：100/100').pools[0].credits, '0');
+assert.equal(parseQoderTerminal('Do you trust the files in this folder?').state, 'needs-workspace-trust');
+assert.equal(parseQoderTerminal('Loading...').state, 'read-failed');
 const cli = parseClaudeQuota('Current week (Opus only)\n100% used\nCurrent week (Sonnet only)\n15% used');
 assert.equal(quotaLeft(group(cli),now,'claude-sonnet-4'),85);
 assert.equal(quotaLeft(group(cli),now,'claude-opus-4'),0);

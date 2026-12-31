@@ -310,7 +310,8 @@ export class ClabA2AExecutor implements AgentExecutor {
         created_at: now,
         updated_at: now,
       });
-      db.createMessage({
+      db.sessionChanges.record(sessionId, 'A2A', 'create');
+      const input = db.createMessage({
         id: randomUUID(),
         session_id: sessionId,
         role: 'user',
@@ -321,7 +322,9 @@ export class ClabA2AExecutor implements AgentExecutor {
         tool_calls: null,
       });
 
+      db.sessionChanges.record(sessionId, 'A2A', 'message', input.id);
       const runner = createTurnRunner({
+        remoteTask: true,
         session: { id: sessionId, model: model ?? null, scenario_id: null, cwd },
         model,
         cwd,

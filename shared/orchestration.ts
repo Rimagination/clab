@@ -18,8 +18,13 @@ export function isGroupReviewMode(mode: OrchestrationMode): mode is 'blind-revie
   return mode === 'blind-review' || mode === 'review';
 }
 
-export function usesGroupModelDefaults(mode: OrchestrationMode) {
+// Research has its own task queue and cannot be launched as an ordinary team task.
+export function isOrdinaryGroupMode(mode: OrchestrationMode) {
   return mode !== 'research' && mode !== 'ai-cross' && !isGroupReviewMode(mode);
+}
+
+export function usesGroupModelDefaults(mode: OrchestrationMode) {
+  return mode === 'research' || isOrdinaryGroupMode(mode);
 }
 
 export const GROUP_REVIEW_DIMENSIONS = ['review-facts', 'review-structure', 'review-language'] as const;

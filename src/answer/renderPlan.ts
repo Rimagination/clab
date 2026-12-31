@@ -27,7 +27,7 @@
 import { Lexer } from 'marked';
 import { RESEARCH_CITATION_ID } from '../../shared/research-experiment';
 import { chatAudioLink, chatDocumentLink, answerFileReferences, localFileReferences, isCodeFile, isFenceLine, isClosingFence } from '../../shared/chat-media';
-import { chatFilePath } from '../../shared/chat-files';
+import { chatFilePath, desktopFileTarget } from '../../shared/chat-files';
 
 export interface AnswerLinkItem {
   /** 网络链接已规范化。本地文件仅用原始路径向会话接口申请下载。 */
@@ -36,6 +36,7 @@ export interface AnswerLinkItem {
   /** Explicit Markdown link, as distinct from a filename mentioned in prose. */
   linkedFile?: boolean;
   inlineOnly?: boolean;
+  revealOnly?: boolean;
   fileIndex?: number;
   lineNumber?: number;
   mediaType?: string;
@@ -58,6 +59,8 @@ export type AnswerTableSegment = {
   /** 该列是否为数值列（用于 data 锚点与图表判定，不代表对齐方式） */
   numeric: boolean[];
   note?: string;
+  /** Preserve the original cells for copying. Only registered citations get actions. */
+  files?: Map<string, { from: number; to: number; index: number; label: string; line?: number; href: string }[]>;
 };
 
 import { chatImageFile, manuscriptImageFile, MARKDOWN_IMAGE_LINE } from '../../shared/markdown-image';
@@ -135,7 +138,7 @@ export function parseLinkLine(line: string): AnswerLinkItem | null {
   let label: string | null = null;
   let raw: string | null = null;
 
-  const mdLink = /^\[([^\]]+)\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+["'][^"']*["'])?\s*\)$/.exec(body);
+  const mdLink = /^\[([^\]]+)\]\(\s*(<[^>]+>|(?:[^\s()<>]|\([^()\s]*\))+)(?:\s+["'][^"']*["'])?\s*\)$/.exec(body);
   if (mdLink) {
     label = mdLink[1];
     raw = mdLink[2].replace(/^<|>$/g, '');
@@ -534,7 +537,7 @@ function countLines(body: string): number {
 }
 
 export function planAnswer(text: string, opts: { streaming?: boolean; figures?: boolean; videos?: boolean; imageLinks?: boolean; localFiles?: boolean; inlineFilesOnly?: boolean;
-  includeMention?: (source: string) => boolean } = {}): AnswerSegment[] {
+  desktopLinks?: boolean; includeMention?: (source: string) => boolean } = {}): AnswerSegment[] {
   const streaming = !!opts.streaming;
   const lines = text.split('\n');
   const files = new Map<string, AnswerLinkItem>();
@@ -548,6 +551,21 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
     }
     if (explicit) item.linkedFile = true;
     return item;
+  }
+  function fileRefs(line: string) {
+    return answerFileReferences(line, opts.desktopLinks ? source => desktopFileTarget(source)?.file : chatFilePath)
+      .filter(ref => ref.explicit || (!opts.inlineFilesOnly && (!opts.desktopLinks || chatFilePath(ref.source)) &&
+        (!opts.includeMention || opts.includeMention(ref.source))));
+  }
+  function registerFile(ref: ReturnType<typeof fileRefs>[number]) {
+    const item = fileItem(ref.source, ref.file, ref.alt, ref.explicit);
+    // Image paths and Markdown links share the inline viewer. Only ![] creates a figure.
+    if (opts.desktopLinks && !chatFilePath(ref.source)) item.revealOnly = true;
+    if (opts.inlineFilesOnly || item.revealOnly || chatImageFile(ref.source)) item.inlineOnly = true;
+    if (ref.line && !item.lineNumber) item.lineNumber = ref.line;
+    const format = item.revealOnly ? 'file' : isCodeFile(ref.file) ? 'code' : ref.file.split('.').at(-1)!.toLowerCase();
+    const href = '#clab-file-' + item.fileIndex + '-' + format + (ref.line ? '-L' + ref.line : '');
+    return { index: item.fileIndex!, href };
   }
   function resource(line: string): AnswerLinkItem | null {
     if (/^(?: {4}|\t)/.test(line)) return null;
@@ -675,7 +693,17 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
       }
       const presentation = tablePresentation(table.header, md);
       flushMd();
-      out.push({ kind: 'table', ...presentation, rows: table.rows, align: table.align, numeric: table.numeric });
+      const segment: AnswerTableSegment = { kind: 'table', ...presentation, rows: table.rows, align: table.align, numeric: table.numeric };
+      if (opts.inlineFilesOnly || (opts.localFiles && !streaming)) {
+        for (const row of [segment.header, ...segment.rows]) for (const cell of row) {
+          if (!cell.includes('](') || segment.files?.has(cell)) continue;
+          const links = fileRefs(cell).filter(ref => ref.explicit).map(ref => ({
+            from: ref.from, to: ref.to, ...registerFile(ref), label: ref.alt, line: ref.line,
+          }));
+          if (links.length) (segment.files ??= new Map()).set(cell, links);
+        }
+      }
+      out.push(segment);
       i = table.next;
       continue;
     }
@@ -695,20 +723,14 @@ export function planAnswer(text: string, opts: { streaming?: boolean; figures?: 
     if (!head && (opts.inlineFilesOnly || (opts.localFiles && !streaming))) {
       // While the author is still writing, bind only complete Markdown links.
       // Do not probe filenames, create delivery cards or preload media.
-      const refs = answerFileReferences(line, chatFilePath)
-        .filter(ref => ref.explicit || (!opts.inlineFilesOnly && (!opts.includeMention || opts.includeMention(ref.source))));
+      const refs = fileRefs(line);
       let start = 0;
       if (refs.length) {
         body = '';
         for (const ref of refs) {
-          const item = fileItem(ref.source, ref.file, ref.alt, ref.explicit);
-          // Image paths and Markdown links share the inline viewer. Only ![] creates a figure.
-          if (opts.inlineFilesOnly || chatImageFile(ref.source)) item.inlineOnly = true;
-          const format = isCodeFile(ref.file) ? 'code' : ref.file.split('.').at(-1)!.toLowerCase();
-          const position = ref.line ? '-L' + ref.line : '';
-          if (ref.line && !item.lineNumber) item.lineNumber = ref.line;
+          const { href } = registerFile(ref);
           const label = ref.alt.replace(/\\/g, '/').replace(/[\[\]]/g, '\\$&');
-          body += line.slice(start, ref.from) + '[' + label + '](#clab-file-' + item.fileIndex + '-' + format + position + ')';
+          body += line.slice(start, ref.from) + '[' + label + '](' + href + ')';
           start = ref.to;
         }
         body += line.slice(start);

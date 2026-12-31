@@ -38,7 +38,8 @@
 
 import ts from 'typescript';
 import vm from 'node:vm';
-import { runOrchestration, type AgentTurnResult, type TurnPhase } from './orchestrator.js';
+import { runOrchestration, type AgentTurnResult, type OrchestratorDeps, type TurnPhase } from './orchestrator.js';
+import { relayDelivery, type DeliverySource, type DeliveryContext } from './delivery-context.js';
 
 /** 一个原语调用的记录（用于回放与测试断言） */
 export interface WorkflowStep {
@@ -62,7 +63,7 @@ export interface WorkflowContext {
   assign(agentId: string, task: string): Promise<WorkflowAgentResult>;
   /** 全员并行作答 */
   broadcast(task: string): Promise<WorkflowAgentResult[]>;
-  /** 依次传递：上一个的输出作为下一个的输入（简化版，固定按成员顺序） */
+  /** 按成员顺序交接，返回各棒完整结果 */
   relay(task: string): Promise<WorkflowAgentResult[]>;
   /** 辩论：正反各 DEBATE_ROUNDS 轮后收敛（复用编排层实现） */
   debate(topic: string): Promise<WorkflowAgentResult>;
@@ -82,7 +83,8 @@ export interface WorkflowDeps {
     agentId: string,
     prompt: string,
     phase: TurnPhase,
-    round?: number
+    round?: number,
+    delivery?: DeliveryContext
   ): Promise<AgentTurnResult>;
   /** 可用成员 */
   members: readonly string[];
@@ -244,13 +246,16 @@ export async function runWorkflow(
       withDeadline(
         async () => {
           const out: WorkflowAgentResult[] = [];
-          let carry = task;
+          const history: DeliverySource[] = [];
           for (const id of deps.members) {
-            const r = await deps.runAgent(id, carry, 'relay', out.length + 1);
+            const material = relayDelivery(history, task);
+            const carry = material ? task + '\n\n上一棒和相关前序交付\n' + material.block : task;
+            const r = await deps.runAgent(id, carry, 'relay', out.length + 1, material);
+            if (r.status !== 'ok' || r.skipped || r.error || !r.text?.trim())
+              throw new Error(r.error || id + ' 没有交付有效的接力结果');
             const item = { agentId: id, text: r.text ?? '', error: r.error };
             out.push(item);
-            // 下一棒的输入：上一棒的正文（为空就沿用原任务，别把空串传下去）
-            carry = r.text?.trim() ? `${task}\n\n上一棒（${id}）的结论：\n${r.text}` : task;
+            history.push({ from: id, text: item.text, messageId: r.messageId });
           }
           return out;
         },
@@ -264,13 +269,8 @@ export async function runWorkflow(
           // 用包装过的 runAgent 把最后一棒（converge）的正文收回来。
           // 少于 2 位成员时编排层会自行退化为单独作答并 note 出来。
           let lastText = '';
-          const wrapped = async (
-            agentId: string,
-            prompt: string,
-            phase: TurnPhase,
-            round?: number
-          ) => {
-            const r = await deps.runAgent(agentId, prompt, phase, round);
+          const wrapped: OrchestratorDeps['runAgent'] = async (agentId, prompt, phase, round, _format, _label, _task, material) => {
+            const r = await deps.runAgent(agentId, prompt, phase, round, material);
             if (r.text) lastText = r.text;
             return r;
           };

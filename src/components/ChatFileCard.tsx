@@ -10,7 +10,7 @@ import { CompactButton } from './CompactButton';
 import { chatLocalFile } from '../../shared/chat-media';
 import { chatFileUrl } from '../../shared/chat-files';
 import type { ExternalEditorBridge, ExternalEditorOption } from '../../shared/external-editor';
-import { ATTACH_CHAT_FILE, saveChatFile, type ChatFileLocation } from '../answer/media';
+import { ATTACH_CHAT_FILE, locateChatFile, openExternalMedia, readChatImage, saveChatFile } from '../answer/media';
 import { hasInAppBrowser, requestOpenFileInWorkspace } from '../answer/linkRouter';
 import { resourceInfo, type Resource } from '../answer/resources';
 import { api } from '../api';
@@ -81,10 +81,8 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player, shel
     : item.kind === 'sheet' ? FileSpreadsheet : item.kind === 'slides' ? Presentation : FileText;
 
   async function locate() {
-    if (!url) throw Error();
-    const response = await api.get(url + '&locate=1');
-    if (!response.ok) throw Error();
-    const file: ChatFileLocation = await response.json();
+    if (!url || !imageTarget.citation) throw Error();
+    const file = await locateChatFile(url, imageTarget.citation);
     if (shelf && file.path !== shelf.path) throw Error();
     if (typeof file.path !== 'string' || !/^(?:[a-z]:[\\/]|\/(?!\/))/i.test(file.path)) throw Error();
     return file;
@@ -93,6 +91,9 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player, shel
   async function readFile() {
     if (!url) throw Error();
     const response = await api.get(url);
+    if (image && imageTarget.citation && (response.status === 403 || response.status === 404)) {
+      return readChatImage(imageTarget.citation);
+    }
     if (!response.ok || !response.headers.get('content-type')?.startsWith(mime)) throw Error();
     return response.blob();
   }
@@ -107,12 +108,12 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player, shel
     if (!messageId || busy) return;
     setState(mode === 'save' ? 'saving' : 'opening');
     try {
-      if (!url) throw Error();
+      if (!url && !(item.revealOnly && native && mode === 'reveal')) throw Error();
       if (mode === 'image') {
         const blob = await readFile();
         clearImageWarning();
         setPreview({ url: URL.createObjectURL(blob), blob });
-      } else if (mode === 'save' && !native) {
+      } else if (mode === 'save' && !native && url) {
         await saveChatFile(url, name, mime);
       } else if (mode === 'share' && bridge?.platform !== 'darwin') {
         setSharing(true);
@@ -168,10 +169,20 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player, shel
     } else shelf?.close();
   }
   function openCard(line?: number) {
+    if (item.revealOnly) return void run('reveal');
+    if (native && (line ?? item.lineNumber) && (textPreview || html || /^(CSV|TSV)$/i.test(item.format ?? ''))) {
+      return void run('code', undefined, line);
+    }
     if (html && embedded) return openBrowser();
     if (textPreview && !(code && (line ?? item.lineNumber))) return void run('source');
     if (systemDocument) return void run('editor', 'system');
-    if (audio || video) return setPlaying(true);
+    if (audio || video) {
+      if (!native || !imageTarget.citation || !/^(?:[a-z]:[\\/]|\/)/i.test(item.localFile ?? '')) return setPlaying(true);
+      void openExternalMedia(imageTarget.citation).catch(() => false).then(opened => {
+        if (!opened) setPlaying(true);
+      });
+      return;
+    }
     if (code && native) return void run('code', undefined, line);
     void run(image ? 'image' : open ? native ? 'preview' : 'default' : 'save');
   }
@@ -194,6 +205,10 @@ export function ChatFileCard({ item, messageId, compact, inlineRef, player, shel
   const status = state === 'failed' ? t(open || image ? 'chat.answer.retryOpen' : 'chat.answer.retryFile')
     : busy ? t(state === 'saving' ? 'chat.answer.savingFile' : 'chat.answer.openingFile') : item.format;
   function actions(): ContextMenuItem[] {
+    if (item.revealOnly) return [
+      { key: 'reveal', label: t('chat.answer.showFile'), onSelect: () => void run('reveal') },
+      { key: 'absolute', label: t('chat.answer.copyAbsolute'), onSelect: () => void copy(item.localFile!) },
+    ];
     const items: ContextMenuItem[] = [];
     if (!menu?.more && !playing && !player && open && !(html && embedded)) items.push({
       key: 'open', icon: <ExternalLink size={15} />, label: t('chat.answer.openFile', { name }),

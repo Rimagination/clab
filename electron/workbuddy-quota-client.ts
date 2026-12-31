@@ -58,7 +58,9 @@ function startHelper(): Promise<Socket> {
     server.listen(address, () => {
       child = spawn(process.execPath, args, {
         env: { ...process.env, CLAB_WORKBUDDY_QUOTA_SOCKET: address },
-        stdio: 'ignore', windowsHide: true,
+        // This is a GUI helper. Its BrowserWindows start hidden and explicitly
+        // show on user request. SW_HIDE would swallow the first sign-in window.
+        stdio: 'ignore',
       });
       child.once('error', fail);
       child.once('exit', () => { if (!socket) fail(); });
@@ -68,20 +70,20 @@ function startHelper(): Promise<Socket> {
 
 app.on('before-quit', () => { void helper?.then(socket => socket.end(), () => {}); });
 
-export async function requestWorkBuddyQuota(method: 'read' | 'open'): Promise<AgentQuotaGroup | null> {
+export async function requestWebsiteQuota(site: 'workbuddy' | 'paratera', method: 'read' | 'open' | 'disconnect'): Promise<AgentQuotaGroup | null> {
   if (!helper && method === 'read' && !existsSync(join(app.getPath('userData'), 'workbuddy-quota-web'))) return null;
   const socket = await (helper ??= startHelper());
   const id = ++nextId;
   return new Promise((resolve, reject) => {
-    const timeout = method === 'read' ? setTimeout(() => {
+    const timeout = method !== 'open' ? setTimeout(() => {
       replies.delete(id);
-      reject(new Error('WorkBuddy quota query timed out'));
-    }, 12_000) : undefined;
+      reject(new Error('Website quota query timed out'));
+    }, site === 'paratera' ? 25_000 : 12_000) : undefined;
     replies.set(id, (value, error) => {
       clearTimeout(timeout);
       if (error) reject(error);
       else resolve(value);
     });
-    socket.write(JSON.stringify({ id, method }) + '\n');
+    socket.write(JSON.stringify({ id, method, site }) + '\n');
   });
 }

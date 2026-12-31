@@ -13,7 +13,7 @@ export interface ResearchClaim {
   end: number;
   text: string;
   state: 'linked' | 'uncited' | 'missing' | 'stale' | 'unversioned' | 'figureOnly';
-  citations: { id: string; bound?: string; current?: string }[];
+  citations: { id: string; inherited?: boolean; bound?: string; current?: string }[];
   steps: string[];
   review?: ClaimReview;
 }
@@ -43,7 +43,10 @@ export interface ResearchProjectTask extends ResearchProjectSummary {
   sources: ResearchProjectSource[];
   assessment: ResearchProgress['review'];
   decisions: ResearchProgress['decisions'];
-  report?: { body: string; accepted: boolean; issue?: string; messageId?: string };
+  changes?: NonNullable<ResearchProgress['reportDraft']>['changes'];
+  dependencies?: NonNullable<ResearchProgress['reportDraft']>['dependencies'];
+  dispatch?: ResearchProgress['dispatch'];
+  report?: { direct?: boolean; body: string; accepted: boolean; issue?: string; messageId?: string };
   claims: ResearchClaim[];
   experiment?: ResearchExperiment;
   experimentIssue?: string;

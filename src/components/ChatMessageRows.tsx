@@ -12,18 +12,25 @@ import { UserAvatar } from './UserAvatar';
 // 只负责会话呈现。历史记录保留自己的正文解析、文件来源和分页，操作按能力传入。
 type RowProps = { id: string; rowRef?: Ref<HTMLDivElement>; children?: ReactNode };
 
-export function UserMessageRow({ id, rowRef, profile, text, timestamp, sentAt, attachments, children, onEdit, onForward }: RowProps & {
+export function UserMessageRow({ id, rowRef, profile, text, timestamp, sentAt, attachments, clientSource, children, onEdit, onForward, extraAction }: RowProps & {
+  extraAction?: ReactNode;
+  clientSource?: string;
   profile: UserProfile; text: string; timestamp?: Date; sentAt?: number; attachments?: ReactNode;
   onEdit?: () => void; onForward?: () => void;
 }) {
+  const { locale } = useTranslation();
   return (
     <div id={'msg-' + id} data-message-id={id} ref={rowRef}
       className={(sentAt ? '' : 'tc-msg-enter ') + 'flex flex-row-reverse gap-3'}>
       <UserAvatar nickname={profile.nickname} avatar={profile.avatar} image={profile.avatarImage} className="self-start" />
       <div className="tc-user-msg ml-auto flex min-w-0 max-w-[80%] flex-col items-end gap-1">
+        {clientSource && <span data-client-source={clientSource} className="text-caption text-[var(--td-text-color-secondary)]">
+          {locale === 'en' ? 'Sent via ' : '由 '}{clientSource}{locale === 'en' ? '' : ' 发送'}
+        </span>}
         {attachments}
         {children && <div className="tc-bubble-user min-w-0 max-w-full whitespace-pre-wrap break-words px-4 py-3">{children}</div>}
-        {(text || onEdit || onForward) && <UserMessageActions text={text} timestamp={timestamp} onEdit={onEdit} onForward={onForward} />}
+        {(text || onEdit || onForward || extraAction) && <UserMessageActions text={text} timestamp={timestamp}
+          onEdit={onEdit} onForward={onForward} extraAction={extraAction} />}
       </div>
     </div>
   );
@@ -230,7 +237,9 @@ function UserMessageActions({
   timestamp,
   onEdit,
   onForward,
+  extraAction,
 }: {
+  extraAction?: ReactNode;
   text: string;
   timestamp?: Date;
   onEdit?: () => void;
@@ -297,6 +306,7 @@ function UserMessageActions({
       </button>
       {onForward && <button type="button" className="tc-act-btn" title={t('handoff.forward')}
         aria-label={t('handoff.forward')} onClick={afterClick(onForward)}><Forward size={15} aria-hidden="true" /></button>}
+      {extraAction}
     </div>
   );
 }

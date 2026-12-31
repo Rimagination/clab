@@ -249,14 +249,15 @@ export interface RawEntry {
  * 用户既看不到原因，也无法事后核对。落成块之后它和正文/工具走同一条
  * blocks 持久化路径，刷新、断线重放、历史接口都一致，不需要改表结构。
  *
- * 只存**已经整理过的最终文案**（适配器负责把 stderr 尾部、CLI 日志目录、
- * 最后一次结构化错误拼进去），渲染端原样展示，不做二次解释。
+ * 保留原生错误原因和可用的服务方错误类型，历史回放与实时消息使用相同的展示逻辑。
  */
 export interface ErrorBlock {
   id: string;
   type: 'error';
   /** 可直接展示的失败原因（可能多行） */
   message: string;
+  /** 服务方的结构化错误类型，不含请求、响应或凭据。 */
+  providerCode?: string;
   retryable?: boolean;
   /** 失败发生时刻（毫秒） */
   at: number;
@@ -483,6 +484,11 @@ export function applyRunEvent(blocks: Block[], ev: RunEvent): boolean {
       // 这类 bug 特别难发现，因为投影器的单测全绿（服务端 `this.blocks` 是对的），
       // 而客户端那条应用路径没人测。所以 verify-a111 里补了 applyRunEvent 的断言。
       const { append, ...rest } = ev.patch as { append?: RawEntry } & Record<string, unknown>;
+      // A replacement error can drop a provider type. JSON omits undefined keys.
+      if (block.type === 'error' && 'message' in rest) {
+        delete block.errorKind;
+        delete block.providerCode;
+      }
       Object.assign(block, rest);
       if (block.type === 'raw' && append) block.entries.push(append);
       return true;

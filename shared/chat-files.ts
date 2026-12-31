@@ -1,4 +1,4 @@
-import { CHAT_AUDIO_PATH, CHAT_DOCUMENT_PATH, chatAudioFile, chatDocumentFile } from './chat-media.js';
+import { CHAT_AUDIO_PATH, CHAT_DOCUMENT_PATH, chatAudioFile, chatDocumentFile, chatLocalFile } from './chat-media.js';
 import { CHAT_VIDEO_PATH, chatVideoFile } from './chat-video.js';
 import { CHAT_IMAGE_PATH, chatImageFile } from './markdown-image.js';
 
@@ -21,6 +21,18 @@ export function chatFileTarget(source: string) {
 }
 
 export type ChatFileTarget = NonNullable<ReturnType<typeof chatFileTarget>>;
+
+// An explicit folder or unrecognized file may be selected in the file
+// manager. Never add these to the readable or downloadable file types.
+export const CHAT_REVEAL_PATH = '/api/chat/reveal';
+export function desktopFileTarget(source: string) {
+  const known = chatFileTarget(source);
+  if (known) return known;
+  const file = chatLocalFile(source);
+  if (file && (/^(?:[a-z]:)?\/[^/]/i.test(file) || /^\.?[\\/]/.test(source) || file.endsWith('/'))) {
+    return { kind: 'reveal' as const, endpoint: CHAT_REVEAL_PATH, resolve: chatLocalFile, file, source };
+  }
+}
 
 /** The successful turn that produced a temporary HTML file and its local assets. */
 export type DeliveryWindow = { started: number; ended: number };

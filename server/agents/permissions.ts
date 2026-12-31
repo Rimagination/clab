@@ -29,6 +29,8 @@ const qoderSupport: PermissionSupport = {
  * 是两件事 —— 一个 Agent 可能能进只读沙箱，却没有工具级开关。
  */
 const MATRIX: Record<string, PermissionSupport> = {
+  'jimeng-canvas': { enforced: FULL, toolWhitelist: { enforced: true } },
+  'jimeng-drama': { enforced: FULL, toolWhitelist: { enforced: true } },
   // SDK 适配器把 permissionMode 原样交给 SDK，并用 canUseTool 回调做逐次审批
   workbuddy: {
     enforced: FULL,

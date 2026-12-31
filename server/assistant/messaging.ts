@@ -21,11 +21,12 @@ import {
 import { isSessionWorkActive } from '../run-hub.js';
 import { registry } from '../agents/registry.js';
 import { deliverConversationTurn } from '../conversation-turn.js';
+import { deliveryExcerpt } from '../delivery-context.js';
 import { errorTextOfBlocks, textOfBlocks, type Block } from '../../shared/blocks.js';
 import { getAssistantControlHost } from '../assistant-control.js';
 import { inheritOrigin, noteCollected, rememberTaskOrigin, reviewCovers } from './auto-review.js';
 import { assistantScope, delegationMode, permitMember, refreshAllowance } from './routing.js';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID, isAssistantChat } from '../../shared/assistant-session.js';
 import { assistantTaskIds, parentOf, relatedSessionIds, setDelegationLink } from './session-links.js';
 
 export class MessagingError extends Error {
@@ -45,6 +46,7 @@ const WATCH_TTL_MS = 12 * 60 * 60_000;
 const CHAIN_TTL_MS = 5 * 60_000;
 
 interface QueuedDelivery {
+  client?: 'clab-mcp';
   id: string;
   fromSessionId: string;
   text: string;
@@ -131,7 +133,7 @@ function latestReplySummary(sessionId: string, maxChars: number): { status: stri
     }
     text = (blocks ? textOfBlocks(blocks) : '') || lastAssistant.content || (blocks ? errorTextOfBlocks(blocks) : '');
   }
-  return { status, text: text.length > maxChars ? `${text.slice(0, maxChars)}…` : text, lastRunStatus };
+  return { status, text: deliveryExcerpt(text, '', 500, maxChars), lastRunStatus };
 }
 
 function ensureTimer(): void {
@@ -182,12 +184,13 @@ function startDelivery(session: DbSession, item: QueuedDelivery): void {
   if (!host) throw new Error('宿主控制通道尚未就绪');
   delivering.add(session.id);
   chainHop.set(session.id, { hop: item.hop, touchedAt: Date.now() });
-  if (session.id === ASSISTANT_SESSION_ID) inheritOrigin(item.id, item.fromSessionId);
+  if (isAssistantChat(session.id)) inheritOrigin(item.id, item.fromSessionId);
   let accepted = false;
   const markNotDelivering = () => {
     if (!accepted) delivering.delete(session.id);
   };
   void deliverConversationTurn(host, session, item.text, {
+    client: item.client,
     clientMessageId: item.id,
     onAccepted: () => {
       accepted = true;
@@ -299,7 +302,7 @@ function tick(): void {
     if (!target) continue;
     // The assistant's own assignments are reviewed when they end, once per run.
     if (reviewCovers(sub.watcherSessionId, sub.targetSessionId)) continue;
-    if (sub.watcherSessionId === ASSISTANT_SESSION_ID) noteCollected(sub.targetSessionId);
+    if (isAssistantChat(sub.watcherSessionId)) noteCollected(sub.targetSessionId, sub.watcherSessionId);
     const watcher = getSession(sub.watcherSessionId);
     if (!watcher || watcher.kind !== 'direct' || watcher.archived_at) continue;
     try {
@@ -440,6 +443,7 @@ function deliverLateAnswer(q: PendingQuestion): void {
 }
 
 export interface SendSessionMessageInput {
+  client?: 'clab-mcp';
   callerSessionId: string;
   isAdminCaller: boolean;
   toSessionId: string;
@@ -520,7 +524,7 @@ export async function sendSessionMessage(input: SendSessionMessageInput): Promis
   }
 
   const level=delegationMode(input.callerSessionId);
-  if (level && toSessionId !== ASSISTANT_SESSION_ID) {
+  if (level && !isAssistantChat(toSessionId)) {
     if (!assistantTaskIds().includes(toSessionId) && (target.permission_mode || 'default')!==level)
       throw new MessagingError(403,'目标会话的权限与当前委派不一致。');
     await refreshAllowance(target.agent_id!);
@@ -528,14 +532,15 @@ export async function sendSessionMessage(input: SendSessionMessageInput): Promis
     if (reason || parentOf(toSessionId) && !assistantScope(toSessionId))
       throw new MessagingError(403, reason || '目标会话已有其他上级。');
   }
-  if (!parentOf(toSessionId) && toSessionId !== ASSISTANT_SESSION_ID) {
+  if (!parentOf(toSessionId) && !isAssistantChat(toSessionId)) {
     setDelegationLink(toSessionId, input.callerSessionId);
   }
 
   const hop = assertHopAllowed(input.callerSessionId);
-  if (input.callerSessionId === ASSISTANT_SESSION_ID) rememberTaskOrigin(toSessionId);
+  if (isAssistantChat(input.callerSessionId)) rememberTaskOrigin(toSessionId, undefined, input.callerSessionId);
   const result = dispatchOrQueue(toSessionId, {
     id: uuidv4(),
+    client: input.client,
     fromSessionId: input.callerSessionId,
     text: formatPeerMessage(fromSession, input.callerSessionId, message),
     hop,
@@ -592,6 +597,7 @@ export async function askCaller(input: { fromSessionId: string; question: string
   try {
     dispatchOrQueue(toSessionId, {
       id: uuidv4(),
+      client: 'clab-mcp',
       fromSessionId: input.fromSessionId,
       text: noticeText,
       hop,

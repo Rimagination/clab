@@ -206,6 +206,7 @@ export interface MessageDelivery {
 }
 
 export interface Message {
+  clientSource?: string;
   /** Live only. History and exports never carry the predicted text. */
   suggestionRunId?: string;
   providerReceipt?: TurnProviderReceipt;
@@ -304,6 +305,8 @@ export interface SessionSwitch {
 }
 
 export interface Session {
+  clientSource?: string;
+  clientActions?: Array<{ source: string; action: string; message_id: string | null; created_at: string }>;
   id: string;
   title: string;
   model: string;
@@ -311,6 +314,7 @@ export interface Session {
   sidebarSection?: string;
   messageCount?: number;
   preview?: string;
+  previewFailure?: 'free-limit' | 'region';
   pausedMessageId?: string | null;
   /** 一对一：会话绑定的 Agent。群聊不使用该字段（见 agentIds） */
   agentId?: string;

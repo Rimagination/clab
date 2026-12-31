@@ -3,8 +3,9 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, LoaderCircle, RotateCcw } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { MessagePlugin } from 'tdesign-react';
-import type { RegisteredAgent } from '../types';
+import type { PermissionMode, RegisteredAgent } from '../types';
 import { useTranslation } from '../i18n';
+import { blocksPermissionMode } from '../scenarios';
 import { ComposerMemberAvatar, loadGroupCatalog, type GroupCatalog, type GroupModelSettings } from './GroupComposerMenu';
 import { agentCatalogKey, probeAgentModel } from '../agentModels';
 import { ModelAvatar } from './ModelAvatar';
@@ -74,8 +75,10 @@ export function useGroupDefaultModels(sessionId: string | undefined, memberIds: 
   return { defaults, efforts, saving, error, save, reload: () => setRetry(n => n + 1) };
 }
 
-export function GroupDefaultModels({ models, members, owner }: {
+export function GroupDefaultModels({ models, members, owner, researchPermission, profileModels }: {
   models: ReturnType<typeof useGroupDefaultModels>; members: RegisteredAgent[]; owner?: string;
+  researchPermission?: PermissionMode;
+  profileModels?: Readonly<Record<string, string>>;
 }) {
   const { defaults, saving, error, save, reload } = models;
   return <section className="clab-setting-surface px-3.5 py-2.5" aria-label="成员与模型">
@@ -85,8 +88,11 @@ export function GroupDefaultModels({ models, members, owner }: {
         {members.length} 位成员，{members.filter(m => m.status.availability === 'ready').length} 位在线
       </span>
     </div>
-    <p className="clab-setting-row__hint mb-1">仅对本群生效，本轮点名时选择的模型优先。</p>
+    <p className="clab-setting-row__hint mb-1">{researchPermission
+      ? '研究成员使用输入框中选择的权限。已指定的分工优先，未指定时由协调人带队。本群模型优先于研究分工中的模型。'
+      : '仅对本群生效，本轮点名时选择的模型优先。'}</p>
     {defaults && members.map(member => <MemberModel key={member.id} member={member} coordinator={member.id === owner}
+      researchPermission={researchPermission} profileModel={profileModels?.[member.id]}
       model={defaults[member.id] || ''} effort={models.efforts?.[member.id]} disabled={saving}
       onChange={(model, effort) => void save(member.id, model, effort)} />)}
     {!defaults && !error && <p role="status">正在读取群设置…</p>}
@@ -97,8 +103,10 @@ export function GroupDefaultModels({ models, members, owner }: {
   </section>;
 }
 
-export function MemberModel({ member, model, effort, onChange, disabled, compact = false, onOpenSettings, composer = false, coordinator }: {
+export function MemberModel({ member, model, researchPermission, profileModel, effort, onChange, disabled, compact = false, onOpenSettings, composer = false, coordinator }: {
   member: RegisteredAgent; model: string; effort?: string; onChange: (id: string, effort: string) => void; disabled: boolean;
+  researchPermission?: PermissionMode;
+  profileModel?: string;
   compact?: boolean;
   composer?: boolean;
   coordinator?: boolean;
@@ -115,7 +123,7 @@ export function MemberModel({ member, model, effort, onChange, disabled, compact
   const catalogKey = agentCatalogKey(member);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const needsCatalog = composer || !!model || !!effort || generation > 0;
+  const needsCatalog = composer || !!model || !!profileModel || !!effort || generation > 0;
   useEffect(() => {
     if (!needsCatalog) return;
     const ctl = new AbortController();
@@ -135,12 +143,13 @@ export function MemberModel({ member, model, effort, onChange, disabled, compact
     window.addEventListener('resize', dismiss);
     return () => { scroller?.removeEventListener('scroll', dismiss, true); window.removeEventListener('resize', dismiss); };
   }, [anchor]);
-  const inherit = en ? 'Use agent default' : '跟随助手';
-  const actualId = model || data?.defaultModel || '';
+  const inherit = profileModel ? (en ? 'Use research profile' : '跟随研究分工') : (en ? 'Use agent default' : '跟随助手');
+  const inheritedId = profileModel || data?.defaultModel || '';
+  const actualId = model || inheritedId;
   const entry = findListedModel(data?.models, actualId);
   const actualName = actualId ? modelName(actualId, entry?.name ||
     data?.configured?.find(m => m.id === actualId)?.label) : inherit;
-  const displayId = composer || model ? actualId : '';
+  const displayId = composer || model || profileModel ? actualId : '';
   const label = displayId ? actualName : inherit;
   const reasoning = data && modelReasoning(member.id, actualId, data.models, en);
   const activeEffort = reasoning?.levels.find(level => level.value === effort);
@@ -150,7 +159,7 @@ export function MemberModel({ member, model, effort, onChange, disabled, compact
     ? model && !entry ? '当前模型已不可用，请重新选择模型。'
       : '选择的模型只对本群生效，本轮点名时仍可切换。'
     : data?.note;
-  const reset = '恢复 ' + member.name + ' 的助手默认模型';
+  const reset = '恢复 ' + member.name + (profileModel ? ' 的研究分工模型' : ' 的助手默认模型');
   const close = () => setAnchor(undefined);
   function toggle(showEffort = false) {
     if (!ref.current || disabled) return;
@@ -163,7 +172,7 @@ export function MemberModel({ member, model, effort, onChange, disabled, compact
   const trigger = <div data-composer-model className="flex min-w-0 items-center rounded-lg text-body">
     <button type="button" ref={ref} data-model-trigger disabled={disabled} aria-haspopup="dialog" aria-expanded={!!anchor && !openEffort}
       aria-label={composer ? scope : member.name + ' 的本群默认模型'} data-coordinator-model={composer ? member.id : undefined}
-      title={composer ? [scope, label, !model && displayId && inherit, error].filter(Boolean).join(en ? ', ' : '，') : label}
+      title={[composer && scope, label, !model && displayId && inherit, error].filter(Boolean).join(en ? ', ' : '，')}
       onPointerDown={event => { if (composer && event.button === 0) { event.preventDefault(); toggle(); } }}
       onClick={event => { if (!composer || event.detail === 0) toggle(); }}
       className={composer ? 'clab-chip flex h-8 min-w-0 items-center gap-1.5 rounded-lg px-2 text-body disabled:opacity-50'
@@ -184,7 +193,7 @@ export function MemberModel({ member, model, effort, onChange, disabled, compact
     reasoning={reasoning && { ...reasoning, modelName: actualName, value: activeEffort?.value ?? '',
       onChange: value => onChange(model, value) }}
     onChange={id => {
-      const next = modelReasoning(member.id, id || data.defaultModel || '', data.models, en);
+      const next = modelReasoning(member.id, id || inheritedId, data.models, en);
       onChange(id, effort && next?.levels.some(level => level.value === effort) ? effort : '');
     }} onRefresh={() => setGeneration(n => Math.max(n + 1, 2))} refreshing={pending}
     onSelectUnverified={id => probeAgentModel(member.id, id)}
@@ -203,6 +212,10 @@ export function MemberModel({ member, model, effort, onChange, disabled, compact
           className="tc-icon-btn shrink-0" onClick={() => onChange('', '')}><RotateCcw size={14} /></button>}
       </div>
     </div>
+    {researchPermission && blocksPermissionMode(researchPermission, member.permissionSupport) &&
+      <p className="ml-[26px] text-secondary text-[var(--tc-warning-text)]">{researchPermission === 'plan'
+        ? (en ? 'Read-only unavailable. Change permissions in the chat.' : '不支持只读，可在输入框切换权限')
+        : (en ? 'Cannot enforce the selected permissions' : '不支持当前权限，无法参与研究')}</p>}
     {error && <p role="alert" className="text-secondary text-[var(--td-error-color)]">{error}</p>}
     {popup}
   </div>;

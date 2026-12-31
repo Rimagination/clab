@@ -6,6 +6,7 @@ import { EnumSelect } from './EnumSelect';
 import { SettingDisclosure } from './SettingDisclosure';
 import { downloadTeamJSON, teamRequest } from './teamTools';
 import type { OrchestrationMode } from '../../shared/orchestration';
+import { usesGroupReplyOwner } from '../../shared/group-reply-owner';
 
 type BlueprintSummary = {name?:string; policy:BlueprintReviewPolicy};
 const emptyRole = (): FunctionRole => ({ title: '', duty: '', capability: 'chat' });
@@ -40,7 +41,7 @@ function Library({ sessionId, mode, coordinator, autoReview, verification }: Tem
   const current = home?.versions.find(v => v.id === home.active);
   const active = home ? current?.spec : summary;
   const spec = version?.spec;
-  const coordinated = ['dispatch', 'leader', 'supervisor'].includes(mode);
+  const coordinated = usesGroupReplyOwner(mode);
   const strict = mode === 'supervisor' || (mode === 'dispatch' && autoReview);
   useEffect(() => {
     const controller = new AbortController();

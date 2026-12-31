@@ -1619,6 +1619,7 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
         )}
         <div
           ref={scrollerRef}
+          data-conversation-scroll
           onScroll={handleScroll}
           onWheel={event => {
             if (event.deltaY < 0) loadOlderAtTop();
@@ -1690,7 +1691,8 @@ export function LibraryDetail({ convKey, getAgent, onBack, backLabel = '返回�
           )}
         </div>
 
-        {messages.length > 0 && <TurnRail key={convKey}
+        {messages.length > 0 && <TurnRail key={convKey} scrollRef={scrollerRef}
+          onScrollUp={() => { scrollToPageEnd.current = false; setNearBottom(false); }}
           turns={turnAnchors.map(turn => ({ id: String(turn.seq), question: codexMessageParts(turn.question)?.text ?? turn.question, answer: turn.answer }))}
           activeId={turnAnchors[activeTurn] ? String(turnAnchors[activeTurn].seq) : undefined}
           disabled={loading} onJump={id => jumpToTurn(Number(id))} />}

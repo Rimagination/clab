@@ -65,6 +65,7 @@ export function oldestProgress(runs: BackgroundTask[]) {
 }
 
 interface BackgroundActivity {
+  sessionRevision?: string;
   runs: BackgroundTask[];
   unread: Map<string, UnreadReply>;
   researchSessionIds: string[];
@@ -125,10 +126,11 @@ export function useBackgroundActivity(includeResearch = false, sidebar = false) 
       try {
         const res = await api.get('/api/runs/active' + (includeResearch ? '?research=1' : sidebar ? '?sidebar=1' : ''));
         if (!res.ok) throw new Error(String(res.status));
-        const data = (await res.json()) as { runs?: BackgroundTask[]; researchSessionIds?: string[]; unread?: UnreadReply[] };
+        const data = (await res.json()) as { runs?: BackgroundTask[]; researchSessionIds?: string[]; unread?: UnreadReply[]; sessionRevision?: string };
         if (!Array.isArray(data?.runs)) throw new Error('Invalid run list');
         if (!alive || request !== latestRequest) return;
         const runs = data.runs;
+        const sessionRevision = sidebar ? data.sessionRevision : undefined;
         const replies = sidebar && Array.isArray(data.unread) ? data.unread : [];
         nextPoll = Date.now() + (runs.length ? 900 : POLL_MS - 100);
         const researchSessionIds = includeResearch && Array.isArray(data.researchSessionIds) ? data.researchSessionIds : [];
@@ -148,8 +150,8 @@ export function useBackgroundActivity(includeResearch = false, sidebar = false) 
             const old = previous.unread.get(reply.sessionId);
             return old?.through === reply.through && old.count === reply.count;
           });
-          return sameRuns && sameResearch && sameUnread && previous.status === 'ready'
-            ? previous : { runs: sameRuns ? previous.runs : runs, researchSessionIds, status: 'ready',
+          return sameRuns && sameResearch && sameUnread && previous.sessionRevision === sessionRevision && previous.status === 'ready'
+            ? previous : { runs: sameRuns ? previous.runs : runs, researchSessionIds, sessionRevision, status: 'ready',
               unread: sameUnread ? previous.unread : new Map(replies.map(reply => [reply.sessionId, reply])) };
         });
       } catch {
@@ -195,7 +197,7 @@ export function useBackgroundActivity(includeResearch = false, sidebar = false) 
 }
 
 export function useSidebarActivity() {
-  const { runs, status, unread } = useBackgroundActivity(false, true);
+  const { runs, status, unread, sessionRevision } = useBackgroundActivity(false, true);
   const pending = useRef(new Set<number>());
   const markRead = useCallback(async (reply: UnreadReply) => {
     const { sessionId, through } = reply;
@@ -209,7 +211,7 @@ export function useSidebarActivity() {
     } catch { /* Keep the badge until a successful read. */ }
     finally { pending.current.delete(through); }
   }, []);
-  return { runs: status === 'error' ? NO_BACKGROUND_TASKS : runs, unread, markRead };
+  return { runs: status === 'error' ? NO_BACKGROUND_TASKS : runs, unread, markRead, sessionRevision };
 }
 
 export function useForegroundWindow() {

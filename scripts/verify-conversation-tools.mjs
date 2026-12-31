@@ -1,5 +1,6 @@
 // Production page and API, disposable storage and no calls to real providers.
 import './lib/temp-data-dir.ts';
+import { closeTestDatabases } from './lib/close-test-databases.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdir, writeFile, unlink } from 'node:fs/promises';
@@ -107,7 +108,7 @@ try {
   await panel.getByLabel('刷新文件').click();
   await panel.getByText('a/result.csv', { exact: true }).waitFor();
   assert.equal(await rows.count(), 1);
-  await panel.getByText('加入草稿', { exact: true }).click();
+  await panel.getByText('添加到聊天', { exact: true }).click();
   await panel.waitFor({ state: 'hidden' });
   assert.equal(await sender.inputValue(), '保留原草稿');
   await page.getByText('result.csv', { exact: true }).last().waitFor();
@@ -153,5 +154,5 @@ try {
   await browser.close();
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
-  db.default.close();
+  await closeTestDatabases(dir);
 }

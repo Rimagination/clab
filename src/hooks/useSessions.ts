@@ -4,7 +4,7 @@ import { readHandoffPreview } from '../../shared/session-context';
 import { api } from '../api';
 import { saveSessionPermission } from '../lib/session-permissions';
 import { restoreDraftSessions } from '../draftStorage';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
+import { isAssistantChat } from '../../shared/assistant-session';
 import { DISCUSSION_SESSION_ID } from '../../shared/starter-group';
 import { parseOrchestrationMode } from '../../shared/orchestration';
 
@@ -72,7 +72,7 @@ function parseAgentIds(raw: unknown): string[] | undefined {
   }
 }
 
-export function useSessions(discussionReady = false) {
+export function useSessions(discussionReady = false, announced?: string) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [discussionPending, setDiscussionPending] = useState(false);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -100,6 +100,10 @@ export function useSessions(discussionReady = false) {
   const attemptedLoads = useRef<Set<string>>(new Set());
   const messageRequests = useRef(new Map<string, AbortController>());
   const listRequest = useRef(0);
+  const revision = useRef<string | undefined>(undefined);
+  const [initialRevision, setInitialRevision] = useState<string>();
+  const persistedIds = useRef(new Set<string>());
+  const staleHistory = useRef(new Set<string>());
   const [listVersion, setListVersion] = useState(0);
   const [sessionsLoadFailed, setSessionsLoadFailed] = useState(false);
   const [messageLoadFailures, setMessageLoadFailures] = useState<ReadonlySet<string>>(() => new Set());
@@ -171,12 +175,13 @@ export function useSessions(discussionReady = false) {
   }, [applyConversationChange]);
 
   // 从 API 加载会话列表
-  const loadList = useCallback(async (starterOnly: boolean) => {
-    const request = starterOnly ? listRequest.current : ++listRequest.current;
+  const loadList = useCallback(async (starterOnly: boolean, since?: string) => {
+    const request = starterOnly || since ? listRequest.current : ++listRequest.current;
+    if (!starterOnly && !since) revision.current = undefined;
     try {
-      const res = await api.get('/api/sessions?includeArchived=1&includePreview=1');
+      const res = await api.get('/api/sessions?includeArchived=1&includePreview=1' + (since ? '&since=' + encodeURIComponent(since) : ''));
       const data = await sessionResult(res);
-      if (request !== listRequest.current) return false;
+      if (request !== listRequest.current || (since && since !== revision.current)) return true;
       if (!Array.isArray(data.sessions)) throw new Error('会话列表格式无效');
       
       {
@@ -184,6 +189,7 @@ export function useSessions(discussionReady = false) {
         const loadedSessions: Session[] = rows.map((s: any) => ({
           id: s.id,
           title: s.title,
+          clientSource: s.client_source || undefined,
           model: s.model,
           // 必须带上 agentId：会话列表头像、会话头部名称与在线状态、
           // 消息流里的 Agent 头像全靠它反查注册表。漏掉这一行会让
@@ -215,6 +221,7 @@ export function useSessions(discussionReady = false) {
           sidebarSection: s.sidebar_section || undefined,
           messageCount: s.messageCount ?? undefined,
           preview: s.preview ?? undefined,
+          previewFailure: s.previewFailure,
           pausedMessageId: s.paused_message_id ?? null,
           // A117：所属项目。漏掉这一行，项目视图按 project_id 分会话会
           // 一个都分不出来（全部落到「未归属」），而列表页看起来完全正常 ——
@@ -225,6 +232,52 @@ export function useSessions(discussionReady = false) {
           messages: [],
           switches: [],
         }));
+        if (since) {
+          // Keep drafts, the selection and live turn state. Only reload a history
+          // when it is opened, and keep the previous bubbles until it arrives.
+          const incoming = new Map(loadedSessions.map(s => [s.id, s]));
+          const removed = new Set<string>(Array.isArray(data.removedIds) ? data.removedIds
+            : [...persistedIds.current].filter(id => !incoming.has(id)));
+          const previous = new Map(sessionSnapshot.current.map(s => [s.id, s]));
+          for (const id of removed) {
+            persistedIds.current.delete(id);
+            staleHistory.current.delete(id);
+            if (previous.get(id)?.isLocal) { removed.delete(id); continue; }
+            messageRequests.current.get(id)?.abort();
+            messageRequests.current.delete(id);
+            attemptedLoads.current.delete(id);
+            if (id === selectedId.current) setDeletedInOtherWindow(id);
+          }
+          if (removed.size) {
+            setLoadedSessions(old => new Set([...old].filter(id => !removed.has(id))));
+            setMessageLoadFailures(old => new Set([...old].filter(id => !removed.has(id))));
+          }
+          for (const row of rows) {
+            persistedIds.current.add(row.id);
+            const old = previous.get(row.id);
+            if (!old || old.isLocal || old.messages.some(m => m.isStreaming)) continue;
+            if (old.messages.length !== row.messageCount || old.messages.at(-1)?.id !== (row.last_message_id ?? undefined)
+              || old.agentId !== (row.agent_id ?? undefined) || old.model !== row.model
+              || old.clientSource !== (row.client_source ?? undefined) || old.archivedAt !== (row.archived_at ?? undefined)
+              || (row.client_source && old.updatedAt?.getTime() !== Date.parse(row.updated_at))) {
+              staleHistory.current.add(row.id);
+            }
+          }
+          revision.current = data.sessionRevision;
+          if (!incoming.size && !removed.size) return true;
+          setSessions(old => {
+            const remaining = new Map(incoming);
+            const next = old.filter(s => !removed.has(s.id) || s.isLocal).map(s => {
+              const row = remaining.get(s.id);
+              remaining.delete(s.id);
+              if (!row || s.isLocal || s.messages.some(m => m.isStreaming)) return s;
+              return { ...s, ...row, messages: s.messages, switches: s.switches };
+            });
+            return [...remaining.values(), ...next];
+          });
+          setListVersion(version => version + 1);
+          return true;
+        }
         setDiscussionPending(data.discussionPending === true);
         if (starterOnly) {
           // A late probe must not reset loaded histories, active streams or local drafts.
@@ -233,6 +286,10 @@ export function useSessions(discussionReady = false) {
           return true;
         }
         const restored = restoreDraftSessions(loadedSessions);
+        persistedIds.current = new Set(loadedSessions.map(s => s.id));
+        staleHistory.current.clear();
+        revision.current = data.sessionRevision;
+        setInitialRevision(data.sessionRevision);
         // An active reply isn't in the database yet. Keep its stream target
         // when a background list refresh replaces the session metadata.
         setSessions(previous => {
@@ -255,12 +312,26 @@ export function useSessions(discussionReady = false) {
         return true;
       }
     } catch (error) {
-      if (!starterOnly && request === listRequest.current) setSessionsLoadFailed(true);
+      if (!starterOnly && !since && request === listRequest.current) setSessionsLoadFailed(true);
       console.error('Failed to fetch sessions:', error);
       return false;
     }
   }, []);
   const fetchSessions = useCallback(() => loadList(false), [loadList]);
+  // The first sidebar poll may finish before the initial list. Reconcile once
+  // both have arrived, then only when the existing sidebar poll reports news.
+  useEffect(() => {
+    if (!initialRevision || !announced) return;
+    let disposed = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const sync = async () => {
+      const since = revision.current;
+      if (!since || since === announced) return;
+      if (!await loadList(false, since) && !disposed) retry = setTimeout(sync, 5000);
+    };
+    void sync();
+    return () => { disposed = true; clearTimeout(retry); };
+  }, [initialRevision, announced, loadList]);
   useEffect(() => {
     if (discussionPending && discussionReady) void loadList(true);
   }, [discussionPending, discussionReady, loadList]);
@@ -301,6 +372,7 @@ export function useSessions(discussionReady = false) {
             id: m.id,
             role: m.role,
             content: m.content,
+            clientSource: m.client_source || undefined,
             model: m.model,
             providerReceipt: m.providerReceipt,
             // 群聊里这句话是哪个 Agent 说的，前端据此渲染独立气泡
@@ -325,7 +397,7 @@ export function useSessions(discussionReady = false) {
         });
 
         const switches = parseSessionSwitches(data.switches);
-        const assistant = sessionId === ASSISTANT_SESSION_ID ? data.session : null;
+        const assistant = isAssistantChat(sessionId) ? data.session : null;
         if (assistant) setSessionModels(prev => prev[sessionId] === assistant.model
           ? prev : { ...prev, [sessionId]: assistant.model });
         setSessions(prev => prev.map(s =>
@@ -337,8 +409,9 @@ export function useSessions(discussionReady = false) {
                 messages: refreshedMessages(s, messages,
                   !!assistant && assistant.agent_id === s.agentId && assistant.model === s.model),
                 switches,
+                clientActions: data.clientActions,
                 messageCount: messages.length,
-                preview: undefined,
+                preview: undefined, previewFailure: undefined,
                 pausedMessageId: data.session?.paused_message_id ?? null,
                 // A100：后端算好的「上一轮没有产出回复」。只在拿到响应时更新，
                 // 不做本地推断 —— 前端看不到别的标签页是否正在跑这一轮。
@@ -347,6 +420,7 @@ export function useSessions(discussionReady = false) {
             : s
         ));
         attemptedLoads.current.add(sessionId);
+        staleHistory.current.delete(sessionId);
         markMessageLoadFailed(sessionId, false);
         markLoaded(sessionId);
         return messages;
@@ -425,7 +499,7 @@ export function useSessions(discussionReady = false) {
         const data = await res.json();
         const deleted: number = typeof data.deleted === 'number' ? data.deleted : 0;
         setSessions(prev =>
-          prev.map(s => (s.id === sessionId ? { ...s, messages: [], switches: [], messageCount: 0, preview: undefined } : s))
+          prev.map(s => (s.id === sessionId ? { ...s, messages: [], switches: [], messageCount: 0, preview: undefined, previewFailure: undefined } : s))
         );
         // 清空是**已拉取**状态下的空，不是「还在路上」——
         // 不标记的话界面会退回骨架屏，等一个不会来的加载
@@ -594,7 +668,9 @@ export function useSessions(discussionReady = false) {
   // 当切换会话时，加载该会话的消息
   const needsMessages = !!currentSession && !currentSession.isLocal && currentSession.messages.length === 0;
   useEffect(() => {
-    if (currentSessionId && needsMessages) void loadSessionMessages(currentSessionId);
+    if (!currentSessionId) return;
+    if (staleHistory.current.has(currentSessionId)) void loadSessionMessages(currentSessionId, true);
+    else if (needsMessages) void loadSessionMessages(currentSessionId);
   }, [currentSessionId, needsMessages, listVersion, loadSessionMessages]);
 
   /**

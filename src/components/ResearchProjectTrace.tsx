@@ -34,7 +34,11 @@ function Source({ source, en }: { source: ResearchProjectSource; en: boolean }) 
     {source.records.map((r, i) => <article key={i} className="rp-stack">
       {r.url ? <a href={r.url} target="_blank" rel="noreferrer noopener" className="underline">
         {r.title || r.url} <ArrowUpRight size={14} aria-hidden="true" className="inline" /></a> : <p>{r.title}</p>}
-      <p className="rp-muted">{r.locator || (en ? 'No locator recorded' : '未记录页码或位置')}</p>
+      <p className="rp-muted">{[r.ref, r.locator, r.documentId, r.datasetId].filter(Boolean).join(' · ') || (en ? 'No locator recorded' : '未记录页码或位置')}</p>
+      {r.supplied && <p>{en ? 'Correction supplied in chat. The link refers to the original source.' : '更正来自群聊原话，链接指向更正前的来源。'}</p>}
+      {r.relation && r.relation !== 'original' && <p>{en ? r.relation :
+        ({ reprint:'转载', reanalysis:'再分析', correction:'勘误', retracted:'已撤稿' })[r.relation]}</p>}
+      {!!r.overlap?.length && <p>{en ? 'Check for shared material or samples with ' : '可能共用原文或样本，需核对独立性　'}{r.overlap.join('、')}</p>}
       <blockquote>{r.excerpt || (en ? 'No excerpt recorded' : '未保留原文摘录')}</blockquote>
       {r.finding && <p>{en ? 'Finding' : '检索归纳'}　{r.finding}</p>}
     </article>)}
@@ -44,7 +48,7 @@ function Source({ source, en }: { source: ResearchProjectSource; en: boolean }) 
 export function EvidenceList(ctx: ResearchContext) {
   const { task, en } = ctx;
   const [query, setQuery] = useState('');
-  const shown = task.sources.filter(s => [s.id, ...s.records.flatMap(r => [r.title, r.locator, r.excerpt, r.finding, r.url])]
+  const shown = task.sources.filter(s => [s.id, ...s.records.flatMap(r => [r.title, r.locator, r.excerpt, r.finding, r.url, r.ref ?? '', r.documentId ?? '', r.datasetId ?? ''])]
     .some(value => value.toLowerCase().includes(query.trim().toLowerCase())));
   return <>
     <input className="tc-input" type="search" placeholder={en ? 'Search titles, excerpts and locations' : '搜索标题、摘录、位置和检索归纳'}
@@ -58,7 +62,7 @@ export function EvidenceList(ctx: ResearchContext) {
 
 function EvidenceEntry({ en, task, taskPath, post, busy, source }: ResearchContext & { source: ResearchProjectSource }) {
   const [url, setUrl] = useState(source.records[0]?.url ?? '');
-  const used = task.claims.flatMap((c, i) => c.citations.some(cite => cite.id === source.id) ? [i + 1] : []);
+  const used = task.claims.flatMap((c, i) => c.citations.some(cite => cite.id.split('.')[0] === source.id) ? [i + 1] : []);
   return <article className="rp-box rp-stack">
     <Source source={source} en={en} />
     <p className="rp-muted">{en ? 'Statements' : '对应报告条目'}　{used.join(', ') || (en ? 'Not cited' : '尚未引用')}</p>
@@ -246,10 +250,12 @@ function ClaimRow({ claim, number, ...ctx }: ResearchContext & { claim: Research
       {claim.state === 'figureOnly' && <p>{en ? 'A figure alone does not establish a value. Check its upstream table.' :
         '图件本身不足以核实具体数值，请对照上游结果表或原始材料。'}</p>}
       {claim.citations.map(c => {
-        const source = task.sources.find(s => s.id === c.id);
+        const page = task.sources.find(s => s.id === c.id.split('.')[0]);
+        const source = page && c.id !== page.id
+          ? { ...page, id: c.id, version: c.current ?? page.version, records: page.records.filter(r => r.ref === c.id) } : page;
         const original = source?.previous?.find(snapshot => snapshot.version === c.bound);
         return <div key={c.id} className="rp-stack">
-          <p className="rp-muted">{c.id}　{en ? 'Bound' : '报告版本'} {c.bound ? <Version value={c.bound} /> : '—'}　
+          <p className="rp-muted">{c.inherited && (en ? 'Via another statement · ' : '经其他结论引用　')}{c.id}　{en ? 'Bound' : '报告版本'} {c.bound ? <Version value={c.bound} /> : '—'}　
             {en ? 'Current' : '当前版本'} {c.current ? <Version value={c.current} /> : '—'}</p>
           {source && c.bound && c.bound !== c.current && <>
             {original ? <div className="rp-box">
@@ -308,9 +314,16 @@ export function ProjectDelivery({ en, task, path }: ResearchContext) {
     finally { setPending(false); }
   }
   return <>
-    <h4 className="font-semibold">{task.report?.accepted ? (en ? 'Report passed automated review' : '报告已通过自动复核') :
+    <h4 className="font-semibold">{task.report?.direct ? (en ? 'Direct answer · no separate audit' : '直接答复，未单独复核') :
+      task.report?.accepted ? (en ? 'Report passed automated review' : '报告已通过自动复核') :
       task.report ? (en ? 'Draft awaiting review' : '报告草稿待复核') : en ? 'No report yet' : '尚未生成报告'}</h4>
     {task.report?.issue && <p role="status">{task.report.issue}</p>}
+    {!!task.changes?.length && <details className="rp-stack">
+      <summary>{en ? 'Latest verified changes' : '最近一次通过复核的修改'}</summary>
+      {task.changes.map((edit, i) => <article className="rp-stack" key={i}>
+        <p><del>{edit.before}</del> {edit.after}</p><p className="rp-muted">{edit.reason}</p>
+      </article>)}
+    </details>}
     {task.report && <pre>{task.report.body}</pre>}
     <p className="rp-muted">{en ? 'ZIP includes the report, source excerpts, assignments, review notes and any analysis scripts and outputs. Review sensitive material before sharing.' :
       'ZIP 包含报告、来源摘录、分工和复核意见。如有实验，还会附带实际脚本、配置和图表。对外分享前请核对敏感内容。'}</p>

@@ -25,6 +25,10 @@
       "category": "needs-built-app",
       "reason": "看板命令含界面检查，使用构建产物和本机浏览器，已由 verify:p1 调用。"
     },
+    "verify:external-sessions": {
+      "category": "needs-built-app",
+      "reason": "使用临时桌面服务、构建的前端和浏览器验证外部单聊、群聊的记录、实时同步与测试清理。"
+    },
     "verify:conversation-tools": {
       "category": "needs-built-app",
       "reason": "会话工具检查需要在本地启动临时服务，并用浏览器验证操作。"

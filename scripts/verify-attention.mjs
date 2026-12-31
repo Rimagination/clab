@@ -22,7 +22,7 @@ const shortId = 'short-research';
 const backgroundId = 'background-research';
 const question = '低温预警应该按站点最低值，还是区域平均值计算？';
 const reason = '两种口径会改变预警覆盖范围，现有证据支持两种计算方法。';
-const options = ['使用站点最低值', '使用区域平均值'];
+const options = ['使用站点最低值（推荐）', '使用区域平均值'];
 const calls = [];
 registry.prewarm = () => {};
 registry.probeAll = async () => [];
@@ -132,12 +132,31 @@ try {
   }
   await inbox.getByRole('button', { name: '查看并答复' }).click();
   const form = page.locator(`#research-decision-${task.decision.id}`);
+  const submitAnswer = form.getByRole('button', { name: '答复并继续' });
+  assert.ok(await submitAnswer.isDisabled());
+  const answer = form.getByRole('textbox');
+  await answer.fill('只关注山区');
+  assert.ok(await submitAnswer.isEnabled());
+  await form.getByRole('button', { name: options[1] }).click();
   await form.getByRole('button', { name: options[0] }).click();
+  assert.equal(await form.locator('[aria-pressed=true]').count(), 1);
+  assert.equal(await answer.inputValue(), '只关注山区');
+  assert.deepEqual(calls, ['search', 'review']);
+  if (process.env.CLAB_QUESTION_SCREENSHOT) {
+    await form.screenshot({ path: process.env.CLAB_QUESTION_SCREENSHOT, animations: 'disabled' });
+  }
+  const originalSize = page.viewportSize();
+  await page.setViewportSize({ width: 390, height: 800 });
+  assert.ok(await form.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= window.innerWidth + 1));
+  await page.setViewportSize(originalSize);
   await form.getByRole('button', { name: '答复并继续' }).click();
   await page.locator('[data-message-id]').getByText('原始资料提供站点级气象观测数据').waitFor();
   assert.deepEqual(calls, ['search', 'review', 'review with answer', 'write with answer', 'check']);
   const resumed = await state();
   assert.equal(resumed.task.id, task.id);
+  const savedTask = db.default.prepare('SELECT progress FROM research_tasks WHERE id=?').get(task.id);
+  assert.equal(JSON.parse(savedTask.progress).decisions[0].answer.text, options[0] + '\n只关注山区');
+  await form.waitFor({state:'detached'});
   assert.equal(resumed.task.status, 'complete');
   assert.deepEqual(resumed.task.sources, task.sources);
   assert.equal((await request(`${pendingRoute}/decision/${task.decision.id}`, 'POST', { text: '重复答复' })).status, 409);

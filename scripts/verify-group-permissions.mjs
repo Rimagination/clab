@@ -1,15 +1,20 @@
 // node --import tsx scripts/verify-group-permissions.mjs
 import './lib/temp-data-dir.ts';
+import { closeTestDatabases } from './lib/close-test-databases.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import express from 'express';
 import { AGENT_DEFS, RETIRED_AGENT_IDS } from '../server/agents/definitions.ts';
+import { isJimeng } from '../shared/media.ts';
 import { registry } from '../server/agents/registry.ts';
 import { ensureAssistantSession, setAssistantSessionModel } from '../server/assistant-session.ts';
 import * as db from '../server/db.ts';
 import { registerChatRoutes } from '../server/routes/chat.ts';
 import { registerSessionRoutes } from '../server/routes/sessions.ts';
+import { registerRunCheckpointRoutes } from '../server/routes/run-checkpoints.ts';
+import { setKbToolEnabled } from '../server/kb/optout.ts';
+import { executeKbSearchTool } from '../server/kb/tool.ts';
 import { toolApprovalMode } from '../server/agents/toolPolicy.ts';
 import { createTurnRunner, explicitlyTextOnly } from '../server/turn-runner.ts';
 import { canSetGroupModel } from '../server/team-blueprints.ts';
@@ -70,8 +75,10 @@ console.log('PASS draft changes wait for the first send and a failed creation ne
 
 const app = express();
 app.use(express.json());
-registerChatRoutes(app, { serverPort: null, port: 0 });
+const host = { serverPort: null, port: 0 };
+registerChatRoutes(app, host);
 registerSessionRoutes(app);
+registerRunCheckpointRoutes(app);
 const original = registry.get.bind(registry);
 const realStream = registry.stream.bind(registry);
 let piVersion;
@@ -94,6 +101,7 @@ registry.stream = async function* (id, ctx) {
 };
 const server = app.listen(0, '127.0.0.1');
 await once(server, 'listening');
+host.port = server.address().port;
 const origin = 'http://127.0.0.1:' + server.address().port;
 const group = '/api/group-chat';
 const workflow = '/api/workflow/run';
@@ -344,6 +352,82 @@ try {
   registry.stream = originalStream;
   console.log('PASS discussion and dispatch: 6 full / 5 plan calls, single capability/lookup, native resume and mentions');
 
+  const relay = {sessionId:randomUUID(), agentIds:['pi','claude','codex'],permissionMode:full, orchestration:'relay'};
+  setKbToolEnabled('claude',true);
+  const relayCalls = [];
+  let lookupArgs, fetched, outsider;
+  setKbToolEnabled('codex',true);
+  const second = 'B_FIXED_488 已核实第二棒结果。' + '附加数据应保留。'.repeat(20);
+  registry.stream = async function* (id, ctx) {
+    relayCalls.push([id,ctx]);
+    yield { type:'init', sessionId:ctx.sessionId, resumeToken:ctx.resumeToken || randomUUID() };
+    if (id === 'claude') {
+      const source = ctx.prompt.match(/编号 ([0-9a-f-]{36})/)?.[1];
+      lookupArgs = { scope:'session', query:'handoff:' + source + ' 独特原句' };
+      try { fetched = executeKbSearchTool(lookupArgs,ctx.sessionId,id).citations[0]?.snippet; }
+      catch(e) { fetched = e.message; }
+      try { executeKbSearchTool(lookupArgs,ctx.sessionId,'codex'); }
+      catch(e) { outsider = e.message; }
+    }
+    yield { type:'text', content:id === 'pi' ? '首棒。'+'普通记录。'.repeat(2200)+'独特原句 PASS_XX。' +
+      Array.from({length:500}, (_,i)=>'检查步骤 '+i+' 已完成。').join('')+'更正样本数 77。' : id === 'claude' ? second : 'C_DONE_83' };
+    yield { type:'done' };
+  };
+  await run({...relay,message:'查历史会话 样本依据，按顺序接力'});
+  assert.deepEqual(relayCalls.map(([id])=>id),relay.agentIds);
+  assert.doesNotMatch(relayCalls[1][1].prompt,/PASS_XX/);
+  assert.match(relayCalls[1][1].prompt,/更正样本数 77/);
+  assert.match(fetched,/独特原句 PASS_XX/);
+  assert.match(outsider,/无此可用原文/);
+  assert.throws(()=>executeKbSearchTool(lookupArgs, relay.sessionId,'claude'),/无此可用原文/);
+  const ledger = db.listAgentMessages(relay.sessionId);
+  const lastDelivery = ledger.find(m=>m.recipients[0]==='codex' && m.intent==='handoff');
+  assert.equal(lastDelivery.refs.artifacts.length,2);
+  assert.equal(lastDelivery.dependsOn.length,2);
+  assert.doesNotMatch(JSON.stringify(ledger),/PASS_XX|B_FIXED_488/);
+  assert.match(relayCalls[2][1].prompt,/更正样本数 77/);
+  assert.match(relayCalls[2][1].prompt,/B_FIXED_488/);
+  assert.doesNotMatch(relayCalls[2][1].prompt,/handoff:编号/);
+  const cp = db.listRunCheckpoints(relay.sessionId).at(-1);
+  const fork = await fetch(origin+'/api/run-checkpoints/'+cp.id+'/fork', {method:'POST',headers:{origin}});
+  const branch = await fork.json();
+  assert.ok(branch.ok);
+  const cloned = db.listAgentMessages(branch.sessionId);
+  const link = cloned.find(m=>m.recipients[0]==='codex' && m.intent==='handoff');
+  assert.equal(link.refs.artifacts.length,2);
+  assert.ok(link.refs.artifacts.every(ref=>db.getMessage(ref.id)?.session_id===branch.sessionId));
+  assert.ok(link.dependsOn.length===2 && link.dependsOn.every(id=>cloned.some(m=>m.id===id)));
+  assert.ok(cloned.every(m=>!m.payload.lookup && !m.payload.runId));
+  await run({...relay,replyTarget:{agentId:'codex'},message:'继续整理'});
+  const next = relayCalls[3][1];
+  assert.ok(next.resumeToken);
+  assert.doesNotMatch(next.prompt,/B_FIXED_488/);
+  assert.match(next.groupMember.fullPrompt,/B_FIXED_488/);
+  setKbToolEnabled('claude',false);
+  setKbToolEnabled('codex',false);
+  registry.stream = originalStream;
+  console.log('PASS relay lookup, local fork references, native acknowledgement and recovery');
+
+  const initial = db.getMessagesBySession(relay.sessionId).find(m => m.author_agent_id === 'pi');
+  const forward = async (messageId) => {
+    const res = await fetch(origin+'/api/sessions/'+relay.sessionId+'/forwards', {
+      method:'POST', headers:{origin,'content-type':'application/json'},
+      body:JSON.stringify({recipient:{kind:'agent',id:'pi'},messageId,prompt:'核对样本依据'}),
+    });
+    const data = await res.json();
+    assert.equal(res.status,202,JSON.stringify(data));
+    return db.default.prepare('SELECT context FROM conversation_forwards WHERE id=? AND target_session_id=?')
+      .get(data.messageId,data.targetId).context;
+  };
+  const one = await forward(initial.id);
+  assert.match(one,/更正样本数 77/);
+  assert.doesNotMatch(one,/C_DONE_83|B_FIXED_488|按顺序接力/);
+  assert.ok(one.length < initial.content.length / 2);
+  const all = await forward();
+  assert.match(all,/C_DONE_83/);
+  assert.match(all,/继续整理/);
+  console.log('PASS forwarding a single long reply and a whole conversation keep separate scopes');
+
   // Feed actual SQLite history through /api/group-chat; replace only the provider transport.
   const long = { sessionId: randomUUID(), agentIds: ['pi', 'codex'], permissionMode: full };
   const insert = (role, content, blocks = null) => db.createMessage({
@@ -410,8 +494,14 @@ try {
       def.descriptor.kind !== 'http' && canSetGroupModel(agentId, 'fixture-a') ? ['fixture-a', 'fixture-b'] : [];
     await run({ ...member, message: 'first-unique-prompt', reasoningEffort: 'low', replyTarget: { agentId, modelId: first } });
     const token = checkpoint()?.token;
-    if (def.descriptor.kind === 'http' || def.descriptor.kind === 'mcp') {
+    // Jimeng reuses a media project, never a native chat session.
+    if (def.descriptor.kind === 'http' || def.descriptor.kind === 'mcp' || isJimeng(agentId)) {
       assert.equal(token, undefined, agentId);
+      if (isJimeng(agentId)) {
+        await run({ ...member, requireExistingSession: true, message: 'continue-design' });
+        assert.match(contexts.get(agentId).prompt, /first-unique-prompt/);
+        assert.equal(contexts.get(agentId).jimengInput, 'continue-design');
+      }
       continue;
     }
     native++;
@@ -532,5 +622,6 @@ try {
   }
   console.log('PASS foreground and background controller mode changes, manual requests, unsafe and ambiguous options');
 } finally {
-  server.close();
+  await new Promise(resolve => server.close(resolve));
+  await closeTestDatabases(process.env.CLAB_DATA_DIR);
 }

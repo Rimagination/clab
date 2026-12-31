@@ -51,6 +51,8 @@ import { AcpRegistryError, getAcpRegistry, type AcpRegistryErrorReason } from '.
 import { isValidAgentId, registry } from '../agents/registry.js';
 import { getCatalogSummary, getDefaultModelForAgent, type ModelOption } from '../agents/modelCatalog.js';
 import { sdkDefaultModel } from '../model-cache.js';
+import { isJimeng } from '../../shared/media.js';
+import { JimengAdapter } from '../agents/adapters/jimeng.js';
 import { loadPrefs } from '../preferences.js';
 import {
   getPinnedProfile,
@@ -687,6 +689,59 @@ function agentModelsProvenance(source: string, note: string): Provenance {
   return makeProvenance(source, { probedAt: Date.now(), verified: false, note });
 }
 
+// Both contacts share the personal credit pool. Only the canvas CLI reports
+// expiry buckets. Never sum its total with the drama CLI's balance.
+app.get('/api/jimeng/credits', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  for (const id of ['jimeng-canvas','jimeng-drama']) {
+    const provider = registry.getProvider(id);
+    if (provider instanceof JimengAdapter) {
+      try { return res.json(await provider.credits()); } catch { /* try the other signed-in CLI */ }
+    }
+  }
+  res.status(503).json({error:'暂时无法读取积分，请检查即梦登录状态。'});
+});
+
+app.route('/api/jimeng/:agentId/canvases').get(jimengCanvases).post(jimengCanvases);
+app.get('/api/jimeng/jimeng-canvas/board', async (req,res) => {
+  const {sessionId, projectId} = req.query;
+  if (typeof sessionId !== 'string' || !sessionId || sessionId.length>240 || typeof projectId !== 'string' ||
+      !/^[\w-]{1,128}$/.test(projectId)) return res.sendStatus(400);
+  const provider = registry.getProvider('jimeng-canvas');
+  if (!(provider instanceof JimengAdapter)) return res.sendStatus(404);
+  res.set('Cache-Control','no-store');
+  try { res.json(await provider.board(sessionId,projectId)); }
+  catch { res.status(502).json({error:'暂时无法读取即梦画布。'}); }
+});
+async function jimengCanvases(req: import('express').Request, res: import('express').Response) {
+  res.set('Cache-Control', 'no-store');
+  const agentId = req.params.agentId;
+  const {sessionId, cursor} = req.query;
+  if (typeof agentId !== 'string' || !isJimeng(agentId) || typeof sessionId !== 'string' ||
+      !sessionId || sessionId.length > 240 || (cursor != null && (typeof cursor !== 'string' || cursor.length > 4096))) {
+    return res.sendStatus(400);
+  }
+  const provider = registry.getProvider(agentId);
+  if (!(provider instanceof JimengAdapter)) return res.sendStatus(404);
+  try {
+    if (req.method === 'GET') return res.json(await provider.canvases(sessionId, cursor));
+    // Draft conversations have their final UUID but no DB row until the first turn.
+    const session = db.getSession(sessionId);
+    const create = req.body?.action === 'create';
+    if (!req.is('application/json') || (!create && (req.body?.action !== 'select' ||
+        typeof req.body.projectId !== 'string' || !req.body.projectId))) return res.sendStatus(400);
+    if (session?.archived_at || (create && session?.permission_mode === 'plan')) {
+      return res.status(403).json({error:'当前会话仅可查看画布。'});
+    }
+    if (session && (session.kind === 'group' ? !JSON.parse(session.agent_ids || '[]').includes(agentId)
+      : session.agent_id !== agentId)) return res.status(409).json({error:'会话成员已变更，请重新打开画布。'});
+    return res.json(await provider.chooseCanvas(sessionId, create ? undefined : req.body.projectId, cursor));
+  } catch (error) {
+    const message = error instanceof Error && /^(即梦|请|当前|画布)/.test(error.message) ? error.message : '暂时无法连接即梦，请稍后重试。';
+    return res.status(502).json({ error: message });
+  }
+}
+
 // 某个 Agent 上报的可用模型（动态目录：CLI 枚举 + models.dev 元数据）
 app.get("/api/agents/:agentId/models", async (req, res) => {
   try {
@@ -741,6 +796,12 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
     const refresh = req.query.refresh === '1';
     const models = agentId === 'workbuddy' && deps.workbuddyModels
       ? await deps.workbuddyModels(refresh) : await registry.modelsFor(agentId, refresh);
+    if (isJimeng(agentId)) {
+      const available = models.length > 0;
+      return res.json({ models, configured: [], defaultModel: available ? definition?.defaultModel : '',
+        selectable: available, source: available ? 'catalog' : 'unknown',
+        ...(!available && { note: '请在通讯录中检查即梦登录状态，然后刷新模型。' }) });
+    }
     // 一并给出该 Agent 自己的默认模型：列表按 provider 分组后，第一条
     // 不再等于「默认模型」（opencode 的默认是 zai/glm-4.7，而列表第一条
     // 是 OpenCode Zen 的免费模型）。前端据此选初始值，不靠下标猜。

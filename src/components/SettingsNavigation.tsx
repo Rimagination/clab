@@ -33,6 +33,7 @@ const groups = [
       ...(desktopMonitor ? [target('settings.monitor', '[data-monitor-setting]', '桌面 悬浮条 监控 任务 托盘 HUD desktop monitor')] : []),
       ...(desktopMonitor?.createShortcut ? [target('settings.launch.shortcut', '[data-lightweight-shortcut]', '轻量模式 桌面快捷方式 lightweight desktop shortcut')] : []),
       target('settings.linkOpen.label', '[data-link-open-setting]', '链接 浏览器 网页 browser link'),
+      target('settings.sounds.title', '[data-sound-settings]', '声音 音效 提醒 试听 音量 静音 子对话 木盒 任务完成 鸟鸣 蛙鸣 蒸汽朋克 黄铜 拨杆 发条 棘轮 蒸汽阀 sound volume mute alert preview bird frog wood brass steampunk ratchet valve'),
       target('settings.shortcuts', '[data-shortcuts]', '快捷键 全局搜索 键盘 keyboard bindings shortcuts'),
     ]),
     section('appearance', Palette, [

@@ -15,6 +15,13 @@ const verification = /^(?:verify|test|capture|screenshot)(?::|$)/.test(event)
 if (verification) {
   const directory = path.resolve(process.env.CLAB_TEST_TMPDIR || path.join(project, '.tmp', 'tests'));
   fs.mkdirSync(directory, { recursive: true });
+  // Keep Git discovery inside each test area. Otherwise a plain fixture under
+  // .tmp/tests inherits the checkout's .gitignore and ls-files returns no files.
+  const ceiling = fs.realpathSync(directory);
+  const limits = process.env.GIT_CEILING_DIRECTORIES;
+  if (!limits?.split(path.delimiter).includes(ceiling)) {
+    process.env.GIT_CEILING_DIRECTORIES = limits ? ceiling + path.delimiter + limits : ceiling;
+  }
   process.env.CLAB_TEST_TMPDIR = directory;
   process.env.TEMP = directory;
   process.env.TMP = directory;

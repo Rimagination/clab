@@ -6,7 +6,7 @@ import { findSenderTextarea } from '../senderEdit';
 
 export function usePromptSuggestion(sessionId: string | undefined, runId: string | undefined,
   model: string, available: boolean, empty: boolean) {
-  const [offer, setOffer] = useState<{ runId: string; model: string; text: string }>();
+  const [offer, setOffer] = useState<{ runId: string; model: string; text: string; resumePausedMessageId?: string }>();
   const [hidden, setHidden] = useState(false);
   const handled = useRef<string>();
   const pending = useRef<AbortController>();
@@ -42,9 +42,9 @@ export function usePromptSuggestion(sessionId: string | undefined, runId: string
       try {
         const path = `/api/sessions/${encodeURIComponent(sessionId)}/prompt-suggestion/${encodeURIComponent(runId)}`;
         const result = await api.post(path, { signal: controller.signal });
-        const text = result.ok && (await result.json()).text;
+        const { text, resumePausedMessageId } = result.ok ? await result.json() : {};
         if (!controller.signal.aborted && typeof text === 'string' && text) {
-          setOffer({ runId, model, text });
+          setOffer({ runId, model, text, resumePausedMessageId });
         }
       } catch { /* Suggestions are optional. */ }
     }, 100);
@@ -52,8 +52,9 @@ export function usePromptSuggestion(sessionId: string | undefined, runId: string
     return () => clearTimeout(timer);
   }, [sessionId, runId, model, available, empty]);
 
-  const visible = available && empty && !hidden && offer?.runId === runId && offer?.model === model;
-  return { text: visible ? offer?.text : undefined, dismiss: () => setHidden(true) };
+  const current = available && offer?.runId === runId && offer?.model === model ? offer : undefined;
+  return { text: empty && !hidden ? current?.text : undefined, resumePausedMessageId: current?.resumePausedMessageId,
+    dismiss: () => setHidden(true) };
 }
 
 export function PromptSuggestion({ text, accept }: { text: string; accept: () => void }) {

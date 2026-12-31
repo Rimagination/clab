@@ -716,6 +716,9 @@ export interface ActiveSteering {
 }
 
 export interface SendContext {
+  /** Only this turn's user input can supply Jimeng references, never generated group history. */
+  jimengInput?: string;
+  jimengTranscript?: string;
   mediaAction?: import('../../shared/media.js').MediaAction;
   steering?: ActiveSteering;
   /** Local only. Predictions never enter the agent message stream or transcript. */
@@ -754,9 +757,10 @@ export interface SendContext {
    * 纯问答会话会莫名其妙吃进「后端进程所在仓库」的项目记忆 —— 用户在
    * 聊天窗口里问个常识问题，回答却按本仓库的规范来，比没有记忆更糟。
    *
-   * `undefined` = 不注入项目层，只用全局记忆。
+   * `undefined` = 不注入项目层，只用全局记忆。外部或独立核对任务
+   * 使用 false，跳过 Clab 的个人资料、全局与项目记忆，保留原工具权限。
    */
-  memoryCwd?: string;
+  memoryCwd?: string | false;
   /** 指定模型 */
   model?: string;
   /** Pi 本轮由共享模型服务生成的临时 provider 扩展。 */

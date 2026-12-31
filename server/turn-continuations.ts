@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
+import { isAssistantChat } from '../shared/assistant-session.js';
 import { registry } from './agents/registry.js';
 import { controllerScope } from './assistant-session.js';
 import { assistantClabToolsAvailable } from './assistant/availability.js';
@@ -30,7 +30,7 @@ function ensureTable() {
 }
 
 function controllerBinding(s: DbSession) {
-  if (s.id !== ASSISTANT_SESSION_ID) return;
+  if (!isAssistantChat(s.id)) return;
   const id = s.agent_id;
   if (!id) return null;
   const policy = currentPolicy();
@@ -104,7 +104,7 @@ export function validContinuation(row: Checkpoint) {
   const s = getSession(row.session_id);
   if (!s || s.kind !== 'direct' || s.archived_at || !s.sdk_session_id || s.paused_message_id ||
       s.handoff_context || fingerprint(s) !== row.fingerprint || loadPrefs().resumeInterruptedRuns === false) return;
-  if (s.id === ASSISTANT_SESSION_ID && childTasksOfRun(s.id, row.run_id).length) return;
+  if (isAssistantChat(s.id) && childTasksOfRun(s.id, row.run_id).length) return;
   const run = getLatestSessionRun(s.id);
   if (run?.id !== row.run_id || run.status !== 'interrupted' || run.agent_id !== s.agent_id ||
       Date.now() - Date.parse(run.started_at) > 24 * 60 * 60_000) return;

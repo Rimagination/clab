@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject, type WheelEvent as ReactWheelEvent } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { ArrowDown } from 'lucide-react';
 import { splitChatAttachmentPaths } from '../../shared/pasted-image';
 import { textOfBlocks } from '../../shared/blocks';
@@ -7,6 +7,7 @@ import { useTranslation } from '../i18n';
 import { turnPreviewText } from '../../shared/conversation-preview';
 export { turnPreviewText };
 import './turn-navigation.css';
+import { forwardBoundaryWheel } from './conversationWheel';
 
 type TurnAnchor = { id: string; question: string; answer: string };
 type Preview = { id: string; offset: number; edge?: 'top' | 'bottom' };
@@ -31,11 +32,13 @@ export function JumpToLatest({ onJump, running, disabled }: {
   );
 }
 
-export function TurnRail({ turns, activeId, onJump, disabled }: {
+export function TurnRail({ turns, activeId, onJump, disabled, scrollRef, onScrollUp }: {
   turns: readonly TurnAnchor[];
   activeId?: string;
   onJump: (id: string) => void;
   disabled?: boolean;
+  scrollRef: RefObject<HTMLDivElement | null>;
+  onScrollUp?: () => void;
 }) {
   const { t } = useTranslation();
   const rail = useRef<HTMLElement>(null);
@@ -49,6 +52,15 @@ export function TurnRail({ turns, activeId, onJump, disabled }: {
   const activeIndex = turns.findIndex(turn => turn.id === active);
   const hovered = preview && turns.find(turn => turn.id === preview.id);
   const answer = hovered ? turnPreviewText(hovered.answer.slice(0, 4000), 240) : '';
+  const visible = turns.length >= 2;
+  useLayoutEffect(() => {
+    const list = track.current;
+    if (!list) return;
+    // 刻度与正文是同级元素，浏览器不会自动将滚动传给正文。
+    const wheel = (event: WheelEvent) => forwardBoundaryWheel(event, list, scrollRef.current, onScrollUp);
+    list.addEventListener('wheel', wheel, { passive: false });
+    return () => list.removeEventListener('wheel', wheel);
+  }, [visible, scrollRef, onScrollUp]);
 
   const measureTrack = () => {
     const list = track.current;
@@ -88,19 +100,7 @@ export function TurnRail({ turns, activeId, onJump, disabled }: {
     if (windowed) measureTrack();
   }, [active, turns.length, range.height, windowed]);
 
-  // 刻度滚到头（或本来就不用滚）时，把滚轮交给会话。
-  const passWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
-    const { currentTarget: list, deltaY } = event;
-    if (event.ctrlKey || !deltaY) return;
-    if (deltaY < 0 ? list.scrollTop > 0 : list.scrollTop + list.clientHeight < list.scrollHeight - 1) return;
-    let chat: Element | null = null;
-    for (let node = list.parentElement; node && !chat; node = node.parentElement) chat = node.querySelector('[data-chat-scroll]');
-    if (!chat) return;
-    chat.dispatchEvent(new WheelEvent('wheel', { deltaY }));
-    chat.scrollBy({ top: deltaY, behavior: 'instant' });
-  };
-
-  if (turns.length < 2) return null;
+  if (!visible) return null;
   const openPreview = (id: string, button: HTMLButtonElement) => {
     const bounds = rail.current?.getBoundingClientRect();
     if (!bounds) return;
@@ -138,7 +138,7 @@ export function TurnRail({ turns, activeId, onJump, disabled }: {
   }
   return (
     <nav ref={rail} className="tc-turn-rail" data-turn-rail aria-label={t('chat.turnNav.label')}>
-      <div ref={track} className="tc-turn-rail-track" onWheel={passWheel} onPointerLeave={() => setPreview(undefined)}
+      <div ref={track} className="tc-turn-rail-track" onPointerLeave={() => setPreview(undefined)}
         onScroll={() => { setPreview(undefined); if (windowed) measureTrack(); }}>
         {windowed && <div aria-hidden="true" style={{ height: turns.length * range.height }} />}
         {indices.map(index => {
@@ -254,5 +254,6 @@ export function ConversationTurnRail({ messages, scrollRef, onBeforeJump }: {
     scroller.scrollTo({ top, behavior: far || window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   }
 
-  return <TurnRail turns={turns} activeId={turns.some(turn => turn.id === activeId) ? activeId : undefined} onJump={jumpTo} />;
+  return <TurnRail turns={turns} activeId={turns.some(turn => turn.id === activeId) ? activeId : undefined}
+    scrollRef={scrollRef} onScrollUp={onBeforeJump} onJump={jumpTo} />;
 }

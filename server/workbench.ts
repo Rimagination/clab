@@ -2,6 +2,7 @@ import type { Express } from 'express';
 import { opendir } from 'node:fs/promises';
 import path from 'node:path';
 import type { FileHit, MessageHit, WorkNotice } from '../shared/workbench.js';
+import { openCodeRefusalOnly } from '../shared/failed-turn.js';
 import db, { getMessagesBySession, getSession } from './db.js';
 import { resolveInside } from './fs.js';
 import { historySummary, visibleText, type HistorySourceRow } from './history.js';
@@ -10,6 +11,7 @@ import { MessagingError, pendingQuestionSenders, pendingQuestionsFrom, sendSessi
 import { nativeActivity } from './library/native-activity.js';
 import { runHub } from './run-hub.js';
 import { personalNotices } from './assistant/personal.js';
+import { lastWorkflowCompletedAt } from './notify.js';
 
 const skip = new Set(['.git', '.svn', 'node_modules', '.venv', '__pycache__', '.next', 'dist', 'target']);
 
@@ -74,12 +76,17 @@ export function notices() {
     }
   }
   const failed = db.prepare(`SELECT s.id AS sessionId, s.title, r.id, r.status AS kind,
-    COALESCE(r.finished_at,r.started_at) AS at, seen.id AS seen
+    COALESCE(r.finished_at,r.started_at) AS at, seen.id AS seen,
+    CASE WHEN r.status='failed' AND s.kind='direct' AND r.agent_id='opencode' THEN (
+      SELECT substr(m.blocks,1,4096) FROM turn_usage u JOIN messages m ON m.id=u.message_id
+      WHERE u.id=r.id AND m.session_id=r.session_id AND m.tool_calls IS NULL
+    ) END AS openCodeBlocks
     FROM runs r JOIN sessions s ON s.id=r.session_id LEFT JOIN reviewed_runs seen ON seen.id=r.id
     WHERE s.archived_at IS NULL AND r.status IN ('failed','interrupted')
       AND r.id=(SELECT id FROM runs WHERE session_id=s.id ORDER BY started_at DESC,rowid DESC LIMIT 1)
-    ORDER BY seen.id IS NOT NULL, r.started_at DESC LIMIT 100`).all() as unknown as (WorkNotice & { seen?: string })[];
-  for (const { seen, ...entry } of failed) {
+    ORDER BY seen.id IS NOT NULL, r.started_at DESC LIMIT 100`).all() as unknown as (WorkNotice & { seen?: string; openCodeBlocks?: string })[];
+  for (const { seen, openCodeBlocks, ...entry } of failed) {
+    if (openCodeRefusalOnly(openCodeBlocks)) continue;
     if (!active.has(entry.sessionId)) items.push({ ...entry, resolved: !!seen });
   }
   const queues = db.prepare(`SELECT s.id AS sessionId,s.title,min(f.id) AS id,'queue' AS kind
@@ -137,7 +144,8 @@ export function registerWorkbenchRoutes(app: Express) {
       kind: 'external', id: String(item.since), sessionId: 'native-monitor:' + item.id,
       title: (item.agent === 'codex' ? 'Codex' : 'Claude Code') + ' ' + item.id.slice(-6), at: new Date(item.since).toISOString(),
     }));
-    res.json({ items: [...notices(), ...personalNotices(), ...external], approvals: outstandingApprovals(), history: history() });
+    res.json({ items: [...notices(), ...personalNotices(), ...external], approvals: outstandingApprovals(), history: history(),
+      lastWorkflowCompletedAt });
   });
   // Never acknowledge a tool request or mutate the originating session from here.
   app.post(base + '/inbox/history', (req, res) => {

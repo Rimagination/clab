@@ -21,6 +21,7 @@ import { familyHintsFor } from './familyHints.js';
 import { installEnv } from './installEnv.js';
 import { recoveryHintFor, appendFailureAdvice } from './recovery.js';
 import { discoverInstalledModels, getModelsForAgent, mergeModelOptions, type ModelOption } from './modelCatalog.js';
+import { JimengAdapter } from './adapters/jimeng.js';
 import { createInstallScan } from './probe.js';
 import { configStamp, fileStamp } from './agentDiscovery.js';
 import { checkVerification, forgetVerification, rememberVerification } from './verification.js';
@@ -493,6 +494,7 @@ class AgentRegistry {
     if (def?.modelSelection === 'client') {
       const p = this.providers.get(id);
       const cachedOnly = !refresh && agentsOnDemand();
+      if (p instanceof JimengAdapter) return p.listModels(refresh, cachedOnly);
       if (p instanceof AcpAdapter) {
         if (!cachedOnly && (id === 'deepseek-harness' || (def.acp?.probeSession && (refresh || !p.availableModels.length)))) {
           await (id === 'deepseek-harness' ? p.discoverModels(refresh) : this.probeOne(id, refresh)).catch(() => undefined);
@@ -1011,6 +1013,9 @@ class AgentRegistry {
     // 不写回名册，避免把一次可恢复的会话问题显示成 Agent 异常。
     if (isNativeSessionMissingError(message) || modelRejected(message) ||
         /不同的会话编号|尚未核实原会话编号|原会话正在处理中/.test(message)) return;
+    const classified = classifyErrorMessage(message);
+    // OpenCode routes independent services. A model allowance says nothing about the client connection.
+    if (id === 'opencode' && classified === 'quota') return;
     forgetVerification(id);
     const prev = this.statuses.get(id);
     if (!prev) return;
@@ -1019,7 +1024,6 @@ class AgentRegistry {
     // P0：运行期失败是比探测更新的事实，归类进诊断契约（shared/diagnostics），
     // toAgentInfo 优先消费它。auth 的 missing/expired 细分靠上下文：探测说
     // ready 却收到 401 = 登录态失效；本来就 needs-auth = 压根没登录。
-    const classified = classifyErrorMessage(message);
     // ACP 建会话超时：握手已通过，属于「部分受限」而不是来路不明的故障。
     const diagClass = isAcpSessionTimeout(message)
       ? 'degraded'
@@ -1116,7 +1120,7 @@ class AgentRegistry {
     } : {
       ...ctx,
       prompt: !ctx.pureMode && ctx.goodMotion ? withGoodMotion(ctx.prompt, localFiles) : ctx.prompt,
-      systemPrompt: ctx.pureMode ? ctx.systemPrompt : withUserIdentity(ctx.systemPrompt),
+      systemPrompt: ctx.pureMode || ctx.memoryCwd === false ? ctx.systemPrompt : withUserIdentity(ctx.systemPrompt),
       answerLanguage: ctx.pureMode ? 'auto' : (ctx.answerLanguage ?? loadAnswerLanguage()),
     };
     if (ctx.groupMember && !ctx.pureMode && ctx.goodMotion) {
@@ -1303,7 +1307,7 @@ class AgentRegistry {
           if (this.activeSends.has(id) || this.providers.get(id) !== selected) return;
           selected.prewarm?.({
             ...ctx,
-            systemPrompt: ctx.pureMode ? ctx.systemPrompt : withUserIdentity(ctx.systemPrompt),
+            systemPrompt: ctx.pureMode || ctx.memoryCwd === false ? ctx.systemPrompt : withUserIdentity(ctx.systemPrompt),
             answerLanguage: ctx.pureMode ? 'auto' : (ctx.answerLanguage ?? loadAnswerLanguage()),
           });
         } catch (err) {

@@ -10,8 +10,9 @@ export interface TurnServer {
 }
 
 /** Internal requests use the configured host and the same local token as the composer. */
-export function postToTurnServer(server: TurnServer, endpoint: string, body: unknown, signal?: AbortSignal) {
+export function postToTurnServer(server: TurnServer, endpoint: string, body: unknown, signal?: AbortSignal, client?: 'clab-mcp') {
   const headers = new Headers({ 'Content-Type': 'application/json' });
+  if (client) headers.set('x-clab-client', client);
   const token = process.env[CLAB_LOCAL_TOKEN_ENV];
   if (token) headers.set(CLAB_TOKEN_HEADER, token);
   const host = !server.host || ['0.0.0.0', '::'].includes(server.host) ? '127.0.0.1' : server.host;
@@ -66,6 +67,7 @@ export async function deliverConversationTurn(
   session: DbSession,
   message: string,
   options: ConversationTurnTarget & {
+    client?: 'clab-mcp';
     resume?: boolean;
     resumePausedMessageId?: string;
     queued?: boolean;
@@ -93,7 +95,7 @@ export async function deliverConversationTurn(
         }),
       } : { agentId: options.agentId ?? session.agent_id ?? undefined, model: options.model,
         ...(options.resume ? { resumeChoice: 'fresh' } : {}) }),
-  });
+  }, undefined, options.client);
   if (!response.ok) {
     const data = await response.json().catch(() => null) as { error?: unknown; confirm?: { title?: string } } | null;
     throw new Error(typeof data?.error === 'string' ? data.error : data?.confirm?.title ?? `发送失败（HTTP ${response.status}）`);

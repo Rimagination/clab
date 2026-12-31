@@ -1,6 +1,6 @@
 import type { Express } from 'express';
 import { randomUUID } from 'node:crypto';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID, isAssistantTopic, ASSISTANT_TOPIC_PREFIX } from '../../shared/assistant-session.js';
 import { isContinueRequest } from '../../shared/conversation-continue.js';
 import { retryableTask, type AssistantTask, type AssistantTaskAction } from '../../shared/assistant-tasks.js';
 import { loadHiddenAgentIds } from '../agents/hiddenAgents.js';
@@ -9,7 +9,8 @@ import { listPendingPermissionMeta } from '../agents/permissionMeta.js';
 import { getAssistantControlHost } from '../assistant-control.js';
 import { deliverConversationTurn, postToTurnServer } from '../conversation-turn.js';
 import { isForwardTargetBusy } from '../conversation-forward.js';
-import db, { getLatestSessionRun, getMessage, getSession, updateSession } from '../db.js';
+import { createAssistantTopic } from '../assistant-session.js';
+import db, { getLatestSessionRun, getMessage, getSession, updateSession, withTransaction, sessionChanges } from '../db.js';
 import { isProjectTaskSessionReserved } from '../project-task-runs.js';
 import { isSessionWorkActive, runHub } from '../run-hub.js';
 import { mayEnterScheduleSession } from '../schedule-receipts.js';
@@ -19,7 +20,9 @@ import { assistantTaskIds, childTasksOfRun, parentOf } from './session-links.js'
 import { delegationMode, permitMember, refreshAllowance } from './routing.js';
 import { changePersonal, personalSnapshot } from './personal.js';
 import { changeLearning, learningSnapshot } from './learning.js';
+import { changePlan, upcomingPlan } from './plans.js';
 import { localManagement } from '../local-access.js';
+import { registerAssistantDay } from './day.js';
 import { registerAssistantRouting } from './routing.js';
 
 const starting = new Set<string>();
@@ -69,6 +72,10 @@ function tasks() {
   for (const id of assistantTaskIds()) {
     const parentId = parentOf(id);
     const session = getSession(id);
+    if (parentId && isAssistantTopic(parentId) && !visible.has(parentId)) {
+      const root = getSession(parentId);
+      if (root && !root.archived_at) visible.add(parentId);
+    }
     if (!parentId || !visible.has(parentId) || !session || session.archived_at || session.kind !== 'direct' || !session.agent_id) continue;
     visible.add(id);
     const live = running.get(id);
@@ -179,27 +186,56 @@ export function assistantTaskSnapshot(includeOptions = true) {
 
 export function registerAssistantTaskRoutes(app: Express) {
   registerAssistantRouting(app);
+  registerAssistantDay(app, () => assistantTaskSnapshot(false).tasks);
   const personal = '/api/assistant/personal';
   const learning = personal + '/learning';
+  // Keep time-sensitive private topics out of model context and remote snapshots.
+  const localView = (view = learningSnapshot()) => {
+    if (!view.enabled || view.unavailable) return view;
+    const plan = upcomingPlan();
+    return plan ? { ...view, plan } : view;
+  };
   app.get(learning, localManagement, (req, res) => {
-    const view = learningSnapshot();
+    const view = localView();
+    const offerId = view.plan?.id ?? view.offer?.id;
     res.set('Cache-Control', 'no-store').json(req.query.badge === '1'
-      ? { available: !!view.offer, offerId: view.offer?.id } : view);
+      ? { available: !!offerId, offerId } : view);
   });
   app.post(learning, localManagement, (req, res) => {
-    try { res.json(changeLearning(req.body?.action, req.body?.id, req.body?.preference, req.body?.expectedLabel)); }
+    res.set('Cache-Control', 'no-store');
+    try {
+      const { action, id, preference, expectedLabel } = req.body ?? {};
+      if (action === 'topicDraft') {
+        const result = withTransaction(() => {
+          const offer = learningSnapshot().offer;
+          if (!offer || offer.id !== id) throw new Error('建议已变化，请重新查看。');
+          const view = changeLearning('draft', id);
+          const session = createAssistantTopic('');
+          return { view, draft: offer.draft, sessionId: session.id };
+        });
+        sessionChanges.record(result.sessionId, undefined, 'create');
+        res.json({ ...localView(result.view), topic: { id: result.sessionId, draft: result.draft } });
+      } else if (typeof action === 'string' && action.startsWith('plan')) {
+        const plan = changePlan(action, id);
+        res.json({ ...localView(), prepare: action === 'planDraft' ? plan : undefined });
+      } else res.json(localView(changeLearning(action, id, preference, expectedLabel)));
+    }
     catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
   app.get(personal, localManagement, (req, res) => {
+    const controller = req.query.controller;
+    if (controller && controller !== ASSISTANT_SESSION_ID && !isAssistantTopic(controller)) return res.sendStatus(400);
     const choices = req.query.choices === '1'
       ? db.prepare(`SELECT id AS value, title AS label, substr(updated_at,1,10) AS hint FROM sessions
-          WHERE id<>? AND kind='direct' AND archived_at IS NULL ORDER BY updated_at DESC`).all(ASSISTANT_SESSION_ID)
+          WHERE id<>? AND id NOT LIKE ? AND kind='direct' AND archived_at IS NULL ORDER BY updated_at DESC`).all(ASSISTANT_SESSION_ID, ASSISTANT_TOPIC_PREFIX + '%')
       : undefined;
-    res.json({ ...personalSnapshot(), choices });
+    res.json({ ...personalSnapshot(Date.now(), typeof controller === 'string' && isAssistantTopic(controller) ? controller : undefined), choices });
   });
   app.post(personal, localManagement, (req, res) => {
     if (!req.body || typeof req.body.action !== 'string') return res.status(400).json({ error: '缺少跟进操作。' });
-    try { res.json({ message: changePersonal(req.body) }); }
+    const { controller } = req.body;
+    if (controller && controller !== ASSISTANT_SESSION_ID && !isAssistantTopic(controller)) return res.sendStatus(400);
+    try { res.json({ message: changePersonal(req.body, undefined, Date.now(), isAssistantTopic(controller) ? controller : undefined) }); }
     catch (error) { res.status(400).json({ error: (error as Error).message }); }
   });
   app.get(base, (_req, res) => {
@@ -207,6 +243,7 @@ export function registerAssistantTaskRoutes(app: Express) {
     const snapshot = assistantTaskSnapshot();
     const members = new Map(snapshot.tasks.map(task => [task.id, task.agentId]));
     members.set(ASSISTANT_SESSION_ID, 'clab-assistant');
+    for (const { parentId } of snapshot.tasks) if (isAssistantTopic(parentId)) members.set(parentId, 'clab-assistant');
     res.set('Cache-Control', 'no-store').json({ ...snapshot, communications: assistantCommunications(members), personalCount: count?.n });
   });
   app.post(base, async (req, res) => {

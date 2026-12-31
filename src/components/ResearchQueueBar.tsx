@@ -1,6 +1,7 @@
+import { AnswerChoices } from './AnswerChoices';
 import { CompactButton } from './CompactButton';
 import { EnumSelect } from './EnumSelect';
-import { ArrowUpRight, Check, ChevronRight, FileText, FlaskConical, Inbox, ListOrdered, ScanLine, Square, X } from 'lucide-react';
+import { ArrowUpRight, Check, ChevronRight, FileText, FlaskConical, MessageCircleQuestion, ArrowRight, ListOrdered, ScanLine, Square, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { artifactCitation, RESEARCH_EXPERIMENT_MANIFEST } from '../../shared/research-experiment';
 import type { ResearchDecision } from '../../shared/research-queue';
@@ -21,27 +22,32 @@ function DecisionForm({ decision, busy, onAnswer }: {
     if (window.location.hash === `#${formId}`) input.current?.focus();
   }, [formId]);
   return (
-    <form id={formId} className="tc-card tc-card--lg my-1 grid gap-2 p-3"
+    <form id={formId} data-research-decision="" className="tc-card tc-card--lg tc-answer-card tc-chat-column"
+      aria-labelledby={formId + '-title'} aria-describedby={formId + '-reason'}
       onSubmit={event => { event.preventDefault(); if (answer.trim() && !busy) onAnswer(answer.trim()); }}>
-      <div className="flex items-center gap-2 font-medium text-[var(--tc-sidebar-accent)]">
-        <Inbox size={15} />{t('attention.waiting')}
+      <div>
+        <div className="tc-answer-heading">
+          <MessageCircleQuestion size={18} aria-hidden="true" />
+          <strong id={formId + '-title'} className="font-semibold">{decision.question}</strong>
+        </div>
+        <p id={formId + '-reason'}>{decision.reason}</p>
       </div>
-      <label htmlFor={`${formId}-answer`} className="break-words text-sm font-semibold">{decision.question}</label>
-      <p className="break-words text-[var(--td-text-color-secondary)]">{decision.reason}</p>
-      {!!decision.options.length && <div className="flex flex-wrap gap-2">
-        {decision.options.map(option => (
-          <button key={option} type="button" className="tc-btn-secondary h-auto max-w-full whitespace-normal text-left"
-            disabled={busy} aria-pressed={answer === option} onClick={() => setAnswer(option)}>{option}</button>
-        ))}
-      </div>}
-      <div className="flex flex-wrap items-end gap-2">
-        <textarea ref={input} id={`${formId}-answer`} className="tc-input min-w-40 flex-1 resize-y py-1.5"
-          rows={2} maxLength={1000} placeholder={t('attention.answerPlaceholder')} value={answer}
-          onChange={event => setAnswer(event.target.value)} />
-        <button type="submit" className="tc-btn-brand" disabled={busy || !answer.trim()}>{t('attention.answerAndResume')}</button>
-      </div>
+      <AnswerChoices inputRef={input} options={decision.options} value={answer} onChange={setAnswer} busy={busy} />
+      <button type="submit" className="tc-btn-brand justify-self-end" disabled={busy || !answer.trim()}>
+        {t('attention.answerAndResume')}<ArrowRight size={15} aria-hidden="true" />
+      </button>
     </form>
   );
+}
+
+export function ResearchQuestion({ research, active }: {
+  research: ReturnType<typeof useResearchQueue>;
+  active: boolean;
+}) {
+  const task = research.queue?.task;
+  const decision = task?.decision;
+  return task && decision ? <DecisionForm key={decision.id} decision={decision} busy={research.pending || active}
+    onAnswer={text => void research.answerDecision(task.id, decision.id, text)} /> : null;
 }
 
 export function ResearchQueueBar({ research, active, draft, process, localExperiment = false, onSubmit, onStop }: {
@@ -222,8 +228,6 @@ export function ResearchQueueBar({ research, active, draft, process, localExperi
         </ul>}
         </div>
       </details>}
-      {task && decision && <DecisionForm key={decision.id} decision={decision} busy={pending || active}
-        onAnswer={text => void research.answerDecision(task.id, decision.id, text)} />}
       {error && <p role="alert" className="mt-1 text-[var(--td-error-color)]">{error}</p>}
     </div>
   );

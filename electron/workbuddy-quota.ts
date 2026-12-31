@@ -2,6 +2,7 @@ import { app, BrowserWindow, session, type Session } from 'electron';
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
 import type { AgentQuotaGroup, QuotaReading } from '../shared/agent-quota.js';
+import { parateraQuota } from './paratera-quota.js';
 
 const origin = 'https://www.workbuddy.cn';
 const dashboard = `${origin}/profile/plans-usage`;
@@ -174,15 +175,19 @@ socket.on('error', () => app.quit());
 socket.on('close', () => app.quit());
 const input = createInterface({ input: socket });
 input.on('line', async line => {
-  let request: { id: number; method: 'read' | 'open' };
+  let request: { id: number; method: 'read' | 'open' | 'disconnect'; site: 'workbuddy' | 'paratera' };
   try { request = JSON.parse(line); } catch { return; }
   const { id, method } = request;
   let result: AgentQuotaGroup | null;
   try {
     await ready;
-    result = await (method === 'open' ? openWorkBuddyWebsite() : readWorkBuddyWebQuota());
+    result = await (request.site === 'paratera' ? parateraQuota(method)
+      : method === 'open' ? openWorkBuddyWebsite() : readWorkBuddyWebQuota());
   } catch {
-    result = group({ state: 'read-failed', detail: '无法读取 WorkBuddy 官网余额，请重试。' });
+    result = request.site === 'paratera'
+      ? { id: 'paratera-website', agentIds: [], accountLabel: '并行智算云', checkedAt: new Date().toISOString(),
+          reading: { state: 'read-failed', detail: method === 'disconnect' ? '未能清除官网会话，请重新断开。' : '无法读取并行智算云官网余额，请重试。' } }
+      : group({ state: 'read-failed', detail: '无法读取 WorkBuddy 官网余额，请重试。' });
   }
   socket.write(JSON.stringify({ id, result }) + '\n');
 });

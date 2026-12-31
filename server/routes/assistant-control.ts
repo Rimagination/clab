@@ -12,6 +12,7 @@ import type { Express, RequestHandler, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import {
   createSession,
+  sessionChanges,
   deleteSession,
   getMessagesBySession,
   getSession,
@@ -25,6 +26,7 @@ import { applyDrift, scanDrift, type DriftApplyResult } from '../extensions/drif
 import { validateDirectory } from '../workspaceDir.js';
 import { resolveModelForAgent } from '../model-routing.js';
 import { projectIdForCwd } from '../project-ownership.js';
+import { deliveryExcerpt } from '../delivery-context.js';
 import { isSessionWorkActive, runHub } from '../run-hub.js';
 import { registerAssistantTaskRoutes } from '../assistant/task-tree.js';
 import { collectedDelegation, trackDelegation } from '../assistant/personal.js';
@@ -37,7 +39,7 @@ import {
   CLAB_CONTROL_BASE_PATH,
   CLAB_CONTROL_TOKEN_HEADER,
 } from '../../shared/assistant-control.js';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID, isAssistantChat } from '../../shared/assistant-session.js';
 import {
   getAssistantControlHost,
   verifyAssistantControlToken,
@@ -267,7 +269,12 @@ export function registerAssistantControlRoutes(app: Express): void {
     const waitSeconds = waitSecondsRaw ?? 0;
     const maxCharsRaw = parseBoundedInt(req.query.maxChars, 200, 50000);
     if (maxCharsRaw === null) return res.status(400).json({ error: 'maxChars 必须是 200 到 50000 的整数' });
-    const maxChars = maxCharsRaw ?? 12000;
+    const maxChars = maxCharsRaw ?? 4000;
+    const offset = parseBoundedInt(req.query.offset, 0, Number.MAX_SAFE_INTEGER);
+    const replyId = req.query.replyId;
+    if (offset === null || (offset !== undefined && !replyId) ||
+        (replyId !== undefined && (typeof replyId !== 'string' || !replyId.trim() || replyId.length > 128)))
+      return res.status(400).json({ error: '读取指定位置需要有效的回复编号和非负整数偏移量。' });
 
     try {
       if (!getSession(sessionId)) return res.status(404).json({ error: '会话不存在' });
@@ -304,6 +311,14 @@ export function registerAssistantControlRoutes(app: Express): void {
           const errors = blocks
             ? blocks.flatMap(block => block.type === 'error' && block.message ? [block.message] : [])
             : [];
+          const unchanged = offset === undefined && lastAssistant.id === replyId;
+          // Only the current authorized result can be paged. Never use a
+          // client-supplied reply ID to look up a different turn or session.
+          let end = Math.min(text.length, (offset ?? 0) + maxChars);
+          if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) end--;
+          const body = unchanged ? '' : offset !== undefined || maxCharsRaw !== undefined
+            ? text.slice(offset ?? 0, end)
+            : deliveryExcerpt(text, lastUser?.content ?? '', 1200, maxChars);
           reply = {
             id: lastAssistant.id,
             authorAgentId: lastAssistant.author_agent_id,
@@ -311,8 +326,11 @@ export function registerAssistantControlRoutes(app: Express): void {
             createdAt: lastAssistant.created_at,
             durationMs: lastAssistant.duration_ms,
             afterLastUser: lastAssistantIdx > lastUserIdx,
-            text: text.length > maxChars ? text.slice(0, maxChars) : text,
-            truncated: text.length > maxChars,
+            text: body, length: text.length,
+            unchanged,
+            truncated: !unchanged && (offset !== undefined ? end < text.length : body !== text),
+            nextOffset: unchanged ? undefined : offset !== undefined || maxCharsRaw !== undefined
+              ? end < text.length ? end : undefined : body !== text ? 0 : undefined,
             errors,
           };
         }
@@ -323,7 +341,8 @@ export function registerAssistantControlRoutes(app: Express): void {
           lastRunStatus: running ? 'running' : lastRun?.status ?? null,
           lastRunStartedAt: lastRun?.started_at ?? null,
           lastRunFinishedAt: lastRun?.finished_at ?? null,
-          lastUserMessage: lastUser ? { id: lastUser.id, createdAt: lastUser.created_at, text: lastUser.content.slice(0, 2000) } : null,
+          lastUserMessage: lastUser ? { id: lastUser.id, createdAt: lastUser.created_at,
+            text: reply?.unchanged || offset !== undefined ? '' : deliveryExcerpt(lastUser.content, '', 400, 2000) } : null,
           reply,
           pendingQuestions: pendingQuestionsFrom(sessionId),
         };
@@ -339,12 +358,14 @@ export function registerAssistantControlRoutes(app: Express): void {
       }
 
       const result = snapshot();
-      const reviewed = caller.isAdmin && !result.running && !!result.lastRunStatus && !result.pendingQuestions.length;
-      if (caller.isAdmin && !result.running && result.lastRunStatus === 'finished' &&
+      const reviewed = (caller.isAdmin || isAssistantChat(caller.sessionId)) && !result.running && !!result.lastRunStatus && !result.pendingQuestions.length;
+      if (offset !== undefined && (!result.reply || result.reply.id !== replyId || offset > Number(result.reply.length)))
+        return res.status(409).json({ error: '最新回复已变化或位置超出范围，请重新获取最新结果。' });
+      if ((caller.isAdmin || isAssistantChat(caller.sessionId)) && !result.running && result.lastRunStatus === 'finished' &&
           result.reply?.afterLastUser && typeof result.reply.id === 'string' && !result.pendingQuestions.length) {
         collectedDelegation(sessionId, result.reply.id);
       }
-      if (reviewed) noteCollected(sessionId);
+      if (reviewed) noteCollected(sessionId, caller.sessionId);
       res.json(result);
     } catch (error) {
       console.error('[AssistantControl] 读取会话结果失败:', error);
@@ -438,6 +459,7 @@ export function registerAssistantControlRoutes(app: Express): void {
         return res.status(409).json({ error: '委派层级过深，无法继续分派' });
       }
 
+      sessionChanges.record(session.id, 'Clab MCP', 'create');
       if (!message || !host) {
         return res.json({ session: sessionSummary(session), started: false, parentSessionId: callerOf(res).sessionId });
       }
@@ -447,10 +469,11 @@ export function registerAssistantControlRoutes(app: Express): void {
       let settle!: (value: boolean) => void;
       const settled = new Promise<boolean>(resolve => { settle = resolve; });
       const turn = deliverConversationTurn(host, session, message, {
+        client: 'clab-mcp',
         onAccepted: () => {
           accepted = true;
           settle(true);
-          if (callerId === ASSISTANT_SESSION_ID && ownerRun) trackDelegation(session.id, ownerRun.runId);
+          if (isAssistantChat(callerId) && ownerRun) trackDelegation(session.id, callerId, ownerRun.runId);
         },
       }).then(outcome => {
         if (outcome.error) {
@@ -507,6 +530,7 @@ export function registerAssistantControlRoutes(app: Express): void {
     const caller = callerOf(res);
     try {
       const result = await sendSessionMessage({
+        client: 'clab-mcp',
         callerSessionId: caller.sessionId,
         isAdminCaller: caller.isAdmin,
         toSessionId,

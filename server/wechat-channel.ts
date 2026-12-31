@@ -17,7 +17,7 @@ import { currentPolicy } from './assistant/policy.js';
 import { assistantModelLabel, assistantModelOptions, loadAssistantDefault, matchAssistantModel, resolveAssistantModel, saveAssistantDefault } from './assistant-model.js';
 import { boundModelForAgent } from './model-routing.js';
 import { assistantHistory, ensureAssistantSession, importAssistantHistory, saveAssistantExchange, sessionAssistantModel, setAssistantSessionModel } from './assistant-session.js';
-import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID, isAssistantTopic } from '../shared/assistant-session.js';
 import { registry } from './agents/registry.js';
 import { assistantMemoryCommand, rememberAssistantMemory } from './assistant-memory.js';
 import { recordAssistantAnswer } from './assistant-attention.js';
@@ -409,8 +409,9 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
   function register(app: Express) {
     const base = '/api/im/wechat';
     app.use(base, requireLocalImManagement);
-    app.get('/api/assistant/session/status', requireLocalImManagement, (_req, res) => {
-      const session = getSession(ASSISTANT_SESSION_ID);
+    app.get('/api/assistant/session/status', requireLocalImManagement, (req, res) => {
+      const id = req.query.sessionId ?? ASSISTANT_SESSION_ID;
+      const session = typeof id === 'string' && (id === ASSISTANT_SESSION_ID || isAssistantTopic(id)) ? getSession(id) : undefined;
       if (!session) return res.sendStatus(404);
       const newest = db.prepare('SELECT id FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
         .get(session.id) as { id: string } | undefined;
@@ -418,8 +419,11 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
         session.permission_mode, session.cwd, session.archived_at, session.paused_message_id]) });
     });
     app.put('/api/assistant/session/model', requireLocalImManagement, (req, res) => {
-      const session = ensureAssistantSession();
-      if (session.archived_at || pendingMessages || isSessionWorkActive(session.id, true)) {
+      const targetSessionId = req.body?.sessionId;
+      const session = isAssistantTopic(targetSessionId) ? getSession(targetSessionId)
+        : targetSessionId == null || targetSessionId === ASSISTANT_SESSION_ID ? ensureAssistantSession() : undefined;
+      if (!session) return res.sendStatus(404);
+      if (session.archived_at || session.id === ASSISTANT_SESSION_ID && pendingMessages || isSessionWorkActive(session.id, true)) {
         return res.status(409).json({ error: '等助理当前回合结束后再切换。' });
       }
       const { agentId, model, expectedAgentId, expectedModel } = req.body ?? {};
@@ -464,10 +468,11 @@ export function createWechatChannel(getServer: () => TurnServer | undefined, {
     app.post('/api/assistant/attention/:id/answer', requireLocalImManagement, (req, res) => {
       const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
       if (!text || text.length > MAX_PROMPT) return res.status(400).json({ error: '请输入 6000 字以内的答复。' });
-      const session = getSession(ASSISTANT_SESSION_ID);
+      const item = getMessage(req.params.id);
+      const session = item && (item.session_id === ASSISTANT_SESSION_ID || isAssistantTopic(item.session_id)) ? getSession(item.session_id) : undefined;
       const server = getServer();
       if (!session || session.archived_at || !server) return res.status(409).json({ error: '我的助理当前不可用。' });
-      if (pendingMessages || isSessionWorkActive(session.id)) return res.status(409).json({ error: '等助理当前回合结束后再提交。' });
+      if (session.id === ASSISTANT_SESSION_ID && pendingMessages || isSessionWorkActive(session.id)) return res.status(409).json({ error: '等助理当前回合结束后再提交。' });
       const decision = recordAssistantAnswer(req.params.id, text);
       if (!decision) return res.status(409).json({ error: '这条待办已经处理或不存在。' });
       res.status(202).json({ id: session.id });

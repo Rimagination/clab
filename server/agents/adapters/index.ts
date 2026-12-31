@@ -13,6 +13,8 @@ import { AcpAdapter } from './acp.js';
 import { HttpAdapter } from './http.js';
 import { MockAdapter } from './mock.js';
 import { MiMoDesktopAdapter } from './mimo-desktop.js';
+import { JimengAdapter } from './jimeng.js';
+import { isJimeng } from '../../../shared/media.js';
 import type { AgentDefinition } from '../definitions.js';
 import type { AgentProvider } from '../types.js';
 
@@ -47,6 +49,7 @@ export function createProvider(def: AgentDefinition): AgentProvider {
       // external + 默认配置根，把 WorkBuddy 接到 CodeBuddy 国际站上去。
       return sdkProvider(def);
     case 'cli':
+      if (isJimeng(def.descriptor.id)) return new JimengAdapter(def);
       // 声明了 cli 却拿不到调用规格，只能降级为占位
       return def.cli ? new CliAdapter(def) : new MockAdapter(def);
     case 'acp':

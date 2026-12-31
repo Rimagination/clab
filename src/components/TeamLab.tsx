@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useTranslation } from '../i18n';
 import type { RegisteredAgent, Session } from '../types';
-import { dimensions, strategies, type LabHome, type LabTask, type LabView } from '../../shared/team-lab';
+import { dimensions, strategies, checkLabels, researchCriteria, type LabHome, type LabTask, type LabView } from '../../shared/team-lab';
 import { EnumSelect } from './EnumSelect';
 import { SettingDisclosure } from './SettingDisclosure';
 import { downloadTeamJSON, teamRequest } from './teamTools';
+import researchCases from '../../research/deep-research/cases.json';
 import './group-work-settings.css';
 
 const input = 'tc-input min-w-0 w-full';
 const line = 'flex flex-wrap items-center gap-2';
+
 const empty = {title:'',task:'',material:'',rubric:''};
 const status = { running:'运行中', grading:'待盲评', graded:'已结束', stopped:'已停止', waiting:'等待', done:'已交付', failed:'失败' };
 
@@ -53,7 +55,7 @@ export function TeamLab({ sessions, currentSessionId, agents }: {
 function Lab({sessionId}: {sessionId:string}) {
   const path = '/api/team-lab/' + encodeURIComponent(sessionId);
   const [home,setHome] = useState<LabHome>();
-  const [samples,setSamples] = useState<LabTask[]>([]);
+  const [samples,setSamples] = useState<LabTask[]>(researchCases.tasks);
   const [task,setTask] = useState<LabTask>(empty);
   const [sample,setSample] = useState('');
   const [choosingMembers,setChoosingMembers] = useState(false);
@@ -75,7 +77,7 @@ function Lab({sessionId}: {sessionId:string}) {
       const ready = data.agents.filter(a => a.isolated && a.ready);
       setMembers(prev => prev[0] ? prev : [ready[0]?.id ?? '',(ready.find(a => a.vendor && a.vendor !== ready[0]?.vendor) ?? ready[1])?.id ?? '']);
     }).catch(e => { if (!c.signal.aborted) setError(e.message); });
-    fetch('/benchmarks/clab-v1.json',{signal:c.signal}).then(r => r.json()).then(v => setSamples(v.tasks)).catch(() => {});
+    fetch('/benchmarks/clab-v1.json',{signal:c.signal}).then(r => r.json()).then(v => setSamples([...v.tasks, ...researchCases.tasks])).catch(() => {});
     return () => c.abort();
   },[path,run?.state]);
   useEffect(() => {
@@ -101,10 +103,15 @@ function Lab({sessionId}: {sessionId:string}) {
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
+  const criteria = researchCriteria(run?.task.rubric ?? '');
   function grade(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = new FormData(e.currentTarget);
     const grades = Object.fromEntries(run!.cells.filter(c => c.state === 'done').map(c => [c.id,{
+      ...(criteria.length ? {
+        checks:criteria.map((_,i) => form.get(c.id+'-check-'+i) ?? 'unknown'),
+        critical:form.has(c.id+'-critical'),
+      } : {}),
       marks:dimensions.map((_,i) => Number(form.get(c.id+i))),interventions:Number(form.get(c.id)),
     }]));
     void request('grade',{grades});
@@ -135,7 +142,7 @@ function Lab({sessionId}: {sessionId:string}) {
           <p ref={stepTitle} tabIndex={-1} className="font-medium">评测任务</p>
           <div className="group-form-grid">
             <div className="group-form-field">任务来源
-              <EnumSelect size="field" label="任务来源" value={sample} options={[{value:'',label:'自有任务'},...samples.map((s,i) => ({ value:String(i),label:'模拟样题 / '+s.title }))]}
+              <EnumSelect size="field" label="任务来源" value={sample} options={[{value:'',label:'自有任务'},...samples.map((s,i) => ({ value:String(i),label:(researchCases.tasks.includes(s) ? '科研样题 / ' : '模拟样题 / ')+s.title }))]}
                 onChange={s => { setSample(s); setTask(s === '' ? empty : samples[Number(s)]); }} />
             </div>
             <label className="group-form-field">任务名
@@ -194,6 +201,21 @@ function Lab({sessionId}: {sessionId:string}) {
               <strong>{stats ? strategies[stats.strategy] : '成果 '+String.fromCharCode(65+index)} / {status[state]}</strong>
               {error && <p>{error}</p>}
               {answer && <p className="max-h-64 overflow-auto whitespace-pre-wrap">{answer}</p>}
+              {!!criteria.length && state === 'done' && (run.state === 'grading' || stats?.checks) &&
+                <div className="space-y-2">
+                  {criteria.map((point,i) => <div key={i}>
+                    <p>{point}</p>
+                    {stats?.checks ? <strong>{checkLabels[stats.checks[i]]}</strong> :
+                      <div className={line} role="radiogroup" aria-label={point}>
+                        {Object.entries(checkLabels).map(([value,label]) => <label key={value} className={line}>
+                          <input type="radio" name={id+'-check-'+i} value={value} defaultChecked={value==='unknown'} />{label}
+                        </label>)}
+                      </div>}
+                  </div>)}
+                  {stats?.checks ? <p>通过 {stats.checks.filter(s => s==='pass').length}/{criteria.length}
+                    {stats.critical && '，出现严重错误'}</p> :
+                    <label className={line}><input type="checkbox" name={id+'-critical'} />出现严重错误，单独记录</label>}
+                </div>}
               {run.state === 'grading' && state === 'done' && <div className="group-form-grid">
                 {dimensions.map((d,i) => <label key={d} className="group-form-field">{d}<input required name={id+i} type="number" min={0} max={5} className={input} /></label>)}
                 <label className="group-form-field">人工干预次数<input required name={id} type="number" min={0} max={999} defaultValue={0} className={input} /></label>

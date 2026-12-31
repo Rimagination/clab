@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ASSISTANT_SESSION_ID as owner } from '../../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID as owner, isAssistantChat } from '../../shared/assistant-session.js';
 import type { PersonalAction, PersonalItem, PersonalKind, PersonalRepeat, PersonalSnapshot } from '../../shared/personal-agent.js';
 import db, { createMessage, getLatestSessionRun, getSession, withTransaction } from '../db.js';
 import { redactForStorage } from '../kb/redact.js';
@@ -32,7 +32,8 @@ db.exec(`
 `);
 
 interface Entry {
-  id: number; owner: string; version: number; kind: PersonalKind; title: string; target: string | null;
+  owner: string;
+  id: number; version: number; kind: PersonalKind; title: string; target: string | null;
   run: string | null; due: number | null; repeat: PersonalRepeat; paused: number;
   notice: string | null; finished: number | null; outcome: string | null; delivery: string | null; automatic: number;
 }
@@ -47,7 +48,7 @@ const label = (row: Entry) => '第 ' + row.id + ' 项「' + quoted(row.title) + 
 const repeatNames = { once: '', daily: '每天', weekdays: '每个工作日', weekly: '每周' };
 const observed = (row: Entry, now: number): PersonalItem => {
   const item: PersonalItem = {
-    id: row.id, version: row.version, title: row.title, kind: row.kind, repeat: row.repeat,
+    id: row.id, owner: row.owner, version: row.version, title: row.title, kind: row.kind, repeat: row.repeat,
     due: row.due ?? undefined, target: row.target ?? undefined, paused: !!row.paused,
     state: row.due && row.due <= now ? 'overdue' : 'waiting',
   };
@@ -77,11 +78,11 @@ const observed = (row: Entry, now: number): PersonalItem => {
   return { ...item, state: 'blocked', summary: why + '，请查看原会话。' };
 };
 
-export function personalSnapshot(now = Date.now()): PersonalSnapshot {
+export function personalSnapshot(now = Date.now(), controller?: string): PersonalSnapshot {
   const recent = db.prepare(`SELECT * FROM assistant_followups WHERE finished IS NOT NULL AND outcome IS NOT NULL
-    ORDER BY finished DESC, id DESC LIMIT 6`).all() as unknown as Entry[];
+    AND (? IS NULL OR owner=?) ORDER BY finished DESC, id DESC LIMIT 6`).all(controller ?? null, controller ?? null) as unknown as Entry[];
   const priority = (item: PersonalItem) => item.paused ? 3 : ['approval', 'question', 'overdue', 'blocked'].includes(item.state) ? 0 : item.due ? 1 : 2;
-  const items = open().map(row => observed(row, now)).sort((a, b) =>
+  const items = open().filter(row => !controller || row.owner === controller).map(row => observed(row, now)).sort((a, b) =>
     priority(a) - priority(b) || (a.due ?? Infinity) - (b.due ?? Infinity));
   return { items, recent: recent.map(row => observed(row, now)) };
 }
@@ -92,8 +93,8 @@ const reasons = {
   working: '正在执行', waiting: '等待中', ready: '有了回复', blocked: '需要处理', done: '已结束',
 };
 
-export function personalBrief(onlyCurrent = false) {
-  const { items, recent } = personalSnapshot();
+export function personalBrief(onlyCurrent = false, controller: string = owner) {
+  const { items, recent } = personalSnapshot(Date.now(), controller);
   const line = (item: PersonalItem) => [
     '第 ' + item.id + ' 项「' + quoted(item.title) + '」',
     item.due ? repeatNames[item.repeat] + ' ' + localTime(item.due) : '',
@@ -108,8 +109,8 @@ export function personalBrief(onlyCurrent = false) {
 function validDue(value: unknown, now: number) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > now && value < 8640000000000000;
 }
-export function changePersonal(input: PersonalAction, delivery?: string, now = Date.now()): string {
-  const assistant = getSession(owner);
+export function changePersonal(input: PersonalAction, delivery?: string, now = Date.now(), controller?: string): string {
+  const assistant = getSession(controller ?? owner);
   if (!assistant || assistant.archived_at) throw new Error('请先恢复「我的助理」。');
   const items = open();
   if (input.action === 'add') {
@@ -117,13 +118,15 @@ export function changePersonal(input: PersonalAction, delivery?: string, now = D
     if (!['watch', 'todo', 'reminder'].includes(kind) || (kind !== 'watch' && target !== undefined) ||
       (kind !== 'reminder' && repeat !== 'once') || typeof repeat !== 'string' || !Object.hasOwn(repeatNames, repeat)) throw new Error('跟进方式无效。');
     if ((due !== undefined || kind === 'reminder') && !validDue(due, now)) throw new Error('请指定未来的提醒时间。');
-    const session = typeof target === 'string' && target !== owner ? getSession(target) : undefined;
+    const session = typeof target === 'string' && !isAssistantChat(target) ? getSession(target) : undefined;
     if (kind === 'watch' && (!session || session.kind !== 'direct' || session.archived_at)) throw new Error('请选择一个可用的普通单聊。');
     const title = session ? session.title.trim() : typeof input.title === 'string' ? input.title.trim() : '';
     if (!title || title.length > 300 || redactForStorage(title).redactedCount) throw new Error('请用 300 字以内的文字说明事项，不要包含凭据。');
     const duplicate = items.find(item => target ? item.target === target :
-      item.kind === kind && item.title === title && item.due === (due ?? null) && item.repeat === repeat);
-    if (duplicate) {
+      item.owner === assistant.id && item.kind === kind && item.title === title && item.due === (due ?? null) && item.repeat === repeat);
+    if (duplicate && duplicate.owner !== assistant.id) {
+      if (target) throw new Error('该会话已有跟进，请从「我的跟进」管理。');
+    } else if (duplicate) {
       if (target || delivery) db.prepare(`UPDATE assistant_followups SET automatic=0, delivery=coalesce(?, delivery),
         due=coalesce(?, due), version=version+1 WHERE id=?`).run(delivery ?? null, due ?? null, duplicate.id);
       return label(duplicate) + (duplicate.paused ? '已暂停，可说「恢复跟进」。' : '已在跟进中。');
@@ -132,7 +135,7 @@ export function changePersonal(input: PersonalAction, delivery?: string, now = D
     const latest = target ? getLatestSessionRun(target) : undefined;
     const run = latest && (latest.status === 'running' || session?.paused_message_id) ? latest.id : null;
     const result = db.prepare(`INSERT INTO assistant_followups(owner,kind,title,target,run,due,repeat,delivery) VALUES(?,?,?,?,?,?,?,?)`)
-      .run(owner, kind, title, target ?? null, run, due ?? null, repeat, delivery ?? null);
+      .run(assistant.id, kind, title, target ?? null, run, due ?? null, repeat, delivery ?? null);
     const timing = due ? localTime(due) + (repeat === 'once' ? '' : '起，' + repeatNames[repeat] + '同一时间') : '';
     const ack = kind === 'watch' ? (run ? '我会跟进当前这轮。' : '会话空闲，我会跟进下一轮。') +
       '有回复或遇到阻碍时告诉你。' + (due ? timing + ' 前还没结果也会提醒你。' : '') :
@@ -140,7 +143,7 @@ export function changePersonal(input: PersonalAction, delivery?: string, now = D
     return '第 ' + result.lastInsertRowid + ' 项「' + quoted(title) + '」' + ack + (due ? '按本机时间，离线时会在 Clab 恢复后补提醒。' : '');
   }
   const row = items.find(item => item.id === input.id);
-  if (!row || row.version !== input.version) throw new Error('跟进内容已变化，请刷新后再试。');
+  if (!row || controller && row.owner !== controller || row.version !== input.version) throw new Error('跟进内容已变化，请刷新后再试。');
   const edit = (fields: string, value: number | null) => {
     db.prepare('UPDATE assistant_followups SET ' + fields + ', automatic=0, version=version+1 WHERE id=?').run(value, row.id);
   };
@@ -178,13 +181,13 @@ export function attachPersonalRun(target: string, run: string, resumeMessage?: s
     ))`).run(run, target, target, resumeMessage ?? null);
 }
 
-export function trackDelegation(target: string, callerRun?: string) {
-  rememberTaskOrigin(target, callerRun);
+export function trackDelegation(target: string, controller: string = owner, callerRun?: string) {
+  rememberTaskOrigin(target, callerRun, controller);
   const session = getSession(target);
   const run = getLatestSessionRun(target);
-  if (!session || !run || !getSession(owner) || open().length >= 50) return;
+  if (!session || !run || !getSession(controller) || open().length >= 50) return;
   db.prepare(`INSERT OR IGNORE INTO assistant_followups(owner,kind,title,target,run,repeat,automatic)
-    VALUES(?, 'watch', ?, ?, ?, 'once', 1)`).run(owner, plain(session.title), target, run.id);
+    VALUES(?, 'watch', ?, ?, ?, 'once', 1)`).run(controller, plain(session.title), target, run.id);
 }
 
 // Skip a separate proactive bubble if the foreground assistant already fetched
@@ -196,7 +199,7 @@ export function collectedDelegation(target: string, reply: string) {
   if (!row) return;
   const item = observed(row, Date.now());
   if (item.state === 'ready' && item.summary) {
-    noteCollected(target);
+    noteCollected(target, row.owner);
     db.prepare('UPDATE assistant_followups SET finished=?, outcome=? WHERE id=?').run(Date.now(), item.summary, row.id);
   }
 }
@@ -212,7 +215,7 @@ export function nextDue(due: number, repeat: PersonalRepeat, now: number) {
   return next.getTime();
 }
 
-function say(content: string, now: number) {
+function say(owner: string, content: string, now: number) {
   const id = randomUUID();
   createMessage({ id, session_id: owner, role: 'assistant', content, model: null,
     author_agent_id: null, tool_calls: null, created_at: new Date(now).toISOString() });
@@ -221,7 +224,7 @@ function say(content: string, now: number) {
 }
 
 /** The assistant has reported this run itself, or could not and the summary takes over. */
-function concludeReview(target: string, run: string, announce: boolean, now: number) {
+function concludeReview(owner: string, target: string, run: string, announce: boolean, now: number) {
   const row = db.prepare('SELECT * FROM assistant_followups WHERE owner=? AND target=? AND run=? AND automatic=1 ORDER BY id DESC LIMIT 1')
     .get(owner, target, run) as unknown as Entry | undefined;
   if (!row) return;
@@ -229,22 +232,22 @@ function concludeReview(target: string, run: string, announce: boolean, now: num
   const summary = item.summary || reasons[item.state];
   if (!row.finished) db.prepare('UPDATE assistant_followups SET notice=?, finished=?, outcome=?, version=version+1 WHERE id=?')
     .run(item.state, now, summary, row.id);
-  if (announce) say(label(row) + '\n' + quoted(summary), now);
+  if (announce) say(owner, label(row) + '\n' + quoted(summary), now);
 }
 
 export function checkPersonal(now = Date.now()) {
-  const assistant = getSession(owner);
-  if (!assistant || assistant.archived_at || isSessionWorkActive(owner)) return;
-  settleReviews((target, run, announce) => concludeReview(target, run, announce, now));
+  settleReviews((controller, target, run, announce) => concludeReview(controller, target, run, announce, now));
   const reviews: ReviewTask[] = [];
   for (const row of open()) {
-    if (row.owner !== owner || row.paused) continue;
+    if (!isAssistantChat(row.owner) || row.paused || isSessionWorkActive(row.owner)) continue;
+    const assistant = getSession(row.owner);
+    if (!assistant || assistant.archived_at) continue;
     const item = observed(row, now);
     const terminal = item.state === 'ready' || item.state === 'blocked';
     if (item.state === 'waiting' || item.state === 'working' || row.notice === item.state) continue;
     // Wake the assistant to check its own assignments. Anything it cannot check falls through to the summary.
-    if (terminal && row.automatic && row.target && canReview(row.target, row.run)) {
-      reviews.push({ target: row.target, run: row.run!, title: row.title });
+    if (terminal && row.automatic && row.target && canReview(row.target, row.run, row.owner)) {
+      reviews.push({ owner: row.owner, target: row.target, run: row.run!, title: row.title });
       continue;
     }
     const triggered = item.state === 'overdue';
@@ -257,7 +260,7 @@ export function checkPersonal(now = Date.now()) {
         WHERE id=? AND version=? AND finished IS NULL AND paused=0`)
         .run(due ? null : item.state, triggered ? due : row.due, finished ? now : null, finished ? summary : null, row.id, row.version);
       if (!claim.changes) return;
-      const id = say(body, now);
+      const id = say(row.owner, body, now);
       if (terminal && row.automatic && row.target && row.run) noteSummarized(row.target, row.run);
       if (row.delivery) db.prepare('INSERT INTO assistant_return_messages VALUES(?,?,?)').run(id, row.id, row.delivery);
       if (triggered) db.prepare('INSERT INTO assistant_reminder_notices VALUES(?,?)').run(id, row.id);

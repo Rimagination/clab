@@ -24,7 +24,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { findDef, createCodexLineageMapper } from '../server/agents/definitions.js';
 import { createProvider } from '../server/agents/adapters/index.js';
-import { codexExecEvents, CodexSdkAdapter, bundledBinary, createCodexBinaryResolver } from '../server/agents/adapters/codex-sdk.js';
+import { codexExecEvents, codexTurnPrompt, CodexSdkAdapter, bundledBinary, createCodexBinaryResolver } from '../server/agents/adapters/codex-sdk.js';
 import { CodexWorkerPool } from '../server/agents/adapters/codex-worker.js';
 import { CodexImages } from '../server/agents/adapters/codex-images.js';
 import { SdkAdapter } from '../server/agents/adapters/sdk.js';
@@ -108,6 +108,20 @@ console.log('\n[1] 定义表与工厂：codex 真的走 CodexSdkAdapter');
   ok(codexSandboxFor('bypassPermissions') === 'danger-full-access', 'bypass → danger-full-access');
   ok(codexSandboxFor('default') === null, 'default → 不传 sandboxMode（沿用 codex 配置）');
   ok(codexSandboxFor(undefined) === null, 'undefined → 不传 sandboxMode');
+
+  const read: SendContext = { sessionId: 'read', prompt: '检查行尾\n', permissionMode: 'acceptEdits' };
+  for (const permissionMode of ['plan', 'acceptEdits', 'default'] as const) {
+    const prompt = codexTurnPrompt({ ...read, permissionMode, answerLanguage: 'zh', resumeToken: 'thread' }, 'win32');
+    ok(prompt.includes('ConstrainedLanguage') && prompt.includes('Get-Content -LiteralPath') &&
+      prompt.includes('-AsByteStream') && prompt.includes('-Encoding Byte') &&
+      prompt.includes('Simplified Chinese') && prompt.endsWith(read.prompt),
+      'Windows 续接给出文本与字节读法，保留语言和原文 ' + permissionMode);
+  }
+  ok(codexTurnPrompt(read, 'linux') === read.prompt && codexTurnPrompt(read, 'darwin') === read.prompt &&
+    codexTurnPrompt({ ...read, permissionMode: 'bypassPermissions' }, 'win32') === read.prompt &&
+    codexTurnPrompt({ ...read, pureMode: true }, 'win32') === read.prompt &&
+    codexTurnPrompt({ ...read, conversationOnly: true }, 'win32') === read.prompt,
+    '非 Windows、完全访问、纯净模式与纯对话不附加 PowerShell 提示');
 
   // 模型名空间与 WorkBuddy 不同
   ok(resolveModelForAgent('codex', undefined) === undefined,

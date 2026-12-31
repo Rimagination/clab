@@ -146,6 +146,8 @@ db.createSession({
 db.createSession({
   id: 'original-research', title: 'Research fixture', agent_id: null, model: 'default-model',
   sdk_session_id: null, kind: 'group', agent_ids: '["deepseek-harness","codex"]', orchestration: 'research',
+  // This case expects only the member that can enforce read-only access.
+  permission_mode: 'plan',
   cwd: project, created_at: now, updated_at: now,
 });
 for (const [role, content] of [['user', 'Existing question.'], ['assistant', 'Existing answer.']]) {
@@ -333,7 +335,7 @@ try {
   await page.getByRole('button', { name: '继续研究' }).click();
   await page.getByText('研究已完成').waitFor();
   assert.equal(searches.length, 3, 'Continuing a remote task reuses its finished search');
-  const corrected = db.getMessagesBySession('original-research').filter(m => m.content.includes('Research report with source'));
+  const corrected = db.getMessagesBySession('original-research').filter(m => m.author_agent_id && m.content.includes('Research report with source'));
   assert.equal(corrected.length, 2, 'Verified corrections update the two original reports in place');
   assert.ok(corrected.every(m => m.content.includes('[S1](https://example.org/source)') && !m.content.includes('报告草稿') &&
     JSON.parse(m.blocks).some(block => block.type === 'text' && block.text.includes('[S1](https://example.org/source)'))));

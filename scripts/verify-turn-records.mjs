@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import express from 'express';
 import { createMessage, createSession, createVerification } from '../server/db.ts';
 import { beginTurnFiles, captureTurnWorkspace, turnFiles } from '../server/turn-files.ts';
+import { fileAcceptanceIssue, fileRecoveryPrompt } from '../server/file-acceptance.ts';
 import { finishGroupTurnTiming, finishTurnUsage, getReviewableMessageIds, getTurnReviewTargets, registerTurnRecordRoutes, startGroupTurnTiming, startTurnUsage } from '../server/turn-records.ts';
 import { hideFormulaEvidence } from '../shared/formula-review.ts';
 import { changedCharacters, compareTurnFiles, textWithRevertedHunks } from '../shared/turn-review-diff.ts';
@@ -33,6 +34,34 @@ writeFileSync(added, '本轮新增\n');
 unlinkSync(removable);
 await finish();
 writeFileSync(editedLater, '用户后来编辑\n');
+const checkDelivery = (round, request, reply, paused = [], tools = []) =>
+  fileAcceptanceIssue(sessionId, round, request, [...tools, { type: 'text', text: reply }], paused);
+assert.equal(checkDelivery(roundId, '把 `draft.md` 的内容改为「本轮编辑」', '已修改文件。'), undefined);
+assert.match(checkDelivery(roundId, '把 `draft.md` 的内容改为「指定内容」', '完成。'), /未找到要求写入的内容/);
+assert.match(checkDelivery(roundId, '请修改 missing.md', '已修改 draft.md。'), /missing\.md/);
+assert.match(checkDelivery(roundId, '请修改 draft.md 和 missing.md', '文件改好了。'), /missing\.md/);
+assert.match(checkDelivery(roundId, '更新 old.md', '已更新 old.md。'), /变更与要求不符/);
+assert.equal(checkDelivery(roundId, '删除 old.md', '已删除 old.md。'), undefined);
+assert.equal(checkDelivery(roundId, '新建 new.md', '已创建文件。'), undefined);
+assert.match(checkDelivery(roundId, '继续任务', '已修改 `../outside.md`。'), /不在当前工作区/);
+assert.equal(checkDelivery(roundId, '检查文档', '无需修改 draft.md。'), undefined);
+const unchanged = await beginTurnFiles(sessionId, 'unchanged', root);
+writeFileSync(original, '改了一下');
+writeFileSync(original, '本轮编辑\n');
+await unchanged();
+assert.match(checkDelivery('unchanged', '继续任务', '文件已经改好了。', ['draft.md']), /draft\.md/);
+assert.match(checkDelivery('unchanged', '继续任务', '文件已经改好了。'), /没有文件改动/);
+assert.match(checkDelivery('unchanged', '继续任务', '已修改 `draft.md`。'), /draft\.md/);
+assert.match(checkDelivery('unchanged', '继续任务', '完成。', [], [
+  { type: 'tool', name: 'Edit', input: { file_path: original }, status: 'completed' },
+]), /draft\.md/);
+assert.equal(checkDelivery('unchanged', '检查 draft.md', '已完成检查，文件无需修改。'), undefined);
+assert.equal(checkDelivery('unchanged', '保留可编辑源文件。', '可编辑字幕已完成。', ['progress.txt']), undefined);
+assert.equal(checkDelivery(roundId, '读取 source.md 后修改 draft.md', '文件已改好。'), undefined);
+assert.equal(checkDelivery(roundId, '修改「' + original + '」', '已修改。'), undefined);
+assert.equal(checkDelivery(roundId, '删除 draft.md 中的一行', '已删除。'), undefined);
+assert.equal(checkDelivery('unchanged', '怎么修改 draft.md？', '下面是示例。\n```\n已修改 draft.md\n```'), undefined);
+console.log('PASS independent file acceptance: path, content, wrong file, restore, simulated tool, read-only answers');
 const formula = { path: 'draft.md', startLine: 1, endLine: 1, basis: '样本标准差使用 n−1', check: '输入 1,3，预期和实测均为 √2' };
 const answer = '更新了公式。\n```clab-formula-review\n' + JSON.stringify([formula, { ...formula, path: 'unrelated.R' }]) + '\n```';
 createMessage({ id: 'reply-1', session_id: sessionId, role: 'assistant', author_agent_id: 'codex', content: answer, created_at: date });
@@ -173,6 +202,15 @@ try {
   await second();
   assert.equal(turnFiles(sessionId, 'parallel-1').status, 'overlap');
   assert.equal(turnFiles(sessionId, 'parallel-2').status, 'overlap');
+  const overlap = checkDelivery('parallel-1', '更新 draft.md', '文件已更新。');
+  const unavailable = checkDelivery('no-snapshot', '修改 draft.md', '已完成。');
+  assert.match(overlap, /其他任务也在修改/);
+  assert.match(unavailable, /无法读取文件的前后版本/);
+  for (const uncertain of [overlap, unavailable]) {
+    assert.match(fileRecoveryPrompt('更新 draft.md', uncertain), /说明哪些结果能确认/);
+    assert.doesNotMatch(fileRecoveryPrompt('更新 draft.md', uncertain), /补齐|重做/);
+  }
+  assert.doesNotMatch(fileRecoveryPrompt('更新文档', '没有检测到「hidden.md」的改动。'), /hidden/);
   const comparison = compareTurnFiles('start\r\nold\r\nshared\r\nkeep\r\n', 'start\nnew\nshared\ninserted\nkeep\n');
   assert.equal(comparison.aligned, true);
   assert.deepEqual(comparison.rows.map(row => [row.before?.number, row.after?.number, row.changed]), [

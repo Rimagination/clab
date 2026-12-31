@@ -117,7 +117,7 @@ try {
   runHub.publish({ runId: 'permission', type: 'run_start', seq: 1, sessionId: 'shared', agentId: 'codex', messageId: 'answer' });
   recordPendingPermissionMeta({ requestId: 'ask-native', sessionId: 'shared', agentId: 'codex', toolName: 'Read',
     at: Date.now(), inputSummary: 'fixture.txt' });
-  await tap(/^待处理/);
+  await tap(/^需要我/);
   await find('紧急停止');
   await tap('仅允许这次');
   await tap('仅允许这次');

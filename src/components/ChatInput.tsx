@@ -105,7 +105,7 @@ interface ChatInputProps {
   onSetModelEnabled?: (modelId: string, enabled: boolean) => Promise<void>;
   isLoading: boolean;
   permissionMode: PermissionMode;
-  compactResearch?: boolean;
+  continuation?: { description: string; originalMode?: PermissionMode };
   placeholder?: string;
   draftControls?: ReactNode;
   agentControls?: ReactNode;
@@ -119,7 +119,7 @@ interface ChatInputProps {
   onPause?: () => Promise<string | null>;
   pausing?: boolean;
   paused?: boolean;
-  onResume?: () => void;
+  onResume?: (guidance?: string) => void;
   onGuide?: (item: ChatFollowup, onAccepted: () => void, continueQueue?: boolean) => Promise<void>;
   followups?: ChatFollowups;
   clearQueuedDraft?: (draft: string) => void;
@@ -281,6 +281,7 @@ export function ChatInput({
   onSetModelEnabled,
   isLoading,
   permissionMode,
+  continuation,
   reasoningEffort = '',
   onReasoningEffortChange,
   onSend,
@@ -295,7 +296,6 @@ export function ChatInput({
   onChange,
   onModelChange,
   onPermissionModeChange,
-  compactResearch = false,
   statusHost,
   placeholder,
   mentionMembers,
@@ -416,6 +416,13 @@ export function ChatInput({
    * 改成受控：菜单一展开，`visible` 立刻算成 false —— 不依赖组件内部状态。
    */
   const [permTipVisible, setPermTipVisible] = useState(false);
+  const showPermTip = permTipVisible && openSelect !== 'permission';
+  useEffect(() => {
+    if (!showPermTip) return;
+    // 选完权限后焦点可能一直留在选择器上。给浮层的退出动画留出 200ms。
+    const timer = window.setTimeout(() => setPermTipVisible(false), 3000 - 200);
+    return () => window.clearTimeout(timer);
+  }, [showPermTip]);
 
   const modelTrigger = useRef<HTMLButtonElement>(null);
   const effortTrigger = useRef<HTMLButtonElement>(null);
@@ -818,14 +825,15 @@ export function ChatInput({
     (modelSource?.sharedProvider?.automatic !== false || models.some(model => model.modelId === selectedModel)) &&
     !models.some(model => model.modelId === selectedModel && model.enabled === false);
   const sharedModelUnavailable = !isGroup && modelSource?.sharedProvider?.available === false;
-  const runningControls = isLoading && (!!onPause || (isGroup && !!followups));
+  const research = groupControls?.mode === 'research';
+  const runningControls = isLoading && (!!onPause || (isGroup && (!!followups || research)));
   const [guiding, setGuiding] = useState(false);
   const submitting = useRef(false);
-  const guidanceReady = runningControls && !!followups && !pausing && !guiding && !sendBlocked && !pendingPastes &&
+  const guidanceReady = runningControls && (!!followups || research) && !pausing && !guiding && !sendBlocked && !pendingPastes &&
     (!!inputValue.trim() || attachments.length > 0);
   const modelUnavailable = sharedModelUnavailable || canPickModel && !modelSelected;
   const quick = useComposerActions({
-    enabled: !materialOnly && !compactResearch, en, group: isGroup, session, value: inputValue, models,
+    enabled: !materialOnly, en, group: isGroup, session, value: inputValue, models,
     assistantAgents, permissionMode,
     attachments, maxAttachments: MAX_ATTACHMENTS, busy: !!pendingPastes || guiding || sendBlocked,
     clearAttachments, mergeAttachments, replace: replaceComposerText, openModels: toggleModelPopup,
@@ -839,9 +847,11 @@ export function ChatInput({
   const suggestion = usePromptSuggestion(session?.id, settling ? undefined : suggestionRunId,
     selectedModel, !sendBlocked && !agentSwitching && !modelSwitching && !guiding &&
       (isGroup || !modelUnavailable) && !followups?.queue.items.length && !followups?.queue.dispatching, composerEmpty);
+  const acceptedRecovery = useRef<{ runId?: string; text: string }>();
   function acceptSuggestion() {
     const input = findSenderTextarea();
     if (!suggestion.text || !input || input.disabled || input.value || inputValue) return;
+    acceptedRecovery.current = suggestion.resumePausedMessageId ? { runId: suggestionRunId, text: suggestion.text } : undefined;
     replaceComposerText(0, 0, suggestion.text);
   }
 
@@ -876,7 +886,8 @@ export function ChatInput({
           const choice = replySelections.get(id);
           return { agentId: id, modelId: choice?.modelId, reasoningEffort: choice?.reasoningEffort };
         }) : undefined;
-      if (runningControls) {
+      // Research submits through the page's research queue, including while the stop button is visible.
+      if (runningControls && !research) {
         if (!followups || submitting.current) return;
         submitting.current = true;
         setGuiding(true);
@@ -898,6 +909,15 @@ export function ChatInput({
             return false;
           }));
         };
+        // Only an explicitly accepted, unchanged suggestion can resume its original task.
+        const accepted = acceptedRecovery.current;
+        if (onResume && paused && !attachments.length && accepted && text === accepted.text &&
+            accepted.runId === suggestionRunId && suggestion.resumePausedMessageId &&
+            session?.pausedMessageId === suggestion.resumePausedMessageId) {
+          acceptedRecovery.current = undefined;
+          onResume(text);
+          return;
+        }
         if (onSend(materialOnly ? inputValue : withAttachments(text), targets, clearSentFiles) === false) return;
         draftExtras.replySelections = undefined;
         if (replySelections.size) setReplySelections(new Map());
@@ -908,7 +928,8 @@ export function ChatInput({
         return [];
       });
     }
-  }, [inputValue, modelSelected, modelRequired, mediaIssue, mediaHint, onSend, attachments, materialOnly, pendingPastes, revokePreview, sendBlocked, sharedModelUnavailable, setAttachments, withAttachments, mentionedMembers, replySelections, draftExtras, pausing, guiding, runningControls, followups, clearQueuedDraft]);
+  }, [inputValue, modelSelected, modelRequired, mediaIssue, mediaHint, onSend, attachments, materialOnly, pendingPastes, revokePreview, sendBlocked, sharedModelUnavailable, setAttachments, withAttachments, mentionedMembers, replySelections, draftExtras, pausing, guiding, runningControls, research, followups, clearQueuedDraft,
+    onResume, paused, suggestionRunId, suggestion.resumePausedMessageId, session?.pausedMessageId]);
 
   const handleChange = (e: any) => {
     // Blur may deliver a native change or repeat the last input as focus enters a menu.
@@ -947,17 +968,18 @@ export function ChatInput({
     : models.length || canPickConfigured || manualModel ? modelSource?.note
     : modelSource?.note || t(modelSource?.loading ? 'chat.input.discoveringModels' : 'chat.input.noDiscoveredModels');
 
-  const quota = !materialOnly && <QuotaHint warningOnly={!!isGroup} agentId={!isGroup ? modelAgentId
+  const quota = !materialOnly && <QuotaHint warningOnly agentId={!isGroup ? modelAgentId
           : !mentionedMembers.length && groupControls?.owner === ASSISTANT_SESSION_ID ? groupControls.assistant?.agentId : undefined}
         model={isGroup ? groupControls?.assistant?.model : displayModelId}
         memberModel={id => replySelections.get(id)?.modelId || groupControls?.models.defaults?.[id]
+          || (!mentionedMembers.length && groupControls?.profileModels?.[id])
           || replySelections.get(id)?.displayModel?.modelId}
         targets={!isGroup ? undefined : mentionedMembers.length ? mentionedMembers
           : mentionMembers?.filter(agent => agent.id === groupControls?.owner)}
         members={mentionMembers} />;
   return (
     <div
-      className={`tc-chat-composer pb-3 pt-2 ${compactResearch ? 'px-6' : 'px-4'}`}
+      className="tc-chat-composer px-4 pb-3 pt-2"
       data-send-ready={sendReady ? '' : undefined}
     >
       {quick.dialog}
@@ -1205,12 +1227,12 @@ export function ChatInput({
                       <FolderOpen size={14} style={{ color: 'var(--td-text-color-secondary)' }} />
                       {t('chat.input.attachFolder')}
                     </button>
-                    {!compactResearch && <button type="button" role="menuitem" data-composer-commands
+                    <button type="button" role="menuitem" data-composer-commands
                       className={MENU_ITEM_SM_CLASS} style={{ color: 'var(--td-text-color-primary)' }}
                       onClick={() => { setAttachMenu(null); quick.open(); }}>
                       <Command size={14} style={{ color: 'var(--td-text-color-secondary)' }} />
                       {en ? 'Commands' : '快捷操作'}<span className="ml-auto text-secondary">/</span>
-                    </button>}
+                    </button>
                   </div>,
                   document.body
                 )}
@@ -1248,9 +1270,8 @@ export function ChatInput({
                 data-attach-input="folder"
               />
             </div>
-            {!compactResearch && !materialOnly && (
+            {!materialOnly && (
               <>
-            {/* 权限模式选择器（外层壳带 data 属性，供 UI 测试定位；布局不变 —— 壳就是这一行的 flex 子项） */}
             <div data-permission-mode-select>
               {/* A141：菜单展开时**收起**这个 tooltip（受控，见 permTipVisible）。
                   两者的出现位置都是「触发器上方」，菜单一展开就被
@@ -1261,10 +1282,10 @@ export function ChatInput({
                   （菜单行只有图标+短标签，没有说明），菜单收起时仍然有用 ——
                   要的是「两者不同时出现」，不是「删掉一个」。 */}
               <Tooltip
-                content={t(currentModeConfig.descKey)}
+                content={continuation ? <>{t(currentModeConfig.descKey)}<br />{continuation.description}</> : t(currentModeConfig.descKey)}
                 placement="top"
-                visible={permTipVisible && openSelect !== 'permission'}
-                onVisibleChange={v => setPermTipVisible(v)}
+                visible={showPermTip}
+                onVisibleChange={setPermTipVisible}
               >
                 <Select
                   borderless
@@ -1276,6 +1297,9 @@ export function ChatInput({
                   suffixIcon={<ChevronDown size={14} />}
                   popupVisible={openSelect === 'permission'}
                   onPopupVisibleChange={v => setOpenSelect(v ? 'permission' : null)}
+                  panelBottomContent={continuation && <div className="px-3 py-2 text-secondary whitespace-normal text-[var(--td-text-color-secondary)]">
+                    {continuation.description}
+                  </div>}
                   prefixIcon={
                     /* A84（需求）：图标外不要再套一块 `${color}15` 的浅色圆角方块。
                        那块底本来是想「给图标一个容器」，实际效果是图标本体（同色、
@@ -1292,7 +1316,7 @@ export function ChatInput({
                   }
                   popupProps={{
                     overlayClassName: 'clab-choice-popup permission-select-popup',
-                    overlayInnerStyle: { width: en ? 190 : 160, padding: '6px 4px' }
+                    overlayInnerStyle: { width: continuation ? (en ? 252 : 216) : (en ? 190 : 160), padding: '6px 4px' }
                   }}
                 >
                   {(Object.keys(PERMISSION_MODE_CONFIG) as PermissionMode[]).map(mode => {
@@ -1313,6 +1337,9 @@ export function ChatInput({
                             {config.icon}
                           </span>
                           <span className="text-body leading-5">{t(config.shortKey)}</span>
+                          {continuation?.originalMode === mode && <span className="ml-auto text-secondary text-[var(--td-text-color-secondary)]">
+                            {en ? 'Original' : '原会话'}
+                          </span>}
                         </div>
                       </Select.Option>
                     );

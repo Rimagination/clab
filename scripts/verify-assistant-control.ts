@@ -16,6 +16,7 @@
  * 没有构建产物时会回退到 tsx 源码入口）。
  */
 import assert from 'node:assert/strict';
+import { closeTestDatabases } from './lib/close-test-databases.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -103,7 +104,7 @@ registry.stream = (async function* (agentId: string, ctx: { sessionId: string; p
   streamCalls.push({ agentId, sessionId: ctx.sessionId, prompt: ctx.prompt });
   if (ctx.prompt.includes('慢任务闭环验证')) {
     await new Promise(resolve => setTimeout(resolve, 1600));
-    yield { type: 'text', content: '慢任务已完成：闭环验证通过' };
+    yield { type: 'text', content: '慢任务已完成：闭环验证通过\n' + '重复日志。\n'.repeat(900) + '更正目标为 77。' };
   } else if (ctx.prompt.includes('排队目标慢任务')) {
     await new Promise(resolve => setTimeout(resolve, 1800));
     yield { type: 'text', content: '排队目标慢任务已完成' };
@@ -447,6 +448,10 @@ try {
     15000
   );
   ok(gotMcpStream, '工具派发的消息进入执行链');
+  const receipts = db.sessionChanges.actions(mcpStarted.session.id);
+  ok(receipts.length === 2 && receipts.every(row => row.source === 'Clab MCP') &&
+    receipts[0].action === 'create' && receipts[1].message_id === db.getMessagesBySession(mcpStarted.session.id)[0]?.id,
+    'MCP 新建和首条消息都关联当前会话');
 
   const afterList = await callTool('sessions_list', { limit: 20 });
   const afterSessions = toolJson(afterList) as { sessions: Array<{ id: string; running?: boolean; messageCount?: number }> };
@@ -501,7 +506,7 @@ try {
   const doneRes = toolJson(await callTool('session_result', { sessionId: slowCreate.session.id, waitSeconds: 10 })) as {
     running: boolean;
     lastRunStatus: string | null;
-    reply: { afterLastUser: boolean; text: string } | null;
+    reply: { id: string; afterLastUser: boolean; text: string; truncated: boolean } | null;
   };
   ok(
     doneRes.running === false && doneRes.lastRunStatus === 'finished' && doneRes.reply?.afterLastUser === true && doneRes.reply.text.includes('慢任务已完成'),
@@ -509,6 +514,13 @@ try {
     JSON.stringify(doneRes)
   );
 
+  const readBack = { sessionId: slowCreate.session.id, replyId: doneRes.reply?.id };
+  ok(!!doneRes.reply?.truncated && doneRes.reply.text.includes('更正目标为 77'), '委派回传保留长结果末尾更正');
+  const same = toolJson(await callTool('session_result',readBack));
+  ok(same.reply.unchanged && !same.reply.text, '按已读编号轮询时不重发正文');
+  const segment = toolJson(await callTool('session_result',{...readBack,offset:200,maxChars:300}));
+  ok(segment.reply.text.length === 300 && segment.reply.nextOffset === 500,'按当前回复编号分页取回原文');
+  ok((await callTool('session_result',{...readBack,replyId:'expired',offset:200})).isError===true,'拒绝失效回复的页码');
   console.log('\n[5.6] 跨会话消息、成员最小权限与 ask_caller 闭环');
   const peerHeaders = (sid: string): Record<string, string> => ({
     [CLAB_CONTROL_TOKEN_HEADER]: control.deriveCallerToken(sid),
@@ -655,6 +667,9 @@ try {
   const firstIdx = peerBOrder.findIndex(p => p.includes('排队目标慢任务'));
   const secondIdx = peerBOrder.findIndex(p => p.includes('排队第二条消息'));
   ok(drained && firstIdx >= 0 && secondIdx > firstIdx, '排队的消息在慢任务结束后自动按序投递');
+  const queuedPrompt = db.getMessagesBySession(peerB).find(row => row.role === 'user' && row.content.includes('排队第二条消息'));
+  ok(queuedPrompt && db.sessionChanges.actions(peerB).some(row => row.message_id === queuedPrompt.id && row.source === 'Clab MCP'),
+    '跨会话消息出队并落库后仍能识别 MCP 来源');
 
   // 纯空闲订阅（不带 message）不启动目标回合，目标空闲后通知关注方
   const childCStreamCountBeforeWatch = streamCalls.filter(call => call.sessionId === childC).length;
@@ -822,11 +837,8 @@ try {
   registry.get = originalGet as typeof registry.get;
   registry.ensureProbedInBackground = originalEnsureProbe;
   await new Promise<void>(resolve => server.close(() => resolve()));
-  try {
-    fs.rmSync(root, { recursive: true, force: true });
-  } catch {
-    /* Windows 上 SQLite 连接可能未释放，忽略 */
-  }
+  await closeTestDatabases(DATA);
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 });
 }
 
 console.log(`\nAssistant control 结果：${pass} 通过 / 0 失败`);

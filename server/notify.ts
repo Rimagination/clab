@@ -213,9 +213,15 @@ function wrapForKind(kind: NotifyChannelKind, text: string, event = 'permission_
   }
 }
 
-export function notifyWorkflowResult(sessionId: string, title: string, status: string, taskId?: string): void {
+// The desktop only needs the most recent successful delivery, independent of webhook settings.
+export let lastWorkflowCompletedAt = 0;
+const workflowStatus = { review: '结果待审查', failed: '执行失败', ok: '定时任务已完成', error: '定时任务失败' };
+
+export function notifyWorkflowResult(sessionId: string, title: string, outcome: keyof typeof workflowStatus, taskId?: string): void {
+  if (outcome === 'review' || outcome === 'ok') lastWorkflowCompletedAt = Date.now();
   const config = loadNotifyConfig();
   if (!config.workflowNotifications || !config.url) return;
+  const status = workflowStatus[outcome];
   const origin = config.workflowBaseUrl?.replace(/\/+$/, '');
   const link = taskId ? projectTaskConnectUrl(taskId) : origin ? `${origin}/remote/chat/${encodeURIComponent(sessionId)}` : '';
   const action = taskId ? '回到原任务' : '继续原会话';

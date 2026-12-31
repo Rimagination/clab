@@ -35,12 +35,12 @@ export function captureAssistantDecision(messageId: string, raw: string): void {
 }
 
 export function listAssistantAttention(): ResearchAttentionItem[] {
-  const session = getSession(ASSISTANT_SESSION_ID);
-  if (!session || session.archived_at) return [];
-  return (db.prepare(`SELECT a.message_id AS messageId, a.decision FROM assistant_attention a
-     JOIN messages m ON m.id = a.message_id WHERE m.session_id = ?`).all(ASSISTANT_SESSION_ID) as
-    { messageId: string; decision: string }[]).map(({ messageId, decision }) => ({
-    source: 'assistant', sessionId: ASSISTANT_SESSION_ID, sessionTitle: ASSISTANT_SESSION_TITLE,
+  return (db.prepare(`SELECT a.message_id AS messageId, a.decision, s.id AS sessionId, s.title AS sessionTitle
+    FROM assistant_attention a JOIN messages m ON m.id = a.message_id
+    JOIN sessions s ON s.id=m.session_id WHERE s.archived_at IS NULL`).all() as
+    { messageId: string; decision: string; sessionId: string; sessionTitle: string }[])
+    .map(({ messageId, decision, sessionId, sessionTitle }) => ({
+    source: 'assistant', sessionId, sessionTitle: sessionTitle || ASSISTANT_SESSION_TITLE,
     taskId: messageId, messageId, decision: JSON.parse(decision) as ResearchDecision,
   }));
 }

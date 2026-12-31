@@ -26,7 +26,7 @@ import { randomUUID } from 'node:crypto';
 import { dataDirPath } from './paths.js';
 import { nextScheduleAt, readScheduleTiming } from './schedule-time.js';
 import { createSession, getMessage, getSession, type DbSession } from './db.js';
-import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
+import { isAssistantChat } from '../shared/assistant-session.js';
 import { isSessionWorkActive } from './run-hub.js';
 import { isProjectTaskSessionReserved } from './project-task-runs.js';
 import { deliverConversationTurn, type ConversationTurnTarget, type TurnServer } from './conversation-turn.js';
@@ -134,7 +134,7 @@ function scheduleOptions(input: ScheduleOptions, sessionId: string, kind: string
   const { name, mode, notifyOnFailureOnly } = input;
   if (name !== undefined && (typeof name !== 'string' || name.trim().length > 80)) throw new Error('任务名称不能超过 80 字');
   if (mode !== undefined && mode !== 'thread' && mode !== 'standalone') throw new Error('请选择有效的会话方式');
-  if (mode === 'standalone' && (kind !== 'direct' || sessionId === ASSISTANT_SESSION_ID)) {
+  if (mode === 'standalone' && (kind !== 'direct' || isAssistantChat(sessionId))) {
     throw new Error('请用普通单聊作为独立运行的配置来源');
   }
   if (notifyOnFailureOnly !== undefined && typeof notifyOnFailureOnly !== 'boolean') throw new Error('通知设置无效');
@@ -423,7 +423,7 @@ function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { ru
   const session = getSession(previous?.sessionId ?? task.sessionId);
   const problem = !session || session.archived_at ? '会话已归档或不存在'
     : running.has(id) ? '该定时任务正在执行'
-    : standalone && (session.kind !== 'direct' || session.id === ASSISTANT_SESSION_ID ||
+    : standalone && (session.kind !== 'direct' || isAssistantChat(session.id) ||
         (task.agentId && task.agentId !== session.agent_id)) ? '来源会话的类型或 Agent 已变更，请重新选择会话'
     : standalone && session.cwd && validateDirectory(session.cwd) === 'not-found' ? '来源会话的工作目录不可用'
     : !standalone && ([...running.values()].includes(session.id) || isSessionWorkActive(session.id) || isProjectTaskSessionReserved(session.id))
@@ -442,15 +442,19 @@ function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { ru
   const target = kind === 'group' ? {
     agentIds: (task.sessionKind === 'group' ? task.agentIds : undefined) ?? JSON.parse(session.agent_ids ?? '[]') as string[],
     orchestration: (task.sessionKind === 'group' ? task.orchestration : undefined) ?? session.orchestration ?? 'dispatch',
-  } : { agentId: task.agentId ?? session.agent_id ?? undefined, model: session.model || undefined };
-  const input = previous?.input ?? { prompt: task.prompt, steps: task.steps, cwd: session.cwd ?? null, kind, target,
-    boundAgent: session.agent_id, workspaceRun: run.id };
+  } : { agentId: session.agent_id ?? task.agentId ?? undefined, model: session.model || undefined };
+  const input: RunInput = previous?.input
+    ? { ...previous.input, target: { ...previous.input.target } }
+    : { prompt: task.prompt, steps: task.steps, cwd: session.cwd ?? null, kind, target,
+      boundAgent: session.agent_id, workspaceRun: run.id };
   const originalAgent = input.boundAgent ?? input.target.agentId ?? 'workbuddy';
   const currentAgent = session.agent_id ?? target.agentId ?? 'workbuddy';
   if (input.cwd !== (session.cwd ?? null) || input.kind !== kind ||
     (previous?.input && kind === 'direct' && originalAgent !== currentAgent)) {
     return { status: 409, error: '原会话的工作目录、类型或执行 Agent 已变更，请恢复原设置后续跑。' };
   }
+  // 旧版续跑记录可能保留了任务创建时的 Agent；上面的检查已确认它仍与当前会话一致。
+  if (previous && kind === 'direct' && input.target.agentId !== currentAgent) input.target.agentId = currentAgent;
   if (previous && input.cwd && validateDirectory(input.cwd) === 'not-found') {
     return { status: 409, error: '原工作目录不可用，请恢复目录后续跑。' };
   }
@@ -530,7 +534,7 @@ function fire(id: string, trigger: ScheduleRun['trigger'], runId?: string): { ru
       if (!saved) return;
       if (finished) {
         if (error || !notifyOnFailureOnly) {
-          notifyWorkflowResult(original.id, name || original.title, error ? '定时任务失败' : '定时任务已完成');
+          notifyWorkflowResult(original.id, name || original.title, error ? 'error' : 'ok');
         }
         return;
       }

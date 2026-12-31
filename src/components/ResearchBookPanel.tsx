@@ -1,3 +1,4 @@
+import { AnswerChoices } from './AnswerChoices';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { BookOpen, Download } from 'lucide-react';
 import { BOOK_STAGES, type BookArtifact, type BookChapter, type BookStage, type ResearchBook } from '../../shared/research-book';
@@ -188,12 +189,8 @@ export function ResearchBookPanel({ sessionId, focusChapter }: { sessionId: stri
                   }}>
                     <p className="font-semibold">{chapter.decision.question}</p>
                     <p className={muted}>{chapter.decision.reason}</p>
-                    <div className="flex flex-wrap gap-2">
-                      {chapter.decision.options.map(option => <button type="button" key={option}
-                        className="tc-btn-secondary whitespace-normal text-left" onClick={() => setAnswer(option)}>{option}</button>)}
-                    </div>
-                    <textarea ref={form} aria-label="你的答复" className="tc-input resize-y px-3 py-2" rows={2}
-                      maxLength={1000} value={answer} onChange={event => setAnswer(event.target.value)} />
+                    <AnswerChoices options={chapter.decision.options} value={answer} onChange={setAnswer}
+                      busy={!!busy || running} inputRef={form} />
                     <button type="submit" className="tc-btn-brand justify-self-end" disabled={!!busy || running || !answer.trim()}>答复并继续</button>
                   </form>}
                 </div>

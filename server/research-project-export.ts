@@ -130,7 +130,7 @@ export async function projectArchive(task: ResearchProjectTask, store: string, c
 
   add('research-project.json', JSON.stringify(task, null, 2));
   add('report.md', task.report?.body ?? '尚未生成报告。\n');
-  add('evidence.json', JSON.stringify({ sources: task.sources, claims: task.claims, lanes: task.lanes }, null, 2));
+  add('evidence.json', JSON.stringify({ sources: task.sources, claims: task.claims, lanes: task.lanes, dependencies: task.dependencies, changes: task.changes }, null, 2));
   const readme = [
     '# Clab 研究交付', '', task.goal, '',
     task.report?.accepted ? '报告通过本轮自动复核。' : '报告未通过或尚未完成自动复核。',

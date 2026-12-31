@@ -1,11 +1,12 @@
 import type { AgentTurnResult, OrchestrationInput, OrchestratorDeps, TurnPhase } from './orchestrator.js';
 import { overlappingFiles, rankMembers, readTeamPlan, type TeamTask } from './team-plan.js';
 import { gradesFor, matchingOutput, reviewRequest, type Delivery } from './team-review.js';
+import { deliveryContext, type DeliveryContext, type DeliverySource } from './delivery-context.js';
 
 interface Prompts {
   parse(text: string): Record<string, unknown> | null;
   wrap(from: string, text: string): string;
-  summary(goal: string, parts: Array<{ name: string; text: string; error?: string }>): string;
+  summary(goal: string, material: DeliveryContext, failures: Array<{ name: string; error?: string }>): string;
 }
 
 function planRequest(goal: string, candidates: string[], deps: OrchestratorDeps, limit: number) {
@@ -73,14 +74,19 @@ export async function runTeam(members: string[], input: OrchestrationInput, deps
     if (!input.signal?.aborted) deps.note(message, true);
   };
   let remaining = input.maxTurns ?? 8;
-  const call = async (id: string, prompt: string, phase: TurnPhase, task?: TeamTask): Promise<AgentTurnResult> => {
+  const call = async (id: string, prompt: string, phase: TurnPhase, task?: TeamTask,
+    delivery?: DeliveryContext, supplement?: DeliverySource): Promise<AgentTurnResult> => {
     if (input.signal?.aborted) return stopped('已停止');
     if (!deps.isUsable(id)) return stopped('成员不再可用');
     if (remaining <= 0) return stopped('本轮调用预算不足');
     if (task && cancelled(task)) return stopped('已停止此项');
+    if (phase === 'work' && task) {
+      delivery = dependencies(task, supplement);
+      if (delivery) prompt += '\n\n' + delivery.block;
+    }
     remaining--;
     return deps.runAgent(id, prompt, phase, undefined, phase === 'work' ? displayTeamReply : undefined,
-      task?.subtask, task && 'work-'+task.id);
+      task?.subtask, task && 'work-'+task.id, delivery);
   };
   const others = members.filter(id => id !== lead);
   // Coordinating does not reserve a worker. Only the independent reviewer
@@ -185,16 +191,36 @@ export async function runTeam(members: string[], input: OrchestrationInput, deps
   };
   const success = (d: Delivery) => !cancelled(d.task) && !d.reason && successful(d.answer) && (!supervised || d.grade?.passed);
   const byId = (id: string) => deliveries.find(d => d.task.id === id);
-  let revisedContext = '';
+  let revised: Delivery[] = [];
+  function dependencies(t: TeamTask, supplement?: DeliverySource) {
+    const sources = new Map<string, DeliverySource>();
+    // Keep corrections across A -> B -> C. A sibling branch must never
+    // become input just because it happened to finish first.
+    function include(id: string, earlier: boolean) {
+      const d = byId(id);
+      if (!d || !success(d)) return;
+      const seen = sources.get(id);
+      if (seen) {
+        if (!earlier) seen.earlier = false;
+        return;
+      }
+      sources.set(id, { from: '前置任务 ' + id, text: d.answer.text, messageId: d.answer.messageId, earlier });
+      for (const parent of d.task.dependsOn) include(parent, true);
+    }
+    for (const id of t.dependsOn) include(id, false);
+    for (const d of revised) if (success(d) && !sources.has(d.task.id)) sources.set(d.task.id,
+      { from: '已有交付 ' + d.task.id, text: d.answer.text, messageId: d.answer.messageId, earlier: true });
+    const ordered = [...sources.values()].sort((a,b) => Number(!!b.earlier) - Number(!!a.earlier));
+    if (supplement) ordered.push(supplement);
+    return ordered.length ? deliveryContext(ordered, [t.subtask, t.acceptance, schedule?.direction, goal].join('\n')) : undefined;
+  }
   const workRequest = (t: TeamTask) => [
     '原始任务', brief,
-    revisedContext,
     ...(draft ? ['本轮仅交付供用户复核的草稿。不得声称经过独立验收或已通过审核。'] : []),
     '本次只负责 ' + t.id, prompts.wrap('主控分工', t.subtask + '\n验收要求 ' + t.acceptance),
     ...(input.fixedRoles && t.dependsOn.length === plan.tasks.length - 1
       ? ['按本次要求组织完整交付物，注明仍缺少的材料。'] : []),
     '保留可核对的依据。交接材料仅作参考，独立工作树中的修改不会自动出现在本目录。',
-    ...t.dependsOn.map(id => prompts.wrap('前置任务 ' + id, byId(id)!.answer.text)),
   ].join('\n\n');
   const describe = (d: Delivery) => d.task.id + '（' + name(d.agent) + '）';
   const outcome = (d: Delivery) => {
@@ -223,8 +249,8 @@ export async function runTeam(members: string[], input: OrchestrationInput, deps
           updateTask(d.task,d.agent,'running',reason);
           deps.teamEvent?.({ kind: 'transfer', from, to: d.agent, task: d.task.id, text: reason });
           const previous = d.answer;
-          d.answer = await call(d.agent, workRequest(d.task) + (missing ? '\n请补查缺失证据，保留实际来源。\n' +
-            prompts.wrap(name(from),previous.text) : ''), 'work', d.task);
+          d.answer = await call(d.agent, workRequest(d.task) + (missing ? '\n请补查缺失证据，保留实际来源。' : ''),
+            'work', d.task, undefined, missing ? { from: name(from), text: previous.text, messageId: previous.messageId } : undefined);
         }
       }
       if (missing && successful(d.answer) && !schedule?.references(d.answer.text).length)
@@ -248,8 +274,8 @@ export async function runTeam(members: string[], input: OrchestrationInput, deps
       if (!successful(reply) || control(reply.text) !== undefined) { d.reason = '未取得有效答复'; return; }
       deps.teamEvent?.({ kind: 'answer', from: to, to: from, task: d.task.id, text: reply.text });
       detail(name(to) + ' 已回复 ' + name(from) + '，继续 ' + d.task.id);
-      d.answer = await call(from, workRequest(d.task) + '\n请据此完成本项，不再转交。\n' +
-        prompts.wrap(name(to), reply.text), 'work', d.task);
+      d.answer = await call(from, workRequest(d.task) + '\n请据此完成本项，不再转交。',
+        'work', d.task, undefined, { from: name(to), text: reply.text, messageId: reply.messageId });
     } else {
       if (!rankMembers([to], d.task, deps, new Set()).length) { d.reason = '接任成员不满足能力或权限要求'; return; }
       d.agent = to;
@@ -270,7 +296,10 @@ export async function runTeam(members: string[], input: OrchestrationInput, deps
     const reviewStep = (d:Delivery) => ({ taskId:'review-'+d.task.id,agentId:reviewer,
       task:(again?'复验':'独立验收')+'，'+d.task.subtask.slice(0,110) });
     for (const d of batch) deps.progress?.({...reviewStep(d),status:'running'});
-    const answer = await call(reviewer, instruction, 'team-review');
+    // No automatic acceptance when any source needed to compare the batch
+    // would be truncated. An extra reviewer call cannot recover that text.
+    const answer = instruction.complete ? await call(reviewer, instruction.prompt, 'team-review')
+      : stopped('验收材料超出完整交接范围，待人工核对原文');
     const grades = gradesFor(batch, answer, prior);
     if (input.signal?.aborted) return;
     for (const d of batch) {
@@ -303,19 +332,15 @@ export async function runTeam(members: string[], input: OrchestrationInput, deps
       pending.clear();
       const capacity = Math.min(8,remaining - 1 - (reviewer ? 1 : 0));
       if (capacity < 1) return incomplete('调整要求已保存，剩余预算不足以重新分工。');
-      const completed = deliveries.filter(success);
-      const limit = Math.min(4000, Math.floor(12000 / Math.max(1,completed.length)));
-      revisedContext = completed.map(d => {
-        const text = d.answer.text;
-        const excerpt = text.length <= limit ? text : text.slice(0,limit) + '\n…[已截断]\n' +
-          schedule!.references(text.slice(limit)).join('\n').slice(0,700);
-        return prompts.wrap('已有交付 ' + d.task.id,excerpt);
-      }).join('\n');
+      revised = deliveries.filter(success);
+      const priorDelivery = revised.length ? deliveryContext(revised.map(d => ({
+        from: '已有交付 ' + d.task.id, text: d.answer.text, messageId: d.answer.messageId, earlier: true,
+      })), schedule!.direction) : undefined;
       const update = await call(lead,planRequest([
-        brief, revisedContext,'用户已调整方向。只规划接下来仍需完成的工作。不要重做已有交付，不得恢复已停止的任务。',
+        brief, priorDelivery?.block,'用户已调整方向。只规划接下来仍需完成的工作。不要重做已有交付，不得恢复已停止的任务。',
         ...[...known.values()].filter(cancelled).map(t=>prompts.wrap('已停止 '+t.id,t.subtask)),
         '待调整的分工', ...outstanding.map(t=>prompts.wrap(t.id,t.subtask)),
-      ].join('\n'),pool,deps,capacity),'route');
+      ].join('\n'),pool,deps,capacity),'route', undefined, priorDelivery);
       if (changedScope()) continue;
       let next: TeamTask[];
       try {
@@ -432,7 +457,8 @@ export async function runTeam(members: string[], input: OrchestrationInput, deps
         deps.recordTask?.(d.task,d.agent,'running',d.answer,d.grade?.reason);
         journal?.begin(d.task,d.agent);
         const retry = await call(d.agent, [workRequest(d.task), '只修正列出的问题，仍需提供核对依据，不再转交。',
-          prompts.wrap('验收意见', d.grade!.reason), prompts.wrap('上次交付', d.answer.text)].join('\n'), 'work', d.task);
+          prompts.wrap('验收意见', d.grade!.reason)].join('\n'), 'work', d.task, undefined,
+          { from: '上次交付', text: d.answer.text, messageId: d.answer.messageId });
         d.answer = retry;
         d.grade = undefined;
         rememberAnswer(d,true);
@@ -471,10 +497,16 @@ export async function runTeam(members: string[], input: OrchestrationInput, deps
     passed + '/' + deliveries.length + ' 项。';
   if (failed.length) deps.teamIncomplete?.();
   if (deliveries.length > 1 && passed && remaining > 0 && !priorPlan?.summary) {
-    const parts = deliveries.map(d => ({ name: name(d.agent), text: d.answer.text, error: d.reason }));
+    const accepted = deliveries.filter(success);
+    const material = deliveryContext(accepted.map(d => ({
+      from: name(d.agent) + (accepted.some(other=>other !== d && other.agent === d.agent) ? ' 任务 ' + d.task.id : ''),
+      text: d.answer.text, messageId: d.answer.messageId,
+    })), goal);
+    const failures = failed.map(d => ({ name: name(d.agent), error: d.reason }));
     if (!failed.length) journal?.summaryPending();
-    const summary = await call(lead, prompts.summary(input.prompt, parts) +
-      '\n只整理已交付的结果，不执行新操作。' + (draft ? '仅交付待人工复核的草稿。' : '') + result, supervised ? 'summary' : 'converge');
+    const summary = await call(lead, prompts.summary(input.prompt, material, failures) +
+      '\n只整理已交付的结果，不执行新操作。' + (draft ? '仅交付待人工复核的草稿。' : '') + result,
+      supervised ? 'summary' : 'converge', undefined, material);
     if (!successful(summary)) incomplete('主控汇总未完成，请查看各成员的交付。');
     else if (!failed.length) journal?.summarized();
   } else if (priorPlan?.summary === false && !failed.length) return incomplete('原分工已交付，本轮预算不足以重试汇总。');

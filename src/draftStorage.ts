@@ -14,6 +14,7 @@ export const draftPrefix = 'clab.conversationDraft.';
 const localPrefix = 'clab.draftSession.';
 const filesPrefix = 'clab.draftFiles.';
 const editPrefix = 'clab.turnEdit.';
+export const storyboardPrefix = 'clab.jimengBoard.';
 
 export interface TurnDraft {
   userId: string;
@@ -74,6 +75,9 @@ export function writeDraftItem(key: string, value: string | null) {
 export function discardDraftItems(id: string) {
   for (const prefix of [draftPrefix, 'clab.savedDrafts.', filesPrefix, localPrefix, editPrefix]) {
     writeDraftItem(prefix + id, null);
+  }
+  for (const key of desktop?.keys() ?? Object.keys(localStorage)) {
+    if (key.startsWith(storyboardPrefix + id + '.')) writeDraftItem(key, null);
   }
 }
 

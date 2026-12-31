@@ -140,11 +140,11 @@ try {
   await create.locator('[data-new-group-agent="codex"]').click();
   await draftModel('codex').getByText('跟随助手').waitFor();
   await chooseDraft('codex','gpt-5.4','GPT-5.4');
-  for (const mode of ['review','research']) {
-    await create.locator('[data-group-preset="'+mode+'"]').click();
-    assert.equal(await create.locator('[data-group-default-model]').count(),0);
-  }
-  await create.locator('[data-group-preset="dispatch"]').click();
+  await create.locator('[data-group-preset="review"]').click();
+  assert.equal(await create.locator('[data-group-default-model]').count(),0);
+  await create.locator('[data-group-preset="research"]').click();
+  assert.equal(await create.locator('[data-group-default-model]').count(),2);
+  await create.locator('[data-group-reply-owner]').waitFor();
   await draftModel('codex').getByText('GPT-5.4').waitFor();
   const draftEffort = create.locator('[data-group-default-model="codex"] [data-model-effort]');
   await draftEffort.click();
@@ -165,6 +165,8 @@ try {
   if (process.env.CLAB_CAPTURE_SETTINGS) await create.screenshot({path:'.tmp/clab-create-models-narrow.png',animations:'disabled'});
   await page.setViewportSize({width:1280,height:900});
   await create.locator('[data-new-group-selected-bar]').waitFor({state:'detached'});
+  await create.locator('[data-group-preset="dispatch"]').click();
+  assert.equal(await draftEffort.innerText(),'中');
   await select('群协调人',registry.get('gemini').name,create);
   await create.getByRole('switch',{name:'独立验收'}).click();
   if (process.env.CLAB_CAPTURE_SETTINGS) {
@@ -326,6 +328,9 @@ try {
   assert.ok(await labs.evaluate(e => e.scrollWidth <= e.clientWidth+1));
   assert.ok(await taskName.evaluate(e => e.getBoundingClientRect().top >= e.closest('.group-form-grid').querySelector('[role=combobox]').getBoundingClientRect().bottom));
   await page.setViewportSize({width:1240,height:860});
+  await select('任务来源','科研样题 / 更正一张表后哪些内容还成立',labs);
+  assert.equal(await taskName.inputValue(),'更正一张表后哪些内容还成立');
+  assert.match(await labs.getByRole('textbox',{name:'授权材料'}).inputValue(),/更正单 E/);
   await select('任务来源','模拟样题 / 研究评论／观点文章',labs);
   await button('选择成员').click();
   await button('上一步').click();
@@ -377,12 +382,34 @@ try {
   registry.supportsIsolatedReview = () => true;
   console.log('PASS unavailable members hide the form and still allow reading past results');
   await page.goto(local+'/chat/lab-project');
+  await page.setViewportSize({width:390,height:780});
+  await ownerModel.click();
+  const researchMenu = page.locator('[data-model-popup]');
+  assert.ok(await researchMenu.evaluate(el => {
+    const box = el.getBoundingClientRect();
+    return box.left >= 0 && box.right <= innerWidth+1 && box.top >= 0 && box.bottom <= innerHeight+1;
+  }));
+  await researchMenu.locator('[data-model-id="gpt-5.4"]').click();
+  // Narrow toolbars collapse the name to an icon. The trigger still names the model.
+  const researchModel = name => composer.locator('[data-coordinator-model][title*="'+name+'"]');
+  await researchModel('GPT-5.4').waitFor();
+  await page.reload();
+  await researchModel('GPT-5.4').waitFor();
   await button('智能体协作').click();
+  await modelButton.getByText('GPT-5.4').waitFor();
+  await select('群协调人',registry.get('gemini').name);
+  await panel.getByRole('button',{name:registry.get('gemini').name+' 的本群默认模型'}).click();
+  await panel.locator('[data-model-popup] [data-model-id="gemini-2.5-pro"]').click();
+  await researchModel('Gemini 2.5 Pro').waitFor();
+  assert.equal(db.getSession('lab-project').group_reply_owner,'gemini');
+  assert.equal(await modeLink.innerText(),'深度研究');
+  console.log('PASS research composer and member settings share persisted models and coordinator on a narrow screen');
   await button('研究项目').click();
   await panel.getByText(/定性分析和文献研究可直接整理证据/).waitFor();
   assert.equal(calls.length,11);
   assert.deepEqual(errors,[]);
   console.log('PASS research group opens the project tab without launching experiments or agents');
+  await page.setViewportSize({width:1240,height:860});
 
   // Real binding and group routes in the disposable host. Stub only the ACP model
   // discovery and the response, so this test never starts an external agent.

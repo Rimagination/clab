@@ -1,6 +1,6 @@
 import { EnumSelect } from './EnumSelect';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Check, ChevronDown, ChevronLeft, ChevronRight, GitCompareArrows, Maximize2, Minimize2, Quote, Undo2 } from 'lucide-react';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardCheck, GitCompareArrows, Maximize2, Minimize2, Quote, Undo2 } from 'lucide-react';
 import type { FormulaEvidence } from '../../shared/formula-review';
 import { changedCharacters, compareTurnFiles, type ReviewHunk, type ReviewRow, type ReviewSide } from '../../shared/turn-review-diff';
 import { readVerificationCases } from '../../shared/verification-cases';
@@ -8,6 +8,7 @@ import { api } from '../api';
 import type { VerificationRow } from '../hooks/useVerifications';
 import { useTranslation } from '../i18n';
 import { VerifyPanel } from './VerifyPanel';
+import { RoundAudit } from './RoundAudit';
 import { FeatureDialog } from './FeatureDialog';
 import { TurnEdits } from './TurnEdits';
 import { ReviewEditorMenu, type ReviewEditorNotice } from './ReviewEditorMenu';
@@ -545,12 +546,14 @@ function FileComparison({ file, detail, fileUrl, evidence, position, previousFil
   </>;
 }
 
-export function TurnReviewButton({ sessionId, messageId, roundId, pending, hasSnapshot, rows, onUpdated, onAsk }: {
+export function TurnReviewButton({ sessionId, messageId, roundId, pending, hasSnapshot, auditFiles, cwd, rows, onUpdated, onAsk }: {
   sessionId: string;
   messageId: string;
   roundId?: string;
   pending: boolean;
   hasSnapshot: boolean;
+  auditFiles?: boolean;
+  cwd?: string;
   rows: VerificationRow[];
   onUpdated: () => void;
   onAsk?: (text: string) => Promise<boolean>;
@@ -590,7 +593,7 @@ export function TurnReviewButton({ sessionId, messageId, roundId, pending, hasSn
   const trackWorkspace = rows.some(row => row.workspace_version && row.workspace_version !== 'unstable');
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || (auditFiles && !hasSnapshot)) return;
     const controller = new AbortController();
     void getJson<ReviewData>(roundUrl, controller.signal).then(result => {
       if (controller.signal.aborted) return;
@@ -603,7 +606,7 @@ export function TurnReviewButton({ sessionId, messageId, roundId, pending, hasSn
       });
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [open, roundUrl, pending]);
+  }, [open, roundUrl, pending, auditFiles, hasSnapshot]);
 
   useEffect(() => {
     if (!open || !fileUrl) return;
@@ -682,8 +685,12 @@ export function TurnReviewButton({ sessionId, messageId, roundId, pending, hasSn
   }
 
   const status = fileStatuses.find(value => value === (round?.files.status ?? 'history'));
-  const title = t(hasSnapshot ? 'chat.review.title' : 'chat.review.verificationOnly');
+  const title = t(hasSnapshot ? 'chat.review.title' : auditFiles ? 'chat.audit.title' : 'chat.review.verificationOnly');
   const summary = <VerificationSummary checks={rows} versions={versions} onDetails={openDetails} detailsOpen={inspection?.kind === 'verification'} />;
+  const standaloneSummary = !files.length && rows.length > 0 && <div className="turn-review-summary-only">
+    {summary}
+    {inspection && <ReviewEvidencePanel detail={inspection} versions={versions} onClose={closeDetails} />}
+  </div>;
   function openReview(id?: string) {
     setFileId(id ?? '');
     setDetail(undefined);
@@ -691,12 +698,16 @@ export function TurnReviewButton({ sessionId, messageId, roundId, pending, hasSn
     setPosition(id ? savedPositions.current.get(id) ?? 'first' : 'formula');
     setFailed(false); setFileFailed(false); setVersions(undefined); setOpen(true);
   }
-  const trigger = <button type="button" className="tc-verify-bar w-fit" data-turn-review={messageId}
-    onClick={() => openReview(fileId)}><GitCompareArrows size={14} aria-hidden="true" />
-    <span className="tc-verify-title">{title}</span></button>;
+  const trigger = <button type="button" className="tc-act-btn" data-round-audit={messageId}
+    title={title} aria-label={title} aria-haspopup="dialog" onClick={() => openReview(fileId)}>
+    <ClipboardCheck size={16} aria-hidden="true" />
+  </button>;
   return <>
     {roundId ? <TurnEdits key={roundId} url={path + '/edits/' + encodeURIComponent(roundId)}
-      messageId={messageId} pending={pending} revision={workspaceRevision} fallback={trigger}
+      messageId={messageId} pending={pending} revision={workspaceRevision}
+      fallback={<button type="button" className="tc-verify-bar w-fit" data-turn-review={messageId}
+        onClick={() => openReview(fileId)}><GitCompareArrows size={14} aria-hidden="true" />
+        <span className="tc-verify-title">{t('chat.edits.review')}</span></button>}
       onOpen={openReview} onUpdated={onUpdated} /> : trigger}
     {open && <FeatureDialog title={title} closeOnEscape={!inspection} onClose={() => {
       closeDetails(); setOpen(false); setCitation(undefined); setLogsVisited(false);
@@ -740,10 +751,9 @@ export function TurnReviewButton({ sessionId, messageId, roundId, pending, hasSn
           onDetails={openDetails} inspection={inspection} versions={versions} onCloseDetails={closeDetails}
           expanded={expanded} layout={layout} onLayout={setLayoutPreference} />}
         {onAsk && citation && <ReviewFollowUp citation={citation} busy={pending} onSend={onAsk} onClose={() => setCitation(undefined)} />}
-        {!files.length && rows.length > 0 && <div className="turn-review-summary-only">{summary}
-          {inspection && <ReviewEvidencePanel detail={inspection} versions={versions} onClose={closeDetails} />}
-        </div>}
-        {round && (files.length > 0 || rows.length > 0) && <details className="turn-review-logs"
+        {auditFiles ? <RoundAudit sessionId={sessionId} messageId={messageId} cwd={cwd} rows={rows}
+          onUpdated={onUpdated} resultDetails={standaloneSummary} /> : standaloneSummary}
+        {!auditFiles && round && (files.length > 0 || rows.length > 0) && <details className="turn-review-logs"
           onToggle={event => { if (event.currentTarget.open) setLogsVisited(true); }}>
           <summary><ChevronDown size={15} aria-hidden="true" /> {t(rows.length ? 'chat.review.logs' : 'chat.verify.run')}</summary>
           {logsVisited && <VerifyPanel sessionId={sessionId} messageId={messageId} cwd={round.files.root ?? undefined}

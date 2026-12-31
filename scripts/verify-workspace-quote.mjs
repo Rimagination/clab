@@ -20,7 +20,7 @@ const selected = workspaceQuote('selection', 'API_KEY=not-for-chat\nAuthorizatio
   'Cookie: id=private\nfoo --password "private"\n{"access_token":"private"}\nnext\r\n/run a', true);
 assert.doesNotMatch(selected, /not-for-chat|do-not-send|private/);
 assert.match(selected, /> next\n> \/run a$/);
-assert.equal(workspaceQuote('selection', '-----BEGIN PRIVATE KEY-----\nprivate', false), undefined);
+assert.equal(workspaceQuote('selection', '-----BEGIN PRIVATE KEY-----\nprivate', false), undefined); // secret-scan:ignore Header-only redaction fixture, no key material.
 assert.match(workspaceQuote('selection', 'a'.repeat(8200), true), /first 8,000 characters/);
 assert.deepEqual(lastTerminalError(['Error: old', 'ok', 'TypeError: failed', '  at main', 'next command']), {start:2,end:3});
 assert.deepEqual(lastTerminalError(['src/view.ts(8,2): error TS1234: wrong', 'done']), {start:0,end:0});

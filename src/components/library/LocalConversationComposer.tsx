@@ -113,8 +113,10 @@ export function LocalConversationComposer({ choice, agents, hidden, restore, sel
   const noHandoff = plan.nativeOnly && !native;
   const originalMode = plan.nativePermission;
   const occupied = !!(plan.active || plan.busy);
-  const canMatch = !native && !occupied && action === 'chat' && originalMode &&
+  const canMatch = !occupied && action === 'chat' && originalMode &&
     usesOriginalThread(plan, agentId, cwd, originalMode) && !blocksPermissionMode(originalMode, agent?.permissionSupport);
+  const blocked = needsDirectory || action !== 'chat' || noHandoff || (native && occupied);
+  const needsAction = blocked || !!plan.active || (native && plan.antigravityDesktop);
   const notice = native && plan.busy === 'recent' && !plan.active
     ? (en ? 'Recent activity detected. Checking again shortly.' : '原会话近期有写入，稍后自动复查。')
     : native && plan.busy && !plan.active ? (en ? 'This thread is in use. Wait for it to finish.' : '原会话正在处理中，结束后可续接。')
@@ -125,6 +127,7 @@ export function LocalConversationComposer({ choice, agents, hidden, restore, sel
     : action === 'install' ? (en ? 'Install ' + agent.name + ' to resume. Your history and draft will be kept.'
       : '已找到历史记录。续接需要安装 ' + agent.name + '，记录和草稿会保留。')
     : action !== 'chat' ? (en ? 'Connect this agent to continue.' : '连接原助手后可继续。')
+    : noHandoff && canMatch ? (en ? 'To continue, select the permission marked Original.' : '请在权限菜单中选择标有「原会话」的权限后继续。')
     : noHandoff ? (en ? 'No transcript available. Check the original agent and workspace.' : '没有可交接的历史正文，请核对原助手、工作目录和连接状态。')
     : native && plan.nativeOnly
       ? (en ? 'The original thread will be checked before sending. Earlier messages remain in the original client.'
@@ -141,7 +144,7 @@ export function LocalConversationComposer({ choice, agents, hidden, restore, sel
     : plan.problem === 'directory' || (plan.native || plan.needsCheck) && cwd !== plan.cwd
       ? (en ? 'Different workspace. Continue with a redacted summary.' : '工作目录与原会话不同，将用脱敏摘要交接。')
     : plan.native && plan.nativePermission && cwd === plan.cwd
-      ? (en ? 'Different permissions. Continue with a redacted summary.' : '权限与原会话不同，将用脱敏摘要续聊')
+      ? (en ? 'With these permissions, the new chat uses a redacted summary.' : '当前权限下，将用脱敏摘要续聊。')
       : (en ? 'Start a new thread with a redacted summary' : '无法直接续接，将用脱敏摘要开启新会话');
   const session: Session = {
     id: draftId, title: '', agentId, kind: 'direct', cwd: cwd || undefined,
@@ -150,7 +153,7 @@ export function LocalConversationComposer({ choice, agents, hidden, restore, sel
   };
 
   async function submit(message: string) {
-    if (submitting.current || unsupported || action !== 'chat' || needsDirectory || noHandoff || (native && occupied)) return;
+    if (submitting.current || unsupported || blocked) return;
     submitting.current = true;
     setBusy(true);
     try {
@@ -189,15 +192,9 @@ export function LocalConversationComposer({ choice, agents, hidden, restore, sel
   }
 
   return <div data-local-composer data-chat-composer className="relative z-10 shrink-0">
-    <div className="px-4 pt-2">
+    {needsAction && <div className="px-4 pt-2">
       <div className="tc-chat-column flex flex-wrap items-center gap-2 text-secondary text-[var(--td-text-color-secondary)]" role="status">
         <span className="min-w-0 break-words">{notice}</span>
-        {canMatch && originalMode && <button type="button" className="tc-btn-secondary" disabled={busy}
-          onClick={() => setPermission(originalMode)}>
-          {originalMode === 'bypassPermissions' ? (en ? 'Use original full access' : '切换到原权限（完全访问）')
-            : originalMode === 'acceptEdits' ? (en ? 'Use original edit access' : '切换到原权限（允许编辑）')
-            : (en ? 'Use original read-only access' : '切换到原权限（只读）')}
-        </button>}
         {plan.active && <NativeFollowup item={plan.active} />}
         {hidden && <button type="button" className="tc-btn-secondary" disabled={busy}
           onClick={() => void restore(agentId)}>{en ? 'Restore agent' : '恢复助手'}</button>}
@@ -207,12 +204,13 @@ export function LocalConversationComposer({ choice, agents, hidden, restore, sel
             : action === 'login' ? (en ? 'Sign in' : '去登录') : (en ? 'Check connection' : '检查连接')}
         </button>}
       </div>
-    </div>
-    <ChatInput {...models} session={session} draftExtras={extras} inputValue={text}
+    </div>}
+    <ChatInput {...models} session={session} draftExtras={extras} inputValue={text} statusHost={null}
       onChange={value => { if (!submitting.current) { setText(value); writeDraftItem(draftPrefix + draftId, value); } }}
       permissionSupport={agent?.permissionSupport} permissionMode={permission} onPermissionModeChange={setPermission}
+      continuation={!needsAction || canMatch ? { description: notice, originalMode: canMatch ? originalMode : undefined } : undefined}
       reasoningEffort={effort} onReasoningEffortChange={setEffort}
-      isLoading={false} onStop={() => {}} sendBlocked={busy || unsupported || noHandoff || needsDirectory || action !== 'chat' || (native && occupied)}
+      isLoading={false} onStop={() => {}} sendBlocked={busy || unsupported || blocked}
       agentControls={<NewChatControls agents={agents} agentId={agentId} existing disabled={busy}
         onSelectAgent={id => { if (id !== agentId) { setEffort(''); setPermission(initialPermission(id)); select(id); } }} />}
       onSend={message => { void submit(message); return false; }} />

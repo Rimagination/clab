@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight, CornerDownRight, Lightbulb, Radar, RotateCw } from 'lucide-react';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
-import { retryableTask, type AssistantTask, type AssistantTaskAction, type AssistantTaskSnapshot } from '../../shared/assistant-tasks';
+import { CalendarDays, ChevronDown, ChevronRight, CornerDownRight, Lightbulb, Radar, RotateCw } from 'lucide-react';
+import { ASSISTANT_SESSION_ID, isAssistantChat } from '../../shared/assistant-session';
+import { assistantTaskGroup, retryableTask, type AssistantTask, type AssistantTaskAction, type AssistantTaskSnapshot } from '../../shared/assistant-tasks';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
 import { useOverflowY } from '../hooks/useOverflowY';
@@ -11,8 +11,9 @@ import { AgentAvatar } from './AgentAvatar';
 import { CompactButton } from './CompactButton';
 import { EnumSelect } from './EnumSelect';
 import { FeatureDialog } from './FeatureDialog';
+import { AssistantDayPanel, useAssistantDay } from './AssistantDay';
 import { PersonalFollowups } from './PersonalFollowups';
-import { DiscussionPreference, LearningPanel, useAssistantLearning, useSeenOffer } from './AssistantLearning';
+import { DiscussionPreference, LearningPanel, PlanSuggestion, useAssistantLearning, useSeenOffer } from './AssistantLearning';
 import type { Message } from '../types';
 import { AssistantRouting } from './AssistantRouting';
 import { ForwardList, useConversationForwards } from './ConversationForwardLinks';
@@ -49,8 +50,9 @@ function useAssistantToolbar(events: Set<string>) {
   return { expanded, toggle, fold, manual, folded };
 }
 
-export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary, onRefresh, openRequest, onDraft, messages, refreshMessages,
+export function AssistantTaskTree({ sessionId = ASSISTANT_SESSION_ID, onOpenSession, upsertGroupMessage, onLibrary, onRefresh, openRequest, onDraft, messages, refreshMessages,
   renderHeader, inbox, onInbox }: {
+  sessionId?: string;
   renderHeader: (toggle: ReactNode) => ReactNode;
   inbox: AssistantInbox;
   onInbox: () => void;
@@ -58,17 +60,17 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
   onLibrary: (key: string) => void;
   onOpenSession: (id: string, message?: string) => void;
   upsertGroupMessage: TeamMessageUpdate;
-  onDraft: (text: string) => void;
+  onDraft: (text: string, session?: string) => void;
   messages: Message[];
   onRefresh: () => Promise<unknown>;
   openRequest?: number;
 }) {
   const en = useTranslation().locale === 'en';
-  const forwards = useConversationForwards(ASSISTANT_SESSION_ID, refreshMessages);
+  const forwards = useConversationForwards(sessionId, refreshMessages);
   const pastForwards = forwards.filter(link => link.status !== 'running');
   const [snapshot, setSnapshot] = useState<AssistantTaskSnapshot>({ tasks: [], agents: [] });
   const [open, setOpen] = useState(false);
-  const [section, setSection] = useState<'tasks' | 'learning' | 'review'>('tasks');
+  const [section, setSection] = useState<'day' | 'tasks' | 'learning' | 'review'>('tasks');
   const scroll = useOverflowY<HTMLDivElement>();
   useEffect(() => { if (scroll.el) scroll.el.scrollTop = 0; }, [section, scroll.el]);
   const [busy, setBusy] = useState(false);
@@ -92,7 +94,8 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
       if (!request.signal.aborted) { setSnapshot(value); setOffline(false); }
     } catch { if (!request.signal.aborted) setOffline(true); }
   }, []);
-  const { tasks, agents } = snapshot;
+  const { agents } = snapshot;
+  const tasks = assistantTaskGroup(snapshot.tasks,sessionId);
   const active = tasks.filter(item => item.status === 'running');
   const paused = tasks.filter(item => item.status === 'paused');
   const stoppable = [...active, ...paused];
@@ -124,13 +127,19 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
   };
   const close = () => { setOpen(false); setSection('tasks'); setEditor(undefined); setStopTargets(undefined); setError(''); };
   const [discussion, setDiscussion] = useState<{ id: string; label: string; after?: string }>();
-  const learning = useAssistantLearning(open, messages.length, text => { close(); onDraft(text); });
-  const offer = learning.view?.offer;
-  const { pending, events } = assistantAttention(inbox, tasks);
-  if (offer) events.add('offer:' + offer.id);
+  const learning = useAssistantLearning(open, messages.length, (text, session) => { close(); onDraft(text, session); });
+  const offer = sessionId === ASSISTANT_SESSION_ID ? learning.view?.offer : undefined;
+  const plan = !learning.failed && (sessionId === ASSISTANT_SESSION_ID || learning.view?.plan?.sessionId === sessionId) && learning.view?.plan;
+  const suggestion = plan || offer;
+  const { pending, events } = assistantAttention(inbox, tasks,sessionId);
+  const daily = useAssistantDay(sessionId === ASSISTANT_SESSION_ID || section === 'day', open && section === 'day');
+  const dayPreview = sessionId === ASSISTANT_SESSION_ID && daily.fresh && !suggestion;
+  if (dayPreview && daily.updated) events.add('day:' + daily.updated);
+  const openDay = () => { setSection('day'); setOpen(true); };
+  if (suggestion) events.add('offer:' + suggestion.id);
   const { expanded, toggle, fold, manual, folded } = useAssistantToolbar(events);
-  const showOffer = offer && (manual || !folded.has('offer:' + offer.id));
-  useSeenOffer(expanded && showOffer ? offer?.id : undefined);
+  const showOffer = suggestion && (manual || !folded.has('offer:' + suggestion.id));
+  useSeenOffer(expanded && showOffer ? suggestion?.id : undefined);
   const go = (task: AssistantTask) => { close(); onOpenSession(task.id); };
   const send = async (action: AssistantTaskAction, items: AssistantTask[], value?: string) => {
     if (sending.current) return;
@@ -161,9 +170,9 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
     }
   };
   const heading = en ? 'Follow-ups and tasks' : '跟进与任务';
-  const count = snapshot.personalCount ?? 0;
-  const sections = en ? { tasks: 'Tasks', learning: 'Learning', review: 'Review settings' }
-    : { tasks: '跟进任务', learning: '主动学习', review: '复盘设置' };
+  const count = sessionId === ASSISTANT_SESSION_ID ? snapshot.personalCount ?? 0 : 0;
+  const sections = en ? { day:'Daily brief', tasks: 'Tasks', learning: 'Learning', review: 'Review settings' }
+    : { day:'今日简报', tasks: '跟进任务', learning: '主动学习', review: '复盘设置' };
   const summary = offline ? (en ? 'Could not refresh tasks' : '任务刷新失败') : [
     count && (en ? `${count} follow-ups` : `${count} 项跟进`),
     active.length && (en ? `${active.length} running` : `${active.length} 项执行中`),
@@ -176,9 +185,10 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
   const reassign = en ? 'Reassign' : '改派';
   const children = new Map<string, AssistantTask[]>();
   for (const task of tasks) {
-    const siblings = children.get(task.parentId) ?? [];
+    const parent = isAssistantChat(task.parentId) ? ASSISTANT_SESSION_ID : task.parentId;
+    const siblings = children.get(parent) ?? [];
     siblings.push(task);
-    children.set(task.parentId, siblings);
+    children.set(parent, siblings);
   }
   function branch(parent: string, depth: number) {
     const entries = children.get(parent);
@@ -250,7 +260,7 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
       <Radar size={16} strokeWidth={1.75} aria-hidden="true" />
       <span>{en ? 'Follow-ups' : '跟进'}</span>
       <ChevronDown size={13} aria-hidden="true" />
-      {!expanded && events.size > 0 && <i aria-hidden="true" />}
+      {!expanded && (events.size > 0 || dayPreview) && <i aria-hidden="true" />}
     </button>)}
     <section id="assistant-toolbar" hidden={!expanded} className="shrink-0 px-4 pt-1 pb-2" data-assistant-tree aria-label={heading}>
     <div className="tc-chat-column assistant-toolbar">
@@ -263,8 +273,9 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
         {pending.length > 0 ? <button type="button" className="assistant-task-counts assistant-inbox text-secondary" onClick={onInbox}>
           {en ? 'Needs you' : '需要我'} ({pending.length})<ChevronRight size={13} aria-hidden="true" />
         </button> : summary && <span className="assistant-task-counts text-caption tabular-nums">{summary}</span>}
-        <ForwardList sessionId={ASSISTANT_SESSION_ID} links={forwards.filter(link => link.status === 'running')}
+        <ForwardList sessionId={sessionId} links={forwards.filter(link => link.status === 'running')}
           openSession={onOpenSession} />
+        <CompactButton variant="text" onClick={openDay} data-open-day>{sections.day}</CompactButton>
         <div className="assistant-actions">
           <AssistantTeamLaunch onOpenSession={onOpenSession} onMessage={upsertGroupMessage} />
           <CompactButton variant="text" onClick={() => runQuickAction('task-board')}>
@@ -276,7 +287,13 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
           </CompactButton>
         </div>
       </div>
-      {offer && <button type="button" className="assistant-suggestion" data-learning-preview hidden={!showOffer}
+      {dayPreview && <button type="button" className="assistant-suggestion" data-day-preview onClick={openDay}>
+        <CalendarDays className="shrink-0" size={16} aria-hidden="true"/>
+        <span className="assistant-suggestion-text">{daily.preview}</span>
+        <span className="assistant-review">{en ? 'Open brief' : '看简报'}<ChevronRight size={14} aria-hidden="true"/></span>
+      </button>}
+      {plan && showOffer && <PlanSuggestion key={plan.id} plan={plan} learning={learning} onOpen={onOpenSession} />}
+      {!plan && offer && <button type="button" className="assistant-suggestion" data-learning-preview hidden={!showOffer}
         title={offer.label} onClick={() => { setSection('learning'); setOpen(true); }}>
         <span className="assistant-bulb"><Lightbulb size={15} aria-hidden="true" /></span>
         <span className="assistant-suggestion-text">{offer.label}</span>
@@ -286,12 +303,12 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
     </section>
     {discussion && <DiscussionPreference key={messages.at(-1)?.id} learning={learning} messages={messages}
       discussion={discussion} onClose={() => setDiscussion(undefined)} />}
-    {open && <FeatureDialog title={heading} width={740} height={620} anchor="data-assistant-tree-dialog"
+    {open && <FeatureDialog title={heading} width={section === 'day' ? 600 : 740} height={section === 'day' ? undefined : 620} anchor="data-assistant-tree-dialog"
       onClose={close} actions={<button type="button" className="tc-icon-btn size-8" disabled={learning.busy}
-        onClick={() => { void refresh(); learning.reload(); }}
+        onClick={() => { void refresh(); learning.reload(); daily.refresh(); }}
         aria-label={en ? 'Refresh' : '刷新'} title={en ? 'Refresh' : '刷新'}><RotateCw size={16} /></button>}>
       <div className="assistant-sections" role="group" aria-label={heading}>
-        {(['tasks', 'learning', 'review'] as const).map(id =>
+        {(['day','tasks', 'learning', 'review'] as const).map(id =>
           <button type="button" key={id} data-assistant-section={id} aria-pressed={section === id}
             onClick={() => setSection(id)}>
             {id === 'learning' && offer && <Lightbulb size={14} aria-hidden="true" />}
@@ -299,7 +316,9 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
           </button>)}
       </div>
       <div className="clab-feature-body tc-scroll-fade flex-1" ref={scroll.ref} data-fade={scroll.overflowing ? '1' : undefined}>
-        <div hidden={section === 'tasks'}>
+        {section === 'day' && <AssistantDayPanel day={daily} onOpen={(id,message) => { close(); onOpenSession(id,message); }}
+          onDraft={text => { close(); onDraft(text, ASSISTANT_SESSION_ID); }} />}
+        <div hidden={section === 'tasks' || section === 'day'}>
         <LearningPanel learning={learning} settings={section === 'review'} onOpen={(id, message) => { close(); onOpenSession(id, message); }}
           onDiscuss={(item, prompt) => {
             setDiscussion({ id: item.id, label: item.label, after: messages.at(-1)?.id });
@@ -312,9 +331,9 @@ export function AssistantTaskTree({ onOpenSession, upsertGroupMessage, onLibrary
         </div>
         <div hidden={section !== 'tasks'}>
         {summary && !offline && <p className="mb-2 text-secondary text-[var(--td-text-color-secondary)]">{summary}</p>}
-        <PersonalFollowups onChange={refresh} onOpen={id => { close(); onOpenSession(id); }} />
+        <PersonalFollowups controller={sessionId} onChange={async () => { daily.refresh(); await refresh(); }} onOpen={id => { close(); onOpenSession(id); }} />
         {pastForwards.length > 0 && <SettingDisclosure label={en ? 'Forwarding history' : '转发记录'} data-forward-history>
-          <ForwardList history sessionId={ASSISTANT_SESSION_ID} links={pastForwards}
+          <ForwardList history sessionId={sessionId} links={pastForwards}
             openSession={(id, message) => { close(); onOpenSession(id, message); }} />
         </SettingDisclosure>}
         <h3 className="py-2 text-body font-medium">{en ? 'Delegated tasks' : '委派任务'}</h3>

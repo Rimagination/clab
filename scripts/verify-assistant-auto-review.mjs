@@ -7,8 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ASSISTANT_SESSION_ID as owner } from '../shared/assistant-session.ts';
-import { CLAB_CONTROL_BASE_PATH, CLAB_CONTROL_TOKEN_ENV, CLAB_CONTROL_TOKEN_HEADER } from '../shared/assistant-control.ts';
+import { ASSISTANT_SESSION_ID as owner, isAssistantChat } from '../shared/assistant-session.ts';
+import { CLAB_CONTROL_BASE_PATH, CLAB_CONTROL_TOKEN_ENV, CLAB_CONTROL_TOKEN_HEADER, CLAB_CALLER_SESSION_HEADER } from '../shared/assistant-control.ts';
 import { CLAB_LOCAL_TOKEN_ENV, CLAB_TOKEN_HEADER } from '../shared/harness-protocol.ts';
 
 // 子进程沿用同一个数据目录，模拟重启。
@@ -46,10 +46,10 @@ let onOwner = async () => '好的。';
 const holds = new Map();
 registry.stream = async function* (agentId, ctx) {
   // Earlier notices are part of the history, so look at the message being answered.
-  const review = ctx.sessionId === owner &&
-    getMessagesBySession(owner).findLast(m => m.role === 'user').content.startsWith('【Clab 系统通知】');
+  const review = isAssistantChat(ctx.sessionId) &&
+    getMessagesBySession(ctx.sessionId).findLast(m => m.role === 'user').content.startsWith('【Clab 系统通知】');
   calls.push({ agentId, session: ctx.sessionId, prompt: ctx.prompt, review, tools: ctx.clabTools });
-  if (ctx.sessionId === owner) {
+  if (isAssistantChat(ctx.sessionId)) {
     const text = await onOwner(ctx.prompt, review);
     if (text === null) { yield { type: 'error', message: 'fixture failure' }; return; }
     yield { type: 'text', content: text };
@@ -74,7 +74,9 @@ setAssistantControlHost(server.address().port, '127.0.0.1');
 const base = 'http://127.0.0.1:' + server.address().port;
 const headers = { 'Content-Type': 'application/json', [CLAB_TOKEN_HEADER]: process.env[CLAB_LOCAL_TOKEN_ENV] };
 async function request(path, body, { method = body ? 'POST' : 'GET', control = false, expected = 200 } = {}) {
-  const extra = control ? { [CLAB_CONTROL_TOKEN_HEADER]: clabMcpServerSpec().secretEnv[CLAB_CONTROL_TOKEN_ENV] } : {};
+  const controller = typeof control === 'string' ? control : undefined;
+  const extra = control ? { [CLAB_CONTROL_TOKEN_HEADER]: clabMcpServerSpec(controller).secretEnv[CLAB_CONTROL_TOKEN_ENV],
+    ...(controller && { [CLAB_CALLER_SESSION_HEADER]: controller }) } : {};
   const response = await fetch(base + path, { method, headers: { ...headers, ...extra }, body: body && JSON.stringify(body),
     signal: AbortSignal.timeout(20000) });
   const text = await response.text();
@@ -326,6 +328,22 @@ try {
   await idle();
   assert.equal(reviews(), start + 4, 'a new user message starts a new budget');
   console.log('PASS three reviews per user message, then summaries');
+
+  // A topic must receive its own background review without leaking into the daily conversation.
+  const topic = (await request('/api/assistant/topics', { title: '专题验收' })).session.id;
+  const countBeforeTopic = getMessagesBySession(owner).length;
+  onOwner = async (_prompt, review) => {
+    if (review) return '专题已核对。';
+    task = (await request(CLAB_CONTROL_BASE_PATH + '/sessions', { agentId: 'claude', title: '专题任务', message: '专题任务' }, { control: topic })).session.id;
+    return '已交办。';
+  };
+  await request('/api/chat', { sessionId: topic, agentId: 'codex', message: '安排专题工作', permissionMode: 'default' });
+  await ended(task);
+  await idle(14);
+  assert.equal(calls.filter(c => c.review && c.session === topic).length, 1);
+  assert.equal(getMessagesBySession(topic).filter(m => m.content === '专题已核对。').length, 1);
+  assert.equal(getMessagesBySession(owner).length, countBeforeTopic);
+  console.log('PASS topic reviews stay in their originating conversation');
 
   // 重启后补做，验收途中退出不重复
   [task] = await assign('重启前完成');

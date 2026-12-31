@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { MessagePlugin } from 'tdesign-react';
+import { isAssistantChat } from '../../shared/assistant-session';
 import { v4 as uuidv4 } from 'uuid';
 import { Message, type MessageDelivery, PermissionMode, Session, CustomAgent, ImageBlock } from '../types';
 // A132：答复口与待授权队列都收到全局 store 里，这里只负责把流事件喂进去。
@@ -991,11 +992,11 @@ export function useChat(options: UseChatOptions) {
               effective: decision.effective,
               requested: decision.requested,
             });
-            if (decision.effective) {
-              MessagePlugin.info(`模型已按 Agent 的实际配置生效：${decision.effective}`);
-            } else {
-              MessagePlugin.info('这个 Agent 本轮由自己决定模型，输入框里的名称不生效');
-            }
+            const notice = decision.effective ? `模型已按 Agent 的实际配置生效：${decision.effective}`
+              : '这个 Agent 本轮由自己决定模型，输入框里的名称不生效';
+            MessagePlugin.info(isAssistantChat(realSessionId)
+              ? { content:notice, placement:'bottom', style:{ pointerEvents:'none' } }
+              : notice);
           }
         }
 
@@ -1313,11 +1314,10 @@ export function useChat(options: UseChatOptions) {
         if (!imageMode && !newChatOptions?.keepComposerDraft && !watching && !turn.stopped &&
             (errorText || blocks.some(block => block.type === 'error')) && !textOfBlocks(blocks).trim()) {
           const owner = reportedAcceptance ? realSessionId : draftOwner;
-          // Keep the composer open for the user's next thought or the optional
-          // contextual suggestion. Re-sending a CLI usage error cannot fix the flags.
-          const commandHelp = blocks.some(b => b.type === 'error' &&
-            /OpenCode 返回了命令帮助|未检测到 OpenCode 的 --auto/.test(b.message));
-          if (reportedAcceptance && !canOfferNextPrompt && !commandHelp && owner && (composerCleared || regen?.retryFailed || !sentDraft) &&
+          // CLI help and native model refusals don't require editing the prompt.
+          const failure = chatFailureOf({ ...assistantMessage, error: errorText }, blocks);
+          const leaveEmpty = failure?.native || failure?.kind === 'cli-usage' || failure?.reason.includes('未检测到 OpenCode 的 --auto');
+          if (reportedAcceptance && !canOfferNextPrompt && !leaveEmpty && owner && (composerCleared || regen?.retryFailed || !sentDraft) &&
               !readDraft(owner) && !hasFiles(owner) && !readTurnDraft(owner)) {
             const userId = regen ? lastTurn(currentSession?.messages ?? [])?.prompt.id : tempUserMessageId;
             if (userId) {

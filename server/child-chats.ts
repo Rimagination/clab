@@ -90,10 +90,9 @@ function list(detailId?:string) {
   const replies = groupedOutputs();
   for (const t of groups) {
     const versions = replies.get(t.id) ?? [];
-    // Legacy debate turns remain addressable. Hide only unpinned, unmodified
-    // auto-generated speeches in the sidebar, never a correction or an assignment.
-    if (!detailId && !pins.has(t.id) && versions.length === 1 && versions[0].discussionSpeech &&
-        /^discussion-(open|question|answer)-\d+$/.test(t.task)) continue;
+    // Keep old links, pins, named tasks, revisions and adopted results accessible.
+    if (!detailId && !pins.has(t.id) && versions.length === 1 && versions[0].automaticStep &&
+        /^(?:discussion-(?:open|question|answer)|(?:locked-)?turn)-\d+$/.test(t.task)) continue;
     const node = groupNode(t,families.get(t.origin)!,busy(t.session),versions);
     node.pinned = pins.has(t.id);
     nodes.set(t.id,node);

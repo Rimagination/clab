@@ -21,6 +21,10 @@ const assistantTurns = [];
 const appendix = Promise.withResolvers();
 const id = 'pause-fixture';
 const acpId = 'pause-acp-fixture';
+const acceptanceId = 'file-acceptance-fixture';
+const refusalId = 'opencode-refusal';
+const filePrompts = [];
+let deliveryCount = 0;
 const queueId = 'followups-fixture';
 const watchId = 'watch-fixture';
 const renderId = 'render-progress-fixture';
@@ -32,7 +36,7 @@ const groupId = 'group-followups-fixture';
 const cwd = join(process.env.CLAB_DATA_DIR, 'project');
 await mkdir(cwd);
 const date = new Date().toISOString();
-for (const sessionId of [id, acpId, queueId, watchId, renderId]) {
+for (const sessionId of [id, acpId, queueId, watchId, renderId, acceptanceId]) {
   db.createSession({ id: sessionId, title: `暂停联测 ${sessionId}`, agent_id: 'antigravity', model: 'gemini-4-neon',
     sdk_session_id: null, kind: 'direct', agent_ids: null, orchestration: null, cwd,
     reasoning_effort: null, scenario_id: null, system_prompt: null, created_at: date, updated_at: date });
@@ -61,6 +65,21 @@ registry.prewarm = () => {};
 registry.probeAll = async () => agents;
 registry.needsProbe = () => false;
 registry.stream = async function* (agentId, context) {
+  if (context.sessionId === refusalId) {
+    if (context.prompt.includes('保留已有结果')) yield { type: 'text', content: '已完成第一步。' };
+    yield { type: 'error', providerCode: 'provider.free-limit', httpStatus: 429, message: 'Usage limit reached.' };
+    yield { type: 'done', durationMs: 4200 };
+    return;
+  }
+  if (context.sessionId === acceptanceId) {
+    filePrompts.push(context.prompt);
+    deliveryCount++;
+    if (deliveryCount === 2) await writeFile(join(cwd, 'wrong.txt'), 'confirmed');
+    if (deliveryCount === 3) await writeFile(join(cwd, 'receipt.txt'), 'confirmed');
+    yield { type: 'text', content: '文件已改好。' };
+    yield { type: 'done' };
+    return;
+  }
   if (context.sessionId === assistantId) {
     const turn = assistantTurns.push(context);
     yield { type: 'init', resumeToken: context.resumeToken || 'assistant-' + turn };
@@ -177,10 +196,22 @@ registry.stream = async function* (agentId, context) {
   } else if (index === 2) {
     yield { type: 'error', message: '联测：Agent 暂时不可用' };
   } else if (index === 3) {
+    yield { type: 'tool', id: 'read', name: 'Bash', input: { command: 'type progress.txt' } };
+    yield { type: 'tool_result', toolId: 'read', isError: true, content: 'registered Core process has no package identity' };
+    yield { type: 'text', content: '未能读取进度文件。' };
+    yield { type: 'done' };
+  } else if (index === 4) {
+    yield { type: 'text', content: '任务未完成。还缺字幕原稿。' };
+    yield { type: 'done' };
+  } else if (index === 5) {
     yield { type: 'text', content: '正在制作可编辑字幕。' };
     if (!context.signal.aborted) await once(context.signal, 'abort');
     call.aborted = context.signal.aborted;
   } else {
+    yield { type: 'tool', id: 'first', name: 'Read', input: {} };
+    yield { type: 'tool_result', toolId: 'first', isError: true, content: 'temporary failure' };
+    yield { type: 'tool', id: 'retry', name: 'Read', input: {} };
+    yield { type: 'tool_result', toolId: 'retry', content: 'ok' };
     yield { type: 'text', content: '动画与可编辑字幕已完成。' };
     yield { type: 'done' };
   }
@@ -413,9 +444,21 @@ try {
   assert.equal(calls[1].aborted, true);
   assert.equal(calls[2].token, null);
   for (const value of [task, partials[1], guidance]) assert.ok(calls[2].prompt.includes(value));
+  const checkpoint = db.getSession(id);
+  for (const report of ['未能读取进度文件。', '任务未完成。还缺字幕原稿。']) {
+    await resume.click();
+    await replies.getByText(report, { exact: true }).waitFor();
+    await resume.waitFor();
+    assert.equal(db.getLatestSessionRun(id).status, 'failed');
+    assert.equal(db.getSession(id).paused_message_id, checkpoint.paused_message_id);
+    assert.equal(db.getSession(id).paused_reply_id, checkpoint.paused_reply_id);
+    for (const value of [task, partials[1], guidance, 'progress.txt']) assert.ok(calls.at(-1).prompt.includes(value));
+  }
+  await page.reload();
+  await resume.waitFor();
   await resume.click();
   await replies.getByText('正在制作可编辑字幕。', { exact: true }).waitFor();
-  assert.ok(calls[3].prompt.includes(guidance));
+  assert.ok(calls.at(-1).prompt.includes(guidance));
   console.log('Live steering without interrupting or resubmitting, retained across manual pause and failed resume');
 
   await pause.click();
@@ -425,9 +468,11 @@ try {
   await resume.click();
   await replies.getByText('动画与可编辑字幕已完成。', { exact: true }).waitFor();
   await pause.waitFor({ state: 'hidden' });
-  assert.deepEqual([calls[4].agentId, calls[4].model, calls[4].permission, calls[4].token],
+  const recovered = calls.at(-1);
+  assert.deepEqual([recovered.agentId, recovered.model, recovered.permission, recovered.token],
     ['codex', 'gpt-5.3-codex', 'default', null]);
-  assert.ok(calls[4].prompt.includes(guidance));
+  assert.ok(recovered.prompt.includes(guidance));
+  assert.equal(db.getLatestSessionRun(id).status, 'finished');
   assert.equal(db.getSession(id).paused_message_id, null);
   console.log('Changing only permission discarded the old native thread and preserved the task');
 
@@ -443,12 +488,12 @@ try {
   assert.equal(resumedAcp.status(), 200);
   await pause.click(); // No assistant output for this attempt.
   await resume.waitFor();
-  assert.equal(calls[6].token, null);
-  assert.ok(calls[6].prompt.includes('ACP 已保存场景草稿。'));
+  assert.equal(calls.at(-1).token, null);
+  assert.ok(calls.at(-1).prompt.includes('ACP 已保存场景草稿。'));
   await enter('继续');
   await replies.getByText('ACP 场景已接续完成。', { exact: true }).waitFor();
   await pause.waitFor({ state: 'hidden' });
-  assert.ok(calls[7].prompt.includes('继续整理原始场景。'));
+  assert.ok(calls.at(-1).prompt.includes('继续整理原始场景。'));
   assert.equal(db.getSession(acpId).paused_message_id, null);
   console.log('Antigravity resumed in place, including a pause before output arrived');
 
@@ -604,7 +649,9 @@ try {
   await page.locator('[data-skip-failure]').click();
   await editing.waitFor({ state: 'hidden' });
   assert.equal(await textarea.inputValue(), '保留我的新草稿');
-  await page.locator('[data-skipped-failure] button').click();
+  const restore = page.locator('button[data-skipped-failure]');
+  await restore.focus();
+  await restore.press('Enter');
   await textarea.fill('');
   await page.locator('[data-chat-failure-edit]').click();
   await editing.waitFor();
@@ -638,7 +685,7 @@ try {
   assert.equal(duplicate.status, 409);
   assert.equal(watchCalls, 1);
   releaseWatch.resolve();
-  await page.locator('[data-chat-failure] strong').filter({ hasText: '本轮已中断，3 项操作未回传结果' }).waitFor();
+  await page.locator('[data-chat-failure] strong').filter({ hasText: '有 3 项操作没有返回结果' }).waitFor();
   await page.locator('[data-run-watch]').waitFor({ state: 'hidden' });
   assert.equal(db.getLatestSessionRun(watchId).status, 'failed');
   assert.equal(watchCalls, 1);
@@ -672,18 +719,15 @@ try {
   await enter('保留可编辑的动画源文件');
   await guide.waitFor();
   await page.locator('[data-panel-header-actions] [data-live-tps]').waitFor();
-  await status.locator('[data-quota-hint]').waitFor();
+  await page.locator('[data-quota-sidebar]').getByText('80%', { exact: true }).waitFor();
   assert.equal(await page.locator('[data-chat-composer] :is([data-run-watch],[data-live-tps],[data-quota-hint])').count(), 0);
   for (const width of [1280, 820, 460]) {
     await page.setViewportSize({ width, height: 720 });
     await guide.click({ trial: true });
-    const header = await status.boundingBox();
-    const scroll = await page.locator('[data-chat-scroll]').boundingBox();
-    assert.ok(header.height <= 36 && header.y + header.height <= scroll.y + 1);
-    assert.ok(await status.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    assert.equal(await status.boundingBox(), null, 'Healthy quota must not reserve a row above messages');
     assert.equal(await status.locator('[data-run-watch]').count(), 0);
     assert.doesNotMatch(await status.innerText(), /工具进度|查看过程|等待 \d+ 项结果/);
-    assert.ok(await status.locator('[data-quota-hint]').isVisible());
+    assert.equal(await status.locator('[data-quota-hint]').count(), 0);
     assert.ok(await page.locator('[data-panel-header-actions] [data-live-tps]').isVisible());
     await live.click();
     await page.locator('[data-stream-status] [data-flow-steps]').filter({ hasText: 'python render.py' }).waitFor();
@@ -756,15 +800,67 @@ try {
   await failure.getByRole('alert').waitFor();
   await failure.getByRole('button', {name:'取消',exact:true}).click();
   await failure.locator('[data-skip-failure]').click();
-  await legacyRow.locator('[data-skipped-failure]').waitFor();
+  const restoreOnPrompt = page.locator('#msg-legacy-user [data-user-actions] [data-skipped-failure]');
+  await restoreOnPrompt.waitFor();
   await page.reload();
-  await legacyRow.locator('[data-skipped-failure]').waitFor();
-  assert.doesNotMatch(await legacyRow.innerText(), /重试|额度|--thinking/);
-  await page.locator('[data-conversation-item="opencode-usage"]').getByText('已跳过这轮').waitFor();
+  await restoreOnPrompt.waitFor();
+  assert.equal(await legacyRow.count(), 0, 'No empty assistant row after dismissing an error');
+  const sidebar = page.locator('[data-conversation-item="opencode-usage"]');
+  await sidebar.getByText('帮我检查项目设置。').waitFor();
+  assert.doesNotMatch(await sidebar.innerText(), /已跳过这轮|重试|额度|--thinking/);
   if (shots) await page.screenshot({path:join(shots, 'skipped.png'), animations:'disabled'});
   assert.equal(db.getMessagesBySession(legacyId).at(-1).content, usage);
   assert.equal(calls.length, count);
   console.log('PASS OpenCode usage, skip, drafts, reload and history');
+
+  // The old desktop client saved an exit summary, log location and unrelated advice.
+  db.createSession({ id: refusalId, title: '查看可用资源', agent_id: 'opencode', model: 'opencode/example',
+    kind: 'direct', cwd, created_at: date, updated_at: date });
+  const legacyError = 'OpenCode 退出码 1：\nCLI 未在 stderr 输出原因，最后一次结构化错误：\n' +
+    'This model is not available in your country\n可查看该 CLI 自己的日志：\nprivate-log-path\n怎么恢复：登录或等待免费额度重置。';
+  db.createMessage({ id: 'region-user', session_id: refusalId, role: 'user', content: '查看可用资源。', created_at: date });
+  db.createMessage({ id: 'region-error', session_id: refusalId, role: 'assistant', author_agent_id: 'opencode',
+    content: legacyError, created_at: date, blocks: JSON.stringify([{ id: 'exit', type: 'error', message: legacyError, errorKind: 'auth' }]) });
+  await page.goto(base + '/chat/' + refusalId);
+  const refusalRow = page.locator('[data-conversation-item="' + refusalId + '"]');
+  const region = '该模型在你所在的国家或地区不可用。';
+  const limit = '你已用完今天的免费消息。';
+  await refusalRow.getByText(region).waitFor();
+  await page.locator('[data-chat-failure="region"]').getByText(region).waitFor();
+  assert.equal(await refusalRow.locator('[data-status-dot], .activity-marker').count(), 0);
+  assert.equal(await page.locator('[data-chat-status], [data-chat-failure] button').count(), 0);
+  const submitRefusal = async text => {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/api/chat'), enter(text),
+    ]);
+    await response.finished();
+    await refusalRow.getByText(limit).waitFor();
+    assert.equal(db.getLatestSessionRun(refusalId).status, 'failed');
+    const inbox = await (await page.request.get(base + '/api/workbench/inbox')).json();
+    return inbox.items.some(row => row.sessionId === refusalId && row.kind === 'failed');
+  };
+  assert.equal(await submitRefusal('查看其他可用资源。'), false);
+  assert.equal(await textarea.inputValue(), '');
+  await page.goto(base + '/chat/' + legacyId);
+  await refusalRow.getByText(limit).waitFor();
+  assert.equal(await refusalRow.locator('[data-status-dot], .activity-marker').count(), 0);
+  await refusalRow.locator('[role="button"]').first().click();
+  await page.locator('[data-chat-failure="free-limit"]').waitFor();
+  for (const width of [1180, 390]) {
+    await page.setViewportSize({width, height: 680});
+    await page.reload();
+    const result = page.locator('[data-chat-failure="free-limit"]');
+    await result.getByText(limit).waitFor();
+    await result.hover();
+    assert.equal(await page.locator('[data-chat-status], [data-chat-failure] button, [data-chat-failure] pre').count(), 0);
+    assert.doesNotMatch(await page.locator('[data-chat-scroll]').innerText(), /private-log-path|登录|切换模型|未能完成回复|调用失败|退出码|请求受限|stderr/);
+    assert.equal(await result.evaluate(el => el.scrollWidth > el.clientWidth + 1), false);
+    if (shots) await page.screenshot({path:join(shots, 'opencode-' + width + '.png'), animations:'disabled'});
+  }
+  await page.setViewportSize({width:1180, height:680});
+  assert.equal(await submitRefusal('保留已有结果。'), true);
+  await replies.getByText('已完成第一步。').waitFor();
+  console.log('PASS OpenCode native refusals, narrow window, reload and partial work');
 
   await page.goto(`${base}/chat/${assistantId}`);
   await enter('整理助理测试稿');
@@ -802,6 +898,52 @@ try {
     ['整理助理测试稿', '保留脚注', '继续任务', '撰写第一份附录', '补全页码', '撰写第二份附录']);
   assert.equal(assistantTurns.length, 4);
   console.log('PASS assistant steering, reconnect, paused task after reload and explicit FIFO resume');
+
+  await page.goto(base + '/chat/' + acceptanceId);
+  await replies.getByText('可以开始准备动画。', { exact: true }).waitFor();
+  await writeFile(join(cwd, 'receipt.txt'), 'pending');
+  await enter('把 receipt.txt 的内容改为「confirmed」');
+  await resume.waitFor();
+  const originalTask = db.getSession(acceptanceId).paused_message_id;
+  assert.ok(originalTask);
+  assert.match(filePrompts[0], /check the saved result against the request yourself/);
+  const fileIssue = page.locator('p[data-chat-failure=file]').last();
+  await fileIssue.waitFor();
+  assert.match(await fileIssue.innerText(), /没有检测到「receipt.txt」的改动/);
+  assert.doesNotMatch(await fileIssue.innerText(), /未能完成回复|请核对|本轮/);
+  const followup = page.locator('[data-prompt-suggestion]');
+  await followup.waitFor();
+  assert.equal(await textarea.inputValue(), '');
+  await textarea.press('Tab');
+  const guidanceText = await textarea.inputValue();
+  assert.match(guidanceText, /先检查 receipt\.txt 的现状，按原要求补齐遗漏/);
+  for (const attempt of [1, 2]) {
+    assert.equal(deliveryCount, attempt);
+    assert.equal(db.getSession(acceptanceId).paused_message_id, originalTask);
+    assert.equal(db.getLatestSessionRun(acceptanceId).status, 'failed');
+    const blocks = JSON.parse(db.getMessagesBySession(acceptanceId).at(-1).blocks);
+    assert.ok(blocks.some(b => b.type === 'error' && /文件核验未通过.*receipt\.txt/.test(b.message)));
+    assert.equal(await readFile(join(cwd, 'receipt.txt'), 'utf8'), 'pending');
+    const [response] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/chat'),
+      attempt === 1 ? textarea.press('Enter') : resume.click(),
+    ]);
+    await response.finished();
+    if (attempt === 1) {
+      assert.equal(response.request().postDataJSON().resumePausedMessageId, originalTask);
+      assert.ok(filePrompts[1].includes(guidanceText));
+      assert.ok(filePrompts[1].includes('把 receipt.txt 的内容改为「confirmed」'));
+      await resume.waitFor();
+      await page.reload();
+      await resume.waitFor();
+      assert.equal(await followup.count(), 0, 'History must not repeat a live suggestion');
+    }
+  }
+  await resume.waitFor({ state: 'hidden' });
+  assert.equal(db.getSession(acceptanceId).paused_message_id, null);
+  assert.equal(db.getLatestSessionRun(acceptanceId).status, 'finished');
+  assert.equal(await readFile(join(cwd, 'receipt.txt'), 'utf8'), 'confirmed');
+  console.log('PASS file acceptance rejects false reports, retains the task after reload and accepts a real edit');
 } catch (error) {
   failed = true;
   console.error(error);

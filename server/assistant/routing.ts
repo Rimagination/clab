@@ -10,7 +10,7 @@ import type { AssistantPolicy, AssistantRouteMember as Member, AssistantRoutingV
 import type { AgentQuotaGroup } from '../../shared/agent-quota.js';
 import { applicableWindows } from '../../shared/agent-quota.js';
 import { getCachedDefaultModelForAgent } from '../agents/modelCatalog.js';
-import { ASSISTANT_SESSION_ID as owner } from '../../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID as owner, isAssistantChat } from '../../shared/assistant-session.js';
 import { registry } from '../agents/registry.js';
 import { loadHiddenAgentIds } from '../agents/hiddenAgents.js';
 import { permissionSupportFor } from '../agents/permissions.js';
@@ -29,13 +29,13 @@ function* delegationChain(session: string) {
   let id: string | undefined = session;
   for (let i=0; id && i<=32; i++) {
     yield id;
-    if (id===owner) return;
+    if (isAssistantChat(id)) return;
     id=parentOf(id);
   }
 }
 
 export function assistantScope(session: string) {
-  for (const id of delegationChain(session)) if (id===owner) return true;
+  for (const id of delegationChain(session)) if (isAssistantChat(id)) return true;
   return false;
 }
 
@@ -45,8 +45,8 @@ export function delegationMode(caller: string): PermissionMode | undefined {
   for (const id of delegationChain(caller)) {
     const active = runHub.activeAssistantMode(id);
     if (active) return active;
-    if (id === owner) {
-      const session=getSession(owner);
+    if (isAssistantChat(id)) {
+      const session=getSession(id);
       return session && assistantPermission(session.permission_mode);
     }
   }
@@ -161,12 +161,12 @@ export function addressedMember(text: string) {
   return named ? named.id : /^\s*[@＠]/.test(text) ? target : undefined;
 }
 
-export async function routeAssistant(text:string, sessionMode:string, required?:string, callerSession?:string) {
+export async function routeAssistant(text:string, sessionMode:string, required?:string, callerSession?:string, controller?:string) {
   const policy=currentPolicy();
   if (!policy?.auto) return;
   const permission=assistantPermission(sessionMode);
   const addressed=addressedMember(text);
-  const fixed=fixedAgent();
+  const fixed=controller ?? fixedAgent();
   if (required && addressed && required!==addressed)
     return {policy,permission,fixed,choice:undefined,denied:'当前上下文需要留在原会话，无法转给指定成员'};
   required=required ?? addressed;

@@ -1,3 +1,6 @@
+import { closeSync, openSync, readSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import db, { type DbSession } from './db.js';
 import { resolveCodexBinary } from './agents/adapters/codex-sdk.js';
 import { loadSdk as loadClaudeSdk } from './agents/adapters/claude-sdk.js';
@@ -21,6 +24,29 @@ type DeletePlan = Identity & { remove: () => Promise<void> };
 
 export class NativeDeletionError extends Error {
   constructor(message: string, readonly status = 409) { super(message); }
+}
+
+class CodexBusyError extends NativeDeletionError {
+  constructor() {
+    super('Codex 正在使用原会话。请先在 Codex 中关闭该会话，或仅删除 Clab 副本。');
+  }
+}
+
+// Codex keeps the lock file after releasing the thread. On Windows a read
+// overlapping the writer's byte-range lock fails with EBUSY even at EOF.
+function checkCodexWriter(id: string) {
+  if (process.platform !== 'win32' || !uuid.test(id)) return;
+  const home = process.env.CODEX_HOME || path.join(homedir(), '.codex');
+  let fd: number | undefined;
+  try {
+    fd = openSync(path.join(home, 'thread-writer-locks', id + '.lock'), 'r');
+    readSync(fd, Buffer.alloc(1), 0, 1, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EBUSY') throw new CodexBusyError();
+    // Missing files and other storage layouts are left to the native CLI.
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 function identity(agent?: string | null, id?: string | null, cwd?: string | null): Identity | undefined {
@@ -89,6 +115,7 @@ async function resolvePlan(target?: Identity): Promise<DeletePlan> {
   if (!supported.has(target.agent)) throw new NativeDeletionError('此 Agent 当前没有可按会话 ID 安全调用的删除接口。');
   const { agent, id, cwd } = target;
   if (linkedSessions(target).some(isBusy)) throw new NativeDeletionError('请先停止正在使用这条原会话的任务。');
+  if (agent === 'codex') checkCodexWriter(id);
 
   if (agent === 'claude') {
     const sdk = await loadClaudeSdk().catch(() => undefined);
@@ -134,6 +161,7 @@ async function resolvePlan(target?: Identity): Promise<DeletePlan> {
       : agent === 'opencode' ? ['session', 'delete', id] : ['--delete-session', id];
     const projectScoped = agent === 'gemini' || agent.startsWith('qoder');
     const result = await run(args, projectScoped ? cwd : undefined);
+    if (agent === 'codex' && result.code !== 0) checkCodexWriter(id);
     check(result);
     if (!/^\s*(?:(?:successfully )?deleted (?:session|thread)\b|(?:session|thread)(?: .*?)? (?:successfully )?deleted\b|removed (?:session|thread)\b|已删除|删除成功)/im.test(result.stdout + '\n' + result.stderr)) {
       throw new NativeDeletionError('Agent 没有回报删除结果，Clab 保留了会话副本。');
@@ -146,6 +174,7 @@ export async function nativeDeletionOptions(target?: Identity) {
     const plan = await resolvePlan(target);
     return { available: true, agent: plan.agent, target: `${plan.agent}:${plan.id}` };
   } catch (error) {
+    if (error instanceof CodexBusyError) return { available: false, agent: 'codex', reason: error.message, reasonCode: 'codex_busy' };
     return { available: false, agent: target?.agent, reason: (error as Error).message };
   }
 }

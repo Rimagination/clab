@@ -13,6 +13,7 @@ import { CLAUDE_STDIO_APPROVAL_ARGS } from './adapters/claude-control.js';
 import { CLAUDE_CREDENTIAL_SETTINGS } from './file-access.js';
 import type { ScenarioTool } from '../../shared/scenarios.js';
 import { nativeMedia } from '../../shared/media.js';
+import { jimengAuto } from '../../shared/jimeng.js';
 import type { EventSource } from '../../shared/blocks.js';
 import { restrictsDangerousTools } from '../../shared/scenarios.js';
 import { mcpArgsFor, skillArgsFor } from '../extensions/distribute.js';
@@ -21,6 +22,7 @@ import { clabMcpArgsFor } from '../assistant-control.js';
 import { CLAB_MCP_ALLOWED_TOOL_IDS } from '../../shared/assistant-control.js';
 import { PROVIDER_CONTACT_DEFS, PROVIDER_CONTACT_HOSTS } from './provider-contacts.js';
 import { isOpenCodeFreeModel } from './opencode-free-limit.js';
+import { openCodeErrorText } from '../../shared/failed-turn.js';
 import { usageValue } from '../../shared/turn-usage.js';
 import {
   createStreamTextState,
@@ -1142,7 +1144,8 @@ export function createCodexLineageMapper(errorLabel: string): (obj: unknown) => 
           type: 'tool_result',
           toolId: id,
           content: out,
-          isError: Number(item.exit_code ?? 0) !== 0,
+          // A command that failed to launch has no process exit code.
+          isError: item.status === 'failed' || Number(item.exit_code ?? 0) !== 0,
         };
       }
       case 'file_change': {
@@ -1478,13 +1481,21 @@ export function createOpenCodeMapper(): (obj: unknown) => AgentEvent | AgentEven
           ? { type: 'usage', tokens: tokens || undefined, cost }
           : null;
       }
-      case 'error':
+      case 'error': {
+        // v2 emits { type, message, status, response }, v1 { name, data }.
+        // Keep the provider's explanation, never its response body or headers.
+        const error = o.error;
+        const status = error?.status ?? error?.data?.statusCode;
+        const code = error?.type ?? error?.name;
+        const message = [error?.data?.message, error?.message, o.message, error]
+          .find(value => typeof value === 'string' && value.trim());
         return {
           type: 'error',
-          message: String(
-            o.error?.data?.message ?? o.error?.message ?? o.message ?? 'OpenCode 错误'
-          ),
+          message: openCodeErrorText(message ?? '') || 'OpenCode 未提供具体的错误信息。',
+          ...(Number.isInteger(status) && status >= 400 && status <= 599 && { httpStatus: status }),
+          ...(typeof code === 'string' && /^(?:provider\.[\w-]{1,64}|APIError)$/.test(code) && { providerCode: code }),
         };
+      }
       default:
         return null;
     }
@@ -1586,6 +1597,31 @@ export function validGeminiSessionId(value: unknown): value is string {
 }
 
 const localUuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+function jimengDefinition(id: 'jimeng-canvas' | 'jimeng-drama'): AgentDefinition {
+  const canvas = id === 'jimeng-canvas';
+  const command = canvas ? 'dreamina-canvas' : 'jimeng-novel';
+  const name = canvas ? '即梦画布' : '即梦短剧';
+  const checkedAt = '2026-12-30';
+  const url = 'https://jimeng.jianying.com/tutorials/' + (canvas ? 'canvas-cli' : 'drama-cli');
+  const note = '安装官方工具后，在名片中登录即梦。' + (canvas ? '文字创作需另登录即梦短剧。' : '');
+  return {
+    descriptor: {
+      id, name, command, kind: 'cli', surface: 'cli', vendor: '字节跳动',
+      region: 'cn', regionName: '中国站', authScope: id, authScopeName: name + '账号',
+      capabilities: ['chat', 'write', 'tools', ...nativeMedia[id]], eventCapabilities: ['tool', 'permission'],
+      icon: id, color: canvas ? '#136E80' : '#6044A6',
+      description: canvas ? '用即梦画布生成图片、视频、音频和 3D 模型。剧本由即梦短剧创作，需单独登录短剧。'
+        : '用即梦原生模型写故事大纲和分集剧本，生成图片、视频和音频。',
+      installHint: note, install: { method: 'installer', url, requires: 'none', note, checkedAt, checkedFrom: url },
+    },
+    modelSelection: 'client', defaultModel: jimengAuto,
+    extraPaths: ['~/.local/share/clab-tools/' + id, '~/bin', '~/.local/bin'],
+    login: { command, args: canvas ? ['auth', 'login'] : ['login'], note: '在浏览器中授权' + name + '后返回 Clab。',
+      checkedAt, checkedFrom: command + (canvas ? ' 1.6.1 auth' : ' 1.0.26') + ' login --help' },
+    probeBudgetMs: 12000,
+  };
+}
+
 const RAW_DEFS: AgentDefinition[] = [
   // ---------- 首批就绪 ----------
   {
@@ -3673,7 +3709,8 @@ const NATIVE_CONTACT_DEFS: AgentDefinition[] = [
   },
 ];
 
-export const AGENT_DEFS: AgentDefinition[] = [...RAW_DEFS, ...NATIVE_CONTACT_DEFS, ...PROVIDER_CONTACT_DEFS].map(def => {
+export const AGENT_DEFS: AgentDefinition[] = [...RAW_DEFS, jimengDefinition('jimeng-canvas'), jimengDefinition('jimeng-drama'),
+  ...NATIVE_CONTACT_DEFS, ...PROVIDER_CONTACT_DEFS].map(def => {
   const install = INSTALL_INFO[def.descriptor.id];
   if (!install) return def;
   if (process.platform !== 'darwin' || install.requires !== 'powershell') {
@@ -3711,6 +3748,7 @@ export const RETIRED_AGENT_IDS: readonly string[] = ['trae'];
 
 /** 安装链接允许出现的主机白名单（`verify:install-meta` 断言用） */
 export const INSTALL_HOSTS = [
+  'jimeng.jianying.com',
   'github.com',
   'opencode.ai',
   'antigravity.google',

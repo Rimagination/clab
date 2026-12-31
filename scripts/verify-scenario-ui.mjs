@@ -94,10 +94,9 @@ async function shot(name) {
 
 await page.goto(base + '/chat/new1', { waitUntil: 'domcontentloaded' });
 const editor = page.locator('t-chat-sender textarea');
-const imageToggle = page.getByRole('button', { name: '生图', exact: true });
+const imageHint = page.locator('[data-media-route="image"]');
 const permission = page.locator('[data-permission-mode-select] input').first();
 const agent = page.locator('[data-draft-agent]');
-await imageToggle.waitFor();
 await editor.waitFor();
 await page.waitForFunction(() => document.activeElement?.matches('t-chat-sender'));
 ok(await editor.evaluate(el => el.getRootNode().activeElement === el), 'Composer is focused on entry');
@@ -105,13 +104,25 @@ ok((await page.locator('[data-draft-scenario],[data-session-scenario],[data-proc
 await page.keyboard.type('hello');
 ok((await editor.inputValue()) === 'hello', 'Typing works without opening a menu');
 
+await permission.hover();
+await page.locator('.t-tooltip').filter({ hasText: '使用客户端默认的审批策略' }).waitFor();
+await permission.click();
+await page.locator('.permission-select-popup').getByText('完全访问', { exact: true }).click();
+const modeTip = page.locator('.t-tooltip').filter({ hasText: '自动批准本轮允许的操作' });
+await modeTip.waitFor({ state: 'visible', timeout: 2000 });
+await page.waitForTimeout(3000);
+ok(!await modeTip.isVisible() && await permission.inputValue() === '完全访问',
+  'The full access tooltip closes within three seconds without another click');
 await permission.click();
 await page.locator('.permission-select-popup').getByText('只读', { exact: true }).click();
-await imageToggle.click();
-await editor.and(page.getByPlaceholder('描述你想生成的图像...')).waitFor();
-ok(await imageToggle.getAttribute('aria-pressed') === 'true', 'The image entry switches the composer to image generation');
+await editor.press('Home');
+await page.keyboard.insertText('/生图 ');
+await imageHint.waitFor();
+ok((await imageHint.innerText()).includes('只读'), 'Image generation respects the selected permission');
 await shot('composer-image');
-await imageToggle.click();
+await editor.press('Shift+Home');
+await editor.press('Backspace');
+await imageHint.waitFor({ state: 'hidden' });
 await permission.waitFor();
 ok(await permission.inputValue() === '只读', 'Leaving image generation restores the chosen permission');
 ok((await agent.innerText()).includes('WorkBuddy'), 'Switching the composer preserves the selected Agent');

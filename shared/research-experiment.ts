@@ -1,5 +1,5 @@
 export const RESEARCH_EXPERIMENT_MANIFEST = 'research-experiment.json';
-export const RESEARCH_CITATION_ID = String.raw`(?:S\d+|A-[a-z][a-z0-9_-]{0,39})`;
+export const RESEARCH_CITATION_ID = String.raw`(?:S\d+(?:\.\d+)?|A-[a-z][a-z0-9_-]{0,39})`;
 
 export type ResearchExperimentMode = 'dependency' | 'full';
 

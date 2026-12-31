@@ -33,6 +33,7 @@ import type { AnswerLanguage } from '../shared/answer-language';
 import type { InterfaceLanguage } from '../shared/interface-language';
 import type { AccentPreset } from '../shared/accent-preset';
 import type { Typography } from '../shared/typography';
+import type { SoundSettings } from '../shared/sounds';
 import { api } from './api';
 
 /** 与 `server/preferences.ts` 的 `Prefs` 一一对应（那边是事实来源） */
@@ -51,6 +52,7 @@ export interface Prefs {
   onDemandAgents?: boolean;
   resumeInterruptedRuns?: boolean;
   sendWithModifier?: boolean;
+  sounds?: SoundSettings;
   /** 兼容旧版偏好。桌面端关闭主窗口时始终询问。 */
   closeBehavior?: CloseBehavior;
   /** 正文外链的默认打开方式（A174）：系统浏览器 / 应用内浏览 */

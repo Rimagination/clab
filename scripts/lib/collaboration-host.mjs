@@ -1,15 +1,32 @@
 // Production routes and a disposable database. No real provider or SSH host.
 import './test-temp-root.cjs';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { closeTestDatabases } from './close-test-databases.mjs';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { register } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { once } from 'node:events';
 
 export async function collaborationHost() {
-  const directory = await mkdtemp(join(tmpdir(), 'clab-collaboration-'));
+  const root = resolve(tmpdir());
+  const directory = await mkdtemp(join(root, 'clab-collaboration-'));
+  const cleanup = async () => {
+    // Only this invocation's private profile. SQLite WAL handles on Windows
+    // must be released before deleting any of its files.
+    if (dirname(directory) !== root || process.env.CLAB_DATA_DIR !== directory) return;
+    await closeTestDatabases(directory);
+    await rm(directory, { recursive: true, force: true, maxRetries: 4 });
+  };
+  try { return await startHost(directory, cleanup); }
+  catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+async function startHost(directory, cleanup) {
   const token = randomUUID();
   Object.assign(process.env, { CLAB_DATA_DIR: directory, CLAB_EXT_HOME: directory, CLAB_HOST: '127.0.0.1',
     CLAB_LOCAL_TOKEN: token, PORT: '0', CLAB_AUTO_REFLECT: '0', CLAB_RELAY_ORIGIN: '', CLAB_RELAY_TOKEN: '' });
@@ -52,7 +69,11 @@ export async function collaborationHost() {
       body: JSON.stringify(body) });
   async function close() {
     try { await admin('', { enabled: false }, 'PUT'); }
-    finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); db.default.close(); }
+    finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      await cleanup();
+    }
   }
   return { directory, db, calls, headers, local, port, remote: 'http://127.0.0.1:' + port, admin, close };
 }

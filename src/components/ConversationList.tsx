@@ -19,6 +19,7 @@ import { ExternalActivity } from './ExternalActivity';
 import { formatTps, totalTps } from '../../shared/output-speed';
 import { ActivityAvatar } from './ActivityAvatar';
 import { useConversationMotion } from '../hooks/useConversationMotion';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 import { AgentAvatar } from './AgentAvatar';
 import { ClabAvatar } from './ClabAvatar';
 import { AgentHoverCard } from './AgentHoverCard';
@@ -28,8 +29,9 @@ import { GroupAvatar, groupAvatarMembersOf } from './UserAvatar';
 import type { ConversationMenuTrigger, LocalConversation, LocalConversationPatch } from './ConversationActions';
 import { ConversationRowActions } from './ConversationRowActions';
 import { ConversationHoverRow } from './ConversationHoverRow';
-import { ChildBranches, ChildMatches, PinnedChildren, type ChildHub } from './ChildChats';
-import { chatFailureOf } from '../utils/chatFailure';
+import { ChildMatches, ChildUnread, ConversationBranch, PinnedChildren, type ChildHub } from './ChildChats';
+import { chatFailureOf, nativeFailureText } from '../utils/chatFailure';
+import { lastTurn, openCodeRefusalOnly } from '../../shared/failed-turn';
 import { useSkippedFailures } from '../hooks/useSkippedFailures';
 import { MENU_ITEM_CLASS } from './menuItem';
 import {
@@ -62,7 +64,7 @@ import type { AssistantInbox } from './WorkInbox';
 import { conversationAgent, conversationAgentLabel, matchesConversationProject } from '../../shared/conversation-agent';
 import { ConversationFilterChips, ConversationFilters, type ConversationScope } from './ConversationFilters';
 import { SidebarQuota } from './QuotaPace';
-import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
+import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE, isAssistantTopic, isAssistantChat } from '../../shared/assistant-session';
 
 const ARCHIVE_LIST_PAGE_SIZE = 30;
 
@@ -354,7 +356,18 @@ export function ConversationList({
   /** Agent 备注（本地别名，见 agentRemarks.ts） */
   const remarks = useAgentRemarks();
   const nestChildren = !showArchived && !showLocalHistory && !hasFilters && fleet.local;
+  const canHover = useMediaQuery('(hover: hover)');
   const childRows = childHub.byId;
+  const [topicsExpanded, setTopicsExpanded] = useState(false);
+  const topics = useMemo(() => {
+    if (!nestChildren || !sessions.some(s=>s.id === ASSISTANT_SESSION_ID && !s.archivedAt)) return [];
+    return sessions.filter(s=>isAssistantTopic(s.id) && !s.archivedAt && !s.pinned)
+      .sort((a,b) => Number(runningIds.includes(b.id)) - Number(runningIds.includes(a.id)) ||
+        Number(!!unreadReplies.get(b.id)) - Number(!!unreadReplies.get(a.id)) ||
+        (b.updatedAt ?? b.createdAt).getTime() - (a.updatedAt ?? a.createdAt).getTime());
+  }, [sessions, nestChildren, runningIds, unreadReplies]);
+  const shownTopics = topicsExpanded ? topics : topics.filter((s,i) => i < 3 || s.id === currentSessionId);
+  const hiddenUnread = topics.filter(s => !shownTopics.includes(s)).reduce((sum,s) => sum + (unreadReplies.get(s.id)?.count ?? 0),0);
   const childMatches = useMemo(()=>{
     if (showArchived || showLocalHistory || !fleet.local || !query) return [];
     const visible = new Set(sessions.filter(s=>!s.archivedAt && matchesConversationProject(scope.project,s.cwd)).map(s=>s.id));
@@ -379,6 +392,7 @@ export function ConversationList({
     return sessions
       .filter(session => Boolean(session.archivedAt) === showArchived)
       .filter(session => {
+        if (isAssistantTopic(session.id) && !session.pinned && nestChildren && roots.has(ASSISTANT_SESSION_ID)) return false;
         const child=childRows.get(session.id);
         if (!nestChildren || !child || child.kind!=='delegated' || session.pinned || child.pinned) return true;
         return !roots.has(child.parentId);
@@ -410,12 +424,15 @@ export function ConversationList({
         const sectionName = section === 3 ? session.sidebarSection : undefined;
         const dismissed = !newer && !!lastMessage && skipped[session.id] === lastMessage.id && !!chatFailureOf(lastMessage);
         const failure = !dismissed && !newer && lastMessage && chatFailureOf(lastMessage);
+        const native = !lastMessage && !newer && session.previewFailure
+          ? { kind: session.previewFailure, reason: session.preview ?? '' } : failure && failure.native;
         const lastContent = newer ? conversationExcerpt(reply.preview || t('chat.image.generated'))
           : lastMessage ? conversationExcerpt(lastMessage.content) || (lastMessage.images?.length ? t('chat.image.generated') : '')
           : session.preview ?? '';
         const preview = waiting
           ? t('permission.list.waiting', { detail: permissionWaitingDetail(waiting.request) })
-          : dismissed ? t('chat.error.skipped')
+          : dismissed ? conversationExcerpt(lastTurn(session.messages)?.prompt.content ?? '')
+          : native ? nativeFailureText(native, t)
           : failure
             ? t(failure.kind === 'auth' ? (agent?.kind === 'http' || agent?.apiKeyOnly ? 'status.needs-key' : 'status.needs-auth') : 'chat.error.callFailed')
             : lastContent;
@@ -431,7 +448,7 @@ export function ConversationList({
       .sort((a, b) => showArchived
         ? (b.session.archivedAt ?? '').localeCompare(a.session.archivedAt ?? '')
         : a.section - b.section || (a.sectionName ?? '').localeCompare(b.sectionName ?? '') || b.lastAt.getTime() - a.lastAt.getTime());
-  }, [sessions, getAgent, unreadReplies, currentSessionId, keyword, flags, remarks, permissionItems, runningIds, t, scope, showArchived, showLocalHistory, fleet.local, stages, nestChildren, childRows, skipped]);
+  }, [sessions, getAgent, unreadReplies, currentSessionId, keyword, flags, remarks, permissionItems, runningIds, t, locale, scope, showArchived, showLocalHistory, fleet.local, stages, nestChildren, childRows, skipped]);
 
   const grouped = useMemo(() => {
     type Block = { key: string; section: number; name?: string; local: typeof items; peers: typeof fleet.groups };
@@ -709,8 +726,11 @@ export function ConversationList({
                 const assistant = session.id === ASSISTANT_SESSION_ID && !showArchived ? assistantPresence : undefined;
                 const progress = !assistant || reconnecting ? undefined : assistant.members ? 'running' :
                   assistant.delivered && !activity ? 'finished' : undefined;
+                const refusal = session.kind === 'direct' && (session.messages.length
+                  ? failure && failure.native && openCodeRefusalOnly(session.messages.at(-1)?.blocks)
+                  : session.previewFailure);
                 const phase = waiting || activity === 'approval' ? 'approval' : needsReply ?? assistant?.phase ?? progress ??
-                  (reconnecting ? 'reconnecting' : activity ?? (failure ? 'failed' :
+                  (reconnecting ? 'reconnecting' : activity ?? (refusal ? undefined : failure ? 'failed' :
                     finished.has(session.id) ? 'finished' : dismissed && notice === 'failed' ? undefined : notice));
                 const meta = stages.get(session.id);
                 return <Fragment key={session.id}>
@@ -722,6 +742,7 @@ export function ConversationList({
                     void organize({ action: 'wake', refs: [{ host: 'local', id: session.id }] })
                       .catch(() => MessagePlugin.error(t('organize.failed')))}>{t('organize.wake')}</button>
                 </div>}
+                <ConversationBranch parent={session.id} hub={nestChildren ? childHub : undefined} hover={canHover}>
                 <ConversationHoverRow className={`${rowClass}${isActive ? ' is-active' : ''}`}
                   preview={{
                     title, updated: lastAt, cwd: session.cwd,
@@ -754,7 +775,7 @@ export function ConversationList({
                     <ActivityAvatar phase={phase}>
                     {/* 头像悬停出名片：扫列表时想确认「这是谁」不必点进会话。
                         未注册的 Agent（后端已下线）没有资料可看，就不挂名片。 */}
-                    {session.id === ASSISTANT_SESSION_ID ? (
+                    {isAssistantChat(session.id) ? (
                       <ClabAvatar name={title} />
                     ) : session.kind === 'group' ? (
                       // 群聊没有单一 Agent。A115：换成 GroupAvatar；2026-11-12 起
@@ -775,7 +796,7 @@ export function ConversationList({
                           icon={agent.icon}
                           src={agent.logoUrl}
                           color={agent.color}
-                          showStatus={!phase || (!!activity && phase === activity && activity !== 'approval')}
+                          showStatus={(!phase && !refusal) || (!!activity && phase === activity && activity !== 'approval')}
                           availability={isActive && authRequired ? 'needs-auth' : undefined}
                           statusView={isActive && authRequired ? undefined : agentStatusViewOf(agent)}
                         />
@@ -796,6 +817,7 @@ export function ConversationList({
                         >
                           {title}
                         </span>
+                        {nestChildren && canHover && <ChildUnread count={childUnread.totals.get(session.id)} summary />}
                         {/* 置顶标记：不标的话用户看不出「这条为什么排在最上面」 */}
                         {session.pinned && (
                           <Pin
@@ -843,7 +865,13 @@ export function ConversationList({
                             </span>
                           </>
                         ) : (
-                          <ConversationSummary title={title} text={preview} />
+                          <>
+                            {session.clientSource && <span data-client-source={session.clientSource}
+                              className="shrink-0 text-caption text-[var(--td-text-color-secondary)]">
+                              {locale === 'en' ? 'Via ' : '来自 '}{session.clientSource}
+                            </span>}
+                            <ConversationSummary title={title} text={preview} />
+                          </>
                         )}
                       </div>
                     </div>
@@ -851,7 +879,37 @@ export function ConversationList({
                   <ConversationRowActions pinned={session.pinned} archived={!!session.archivedAt} running={isRunning}
                     onPin={pinned => onPinConversation(session.id, pinned)} onArchive={archived => onArchiveConversation(session.id, archived)} />
                 </ConversationHoverRow>
-                {nestChildren && <ChildBranches parent={session.id} hub={childHub}/>}
+                </ConversationBranch>
+                {session.id === ASSISTANT_SESSION_ID && topics.length > 0 && <div data-assistant-topics
+                  className="ml-7 mb-1 border-l border-[var(--tc-edge-strong)] pl-2">
+                  {shownTopics.map(topic => {
+                    const unreadCount = unreadReplies.get(topic.id)?.count ?? 0;
+                    const pending = attention.get(topic.id);
+                    const running = runningIds.includes(topic.id);
+                    const approval = permissionItems.some(item => item.sessionId === topic.id && item.state === 'pending') ||
+                      activeRuns?.some(run => run.sessionId === topic.id && run.activity === 'approval');
+                    const status = approval || pending === 'question' || pending === 'decision'
+                      ? (locale === 'en' ? 'Needs you' : '等你处理')
+                      : pending === 'failed' ? (locale === 'en' ? 'Blocked' : '遇到阻碍')
+                      : running ? (locale === 'en' ? 'Running' : '进行中') : '';
+                    return <button type="button" key={topic.id} data-assistant-topic={topic.id}
+                      className="flex h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-left text-body hover:bg-[var(--tc-fill-hover)] aria-current:bg-[var(--tc-fill-selected)]"
+                      aria-current={topic.id === currentSessionId ? 'true' : undefined} title={topic.title}
+                      onContextMenu={event => onConversationMenu(topic.id,event)}
+                      onClick={() => { setManuallyUnread(topic.id,false); onSelect(topic.id); }}>
+                      <MessagesSquare size={14} className="shrink-0 text-[var(--td-text-color-secondary)]" aria-hidden="true"/>
+                      <span className="min-w-0 flex-1 truncate">{topic.title}</span>
+                      {status && <span className="shrink-0 text-caption text-[var(--td-text-color-secondary)]">{status}</span>}
+                      {unreadCount > 0 && <span className="tc-unread-count text-caption">{unreadCount}</span>}
+                    </button>;
+                  })}
+                  {topics.length > 3 && <button type="button" className="flex h-7 items-center gap-2 px-2 text-secondary text-[var(--td-text-color-secondary)]"
+                    aria-expanded={topicsExpanded} onClick={()=>setTopicsExpanded(old=>!old)}>
+                    <ChevronRight size={14} className={topicsExpanded ? 'rotate-90' : ''} aria-hidden="true" />
+                    {topicsExpanded ? (locale === 'en' ? 'Collapse' : '收起') : (locale === 'en' ? 'All chats' : '全部对话') + ' ' + topics.length}
+                    {!!hiddenUnread && <span className="tc-unread-count">{hiddenUnread}</span>}
+                  </button>}
+                </div>}
                 </Fragment>;
               })}
             </Fragment>;

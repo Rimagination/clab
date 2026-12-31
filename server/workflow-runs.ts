@@ -152,14 +152,14 @@ export class WorkflowAttempt {
   async execute(deps: WorkflowDeps, signal: AbortSignal, timeoutMs?: number): Promise<WorkflowOutcome> {
     const guarded: WorkflowDeps = {
       ...deps,
-      runAgent: async (member, prompt, phase, round) => {
+      runAgent: async (member, prompt, phase, round, material) => {
         let position: number | undefined;
         try {
           signal.throwIfAborted();
           const step = this.begin(member, phase, prompt, round);
           if (step.cached != null) return JSON.parse(step.cached);
           position = step.position;
-          const answer = await deps.runAgent(member, prompt, phase, round);
+          const answer = await deps.runAgent(member, prompt, phase, round, material);
           if (answer.status !== 'ok' || answer.error || answer.skipped) throw new Error(answer.error || '成员未完成执行。');
           this.finish(position, answer);
           return answer;

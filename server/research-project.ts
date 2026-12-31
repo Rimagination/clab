@@ -3,8 +3,8 @@ import type { Express, Request, Response } from 'express';
 import db, { getSession } from './db.js';
 import { localManagement } from './local-access.js';
 import { researchExperimentStore, researchQueueState } from './research-queue.js';
-import { reportSentences } from './research-report.js';
-import { researchRegister, researchSourceUrl, researchSourceVersion } from './research-evidence.js';
+import { bindReportClaims, reportSentences } from './research-report.js';
+import { researchRegister, researchSourceUrl } from './research-evidence.js';
 import { checkProjectFiles, projectArchive, projectFileBytes } from './research-project-export.js';
 import { artifactCitation } from '../shared/research-experiment.js';
 import { isResearchGreeting, type ResearchProgress, type ResearchSource } from '../shared/research-queue.js';
@@ -21,40 +21,50 @@ function projectTask(sessionId: string, summary: ResearchProjectSummary, state: 
   const register = researchRegister(lanes, sourceRevisions, experiment);
   const originals = researchRegister(lanes);
   const quote = (record: ResearchSource) => ({
-    url: researchSourceUrl(record.url) ?? '', title: record.title, finding: record.finding,
-    locator: record.locator, excerpt: record.excerpt,
+    ...record, url: researchSourceUrl(record.url) ?? '',
   });
   const sources = register.sources.filter(source => !source.artifact).map(({ id }) => {
     const version = register.versions[id];
-    const needed = new Set(reportDraft?.claims?.map(c => c.versions[id]).filter(v => v && v !== version));
     const previous: { version: string; records: ResearchSource[] }[] = [];
-    if (needed.size) {
-      const versions = [originals.packets.flatMap(p => p.records.filter(r => r.id === id)),
-        ...(sourceRevisions ?? []).filter(change => change.sourceId === id).map(change => change.records)];
-      for (const records of versions) {
-        const old = researchSourceVersion(records);
-        if (needed.delete(old)) previous.push({ version: old, records: records.map(quote) });
+    const keys = new Set(reportDraft?.claims?.flatMap(c => Object.keys(c.versions).filter(k =>
+      k.split('.')[0] === id && c.versions[k] !== register.versions[k])));
+    if (keys.size) {
+      const revisions = sourceRevisions ?? [];
+      for (let index = 0; index < revisions.length && keys.size; index++) {
+        if (revisions[index].sourceId !== id) continue;
+        const old = index ? researchRegister(lanes, revisions.slice(0, index)) : originals;
+        for (const key of keys) {
+          const bound = old.versions[key];
+          if (!bound || !reportDraft?.claims?.some(c => c.versions[key] === bound)) continue;
+          previous.push({ version: bound, records: old.packets.flatMap(p =>
+            p.records.filter(r => r.id === key || r.ref === key).map(quote)) });
+          keys.delete(key);
+        }
       }
     }
     return { id, version, previous: previous.length ? previous : undefined,
       records: register.packets.flatMap(packet => packet.records.filter(record => record.id === id).map(quote)) };
   });
-  const available = new Set(sources.filter(s => s.records.some(r => r.url && r.excerpt.trim())).map(s => s.id));
+  const available = new Set(sources.flatMap(s => s.records.flatMap(r =>
+    r.url && r.excerpt.trim() ? [s.id, r.ref] : [])));
   const steps = experiment?.steps ?? [];
   const producers = new Map(steps.flatMap(step => step.outputs.map(output => [artifactCitation(output.id), { step, output }] as const)));
   const data = new Map(experiment?.data.map(input => [input.id, input.version]));
-  const bindings = new Map(reportDraft?.claims?.map(claim => [claim.start, claim]));
+  const bound = reportDraft?.claims ?? (progress.directAnswer ? bindReportClaims(progress.directAnswer, register.versions) : []);
+  const bindings = new Map(bound.map(claim => [claim.start, claim]));
   const notes = db.prepare('SELECT claim_key, verdict, note, reviewed_at AS reviewedAt FROM research_claim_reviews WHERE task_id=?')
     .all(summary.id) as unknown as (ClaimReview & { claim_key: string })[];
   const reviewed = new Map(notes.map(({ claim_key, ...note }) => [claim_key, note]));
-  const body = reportDraft?.body ?? '';
+  const body = reportDraft?.body ?? progress.directAnswer ?? '';
 
   const claims: ResearchClaim[] = [];
   for (const span of reportSentences(body)) {
     const text = body.slice(span.start, span.end).trim();
     if (!text || /^#{1,6}[ \t]+[^\n]+$/.test(text) || /^[-*_\s]+$/.test(text)) continue;
     const saved = bindings.get(span.start);
-    const citations = span.citations.map(id => ({
+    const inherited = saved?.end === span.end ? saved.inherited ?? [] : [];
+    const citations = [...span.citations, ...inherited].map(id => ({
+      ...(inherited.includes(id) && { inherited: true }),
       id, bound: saved?.end === span.end ? saved.versions[id] : undefined, current: register.versions[id],
     }));
     // Trace all upstream producers, not just the immediate plotting script.
@@ -96,11 +106,13 @@ function projectTask(sessionId: string, summary: ResearchProjectSummary, state: 
   return {
     ...summary, current: !!current, revision: fingerprint([row.progress, summary.status, notes]),
     controllerAgentId, assignments, teamProfile, plan, assessment, decisions, sources, claims,
+    changes: reportDraft?.changes, dependencies: reportDraft?.dependencies, dispatch: progress.dispatch,
     lanes: lanes.map(({ agentId, scope, evidence, failed, followUp }, index) => ({
       agentId, scope, failed, followUp, gaps: evidence.gaps,
       sourceIds: [...new Set(originals.packets[index].records.map(r => r.id))],
     })),
-    report: reportDraft && { body, accepted: !!reportDraft.accepted, issue: reportDraft.issue, messageId: progress.reportMessageId },
+    report: reportDraft ? { body, accepted: !!reportDraft.accepted, issue: reportDraft.issue, messageId: progress.reportMessageId }
+      : progress.directAnswer ? { body, direct: true, accepted: false } : undefined,
     experiment, experimentIssue, experimentPending: current?.experimentPending,
     canRefreshEvidence: idle && !!current?.canRefreshEvidence,
     canRunExperiment: idle && !!current?.canRunExperiment,

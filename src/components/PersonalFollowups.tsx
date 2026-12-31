@@ -9,7 +9,7 @@ const path = '/api/assistant/personal';
 type Choice = { label: string; value: string; hint: string };
 const inputTime = (time: number) => new Date(time - new Date(time).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 
-export function PersonalFollowups({ onOpen, onChange }: { onOpen: (id: string) => void; onChange: () => Promise<void> }) {
+export function PersonalFollowups({ controller, onOpen, onChange }: { controller: string; onOpen: (id: string) => void; onChange: () => Promise<void> }) {
   const en = useTranslation().locale === 'en';
   const [snapshot, setSnapshot] = useState<PersonalSnapshot>();
   const [choices, setChoices] = useState<Choice[]>([]);
@@ -27,7 +27,7 @@ export function PersonalFollowups({ onOpen, onChange }: { onOpen: (id: string) =
     pending.current?.abort();
     const req = pending.current = new AbortController();
     try {
-      const res = await api.get(path + (withChoices ? '?choices=1' : ''), { signal: req.signal, cache: 'no-store' });
+      const res = await api.get(path + '?controller=' + encodeURIComponent(controller) + (withChoices ? '&choices=1' : ''), { signal: req.signal, cache: 'no-store' });
       if (!res.ok) throw new Error();
       const result = await res.json();
       if (req.signal.aborted) return;
@@ -36,7 +36,7 @@ export function PersonalFollowups({ onOpen, onChange }: { onOpen: (id: string) =
     } catch {
       if (!req.signal.aborted) setError(en ? 'Unable to refresh follow-ups.' : '无法刷新跟进事项。');
     }
-  }, [en]);
+  }, [en, controller]);
   useEffect(() => {
     void refresh();
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
@@ -48,7 +48,7 @@ export function PersonalFollowups({ onOpen, onChange }: { onOpen: (id: string) =
     setError('');
     setStatus('');
     try {
-      const res = await api.post(path, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action) });
+      const res = await api.post(path, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...action, controller }) });
       const result = await res.json();
       if (!res.ok) throw new Error(result.error);
       edit(undefined);

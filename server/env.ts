@@ -17,6 +17,10 @@
  */
 const STRIP_VARS: Array<{ key: string; reason: string }> = [
   {
+    key: 'CODEX_WINDOWS_REGISTERED_CORE',
+    reason: '仅适用于带包身份的 Codex 桌面进程。Clab 启动的独立 CLI 继承后无法创建 Windows 沙箱',
+  },
+  {
     key: 'SERVER__PORT',
     reason: 'WorkBuddy 内部服务端口，透传后 Agent CLI 会抢绑同一端口（EADDRINUSE）',
   },

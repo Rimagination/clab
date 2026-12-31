@@ -16,6 +16,7 @@ export interface GroupControls {
   members: Pick<RegisteredAgent, 'id' | 'name' | 'icon' | 'logoUrl' | 'color'>[];
   assistant?: GroupAssistantBinding;
   models: ReturnType<typeof useGroupDefaultModels>;
+  profileModels?: Readonly<Record<string, string>>;
   disabled: boolean;
   onOwnerChange: (id: string) => Promise<void>;
   onSettings: () => void;
@@ -71,6 +72,7 @@ export function GroupComposerControls({ controls, members, targets, selections }
           </span>}
         </span> : coordinator && models.defaults ?
           <MemberModel key={coordinator.id} composer member={coordinator} model={models.defaults[coordinator.id] || ''}
+            profileModel={controls.profileModels?.[coordinator.id]}
             effort={models.efforts?.[coordinator.id]} disabled={disabled || models.saving}
             onChange={(id, effort) => void models.save(coordinator.id, id, effort)} />
           : models.error && <button type="button" className="clab-chip h-8 truncate rounded-lg px-2 text-secondary"

@@ -70,6 +70,38 @@ try {
   const reduced = await check('small', '背景材料'.repeat(500));
   assert.ok(0 < reduced && reduced < small);
   assert.equal(await check('small', '背景材料'.repeat(755)), 0);
+
+  // Check the final HTTP body, including profile and core memory that would
+  // otherwise be injected after the turn runner has assembled the prompt.
+  const {registry} = await import('../server/agents/registry.ts');
+  const {ClabA2AExecutor} = await import('../server/a2a/executor.ts');
+  const {writeCoreMemory, CORE_MEMORY_PATH} = await import('../server/memory.ts');
+  const {createMemory} = await import('../server/memstore/store.ts');
+  const {saveUserProfile} = await import('../server/user-profile.ts');
+  const cwd = process.env.CLAB_DATA_DIR;
+  assert.ok(CORE_MEMORY_PATH.startsWith(cwd));
+  writeCoreMemory('CORE_PRIVATE_HERE');
+  saveUserProfile({ nickname:'TestPrivateName' });
+  createMemory({scope:'project',scopeKey:cwd,type:'decision',claim:'项目使用 PROJECT_PRIVATE_HERE',author:'user',
+    status:'active',evidence:[{convKey:'book',quote:'项目使用 PROJECT_PRIVATE_HERE'}]});
+  const member = registry.getProvider('pi');
+  const original = member.send;
+  member.send = ctx => adapter.send({...ctx, model:'big'});
+  try {
+    for await (const event of registry.stream('pi',{sessionId:'local',prompt:'本机普通请求'})) {
+      assert.notEqual(event.type,'error',event.message);
+    }
+    const local = JSON.stringify(bodies.at(-1));
+    assert.ok(local.includes('CORE_PRIVATE_HERE') && local.includes('TestPrivateName'));
+    const events = [];
+    await new ClabA2AExecutor().execute({taskId:crypto.randomUUID(),contextId:crypto.randomUUID(),
+      userMessage:{parts:[{content:{$case:'text',value:'外部请求 REMOTE_351'}}],metadata:{agentId:'pi',cwd}}},
+      {publish:value=>events.push(value)});
+    const remote = JSON.stringify(bodies.at(-1));
+    assert.match(remote,/REMOTE_351/);
+    assert.doesNotMatch(remote + JSON.stringify(events),/CORE_PRIVATE_HERE|PROJECT_PRIVATE_HERE|TestPrivateName/);
+    console.log('PASS A2A sends the task without local profile, project or global memory');
+  } finally { member.send = original; }
 } finally {
   server.close();
   server.closeAllConnections();

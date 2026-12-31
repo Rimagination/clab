@@ -21,6 +21,7 @@ import {
 import { AppWindow, PanelsTopLeft, PanelTop, Globe, Monitor, Sun, Moon, Trash2, Check, CircleCheck, CircleX, RefreshCw, Minimize2 } from 'lucide-react';
 import { EnumSelect } from './EnumSelect';
 import { TypographySettings } from './TypographySettings';
+import { SoundSettings } from './SoundSettings';
 import { SettingDisclosure } from './SettingDisclosure';
 import { ImageSettings } from './ImageSettings';
 import { InfoHint } from './InfoHint';
@@ -655,6 +656,7 @@ export function SettingsPage({
               <TaskPreference name="resumeInterruptedRuns" />
             </div>
           </section>
+          <SoundSettings />
           <section data-shortcuts>
             <h2 className="tc-section-title">{t('settings.shortcuts')}</h2>
             <div className="clab-setting-surface">

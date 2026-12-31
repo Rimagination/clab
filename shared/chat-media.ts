@@ -56,7 +56,7 @@ export function chatDocumentLink(line: string) {
 export function localFileReferences(line: string, resolve: (source: string) => string | undefined) {
   if (/^(?: {4}|\t)/.test(line) || !line.includes('](')) return [];
   const references = [];
-  const links = /(\x60+)(.*?)\1|(?<!\\)(!?)\[([^\]\r\n]*)\]\(\s*(?:<([^>\r\n]+)>|((?:[^\s()<>]|\([^()\s]*\))+))(?:\s+["'][^"'\r\n]*["'])?\s*\)/g;
+  const links = /(\x60+)(.*?)\1|(?<!\\)(!?)\[([^\]\r\n]*)\]\(\s*(?:<([^>\r\n]+)>|((?:[^\s()<>]|\([^()\s]*\))+|(?:file:\/\/\/|[a-z]:[\\/]|\.?[\\/])(?:[^()[\]<>"\r\n]|\([^()\r\n]*\))+?))(?:\s+["'][^"'\r\n]*["'])?\s*\)/gi;
   for (const match of line.matchAll(links)) {
     const source = match[5] ?? match[6];
     const file = source && resolve(source);
@@ -70,17 +70,20 @@ export function localFileReferences(line: string, resolve: (source: string) => s
 
 /** Match a complete source location, without treating a line number as part of the filename. */
 export function fileLocation(source: string) {
-  const location = /^(.*?)(?:#L(\d+)(?:C\d+)?(?:-L?\d+)?|:(\d+)(?::\d+)?)$/i.exec(source);
-  if (location && isCodeFile(location[1])) return { source: location[1], line: Number(location[2] || location[3]) };
+  const location = /^(.*?)(?:#L(\d+)(?:C\d+)?(?:-L?\d+)?|:(\d+)(?::\d+)?(?:-\d+)?)$/i.exec(source);
+  if (location && (isCodeFile(location[1]) ||
+      /\.(?:md|markdown|txt|jsonl?|geojson|html?|svg|csv|tsv|log|tex|f90|ino)$/i.test(location[1]))) {
+    return { source: location[1], line: Number(location[2] || location[3]) };
+  }
   return { source };
 }
 
 /** Also recognize bare paths and single path literals. Skip links, markup, commands and URLs as units. */
 export function answerFileReferences(line: string, resolve: (source: string) => string | undefined) {
   if (/^(?: {4}|\t)/.test(line)) return [];
-  if (!line.includes('.')) return [];
+  if (!line.includes('.') && !line.includes('](')) return [];
   const refs = [];
-  const tokens = /(`+)(.*?)\1|(!?)\[([^\]\r\n]*)\]\(\s*(?:<([^>\r\n]+)>|((?:[^\s()<>]|\([^()\s]*\))+))(?:\s+["'][^"'\r\n]*["'])?\s*\)|(?:https?:\/\/|www\.)[^\s<>，。；]+|<[^>]+>|(?<![\w./\\@%:=?-])((?:file:\/\/\/(?:[a-z]:\/)?|[a-z]:[\\/]|\.?[\\/])?[\w.%@+~\u3400-\u9fff/\\-]+\.[a-z0-9]{1,10}(?:#L\d+(?:C\d+)?(?:-L?\d+)?|:\d+(?::\d+)?)?)(?=$|[\s,;:!?，。；、！？：）】》”」*"'`)]|\.(?:\s|$))/gi;
+  const tokens = /(`+)(.*?)\1|(!?)\[([^\]\r\n]*)\]\(\s*(?:<([^>\r\n]+)>|((?:[^\s()<>]|\([^()\s]*\))+|(?:file:\/\/\/|[a-z]:[\\/]|\.?[\\/])(?:[^()[\]<>"\r\n]|\([^()\r\n]*\))+?))(?:\s+["'][^"'\r\n]*["'])?\s*\)|(?:https?:\/\/|www\.)[^\s<>，。；]+|<[^>]+>|(?<![\w./\\@%:=?-])((?:file:\/\/\/(?:[a-z]:\/)?|[a-z]:[\\/]|\.?[\\/])?[\w.%@+~\u3400-\u9fff/\\-]+\.[a-z0-9]{1,10}(?:#L\d+(?:C\d+)?(?:-L?\d+)?|:\d+(?::\d+)?)?)(?=$|[\s,;:!?，。；、！？：）】》”」*"'`)]|\.(?:\s|$))/gi;
   for (const m of line.matchAll(tokens)) {
     const raw = m[5] ?? m[6] ?? m[2] ?? m[7]?.replace(/^(?:请)?(?:点击打开|打开文件|点击查看|打开|查看|已生成|请看|见)(?=[a-z0-9_.-])/i, '');
     if (!raw || m[3] || raw.length > 4096) continue;

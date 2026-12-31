@@ -15,6 +15,7 @@ import type { Express } from 'express';
 import { v4 as uuidv4, validate as isUuid } from 'uuid';
 import * as db from '../db.js';
 import { agentsOnDemand } from '../preferences.js';
+import { clientSource } from '../session-changes.js';
 import { groupHistory } from '../child-records.js';
 import { sessionTaskState } from '../session-task-state.js';
 import { sessionHighlights } from '../handoff-attachments.js';
@@ -42,22 +43,24 @@ import { PERMISSION_MODE_LABEL } from '../../shared/scenarios.js';
 import { validateDirectory } from '../workspaceDir.js';
 import { dismissedCount, dismiss, restoreAllDismissed } from '../dismissed-dirs.js';
 import { dataDirPath } from '../paths.js';
-import { ensureAssistantSession } from '../assistant-session.js';
+import { ensureAssistantSession, createAssistantTopic, assistantName } from '../assistant-session.js';
 import { assistantModelRows } from '../assistant-memory.js';
 import { completedHistoryRows } from '../history.js';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID, isAssistantChat } from '../../shared/assistant-session.js';
 import { ensureStarterGroup } from '../starter-group.js';
 import { chatVideoMime } from '../../shared/chat-video.js';
 import { LIBRARY_FILE_PREFIX, answerFileReferences, chatAudioMime, chatProseLines, citesChatDocument, documentExtension, localFileReferences } from '../../shared/chat-media.js';
 import { getConversation } from '../library/store.js';
 import { localDraftId } from '../library/continuation.js';
-import { chatFileEndpoints, chatFileTarget, chatFilePath, type ChatFileTarget, type DeliveryWindow } from '../../shared/chat-files.js';
+import { CHAT_REVEAL_PATH, chatFileEndpoints, desktopFileTarget, chatFilePath, type ChatFileTarget, type DeliveryWindow } from '../../shared/chat-files.js';
 import { VIDEO_PREVIEW_PATH, validVideoId } from '../../shared/video-preview.js';
 import { videoPreview } from '../video-preview.js';
 import { citesChatImage } from '../../shared/markdown-image.js';
 import { FS_ERROR_TEXT, imageMimeOf, listDir, MAX_IMAGE_BYTES, readFileInside, resolveInside, type FsErrorCode } from '../fs.js';
 import { resolveLibraryImage, resolveMessageImage } from '../library/images.js';
 import { resolveAntigravityFile } from '../library/antigravity-file.js';
+import { jimengOutput } from '../jimeng-output.js';
+import { conversationAssets } from '../jimeng-assets.js';
 import { readOfficePreview } from '../office-preview.js';
 import { forgetUserAttachments } from '../attachment-access.js';
 import { messageProviderReceipts, messageSpeeds } from '../turn-records.js';
@@ -100,12 +103,27 @@ function replyTexts(content: string, blocks: unknown): string[] {
   return [...texts];
 }
 
+function sharedJimengOutput(sessionId:string, author:string|null|undefined, file:string) {
+  if(!author || !/[\\/]jimeng[\\/]jimeng-(?:canvas|drama)[\\/]/.test(file))return;
+  const session=db.getSession(sessionId);
+  const members=parseJsonColumn(session?.agent_ids);
+  const participant=session?.kind==='group' ? Array.isArray(members)&&members.includes(author) : session?.agent_id===author;
+  if(!participant)return;
+  const original=conversationAssets(sessionId).find(a=>!path.relative(file,a.file));
+  if(original)return jimengOutput(original.author,sessionId,original.file);
+}
+
 function replyCitesFile(texts: string[], blocks: unknown, target: ChatFileTarget) {
   if (Array.isArray(blocks) && blocks.some(block => block?.type === 'artifact' &&
       typeof block.uri === 'string' && target.resolve(block.uri) === target.file)) return true;
   return texts.some(text => target.kind === 'image'
     ? citesChatImage(text, target.source)
     : citesChatDocument(text, target.source, target.resolve, target.kind === 'audio' || target.kind === 'video'));
+}
+
+function outsideDirectory(root: string, file: string) {
+  const rel = path.relative(root, file);
+  return path.isAbsolute(rel) || rel.split(path.sep)[0] === '..';
 }
 
 // Temp is a delivery location, never a workspace. Both this reply and the
@@ -212,7 +230,7 @@ function fileContext(messageId: string, file?: string) {
         .get(session.id, 'antigravity:' + id);
   } : undefined;
   return { message, root: messageFileRoot(message, session, file), blocks: saved ? chatMessageBlocks(saved, session) : live?.blocks,
-    live: !!live, saved, projectless: !session.cwd,
+    live: !!live, saved, projectless: !session.cwd, author,
     codex: author === 'codex', ownsAntigravityThread, archive: null };
 }
 
@@ -299,17 +317,35 @@ export function registerSessionRoutes(app: Express): void {
   const isRunning = (sessionId: string) => sessionMoving(sessionId) || isSessionWorkActive(sessionId) || isProjectTaskSessionReserved(sessionId)
     || activeResearchSessionIds().includes(sessionId) || nativeDeletionInProgress(sessionId);
 
+  app.post('/api/assistant/topics', localManagement, (req, res) => {
+    const title = req.body?.title ?? '';
+    if (typeof title !== 'string' || title.length > 80 || /[\r\n\0]/.test(title))
+      return res.status(400).json({ error: '请使用 80 字以内的对话名称。' });
+    try {
+      const session = createAssistantTopic(title.trim());
+      db.sessionChanges.record(session.id, clientSource(req), 'create');
+      res.json({ session });
+    }
+    catch { res.status(409).json({ error: '无法新建助理对话，请确认「我的助理」未归档。' }); }
+  });
+
   // 获取所有会话（包含消息数量）
   app.get("/api/sessions", (req, res) => {
     try {
-      try { ensureAssistantSession(); }
-      catch (error) { console.warn('[Sessions] 我的助理初始化失败', error); }
+      const since = typeof req.query.since === 'string' ? req.query.since : undefined;
       let discussionPending = false;
-      try { discussionPending = ensureStarterGroup(isRunning); }
-      catch (error) { console.warn('[Sessions] 讨论群初始化失败', error); }
+      if (since === undefined) {
+        try { ensureAssistantSession(); }
+        catch (error) { console.warn('[Sessions] 我的助理初始化失败', error); }
+        try { discussionPending = ensureStarterGroup(isRunning); }
+        catch (error) { console.warn('[Sessions] 讨论群初始化失败', error); }
+      }
       const includePreview = req.query.includePreview === '1';
-      if (includePreview) res.set('Cache-Control', 'no-store');
-      res.json({ sessions: db.getSessionsWithMessageCounts(req.query.includeArchived === '1', includePreview),
+      if (includePreview || since !== undefined) res.set('Cache-Control', 'no-store');
+      const ids = since === undefined ? undefined : db.sessionChanges.since(since);
+      const sessions = db.getSessionsWithMessageCounts(req.query.includeArchived === '1', includePreview, ids);
+      const present = new Set(sessions.map(session => session.id));
+      res.json({ sessions, sessionRevision: db.sessionChanges.revision(), removedIds: ids?.filter(id => !present.has(id)),
         ...(discussionPending && { discussionPending }) });
     } catch (error: any) {
       console.error("[Sessions] Error:", error);
@@ -330,7 +366,7 @@ export function registerSessionRoutes(app: Express): void {
     const session = db.getSession(sessionId);
     if (!session) return res.sendStatus(404);
     const rows = groupTranscriptRows(sessionId);
-    const visible = sessionId === ASSISTANT_SESSION_ID ? completedHistoryRows(assistantModelRows(rows, session.title))
+    const visible = isAssistantChat(sessionId) ? completedHistoryRows(assistantModelRows(rows, assistantName(session)))
       : session.kind === 'group' ? groupHistory(sessionId, rows) : rows;
     const facts = sessionTaskState(sessionId, visible, session.kind === 'group');
     res.set('Cache-Control', 'no-store').json({
@@ -368,6 +404,8 @@ export function registerSessionRoutes(app: Express): void {
       }
 
       const messages = db.getMessagesBySession(sessionId);
+      const actions = db.sessionChanges.actions(sessionId);
+      const senders = new Map(actions.filter(a => a.message_id).map(a => [a.message_id, a.source]));
       const speeds = messageSpeeds(sessionId);
       const receipts = session.kind === 'group' ? messageProviderReceipts(sessionId) : undefined;
 
@@ -375,6 +413,7 @@ export function registerSessionRoutes(app: Express): void {
       // 坏值（历史遗留、手改过库）不能让整个会话打不开，所以逐条兜住。
       const parsedMessages = messages.map(({ kb_refs, ...msg }) => ({
         ...msg,
+        client_source: senders.get(msg.id),
         tokensPerSecond: speeds.get(msg.id),
         providerReceipt: receipts?.get(msg.id),
         kbRefs: kb_refs ? parseJsonColumn(kb_refs) : undefined,
@@ -412,6 +451,7 @@ export function registerSessionRoutes(app: Express): void {
         session,
         project: getSessionProject(sessionId) ?? null,
         messages: parsedMessages,
+        ...(actions.length && { clientActions: actions }),
         switches: db.getSwitchesBySession(sessionId),
         dangling,
       });
@@ -442,7 +482,7 @@ export function registerSessionRoutes(app: Express): void {
       if (session.archived_at) {
         return res.status(409).json({ error: '已归档的会话不能切换模型。' });
       }
-      if (sessionId === ASSISTANT_SESSION_ID) {
+      if (isAssistantChat(sessionId)) {
         return res.status(409).json({ error: '「我的助理」请通过助理绑定更新模型。' });
       }
       if (session.kind === 'group') {
@@ -469,6 +509,7 @@ export function registerSessionRoutes(app: Express): void {
           toModel: model,
         });
       });
+      db.sessionChanges.record(sessionId, clientSource(req), 'update');
       res.json({ success: true, model, switchEvent });
     } catch (error: any) {
       console.error("[Switch Model] Error:", error);
@@ -596,9 +637,11 @@ export function registerSessionRoutes(app: Express): void {
         updated_at: now
       });
 
-      const session = defaults.length ? db.withTransaction(() => {
+      const source = clientSource(req);
+      const session = defaults.length || source ? db.withTransaction(() => {
         const group = create();
         for (const [agent, selected, effort] of defaults) saveGroupModel(group.id, agent, selected, effort);
+        db.sessionChanges.record(group.id, source, 'create');
         return group;
       }) : create();
 
@@ -625,7 +668,7 @@ export function registerSessionRoutes(app: Express): void {
     if (typeof req.body?.cwd !== 'string' || (req.body.baseBranch !== undefined && typeof req.body.baseBranch !== 'string')) {
       return res.status(400).json({ error: '请选择工作目录和基准分支。' });
     }
-    if (isRunning(id) || id === ASSISTANT_SESSION_ID) return res.status(409).json({ error: '请在空闲的普通会话中创建工作树。' });
+    if (isRunning(id) || isAssistantChat(id)) return res.status(409).json({ error: '请在空闲的普通会话中创建工作树。' });
     try {
       const result = await isolateSession(id, req.body.cwd, req.body.baseBranch, req.body.head);
       registry.getProvider(db.getSession(id)?.agent_id || '')?.resetSession?.(id);
@@ -753,6 +796,7 @@ export function registerSessionRoutes(app: Express): void {
         return res.status(404).json({ error: "会话不存在" });
       }
 
+      db.sessionChanges.record(sessionId, clientSource(req), 'update');
       if (modeCheck.value !== undefined) updateLiveApprovals(sessionId, modeCheck.value ?? 'default');
       res.json({ success: true, projectId: updates.project_id });
     } catch (error: any) {
@@ -971,10 +1015,10 @@ export function registerSessionRoutes(app: Express): void {
   });
 
   // The same original message, type and path checks apply to both locate and read.
-  app.get(chatFileEndpoints, (req, res) => {
+  app.get([...chatFileEndpoints, CHAT_REVEAL_PATH], (req, res) => {
     const messageId = typeof req.query.messageId === 'string' ? req.query.messageId : '';
     const source = typeof req.query.source === 'string' ? req.query.source : '';
-    const target = chatFileTarget(source);
+    const target = desktopFileTarget(source);
     if (!messageId || !target || target.endpoint !== req.path) return res.sendStatus(400);
     const { file, kind } = target;
     const context = fileContext(messageId, file);
@@ -982,21 +1026,46 @@ export function registerSessionRoutes(app: Express): void {
     const { message, root, blocks } = context;
     const texts = replyTexts(message.content, blocks);
     // A partially typed path or a filename mentioned in passing is not a live file grant.
-    const cited = context.live ? texts.some(text => {
+    const cited = context.live || kind === 'reveal' ? texts.some(text => {
       for (const line of chatProseLines(text)) {
         if (answerFileReferences(line, target.resolve).some(ref => ref.explicit && ref.file === file)) return true;
       }
       return false;
     }) : (message.role === 'assistant' || !!context.archive) && replyCitesFile(texts, blocks, target);
+    const desktopReference = () => res.status(403).set('Cache-Control', 'no-store')
+      .json({ error: 'desktop-file-reference', sessionId: message.session_id,
+        workspace: !context.projectless && root ? root : undefined });
+    // Keep app-private data and special delivery locations under their own
+    // checks, even when the request originates from a desktop click.
+    const desktop = req.query.desktop === '1' && cited && message.role === 'assistant' &&
+      path.isAbsolute(file) && process.env.CLAB_SSH_WORKSPACE !== '1' &&
+      outsideDirectory(dataDirPath, file) && outsideDirectory(tmpdir(), file) &&
+      (!context.projectless || kind !== 'image' || outsideDirectory(path.join(homedir(), 'Desktop'), file));
+    if (kind === 'reveal') {
+      if (desktop) return desktopReference();
+      if (req.query.desktop !== '1' || req.query.locate !== '1' || !cited || message.role !== 'assistant' ||
+          process.env.CLAB_SSH_WORKSPACE === '1' || !root || context.projectless || path.isAbsolute(file)) return res.sendStatus(404);
+      const checked = resolveInside(root, file);
+      if ('error' in checked || path.relative(path.resolve(checked.rootReal, file), checked.abs) ||
+          !fs.statSync(checked.abs, { throwIfNoEntry: false })?.isDirectory()) return res.sendStatus(404);
+      return res.set('Cache-Control', 'no-store').json({ path: checked.abs, directory: true });
+    }
     const dir = root && message.role === 'assistant' ? messageFileDirectory(root, texts, file) : root;
+    const jimeng = cited && message.role === 'assistant' && !context.archive
+      ? jimengOutput(context.author, message.session_id, file) ?? sharedJimengOutput(message.session_id, context.author, file)
+      : undefined;
     const delivery = () => context.saved && cited ? deliveredFile(context.saved, target, context.projectless) : null;
+    // A desktop click can select an explicitly cited absolute path. Never serve
+    // its bytes or even probe its existence outside the authorized roots here.
+    const unavailable = (status: number) => desktop && (!root || outsideDirectory(root, file))
+      ? desktopReference() : res.sendStatus(status);
     if (kind === 'image') {
       const normal = context.archive ? resolveLibraryImage(context.archive, message, source, dir)
         : resolveMessageImage(dir, context.codex, message, source, cited, context.ownsAntigravityThread);
-      const delivered = normal ? null : delivery();
+      const delivered = normal ? null : jimeng ?? delivery();
       const image = normal ?? (delivered && delivered.size <= MAX_IMAGE_BYTES
         ? { abs: delivered.abs, mime: imageMimeOf(delivered.abs) } : null);
-      if (!image?.mime) return res.sendStatus(404);
+      if (!image?.mime) return unavailable(404);
       if (req.query.locate === '1') return res.set('Cache-Control', 'no-store').json(chatFileLocation(root, image.abs, message));
       res.set({
         'Cache-Control': 'no-store',
@@ -1013,10 +1082,10 @@ export function registerSessionRoutes(app: Express): void {
     if (/^[A-Za-z]:\//.test(file) && !path.isAbsolute(file)) return res.sendStatus(403);
     const nativeFile = message.role === 'assistant' && context.ownsAntigravityThread
       ? resolveAntigravityFile(file, context.ownsAntigravityThread) : null;
-    const normal = nativeFile ?? (dir && resolveInside(dir, path.isAbsolute(file) ? path.relative(dir, file) : file));
+    const normal = jimeng ?? nativeFile ?? (dir && resolveInside(dir, path.isAbsolute(file) ? path.relative(dir, file) : file));
     const resolved = normal && 'error' in normal ? delivery() ?? normal : normal;
-    if (!resolved) return res.sendStatus(404);
-    if ('error' in resolved) return res.sendStatus(FS_STATUS[resolved.error]);
+    if (!resolved) return unavailable(404);
+    if ('error' in resolved) return unavailable(FS_STATUS[resolved.error]);
     const stat = fs.statSync(resolved.abs, { throwIfNoEntry: false });
     if (!stat?.isFile()) return res.sendStatus(404);
     const mime = document ? 'application/octet-stream' : audio ? chatAudioMime(resolved.abs) : chatVideoMime(resolved.abs);
@@ -1097,6 +1166,7 @@ export function registerSessionRoutes(app: Express): void {
       const session = db.setSessionArchived(sessionId, archived);
       if (!session) return res.status(404).json({ error: '会话不存在' });
       if (!archived && session.orchestration === 'research') resumeArchivedResearch(sessionId);
+      db.sessionChanges.record(sessionId, clientSource(req), archived ? 'archive' : 'restore');
       res.json({ archivedAt: session.archived_at });
     } catch (error) {
       console.error('[Archive Session] Error:', error);

@@ -33,6 +33,7 @@ import { isAnswerLanguage, type AnswerLanguage } from '../shared/answer-language
 import { isInterfaceLanguage, type InterfaceLanguage } from '../shared/interface-language.js';
 import { isAccentPreset, type AccentPreset } from '../shared/accent-preset.js';
 import { parseTypography, type Typography } from '../shared/typography.js';
+import { isSoundSettings, type SoundSettings } from '../shared/sounds.js';
 import { isPureModeAgentEnabled, normalizePureModeAgents } from '../shared/pure-mode.js';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -110,6 +111,7 @@ export interface Prefs {
   onDemandAgents?: boolean;
   resumeInterruptedRuns?: boolean;
   sendWithModifier?: boolean;
+  sounds?: SoundSettings;
   /** 缺省或 auto 自动选择已配置的共享模型，current 仅限本轮服务，UUID 固定服务。 */
   promptSuggestionProviderId?: string;
   /** 兼容旧客户端读写的过程面板布局。 */
@@ -256,6 +258,7 @@ export function normalizePrefs(input: unknown): Prefs {
   if (typeof o.onDemandAgents === 'boolean') out.onDemandAgents = o.onDemandAgents;
   if (typeof o.resumeInterruptedRuns === 'boolean') out.resumeInterruptedRuns = o.resumeInterruptedRuns;
   if (typeof o.sendWithModifier === 'boolean') out.sendWithModifier = o.sendWithModifier;
+  if (isSoundSettings(o.sounds)) out.sounds = o.sounds;
   if (typeof o.promptSuggestionsEnabled === 'boolean') out.promptSuggestionsEnabled = o.promptSuggestionsEnabled;
   if (typeof o.promptSuggestionProviderId === 'string' && validPredictionChoice(o.promptSuggestionProviderId)) {
     out.promptSuggestionProviderId = o.promptSuggestionProviderId;
@@ -340,6 +343,10 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
       case 'resumeInterruptedRuns':
         if (v === null || typeof v === 'boolean') patch[key] = v;
         else return { ok: false, error: '任务设置必须是布尔值' };
+        break;
+      case 'sounds':
+        if (v === null || isSoundSettings(v)) patch.sounds = v;
+        else return { ok: false, error: '请选择已有音效，设置播放时机和 0 到 100 的整数音量' };
         break;
       case 'sendWithModifier':
         if (v === null || typeof v === 'boolean') patch.sendWithModifier = v;

@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { dataDirPath } from '../paths.js';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID, isAssistantChat } from '../../shared/assistant-session.js';
 
 const MAX_LINKS = 2000;
 const MAX_DEPTH = 32;
@@ -45,7 +45,7 @@ function ensureLoaded(): Map<string, string> {
             typeof parent === 'string' &&
             child.length > 0 && child.length <= 128 &&
             parent.length > 0 && parent.length <= 128 &&
-            child !== parent && child !== ASSISTANT_SESSION_ID
+            child !== parent && !isAssistantChat(child)
           ) {
             links.set(child, parent);
             const origin = origins?.[child];
@@ -77,7 +77,7 @@ function save(map: Map<string, string>): void {
 
 export function setDelegationLink(childSessionId: string, callerSessionId: string, ownerRunId?: string | null): boolean {
   if (!childSessionId || !callerSessionId) return false;
-  if (childSessionId === callerSessionId || childSessionId === ASSISTANT_SESSION_ID) return false;
+  if (childSessionId === callerSessionId || isAssistantChat(childSessionId)) return false;
   const map = ensureLoaded();
 
   // 沿候选上级向上走，若撞见 child 会形成环（A 派生 B 后 B 又派生 A），拒绝写入。
@@ -111,9 +111,10 @@ export function assistantTaskIds(): string[] {
     list.push(id);
     children.set(parent, list);
   }
-  const ids = [ASSISTANT_SESSION_ID as string];
+  const roots = [...children.keys()].filter(isAssistantChat);
+  const ids = roots.flatMap(root => children.get(root) ?? []);
   for (const parent of ids) ids.push(...children.get(parent) ?? []);
-  return ids.slice(1);
+  return ids;
 }
 
 export function childTasksOfRun(parent: string, runId: string): string[] {
@@ -133,7 +134,15 @@ export function parentOf(sessionId: string): string | undefined {
 export function delegationDepth(sessionId: string): number | undefined {
   let cursor: string | undefined = sessionId;
   for (let depth = 0; cursor && depth <= MAX_DEPTH; depth++) {
-    if (cursor === ASSISTANT_SESSION_ID) return depth;
+    if (isAssistantChat(cursor)) return depth;
+    cursor = parentOf(cursor);
+  }
+}
+
+export function controllerOf(sessionId: string): string | undefined {
+  let cursor: string | undefined = sessionId;
+  for (let n = 0; cursor && n <= MAX_DEPTH; n++) {
+    if (isAssistantChat(cursor)) return cursor;
     cursor = parentOf(cursor);
   }
 }

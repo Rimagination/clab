@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ResearchFollowUpMode, ResearchQueueState } from '../../shared/research-queue';
+import { isResearchContinuation, type ResearchFollowUpMode, type ResearchQueueState } from '../../shared/research-queue';
 import type { ResearchArtifact, ResearchExperimentMode } from '../../shared/research-experiment';
 import type { AssignmentDecision, ResearchAssignmentProposal } from '../../shared/research-assignment-proposal';
 import { api } from '../api';
+import { waitForSessionPermission } from '../lib/session-permissions';
+import type { PermissionMode } from '../types';
 
-export function useResearchQueue(sessionId: string | undefined, refreshMessages: (id: string, force: boolean) => void) {
+export function useResearchQueue(sessionId: string | undefined, refreshMessages: (id: string, force: boolean) => void, permissionMode?: PermissionMode) {
   const path = sessionId ? `/api/research/${encodeURIComponent(sessionId)}` : '';
   const [snapshot, setSnapshot] = useState<{ path: string; data: ResearchQueueState }>();
   const [pending, setPending] = useState(false);
@@ -55,6 +57,13 @@ export function useResearchQueue(sessionId: string | undefined, refreshMessages:
     action.current = true;
     setPending(true);
     try {
+      // Continuing a task can launch the next turn just as quickly as Send.
+      const startsWork = method === 'post' && suffix !== '/stop' && suffix !== '/delegation';
+      if (startsWork && sessionId && permissionMode) {
+        await waitForSessionPermission(sessionId, permissionMode);
+        if (scope.current !== path) return false;
+        payload = { ...payload, permissionMode };
+      }
       const res = await api[method](path + suffix, payload && {
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
       });
@@ -70,10 +79,16 @@ export function useResearchQueue(sessionId: string | undefined, refreshMessages:
       action.current = false;
       setPending(false);
     }
-  }, [path, accept]);
+  }, [path, accept, sessionId, permissionMode]);
 
   return {
     queue, pending, error,
+    continuationFor(text: string, lastQuestionId?: string) {
+      const task = queue?.task;
+      if (!task || task.id !== lastQuestionId || task.decision || task.experimentPending ||
+          queue.active || queue.items.some(item => item.id !== task.id || item.status !== 'interrupted')) return;
+      if ((task.status === 'partial' || task.status === 'interrupted') && isResearchContinuation(text)) return task.id;
+    },
     decideAssignment: async (id: string, decision: AssignmentDecision) => {
       if (!sessionId || action.current) throw new Error('正在提交其他更改，请稍后重试。');
       action.current = true;

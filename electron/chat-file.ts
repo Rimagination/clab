@@ -6,8 +6,9 @@ import { copyFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { isCodeFile } from '../shared/chat-media.js';
-import { chatFileTarget, type DeliveryWindow } from '../shared/chat-files.js';
+import { desktopFileTarget, type DeliveryWindow } from '../shared/chat-files.js';
 import { previewReferences, readPreviewAssets, type PreviewAssets } from './chat-preview-assets.js';
+import { requestChatFile } from './chat-file-request.js';
 
 // Enable relative URL resolution only. Each preview has its own host and session.
 protocol.registerSchemesAsPrivileged([{ scheme: 'clab-preview', privileges: { standard: true } }]);
@@ -103,18 +104,19 @@ async function preview(owner: BrowserWindow, file: ChatPreview) {
 
 export async function handleChatFile(owner: BrowserWindow, origin: string, headers: Record<string, string>,
   messageId: unknown, source: unknown, action: unknown, openInPanel?: (file: ChatPreview) => Promise<boolean>,
-  editor?: unknown, line?: unknown) {
+  editor?: unknown, line?: unknown, activated = false) {
   if (typeof messageId !== 'string' || !messageId || typeof source !== 'string') return false;
-  const target = chatFileTarget(source);
+  const target = desktopFileTarget(source);
   if (!target) return false;
   const { file, kind, endpoint } = target;
+  if (kind === 'reveal' && action !== 'reveal') return false;
   const image = kind === 'image';
   const name = basename(file);
   const url = new URL(endpoint, origin);
   url.search = new URLSearchParams({ messageId, source }).toString();
   const share = action === 'share' || action === 'copy-file';
-  const code = isCodeFile(file);
   const targetLine = typeof line === 'number' && Number.isSafeInteger(line) && line > 0 ? line : undefined;
+  const code = isCodeFile(file) || (!!targetLine && /\.(?:md|markdown|txt|jsonl?|geojson|html?|csv|tsv|log|tex)$/i.test(file));
   // Standalone conversation windows can operate on a cited file, never on an arbitrary renderer path.
   if (editor !== undefined && typeof editor !== 'string') return false;
   if (action === 'code') {
@@ -127,15 +129,24 @@ export async function handleChatFile(owner: BrowserWindow, origin: string, heade
       editor = target.id;
     } else action = 'source';
   }
-  const locate = share || action === 'editor' || action === 'reveal' || action === 'save';
+  const locate = share || action === 'editor' || action === 'reveal' || action === 'save' ||
+    action === 'locate' || action === 'external-media';
   if (!locate && (kind === 'audio' || kind === 'video')) return false;
+  if (action === 'read-image' && !image) return false;
   if (locate) url.searchParams.set('locate', '1');
-  const response = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15000) });
+  const response = await requestChatFile(url, headers, activated);
   if (!response.ok) return false;
   if (locate) {
-    const { path } = await response.json() as { path: string };
+    const location = await response.json() as { path: string; external?: boolean; directory?: boolean };
+    const { path } = location;
     if (typeof path !== 'string' || !isAbsolute(path)) return false;
+    if (action === 'locate') return location;
+    if (action === 'external-media') {
+      if (!location.external || (kind !== 'audio' && kind !== 'video')) return false;
+      return await openInExternalEditor(path, undefined, 'system') === 'file';
+    }
     if (action === 'reveal') {
+      if (location.directory && process.platform === 'win32') return !await shell.openPath(path);
       shell.showItemInFolder(path);
       return true;
     }
@@ -143,7 +154,7 @@ export async function handleChatFile(owner: BrowserWindow, origin: string, heade
       const result = await dialog.showSaveDialog(owner, { defaultPath: name, properties: ['showOverwriteConfirmation'] });
       if (result.canceled || !result.filePath || path === result.filePath) return true;
       // Recheck after the native dialog. Copy directly so large videos never enter the renderer heap.
-      const checked = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15000) });
+      const checked = await requestChatFile(url, headers, activated);
       if (!checked.ok || (await checked.json() as { path: string }).path !== path) return false;
       await copyFile(path, result.filePath);
       return true;
@@ -170,8 +181,9 @@ export async function handleChatFile(owner: BrowserWindow, origin: string, heade
     : /\.html?$/i.test(file) ? 'text/html;charset=utf-8'
     : image ? response.headers.get('content-type') : null;
   if (!type || (image && action !== 'source' && !type.startsWith('image/'))) return false;
+  if (action === 'read-image') return { bytes, type };
   const doc: ChatPreview = { name, data: bytes, type, key: JSON.stringify([messageId, source]) };
-  if (type.startsWith('text/html') && (action === 'preview' || action === 'browser')) {
+  if (type.startsWith('text/html') && !response.headers.has('X-Clab-External') && (action === 'preview' || action === 'browser')) {
     const refs = previewReferences(bytes);
     if (refs.size) {
       // Resolve the directory through the same message check, never from the renderer's source string.

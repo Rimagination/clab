@@ -149,6 +149,13 @@ export function recentFiles(messages: Session['messages'], limit = 5) {
   return [...found];
 }
 
+const clientOperations: Record<string, [string, string]> = {
+  create: ['新建会话', 'Created chat'], message: ['发送消息', 'Sent message'],
+  update: ['更新会话', 'Updated chat'], handoff: ['转交会话', 'Handed off chat'],
+  branch: ['创建分支', 'Branched chat'], workflow: ['启动工作流', 'Started workflow'],
+  archive: ['归档会话', 'Archived chat'], restore: ['取消归档', 'Restored chat'],
+};
+
 function matches(messages: Session['messages'], query: string) {
   const results = [];
   for (let i = messages.length - 1; i >= 0 && results.length < 20; i--) {
@@ -228,6 +235,17 @@ export function ConversationDetails({ session, childHub, onMessage, onSchedules,
       {!!tasks.length && <Section label={t('sched.title')}>
         {tasks.map(task => <Row key={task.id} icon={CalendarClock} label={task.name || task.prompt.split(/\r?\n/)[0]}
           hint={scheduleStatus(task)} onClick={go(onSchedules)} />)}
+      </Section>}
+      {!!session.clientActions?.length && <Section label={en ? 'Recent external activity' : '近期外部操作'}>
+        {session.clientActions.slice(-5).reverse().map(({ source, action, message_id, created_at }, index) => {
+          const label = source + ' · ' + (clientOperations[action]?.[en ? 1 : 0] ?? action);
+          const time = new Date(created_at).toLocaleString(locale);
+          return message_id
+            ? <Row key={message_id} jump icon={MessageSquare} label={label} hint={time} onClick={jump(message_id)} />
+            : <div key={index} className="px-2 py-1.5">{label}
+                <time className="block text-secondary text-[var(--td-text-color-secondary)]" dateTime={created_at}>{time}</time>
+              </div>;
+        })}
       </Section>}
       {usage && <Section label={en ? 'Context used' : '上下文占用'}>
         <div className="flex items-center gap-3 px-2 pb-2 text-secondary tabular-nums">

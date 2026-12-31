@@ -378,6 +378,11 @@ function asArray(ev: AgentEvent | AgentEvent[] | null): AgentEvent[] {
     item: { id: 'i1', type: 'command_execution', aggregated_output: 'a\nb\n', exit_code: 0 },
   }));
   eq(doneEv[0]?.type, 'tool_result', 'codex：命令完成 → tool_result');
+  const launchFailure = asArray(map!({
+    type: 'item.completed',
+    item: { id: 'no-process', type: 'command_execution', status: 'failed', exit_code: null },
+  }));
+  eq(launchFailure[0]?.type === 'tool_result' && launchFailure[0].isError, true, 'codex：启动失败没有退出码也算失败');
 
   const msg1 = asArray(map!({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: '你好' } }));
   eq(msg1[0]?.type === 'text' ? (msg1[0] as any).content : '', '你好', 'codex：正文');

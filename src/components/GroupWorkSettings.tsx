@@ -26,7 +26,7 @@ export function GroupWorkSettings({
   const { t, locale } = useTranslation();
   const [moreOpen, setMoreOpen] = useState(false);
   const worktree = useGroupWorktree(sessionId);
-  // 研究和评审使用专用输入框，没有 / 快捷菜单。
+  // 评审只接收原稿，不提供 / 快捷菜单。
   const review = isGroupReviewMode(orchestration);
   const research = orchestration === 'research';
 
@@ -49,7 +49,7 @@ export function GroupWorkSettings({
         onClick={() => { onDismiss?.(); runQuickAction('compare'); }}>
         <Columns2 size={16} aria-hidden="true" /><span>{locale === 'en' ? 'Compare solutions' : '多方案对比'}</span>
       </button>}
-      {(review || research) && <button type="button" className="group-setting-row" onClick={() => { onDismiss?.(); runQuickAction('reference'); }}>
+      {review && <button type="button" className="group-setting-row" onClick={() => { onDismiss?.(); runQuickAction('reference'); }}>
         <Quote size={16} aria-hidden="true" /><span>{locale === 'en' ? 'Quote a chat' : '引用其他会话'}</span>
       </button>}
       <button type="button" className="group-setting-row" onClick={onOpenSchedules} data-group-schedule>

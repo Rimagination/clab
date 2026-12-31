@@ -492,6 +492,7 @@ export class RunProjector {
             ? appendFailureAdvice(this.meta.agentId, ev.message)
             : ev.message;
         const errorKind = failureKind === 'unknown' ? undefined : failureKind;
+        const providerCode = this.meta.agentId === 'opencode' ? ev.providerCode : undefined;
         /**
          * 失败原因落成块（不只是发一条实时事件）。
          *
@@ -508,11 +509,13 @@ export class RunProjector {
           // 后到的错误决定块的分类（覆盖语义与 message 一致）
           if (errorKind) existing.errorKind = errorKind;
           else delete existing.errorKind;
+          if (providerCode) existing.providerCode = providerCode;
+          else delete existing.providerCode;
           out.push(
             this.make({
               type: 'block_patch',
               blockId: existing.id,
-              patch: { message: existing.message, retryable, at: existing.at, ...(errorKind ? { errorKind } : {}) },
+              patch: { message: existing.message, retryable, at: existing.at, errorKind, providerCode },
             })
           );
         } else {
@@ -522,6 +525,7 @@ export class RunProjector {
             message,
             retryable,
             at: this.now(),
+            ...(providerCode && { providerCode }),
             ...(errorKind ? { errorKind } : {}),
           };
           this.blocks.push(block);

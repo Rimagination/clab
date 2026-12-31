@@ -9,7 +9,7 @@ import { AgentDetailModal } from './AgentDetailModal';
 import { ScheduleManager } from './ScheduleDialog';
 import { ImReplyBinding } from './ImReplyBinding';
 import { WechatBinding } from './WechatBinding';
-import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
+import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE, isAssistantChat } from '../../shared/assistant-session';
 import { WorkspaceBadge } from './WorkspaceBadge';
 import { MENU_ITEM_CLASS } from './menuItem';
 import { agentStatusViewOf, type RegisteredAgent } from '../types';
@@ -35,9 +35,11 @@ const STATUS_KEY: Record<string, MessageKey> = {
 
 interface ChatHeaderProps {
   assistantTools?: ReactNode;
+  assistantTopics?: ReactNode;
   detailsAction?: ReactNode;
   agent: RegisteredAgent | undefined;
   authRequired?: boolean;
+  hideStatus?: boolean;
   /** 会话已绑定但 Agent 未注册（例如后端已下线该 Agent）时的兜底标题 */
   fallbackTitle: string;
   /** A63：会话的工作目录（undefined = 未指定，Agent 用后端进程目录） */
@@ -85,6 +87,7 @@ interface ChatHeaderProps {
 export function ChatHeader({
   agent,
   authRequired = false,
+  hideStatus = false,
   fallbackTitle,
   isNewChatShell = false,
   cwd,
@@ -93,6 +96,7 @@ export function ChatHeader({
   sessionId,
   sessionTitle,
   assistantTools,
+  assistantTopics,
   detailsAction,
   onOpenSession,
 }: ChatHeaderProps) {
@@ -107,7 +111,7 @@ export function ChatHeader({
   const taskTitle = sessionTitle && !isAutoSessionTitle(sessionTitle) && sessionTitle !== agent?.name
     ? sessionTitle
     : displayName;
-  const isAssistant = sessionId === ASSISTANT_SESSION_ID;
+  const isAssistant = isAssistantChat(sessionId);
   const title = isAssistant ? sessionTitle || ASSISTANT_SESSION_TITLE : isNewChatShell ? t('chat.newSession') : taskTitle;
 
   const meta = agent ? agentStatusViewOf(authRequired ? {
@@ -157,12 +161,12 @@ export function ChatHeader({
       // 名字允许被截断，但截断后的完整名字要能读回来：
       // h1 自带 truncate，这里再套一层只为挂 title（原生悬停提示）。
       // N-1：空壳会话（新建页）显示「新会话」，不预选 Agent。
-      title={
+      title={assistantTopics ??
         <span className="block truncate" title={title}>
           {title}
         </span>
       }
-      badge={
+      badge={!assistantTopics &&
         <>
           {!isNewChatShell && agent && taskTitle !== displayName && (
             <span
@@ -176,7 +180,7 @@ export function ChatHeader({
           {/* 在线状态紧贴名字：IM 里「在跟谁说话 / 他能不能回」是同一眼要读到的信息。
               N-1：新建页还没有「在跟谁说话」这个事实，状态一并隐藏 ——
               挂着某个 Agent 的「在线」等于把预选画在头上。 */}
-          {!isNewChatShell && meta ? (
+          {!isNewChatShell && !hideStatus && (meta ? (
             <span
               // 状态点是**读数**不是装饰：宽度再紧也不参与压缩，更不能折行 ——
               // 折成「在 / 线」两行时，徽标比名字还占高，52px 的单行头部直接破功。
@@ -188,7 +192,7 @@ export function ChatHeader({
               <StatusDot color={meta.dot} shape={meta.dotShape} size={6} statusLabel={statusText} />
               {statusText}
             </span>
-          ) : !isNewChatShell ? (
+          ) : (
             <span
               data-chat-status
               className="shrink-0 whitespace-nowrap text-secondary"
@@ -196,7 +200,7 @@ export function ChatHeader({
             >
               {t('chat.offline')}
             </span>
-          ) : null}
+          ))}
           {/* A35（反馈）：这里原来还有一个「正在输入…」小徽标，删掉了。
               理由有二：
                 1. 它是**假的** —— 这个位置跟的是「对方正在敲键盘」这个 IM 语义，

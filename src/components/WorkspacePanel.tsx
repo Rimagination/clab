@@ -25,12 +25,12 @@ import { PanelHeader } from './PanelHeader';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { FileSelectionQuote } from './FileSelectionQuote';
 import { keepWorkspaceOpen } from '../sessionOrganizer';
-import { closeBrowserPage, hasBrowserView, openPreviewLink, selectBrowserWorkspace } from '../browserPanel';
+import { closeBrowserPage, hasBrowserView, openPreviewLink, reload, selectBrowserWorkspace } from '../browserPanel';
 import { useAttachmentMenu } from './AttachmentMenu';
 import { ChatImageGallery } from './ChatImageGallery';
 import { ProjectWorkspaceEditor, hasWorkspaceDraft } from './ProjectWorkspaceEditor';
 import { WorktreeReview } from './WorktreeReview';
-import { takePendingWorkspaceRequest, WORKSPACE_OPEN_URL_EVENT } from '../answer/linkRouter';
+import { openAnswerLink, takePendingWorkspaceRequest, WORKSPACE_OPEN_URL_EVENT } from '../answer/linkRouter';
 import { WorkspaceResizer } from './WorkspaceResizer';
 import { WorkspaceGit } from './WorkspaceGit';
 import { api } from '../api';
@@ -286,6 +286,8 @@ function WorkspaceMarkdown({ sessionId, path, content }: { sessionId: string; pa
 interface WorkspacePanelProps {
   browserOnly?: boolean;
   startPage?: ReactNode;
+  canvasPicker?: boolean;
+  onSwitchCanvas?: () => void;
   onHome?: () => void;
   sessionId: string;
   requestedFile?: FsEntry;
@@ -330,9 +332,10 @@ function formatSize(bytes: number | undefined): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHome, projectTaskId, requestedReview, requestGit, onGitOpened, requestedFile, onFileOpened, onPullRequestFeedback, onCreateWorktree,
+export function WorkspacePanel({ sessionId, browserOnly = false, startPage, canvasPicker, onSwitchCanvas, onHome, projectTaskId, requestedReview, requestGit, onGitOpened, requestedFile, onFileOpened, onPullRequestFeedback, onCreateWorktree,
   taskRunning, cwd, onClose, drawer = false, focused = false, onToggleFocus, onSendFeedback, onInsertFeedback }: WorkspacePanelProps) {
-  const { t } = useTranslation();
+  const { t, locale } = useTranslation();
+  const startTitle = canvasPicker ? (locale === 'en' ? 'Jimeng canvas' : '即梦画布') : t('groupSidebar.newTab');
   const paneRef = useRef<HTMLElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -350,6 +353,10 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
     }
   });
   const browserPreview = !startPage && tab === 'browser' && hasBrowserView();
+  const [nativeUrl,setNativeUrl] = useState<string>();
+  const canvas = browserPreview && onSwitchCanvas && nativeUrl;
+  const switchLabel = locale === 'en' ? 'Switch canvas' : '切换画布';
+  const externalLabel = locale === 'en' ? 'Open in system browser' : '用系统浏览器打开';
   const closePreviewBrowser = () => {
     closeBrowserPage(true);
     onClose();
@@ -577,7 +584,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
         // 宽度走 CSS 变量：拖动时每帧改变量不触发 React 重渲染（文件树、
         // WebContentsView 宿主都在这棵树里）。没拖过时退回 300px 设计值。
         // C2：抽屉是固定 360px —— 盖在正文上的一层，拖宽只会把聊天挤掉。
-        width: focused ? '100%' : drawer ? 'min(360px, 100%)' : 'var(--tc-workspace-width, 300px)',
+        width: focused ? '100%' : drawer ? 'var(--canvas-drawer, min(360px, 100%))' : 'var(--canvas-width, var(--tc-workspace-width, 300px))',
         // A103：微圆角。左缘原先是一条 1px `--tc-split` 边线 —— 现在它与
         // 聊天列之间有 6px 缝，边线连同圆角一起换成几何分隔，故移除。
         // A95：工作区用专用面（比对话区差一档）。此前这里写的是
@@ -590,7 +597,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
         // C2：抽屉浮在内容之上，需要投影把「层」讲清楚（与遮罩配套）。
         boxShadow: drawer ? 'var(--tc-shadow-drawer)' : undefined,
       }}
-      aria-label={t(startPage ? 'groupSidebar.newTab' : browserOnly ? 'chat.browserPreview' : 'chat.workspaceLabel')}
+      aria-label={startPage ? startTitle : t(browserOnly ? 'chat.browserPreview' : 'chat.workspaceLabel')}
       onKeyDown={event => {
         if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return;
         if (startPage && !focused) { event.preventDefault(); onClose(); return; }
@@ -608,8 +615,8 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
       {startPage ? <>
         <div className="flex shrink-0 items-center gap-1 px-2 py-2">
           <div className="mr-auto flex min-w-0 max-w-60 flex-1 items-center gap-1 rounded-lg bg-[var(--tc-hover-chrome)] pl-2 text-secondary">
-            <Plus size={16} aria-hidden="true" />
-            <span className="flex-1 truncate">{t('groupSidebar.newTab')}</span>
+            {!canvasPicker && <Plus size={16} aria-hidden="true" />}
+            <span className="flex-1 truncate">{startTitle}</span>
             <button type="button" className="tc-pane-button" onClick={onClose}
               title={t('groupSidebar.closeTab')} aria-label={t('groupSidebar.closeTab')}>
               <X size={14} aria-hidden="true" />
@@ -627,7 +634,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
         compact
         level="column"
         surface="aside"
-        title={t(browserPreview ? 'chat.browserPreview' : 'chat.workspaceLabel')}
+        title={canvas ? locale === 'en' ? 'Jimeng canvas' : '即梦画布' : t(browserPreview ? 'chat.browserPreview' : 'chat.workspaceLabel')}
         badge={tab === 'files' && cwd ? (
           <span className="shrink-0 text-caption text-[var(--td-text-color-placeholder)]">
             只读
@@ -651,7 +658,14 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
                 <RefreshCw size={15} strokeWidth={1.75} aria-hidden="true" className={refreshing ? 'motion-safe:animate-spin' : undefined} />
               </button>
             )}
-            {onHome && (
+            {canvas && <>
+              <button type="button" className="tc-pane-button tc-pane-button--label" onClick={onSwitchCanvas}
+                aria-label={switchLabel} title={switchLabel}>{switchLabel}</button>
+              <button type="button" className="tc-pane-button" title={refreshLabel} aria-label={refreshLabel} onClick={()=>void reload()}><RefreshCw size={16}/></button>
+              <button type="button" className="tc-pane-button" title={externalLabel} aria-label={externalLabel}
+                onClick={()=>void openAnswerLink(canvas,'system')}><ExternalLink size={16}/></button>
+            </>}
+            {onHome && !canvas && (
               <button type="button" className="tc-pane-button" onClick={onHome}
                 title={t('groupSidebar.home')} aria-label={t('groupSidebar.home')}>
                 <LayoutGrid size={16} aria-hidden="true" />
@@ -678,7 +692,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
       {/* 标签行。放在栏头**下面**而不是塞进 actions：栏头要与聊天栏头
           同高同线（PanelHeader compact 的 52px），往里加一排会把两栏的
           分隔线错开。 */}
-      {!browserOnly && <div
+      {!browserOnly && !canvas && <div
         className="flex h-9 shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap px-2"
         style={{ borderBottom: '1px solid var(--tc-hairline)' }}
         role="tablist"
@@ -734,6 +748,7 @@ export function WorkspacePanel({ sessionId, browserOnly = false, startPage, onHo
       {tab === 'browser' ? (
         <WorkspaceBrowser
           isolated
+          onJimengPage={onSwitchCanvas ? setNativeUrl : undefined}
           sessionId={sessionId}
           onCloseLastTab={closePreviewBrowser}
           onSendFeedback={onSendFeedback}

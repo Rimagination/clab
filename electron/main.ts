@@ -44,7 +44,7 @@ import { browserPanel, normalizeBrowserUrl, runBrowserSmoke } from './browser-vi
 import { listAvailableShells, terminal, TerminalSession, type TerminalState } from './terminal.js';
 import { listExternalEditors, openInExternalEditor, setCustomExternalEditor, setDefaultExternalEditor } from './external-editor.js';
 import { harnessManager } from './harness-manager.js';
-import { requestWorkBuddyQuota } from './workbuddy-quota-client.js';
+import { requestWebsiteQuota } from './workbuddy-quota-client.js';
 import { recordStartup, startupErrorFields } from './startup-log.js';
 import {
   CLAB_HARNESS_ENV,
@@ -563,11 +563,16 @@ function registerIpc() {
   app.once('will-quit', () => { void drafts?.then(store => store.close()).catch(() => {}); });
   ipcMain.handle('clab:workbuddy-web-quota', event => {
     if (rejectUntrustedIpc(event, 'clab:workbuddy-web-quota')) return null;
-    return requestWorkBuddyQuota('read');
+    return requestWebsiteQuota('workbuddy', 'read');
   });
   ipcMain.handle('clab:open-workbuddy-website', event => {
     if (rejectUntrustedIpc(event, 'clab:open-workbuddy-website')) return null;
-    return requestWorkBuddyQuota('open');
+    return requestWebsiteQuota('workbuddy', 'open');
+  });
+  ipcMain.handle('clab:paratera-quota', (event, method: unknown) => {
+    if (rejectUntrustedIpc(event, 'clab:paratera-quota')) return null;
+    if (method !== 'open' && method !== 'read' && method !== 'disconnect') return null;
+    return requestWebsiteQuota('paratera', method);
   });
   ipcMain.handle('clab:open-conversation-window', async (event, id: unknown, local: unknown) => {
     if (!isTrustedIpcSender(event) && !isConversationWindowSender(event)) return false;
@@ -905,14 +910,14 @@ function registerIpc() {
       name: name.slice(0, 128) || 'image.png' }, browserPanel.workspaceId).catch(() => false);
   });
 
-  ipcMain.handle('clab:chat-file-action', async (event, messageId, source, action, editor, line) => {
+  ipcMain.handle('clab:chat-file-action', async (event, messageId, source, action, editor, line, activated) => {
     if (!appOrigin || (!isTrustedIpcSender(event) && !isConversationWindowSender(event))) return false;
     const owner = BrowserWindow.fromWebContents(event.sender);
     if (!owner || ((action === 'browser' || action === 'image-tab') && owner !== mainWindow)) return false;
     const token = harnessManager.getToken();
     const workspace = browserPanel.workspaceId;
     return handleChatFile(owner, appOrigin, token ? { [CLAB_TOKEN_HEADER]: token } : {},
-      messageId, source, action, file => browserPanel.openFile(file, workspace), editor, line).catch(() => false);
+      messageId, source, action, file => browserPanel.openFile(file, workspace), editor, line, activated === true).catch(() => false);
   });
 
   ipcMain.handle('clab:external-editors', event => {

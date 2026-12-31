@@ -12,6 +12,7 @@ import { Routes, Route, Navigate, matchPath, useNavigate, useParams, useLocation
 import { v4 as uuidv4 } from 'uuid';
 import { MessagePlugin } from 'tdesign-react';
 import { getLocale, t } from './i18n';
+import { playSound } from './sounds';
 import type { QuickAction, QuickActionRequest } from './quickActions';
 import type { FileHit } from '../shared/workbench';
 import { WorkbenchPalette } from './components/WorkbenchPalette';
@@ -46,7 +47,8 @@ import { openOrganizer, useOrganizerSync } from './sessionOrganizer';
 import { OrganizerHost } from './components/OrganizerDialog';
 import { GuestController, GuestNotice, useGuestList } from './components/GuestSharing';
 import { FleetDialogs } from './components/FleetDialogs';
-import { ASSISTANT_MEMORY_SOURCE, ASSISTANT_SESSION_ID } from '../shared/assistant-session';
+import { AssistantTopics } from './components/AssistantTopics';
+import { ASSISTANT_MEMORY_SOURCE, ASSISTANT_SESSION_ID, isAssistantChat } from '../shared/assistant-session';
 import { queueAssistantHandoff } from './assistant-handoff';
 import { AssistantHandoffContext } from './components/AssistantHandoff';
 import { isGroupReplyOwner } from '../shared/group-reply-owner';
@@ -82,6 +84,8 @@ import { IdCard, Search } from 'lucide-react';
 import { AgentDetailPanel } from './components/AgentDetailPanel';
 import { ChatHeader } from './components/ChatHeader';
 import { ChatMeterButton } from './components/ChatMeterButton';
+import { JimengCanvas, JimengCanvasButton } from './components/JimengCanvas';
+import { jimengContacts } from '../shared/jimeng';
 import type { ComposerDraftExtras } from './components/ChatInput';
 import { discardDraftItems } from './draftStorage';
 import { LocalConversationComposer, useLocalContinuation } from './components/library/LocalConversationComposer';
@@ -117,6 +121,11 @@ import { ArchivedConversation, ChatPage } from './pages/ChatPage';
 type LibraryChange = { key: string; conversation: LocalConversation | null };
 
 function App() {
+  useEffect(() => {
+    const complete = () => playSound('complete');
+    window.addEventListener('clab:turn-finished', complete);
+    return () => window.removeEventListener('clab:turn-finished', complete);
+  }, []);
   return (
     <FleetProvider><Routes>
       <Route path="/" element={<AppContent />} />
@@ -441,6 +450,7 @@ function AppContent() {
     },
     [probeAgentOne, reloadExtList]
   );
+  const { runs: activeRuns, unread: incoming, markRead, sessionRevision } = useSidebarActivity();
   const {
     sessions,
     setSessions,
@@ -465,7 +475,7 @@ function AppContent() {
     clearSessionMessages,
     isMessagesLoaded,
     messageLoadFailures,
-  } = useSessions(registry.grouped.ready.filter(discussionCandidate).length >= 2);
+  } = useSessions(registry.grouped.ready.filter(discussionCandidate).length >= 2, sessionRevision);
   const personalAssistant = sessions.find(session => session.id === ASSISTANT_SESSION_ID);
   const groupAssistant = {
     name: personalAssistant?.title || t('chat.groupReply.assistant'),
@@ -621,7 +631,6 @@ function AppContent() {
   useOrganizerSync(currentSessionId, sessions, setSessions, session =>
     hasComposerDraft(session.id) || !!composerDrafts.current.get(session.id)?.attachments?.length ||
     (!!session.cwd && hasWorkspaceDraft(session.id, session.cwd)));
-  const { runs: activeRuns, unread: incoming, markRead } = useSidebarActivity();
   const runningGroups = useRunningGroups();
   const activeSessionIds = useMemo(() => {
     const ids = new Set([...runningIds, ...runningGroups]);
@@ -646,21 +655,22 @@ function AppContent() {
     setAuthRecovered(previous => ({ ...previous, [agentId]: Date.now() }));
     void refreshAgents();
   }, [refreshAgents]);
-  const authRequired = useMemo(() => {
-    if (!currentAgent || !currentSession || currentSession.kind === 'group') return false;
+  const lastAgentFailure = useMemo(() => {
+    if (!currentAgent || !currentSession || currentSession.kind === 'group') return;
     for (let index = currentSession.messages.length - 1; index >= 0; index--) {
       const reply = currentSession.messages[index];
       if (reply.role !== 'assistant' || (reply.agentId && reply.agentId !== currentAgent.id)) continue;
       const failure = chatFailureOf(reply);
       if (!failure && reply.isStreaming) continue;
-      if (failure?.kind !== 'auth') return false;
+      if (failure?.kind !== 'auth') return failure?.native ? 'native' : undefined;
       const at = reply.timestamp.getTime();
       const diagnostic = currentAgent.diagnostic;
-      return !(authRecovered[currentAgent.id] > at ||
-        (diagnostic?.class === 'ok' && diagnostic.source !== 'probe' && Date.parse(diagnostic.at) > at));
+      if (authRecovered[currentAgent.id] > at ||
+          (diagnostic?.class === 'ok' && diagnostic.source !== 'probe' && Date.parse(diagnostic.at) > at)) return;
+      return 'auth';
     }
-    return false;
   }, [currentAgent, currentSession, authRecovered]);
+  const authRequired = lastAgentFailure === 'auth';
   // 通讯录点开的资料页对象。名册刷新后若该 Agent 消失，这里自然变 undefined，
   // 资料页随之退回空态，不会停在一个已不存在的人身上。
   const selectedContact = detailAgentId ? contactAgents.find(agent => agent.id === detailAgentId) : undefined;
@@ -1103,7 +1113,7 @@ function AppContent() {
     try {
       const response = await api.put('/api/assistant/session/model', {
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agentId, model, expectedAgentId: session.agentId ?? null, expectedModel: session.model ?? '' }),
+        body: JSON.stringify({ sessionId:session.id, agentId, model, expectedAgentId: session.agentId ?? null, expectedModel: session.model ?? '' }),
       });
       if (!response.ok) {
         if (response.status === 409) void loadSessionMessages(session.id, true);
@@ -1128,7 +1138,7 @@ function AppContent() {
       if (switchingSessionRef.current === currentSessionId) return;
       if (modelSwitchingRef.current === currentSessionId) return;
       if (modelId === selectedModel) return;
-      if (currentSession?.id === ASSISTANT_SESSION_ID && currentSession.agentId) {
+      if (currentSession && isAssistantChat(currentSession.id) && currentSession.agentId) {
         void updateAssistantBinding(currentSession, currentSession.agentId, modelId);
         return;
       }
@@ -1378,20 +1388,20 @@ function AppContent() {
     void loadSessionMessages(result.targetId, true);
   }
 
-  const assistantRunningLocally = runningIds.includes(ASSISTANT_SESSION_ID);
+  const assistantRunningLocally = !!currentSessionId && runningIds.includes(currentSessionId);
   useEffect(() => {
-    if (currentSessionId !== ASSISTANT_SESSION_ID || assistantRunningLocally) return;
+    if (!currentSessionId || !isAssistantChat(currentSessionId) || assistantRunningLocally) return;
     const controller = new AbortController();
     let revision: string | undefined;
     const refresh = async () => {
       if (document.hidden) return;
       try {
-        const response = await api.get('/api/assistant/session/status', { signal: controller.signal });
+        const response = await api.get('/api/assistant/session/status?sessionId=' + encodeURIComponent(currentSessionId), { signal: controller.signal });
         if (!response.ok) return;
         const info = await response.json();
         if (controller.signal.aborted || revision === info.revision) return;
         revision = info.revision;
-        await loadSessionMessages(ASSISTANT_SESSION_ID, true);
+        await loadSessionMessages(currentSessionId, true);
       } catch { /* The next check can reconnect. */ }
     };
     const timer = window.setInterval(refresh, 3000);
@@ -1746,7 +1756,7 @@ function AppContent() {
           switchingSessionRef.current || modelSwitchingRef.current === target.id || activeSessionIds.includes(target.id)) return;
       const nextAgent = registry.getAgent(agentId);
       if (!nextAgent) return;
-      if (target.id === ASSISTANT_SESSION_ID) {
+      if (isAssistantChat(target.id)) {
         await updateAssistantBinding(target, agentId, '');
         return;
       }
@@ -2075,7 +2085,7 @@ function AppContent() {
     async (agentIds, { title, mode, groupReplyOwner, groupAutoReview, groupModels }) => {
       if (agentIds.length === 0) return false;
       const names = agentIds.map(id => registry.getAgent(id)?.name || id);
-      const permissionMode = mode === 'research' ? 'plan' : 'default';
+      const permissionMode = 'default';
       const groupTitle = title || names.slice(0, 3).join('、') + (names.length > 3 ? ' 等' : '');
       let newSession: Session;
       try {
@@ -2162,7 +2172,7 @@ function AppContent() {
   const workInbox = useWorkInbox(isAttention, attentionItems,
     !isSettingsPage && workChat && isMessagesLoaded(workChat.id) && (!compact || showContent) ? workChat.id : undefined);
   const assistantPresence = useAssistantPresence(workInbox, childHub.nodes, activeSessionIds.length,
-    !!personalAssistant && !personalAssistant.archivedAt, workChat?.id === ASSISTANT_SESSION_ID);
+    !!personalAssistant && !personalAssistant.archivedAt, workChat?.id === ASSISTANT_SESSION_ID, workChat?.id);
   const visibleReply = !isSettingsPage && !childHub.selected && workChat ? incoming.get(workChat.id) : undefined;
   const seeingReply = useReadVisibleReply(workChat, visibleReply, !!workChat && activeSessionIds.includes(workChat.id),
     isMessagesLoaded(workChat?.id), loadSessionMessages, markRead);
@@ -2177,15 +2187,20 @@ function AppContent() {
     count + (unreadReplies.get(session.id)?.count ?? (sessionFlags[session.id]?.unread ? 1 : 0)), 0),
     [sessions, unreadReplies, sessionFlags]);
   const writable = workChat && !workChat.archivedAt ? workChat : undefined;
+  const jimeng = writable ? jimengContacts(writable) : [];
+  const [canvasPicker, setCanvasPicker] = useState<{id: string; resume: boolean}>();
+  const pickingCanvas = canvasPicker && canvasPicker.id === writable?.id && jimeng.length > 0;
   const [groupPane, setGroupPane] = useState<{ id: string; view: GroupSettingsTarget } | { id: string; view: 'home' } | { id: string; view: 'browser' }>();
   const activeGroupPane = writable?.kind === 'group' && groupPane?.id === writable.id ? groupPane : undefined;
   const groupBrowserAvailable = writable?.kind === 'group' && hasInAppBrowser();
   const groupSettings = activeGroupPane?.view === 'home' || activeGroupPane?.view === 'browser' ? undefined : activeGroupPane;
   const groupWorkspaceOpen = !!activeGroupPane && !groupSettings;
   function openGroupHome() {
+    setCanvasPicker(undefined);
     if (groupBrowserAvailable) setGroupPane({ id: writable.id, view: 'home' });
   }
   function handleGroupSettings(target: GroupSettingsTarget) {
+    setCanvasPicker(undefined);
     if (writable?.kind !== 'group') return;
     setFocusedWorkspaceSession(null);
     setGroupPane(target === 'settings' && groupSettings ? undefined : { id: writable.id, view: target });
@@ -2225,7 +2240,7 @@ function AppContent() {
   const [isolating, setIsolating] = useState<{ sessionId: string; cwd: string }>();
   const sharedDirectory = currentSession?.cwd && currentSession.kind !== 'group' && sessions.some(other =>
     other.id !== currentSession.id && activeSessionIds.includes(other.id) && matchesConversationProject(currentSession.cwd!, other.cwd));
-  const createWorktree = !currentSession?.cwd || currentSession.id === ASSISTANT_SESSION_ID || projectTaskId ||
+  const createWorktree = !currentSession?.cwd || isAssistantChat(currentSession.id) || projectTaskId ||
     !currentSession.agentId || activeSessionIds.includes(currentSession.id) ? undefined : async () => {
       const { id, cwd } = currentSession;
       if (!cwd) return;
@@ -2244,6 +2259,7 @@ function AppContent() {
   };
 
   const hideWorkspace = useCallback(() => {
+    setCanvasPicker(undefined);
     setGitTarget(undefined);
     setRequestedReview(undefined);
     setFocusedWorkspaceSession(null);
@@ -2270,6 +2286,7 @@ function AppContent() {
 
   useEffect(() => {
     setFocusedWorkspaceSession(null);
+    setCanvasPicker(undefined);
   }, [currentSession?.id, libraryKey]);
 
   // WorkspacePanel 只消费一次待打开的网址或文件。这里负责打开对应会话的面板。
@@ -2277,6 +2294,7 @@ function AppContent() {
     const onOpenRequest = (ev: Event) => {
       const { url, file } = (ev as CustomEvent<{ url?: string; file?: boolean }>).detail ?? {};
       if (!url && !file) return;
+      setCanvasPicker(undefined);
       if (libraryKey && hasInAppBrowser()) {
         if (file) ev.preventDefault();
         setLibraryBrowser(libraryKey);
@@ -2367,8 +2385,7 @@ function AppContent() {
   if (workChat?.messages.length) quickCommands.push('chat-find', 'chat-files');
   if (writable) {
     if (fleet.hosts.length && !writable.isLocal) quickCommands.push('transfer');
-    quickCommands.push('reference');
-    if (writable.orchestration !== 'research') quickCommands.push('compare');
+    quickCommands.push('reference', 'compare');
     if (writable.kind !== 'group') {
       quickCommands.push('workspace');
       if (createWorktree) quickCommands.push('worktree');
@@ -2473,8 +2490,15 @@ function AppContent() {
     if (currentSessionId !== ASSISTANT_SESSION_ID) setTaskRequest(0);
   }, [currentSessionId, viewLocation.pathname]);
 
+  const openCanvas = () => {
+    if (!writable) return;
+    if (writable.kind === 'group') setGroupPane({id:writable.id, view:'browser'});
+    else void openWorkspace();
+    setCanvasPicker({id:writable.id, resume:true});
+  };
   const detailsAction = writable && !detailAgent && (
     <>
+    {jimeng.length > 0 && <JimengCanvasButton onClick={openCanvas}/>}
     <ChatMeterButton key={'meter:' + writable.id} session={writable} getAgent={registry.getAgent}
       busy={activeSessionIds.includes(writable.id)} runs={activeRuns.filter(run => run.sessionId === writable.id)} />
     <ConversationDetailsButton key={writable.id} session={writable} childHub={childHub}
@@ -2490,9 +2514,11 @@ function AppContent() {
   );
   const renderChatHeader = (assistantTools?: ReactNode) => currentSession && currentSession.kind !== 'group' && (
     <ChatHeader assistantTools={assistantTools} detailsAction={detailsAction}
+      assistantTopics={isAssistantChat(currentSession.id) ? <AssistantTopics sessions={sessions} active={currentSession.id} onOpen={openWorkSession} /> : undefined}
       agent={currentAgent}
       onOpenSession={openWorkSession}
       authRequired={authRequired}
+      hideStatus={lastAgentFailure === 'native'}
       fallbackTitle={currentSession.title || '新对话'}
       // 首条消息之前，Agent 显示在输入区，顶栏保留「新会话」。
       isNewChatShell={
@@ -2927,9 +2953,12 @@ function AppContent() {
                         规格统一，差别只在往槽位里填什么。
                       */}
                       <GuestNotice sessionId={currentSession.id} />
-                      {currentSession.id === ASSISTANT_SESSION_ID
-                        ? <AssistantTaskTree upsertGroupMessage={upsertGroupMessage} openRequest={taskRequest} onLibrary={handleSelectChatArchive}
-                            messages={currentSession.messages} onDraft={text => insertQuote(ASSISTANT_SESSION_ID, text)}
+                      {isAssistantChat(currentSession.id)
+                        ? <AssistantTaskTree key={currentSession.id} sessionId={currentSession.id} upsertGroupMessage={upsertGroupMessage} openRequest={taskRequest} onLibrary={handleSelectChatArchive}
+                            messages={currentSession.messages} onDraft={(text, session = currentSession.id) => {
+                              insertQuote(session, text);
+                              if (session !== currentSession.id) void openWorkSession(session);
+                            }}
                             renderHeader={renderChatHeader} inbox={workInbox} onInbox={() => navigate('/attention')}
                             onOpenSession={openWorkSession} onRefresh={fetchSessions} refreshMessages={loadSessionMessages} />
                         : renderChatHeader()}
@@ -2944,10 +2973,11 @@ function AppContent() {
                         projectId={returnProjectId} taskId={projectTaskId}
                         onBack={backToProjectSessions}
                         onSelect={(sessionId, taskId) => void openTaskWorkspace(returnProjectId, sessionId, taskId)} />}
-                      {currentSession.id !== ASSISTANT_SESSION_ID && forwardLinks}
+                      {!isAssistantChat(currentSession.id) && forwardLinks}
                       <ChatPage
                         activeRuns={activeRuns}
-                        assistantDelegates={currentSession.id === ASSISTANT_SESSION_ID && !childHub.offline ? assistantPresence.delegates : undefined}
+                        assistantDisplayName={personalAssistant?.title}
+                        assistantDelegates={isAssistantChat(currentSession.id) && !childHub.offline ? assistantPresence.delegates : undefined}
                         currentSession={currentSession}
                         groupDetailsAction={detailsAction}
                         groupSettings={groupSettings}
@@ -3051,8 +3081,14 @@ function AppContent() {
                         key={currentSession.id + ':' + (currentSession.cwd ?? '')}
                         browserOnly={groupWorkspaceOpen}
                         onHome={groupBrowserAvailable ? openGroupHome : undefined}
-                        startPage={activeGroupPane?.view === 'home' && (
+                        canvasPicker={pickingCanvas}
+                        onSwitchCanvas={pickingCanvas || !jimeng.length ? undefined : () => setCanvasPicker({id:currentSession.id,resume:false})}
+                        startPage={pickingCanvas ? (
+                          <JimengCanvas key={jimeng.join(',')+':'+canvasPicker.resume} session={currentSession.id} agents={jimeng} resume={canvasPicker.resume}
+                            readOnly={currentSession.permissionMode === 'plan'} />
+                        ) : activeGroupPane?.view === 'home' && (
                           <GroupSidebarStart session={currentSession}
+                            onCanvas={jimeng.length ? openCanvas : undefined}
                             onBrowser={() => setGroupPane({ id: currentSession.id, view: 'browser' })}
                             onSettings={handleGroupSettings}
                             onTerminal={() => {

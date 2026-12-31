@@ -10,5 +10,5 @@ export function groupReplyOwnerOf(value: unknown, memberIds: readonly string[]):
 }
 
 export function usesGroupReplyOwner(mode?: OrchestrationMode | string | null): boolean {
-  return !mode || mode === 'dispatch' || mode === 'discussion' || mode === 'leader' || mode === 'supervisor';
+  return !mode || mode === 'dispatch' || mode === 'discussion' || mode === 'leader' || mode === 'supervisor' || mode === 'research';
 }

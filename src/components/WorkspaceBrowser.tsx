@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { jimengWebUrl } from '../../shared/jimeng';
 import { BrowserTabs, PageRecorder } from './BrowserTools';
 import {
   ArrowLeft,
@@ -111,12 +112,14 @@ function saveLastUrl(url: string): void {
 export function WorkspaceBrowser({
   isolated = false,
   sessionId,
+  onJimengPage,
   onCloseLastTab,
   onSendFeedback,
   onInsertFeedback,
 }: {
   isolated?: boolean;
   sessionId?: string;
+  onJimengPage?: (url?:string)=>void;
   onCloseLastTab: () => void;
   onSendFeedback?: (prompt: string) => void | Promise<unknown>;
   onInsertFeedback?: (prompt: string) => void;
@@ -125,6 +128,12 @@ export function WorkspaceBrowser({
   const en = useTranslation().locale === 'en';
   const quoting = useRef(false);
   const [nav, setNav] = useState<BrowserNavState>(EMPTY);
+  const native = onJimengPage && nav.workspaceId === sessionId && jimengWebUrl(nav.url);
+  const canvas = native && /^\/(?:ai-tool\/ai-canvas|canvas|drama)\//.test(new URL(native).pathname) ? native : undefined;
+  useEffect(()=>{
+    onJimengPage?.(canvas);
+    return ()=>onJimengPage?.(undefined);
+  },[canvas,onJimengPage]);
   const [input, setInput] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
@@ -316,7 +325,8 @@ export function WorkspaceBrowser({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-1 flex-col" data-jimeng-page={canvas ? '' : undefined}>
+      {!canvas && <>
       {nav.activeTab && nav.tabs && <BrowserTabs nav={nav} onTab={(action, id) => {
         if (action === 'close' && nav.tabs?.length === 1 && nav.activeTab === id) onCloseLastTab();
         else void changeTab(action, id);
@@ -580,6 +590,7 @@ export function WorkspaceBrowser({
         </div>
       )}
 
+      </>}
       {notice && (
         <div
           className="shrink-0 px-3 py-1.5 text-caption"
@@ -601,7 +612,7 @@ export function WorkspaceBrowser({
         data-browser-viewport
       />
 
-      <div
+      {!canvas && <div
         className="flex h-7 shrink-0 items-center gap-1.5 px-2.5 text-caption"
         style={{
           borderTop: '1px solid var(--tc-hairline)',
@@ -633,7 +644,7 @@ export function WorkspaceBrowser({
           </span>
         )}
         <span className={cdp ? 'shrink-0' : 'ml-auto shrink-0'}>本地预览</span>
-      </div>
+      </div>}
     </div>
   );
 }

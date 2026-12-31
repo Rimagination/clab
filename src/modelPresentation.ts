@@ -1,4 +1,5 @@
 import { effortLabel, effortValues } from '../shared/model-effort';
+import { jimengAuto, jimengChoice } from '../shared/jimeng';
 import { parseModelRouteValue } from '../shared/model-route';
 import { parseZcodeModelId, ZCODE_NATIVE_MODEL } from '../shared/zcode-model';
 import type { CliConfiguredModel, Model } from './types';
@@ -76,6 +77,9 @@ function modelWord(word: string) {
 /** Only format a recognizable model ID. Keep custom labels, version numbers and SKU suffixes. */
 export function modelName(id: string, label?: string): string {
   const name = label?.trim();
+  if (id === jimengAuto) return '自动';
+  const jimeng = jimengChoice(id);
+  if (jimeng) return name && name !== id ? name : jimeng.id;
   if (id === ZCODE_NATIVE_MODEL) return name && name !== id ? name : 'ZCode';
   const route = parseZcodeModelId(id) ?? parseModelRouteValue(id);
   if (!route && id.startsWith('[')) return name && name !== id ? name : '模型不可用';

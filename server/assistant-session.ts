@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE, ASSISTANT_TOPIC_PREFIX, isAssistantTopic } from '../shared/assistant-session.js';
 import type { AssistantModel } from '../shared/wechat.js';
 import { loadAssistantDefault } from './assistant-model.js';
 import { assistantModelRows, confirmedPreferences } from './assistant-memory.js';
@@ -41,6 +41,24 @@ export function ensureAssistantSession(): DbSession {
     sdk_session_id: null, agent_ids: null, orchestration: null, reasoning_effort: null, scenario_id: null,
     system_prompt: null, created_at: now, updated_at: now,
   });
+}
+
+export function assistantName(session: Pick<DbSession,'title'|'id'>) {
+  return (isAssistantTopic(session.id) ? getSession(ASSISTANT_SESSION_ID)?.title : session.title)?.trim() || ASSISTANT_SESSION_TITLE;
+}
+
+export function createAssistantTopic(title: string) {
+  const root = ensureAssistantSession();
+  if (root.archived_at) throw new Error('请先恢复「我的助理」。');
+  const now = new Date().toISOString();
+  // New threads start with fresh permissions and no provider continuation.
+  return createSession({
+    id: ASSISTANT_TOPIC_PREFIX + randomUUID(), title: title || '新对话', kind: 'direct',
+    agent_id: root.agent_id, model: root.model, cwd: root.cwd,
+    permission_mode: registry.canEnforce(root.agent_id || '', 'plan') ? 'plan' : 'default',
+    sdk_session_id: null, agent_ids: null, orchestration: null, reasoning_effort: root.reasoning_effort ?? null,
+    scenario_id: null, system_prompt: null, created_at: now, updated_at: now,
+  }, { assistantTopic:true });
 }
 
 export function sessionAssistantModel(session: DbSession): AssistantModel {

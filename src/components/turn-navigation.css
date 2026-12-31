@@ -99,6 +99,7 @@
   max-height: calc(100% - 24px);
   overflow: auto;
   scrollbar-width: none;
+  overscroll-behavior: contain;
   pointer-events: auto;
 }
 

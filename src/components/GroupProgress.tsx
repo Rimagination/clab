@@ -68,7 +68,7 @@ export function GroupProgress({ sessionId, progress, inline, onStop, member, chi
         aria-label={label.title + ' ' + title + ' ' + result} onClick={() => setOpen(value => !value)}>
         <ListTree size={16} aria-hidden="true" />
         <span className="font-medium" title={title}>{title}</span>
-        <b className={muted + ' shrink-0 font-normal tabular-nums'} role="status">{result}</b>
+        <b className={status === 'done' ? 'sr-only' : muted + ' shrink-0 font-normal tabular-nums'} role="status">{result}</b>
         <ChevronRight className="group-setting-chevron" size={14} aria-hidden="true" />
       </button>
       {status === 'running' && <CompactButton variant="outline" className="ml-auto shrink-0" data-group-progress-stop

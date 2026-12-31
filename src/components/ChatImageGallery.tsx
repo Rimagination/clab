@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ImageOff, Maximize2 } from 'lucide-react';
 import { AttachmentViewer, useAttachmentMenu, type AttachmentTarget } from './AttachmentMenu';
 import { api } from '../api';
+import { readChatImage } from '../answer/media';
 import type { AnswerImageLayout } from '../answer/renderPlan';
 import { useTranslation } from '../i18n';
 import '../answer/reading.css';
@@ -82,6 +83,8 @@ export function ChatImageGallery({ images, title, caption, layout, standalone = 
   const focusReturn = useRef<HTMLButtonElement | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [viewed, setViewed] = useState<number>();
+  const [selected, setSelected] = useState<{ image: ChatImage; blob: Blob; url: string }>();
+  useEffect(() => () => { if (selected) URL.revokeObjectURL(selected.url); }, [selected]);
   const [invalid, setInvalid] = useState<ReadonlySet<string>>(new Set());
   const { frame, visible, tiles } = useChatImageAssets(images, attempt);
   const menu = useAttachmentMenu();
@@ -123,7 +126,15 @@ export function ChatImageGallery({ images, title, caption, layout, standalone = 
                 <span role="status">{failed
                   ? errorLabel || t(image.citation ? 'chat.answer.imageUnavailable' : 'chat.answer.missingFigure')
                   : t('chat.answer.loadingFigure')}</span>
-                {failed && (image.request || image.src) && <button type="button" onClick={() => {
+                {failed && (image.request || image.src) && <button type="button" onClick={async event => {
+                  if (image.citation && !url) {
+                    focusReturn.current = event.currentTarget;
+                    const blob = await readChatImage(image.citation).catch(() => null);
+                    if (blob) {
+                      setSelected({ image, blob, url: URL.createObjectURL(blob) });
+                      return;
+                    }
+                  }
                   setInvalid(new Set());
                   setAttempt(value => value + 1);
                 }}>{t('chat.answer.retryFigure')}</button>}
@@ -137,6 +148,8 @@ export function ChatImageGallery({ images, title, caption, layout, standalone = 
       </div>
       {caption && <figcaption>{caption}</figcaption>}
       {menu.popup}
+      {selected && <AttachmentViewer file={{ ...target(selected.image, selected.url), blob: selected.blob }}
+        images={[selected.url]} title={selected.image.alt} onClose={() => { setSelected(undefined); close(); }} />}
       {index >= 0 && <AttachmentViewer key={available[index].item} index={index}
         file={target(available[index], available[index].url)} onIndexChange={setIndex} onClose={close}
         title={available[index].note || available[index].alt} images={available.map(image => image.url)} />}

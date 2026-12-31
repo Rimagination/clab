@@ -157,6 +157,7 @@ async function newPage({ viewport = { width: 1440, height: 900 }, theme = 'light
       if (p.endsWith('/continue')) return json({
         key: local.conv_key, draftId: 'local-' + local.conv_key, agentId: 'a1',
         cwd: local.project_dir, native: true, missingCwd: false,
+        nativePermission: local.conv_key === 'lc1' ? 'bypassPermissions' : undefined,
       });
       const messages = [{ seq: 1, role: 'user', content: '**内容 ' + local.conv_key + '**', ts: Date.now() },
         { seq: 2, role: 'assistant', content: '请看 [演示](demo.html) 和 [同一份文件](demo.html)。', ts: Date.now() }];
@@ -386,7 +387,24 @@ try {
     for (const [i, key] of ['lc1', 'lc2', 'lc1', 'lc2'].entries()) {
       await page.locator(`[data-local-conversation="${key}"] .tc-task-row`).click();
       await detail.locator('[data-library-message]').filter({ hasText: '内容 ' + key }).first().waitFor();
-      await composer.getByText('将接续原会话').first().waitFor();
+      await input.waitFor();
+      ok(await composer.locator(':scope > .tc-chat-composer').count() === 1 &&
+        await composer.locator(':scope > :not(.tc-chat-composer), [data-quota-hint]').count() === 0,
+        `${key} 输入框上方没有常驻续接或额度提示`);
+      if (i === 0) {
+        const permission = composer.locator('[data-permission-mode-select]');
+        const currentMode = () => permission.evaluate(el => el.querySelector('input')?.value || el.innerText);
+        ok((await currentMode()).includes('默认'), '原会话完全访问不会自动提权');
+        await permission.click();
+        const menu = page.locator('.permission-select-popup:visible');
+        await menu.getByText(/脱敏摘要续聊/).waitFor();
+        const original = menu.locator('.t-select-option').filter({ hasText: '原会话' });
+        ok(await original.count() === 1 && (await original.innerText()).includes('完全访问'), '权限菜单说明续接方式并标明原权限');
+        await page.screenshot({ path: join(OUT, 'local-permissions.png'), animations: 'disabled' });
+        await original.click();
+        await menu.waitFor({ state: 'hidden' });
+        ok((await currentMode()).includes('完全访问') && !await composer.getByText('将接续原会话').count(), '手动选择原权限后输入框仍无常驻提示');
+      }
       ok(await detail.count() === 1 && await composer.count() === 1 &&
         await detail.locator('[data-panel-header-title] h1').innerText() === LOCAL_ROWS.find(r => r.conv_key === key).title,
         `第 ${i + 1} 次打开只显示 ${key} 的正文和输入框`);
@@ -493,12 +511,12 @@ try {
         }
         return node === col;
       };
-      return clear(scroll) && clear(composer.querySelector('[role=status]')) && clear(composer.querySelector('.tc-chat-composer')) &&
+      return clear(scroll) && !composer.querySelector(':scope > [role=status]') && clear(composer.querySelector('.tc-chat-composer')) &&
         scroll.getBoundingClientRect().bottom === composer.getBoundingClientRect().top &&
         col.querySelector('[data-msg-list]').clientWidth === composer.querySelector('t-chat-sender').clientWidth;
     });
     ok(flat && expected.startsWith(transparency ? 'rgba(' : 'rgb(') && await color() === expected,
-      `${theme} 透明度 ${transparency}% 正文、提示和输入区共用普通聊天底色与列宽`, await color());
+      `${theme} 透明度 ${transparency}% 正文和输入区共用普通聊天底色与列宽`, await color());
     if (!transparency) await pane.screenshot({ path: join(OUT, 'local-' + theme + '.png') });
     if (theme === 'light' && !transparency) {
       await pane.getByRole('button', { name: '跳转问答轮次' }).click();

@@ -5,7 +5,15 @@ export type Strategy = keyof typeof strategies;
 export const dimensions = ['完成度', '成果质量', '正确性', '可复现性'] as const;
 export interface LabTask { title: string; task: string; material: string; rubric: string }
 export interface LabAgent { id: string; name: string; model: string; vendor?: string; isolated: boolean; ready: boolean }
+export function researchCriteria(rubric: string) {
+  const items = rubric.trim().split(/(?=[①-⑳])/u);
+  return items.length > 1 && items.length <= 20 && items.every((s, i) => s.charCodeAt(0) === 0x2460 + i)
+    ? items.map(s => s.trim()) : [];
+}
+export const checkLabels = { pass: '通过', fail: '未通过', unknown: '无法判定' } as const;
 export interface LabStats {
+  checks?: (keyof typeof checkLabels)[];
+  critical?: boolean;
   strategy: Strategy; elapsedMs: number; tokens: number | null; usd: number | null; calls: number;
   models: string[]; checked: boolean; accepted?: boolean; reviewReason?: string;
   marks?: number[]; score?: number; interventions: number;

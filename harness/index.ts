@@ -52,6 +52,17 @@ async function main(): Promise<void> {
     if (process.connected) process.send?.({ type: 'ready', port, controlPort: host.controlPort, pid: process.pid });
     return;
   }
+  // Foreground-only desktops expose the same already-authenticated loopback
+  // API. Do not register a separate service or an unauthenticated dev server.
+  const token = process.env[CLAB_LOCAL_TOKEN_ENV];
+  if (token && process.connected) {
+    try {
+      writeTokenFile(dataDirPath, { token, pid: process.pid, port, startedAt: new Date().toISOString() });
+      process.once('exit', () => removeTokenFile(dataDirPath, token));
+    } catch {
+      console.warn('[Harness] 无法登记本机桌面服务，外部调用暂不可用');
+    }
+  }
   process.stdout.write(
     HANDSHAKE_PREFIX + JSON.stringify({ type: 'ready', port, pid: process.pid }) + '\n'
   );

@@ -5,25 +5,15 @@ import { useFileMentions } from '../hooks/useFileMentions';
 import type { Message, RegisteredAgent } from '../types';
 import { AgentAvatar } from './AgentAvatar';
 import { ChatFileCard } from './ChatFileCard';
-import { CompactButton } from './CompactButton';
 import { planAnswer } from '../answer/renderPlan';
 import { resourceInfo, type Resource } from '../answer/resources';
-import { CheckCircle2, CircleDashed, CircleX, LoaderCircle, Archive, ChevronRight, ClipboardList, RefreshCw } from 'lucide-react';
-import { isResearchGreeting } from '../../shared/research-queue';
+import { CheckCircle2, CircleDashed, CircleX, LoaderCircle, ChevronRight, ClipboardList } from 'lucide-react';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
 
 interface GroupState {
-  version: number;
   plan: string | null;
-  decisions: string[];
-  open_questions: string[];
-  notes: string[];
   progress: Array<{ agentId: string; status: 'pending' | 'running' | 'done' | 'failed'; summary: string; updatedAt: string }>;
-  stall_count: number;
-  updated_by: string;
-  created_at: string;
-  archived_at: string | null;
   resolved_at?: string | null;
 }
 
@@ -35,40 +25,33 @@ function concise(raw?: string) {
     .replace(/[（(]\s*(?:与\s*)?[）)]?\s*$/, '').trim();
 }
 
-export function BlackboardBar({ sessionId, research, running, latestMessageId, progress, onStop, messages, members, inline, showBoard }: {
+export function BlackboardBar({ sessionId, running, latestMessageId, progress, onStop, messages, members, inline, showBoard }: {
   inline: boolean;
   showBoard: boolean;
   progress?: GroupProgressState; onStop: () => void; messages: Message[]; members: RegisteredAgent[];
-  sessionId: string; research?: boolean; running: boolean; latestMessageId?: string;
+  sessionId: string; running: boolean; latestMessageId?: string;
 }) {
   const { t, locale } = useTranslation();
   const [state, setState] = useState<GroupState | null>(null);
   const [loadError, setLoadError] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [archiving, setArchiving] = useState(false);
-  const [archiveMsg, setArchiveMsg] = useState<string | null>(null);
-  const [resolving, setResolving] = useState(false);
   const request = useRef<AbortController>();
 
   const load = useCallback(async () => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
-    setLoading(true);
     try {
       const r = await api.get(`/api/blackboard?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store', signal: controller.signal });
       if (!r.ok) throw new Error('无法读取黑板');
       const j = await r.json();
       if (controller.signal.aborted) return;
       const next = (j.state as GroupState | null) ?? null;
-      setState(research && next?.plan && isResearchGreeting(next.plan) ? null : next);
+      setState(next);
       setLoadError(false);
     } catch {
       if (!controller.signal.aborted) setLoadError(true);
-    } finally {
-      if (!controller.signal.aborted) setLoading(false);
     }
-  }, [research, sessionId]);
+  }, [sessionId]);
 
   useEffect(() => {
     if (!showBoard) return;
@@ -79,43 +62,6 @@ export function BlackboardBar({ sessionId, research, running, latestMessageId, p
       request.current?.abort();
     };
   }, [load, running, latestMessageId, showBoard]);
-
-  async function archive() {
-    setArchiving(true);
-    setArchiveMsg(null);
-    try {
-      const response = await api.post('/api/blackboard/archive', {
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId }),
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || '归档失败');
-      setArchiveMsg(result.alreadyArchived ? '此前已归档' : `已归档 ${result.created ?? 0} 条到记忆候选（待审批）`);
-      await load();
-    } catch (error) {
-      setArchiveMsg(error instanceof Error ? error.message : '归档失败');
-    } finally {
-      setArchiving(false);
-    }
-  }
-
-  async function resolveTask() {
-    if (!state?.plan || running) return;
-    setResolving(true);
-    setArchiveMsg(null);
-    try {
-      const response = await api.post('/api/blackboard/resolve', {
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId, version: state.version }),
-      });
-      if (!response.ok) throw new Error(t('chat.blackboard.resolveFailed'));
-      await load();
-    } catch {
-      setArchiveMsg(t('chat.blackboard.resolveFailed'));
-      await load();
-    } finally {
-      setResolving(false);
-    }
-  }
 
   const zh = locale === 'zh';
   // Resolve links from full replies only. The blackboard summaries are truncated and cannot authorize files.
@@ -174,36 +120,15 @@ export function BlackboardBar({ sessionId, research, running, latestMessageId, p
     </div>;
   };
 
-  const board = showBoard && state && <div className="tc-round-board">
-    {loadError && <p role="status">{t('chat.blackboard.loadFailed')}</p>}
-    {state.plan && (!inline || state.plan.trim() !== question) &&
-      <Section title={zh ? '当前目标' : 'Goal'} items={[state.plan]} />}
-    {!progress?.steps.length && state.progress.length > 0 && <ul className="tc-round-members">
+  const board = showBoard && state && !!state.progress.length && !progress?.steps.length &&
+    <ul className="tc-round-members">
       {state.progress.map((item, i) => <li key={item.agentId + i}>
         {memberRow(item.agentId, '', item.status, t(`chat.blackboard.member.${item.status}`), undefined, item.summary)}
       </li>)}
-    </ul>}
-    <Section title={t('chat.blackboard.decisions')} items={state.decisions} />
-    <Section title={t(state.resolved_at ? 'chat.blackboard.previousQuestions' : 'chat.blackboard.questions')} items={state.open_questions} />
-    {!state.resolved_at && state.stall_count > 0 && <p>{t('chat.blackboard.stalled', { count: state.stall_count })}</p>}
-    <div className="tc-round-actions">
-      {state.plan && !state.resolved_at && <CompactButton variant="outline" disabled={running || resolving}
-        onClick={() => void resolveTask()}>{t('chat.blackboard.markResolved')}</CompactButton>}
-      {state.resolved_at && progress && <span>{t('chat.blackboard.resolved')}</span>}
-      {state.archived_at ? <span>{zh ? '已归档到记忆' : 'Archived'}</span> :
-        <CompactButton variant="text" disabled={archiving} onClick={() => void archive()}>
-          <Archive size={14} aria-hidden="true" />{zh ? archiving ? '归档中…' : '归档到记忆' : 'Archive to memory'}
-        </CompactButton>}
-      <button type="button" className="tc-icon-btn ml-auto" title={zh ? '刷新黑板' : 'Refresh'} aria-label={zh ? '刷新黑板' : 'Refresh'}
-        disabled={loading} onClick={() => void load()}>
-        <RefreshCw size={14} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />
-      </button>
-    </div>
-    {archiveMsg && <p role="status">{archiveMsg}</p>}
-  </div>;
+    </ul>;
 
   const lastDone = new Map(progress?.steps.filter(s => s.status === 'done').map(s => [s.agentId, s.taskId]));
-  const placement = inline ? '-mx-2' : '-mx-2 mt-2';
+  const placement = '-mx-2';
   if (progress) return <div className={placement}>
     <GroupProgress key={progress.roundId} sessionId={sessionId} inline={inline} progress={progress} onStop={onStop} member={(step, status, action) =>
       memberRow(step.agentId, step.name, step.status, status, step.task, step.detail,
@@ -211,26 +136,16 @@ export function BlackboardBar({ sessionId, research, running, latestMessageId, p
       {!running && board}
     </GroupProgress>
   </div>;
-  if (!showBoard || !state) return null;
-  const done = state.progress.filter(item => item.status === 'done').length;
+  if (!board || !state) return null;
   return <div className={placement}>
-    <details data-blackboard-bar className="tc-round-thread tc-chat-column" open={inline && !state.resolved_at && (!question || !state.plan || state.plan.trim() === question)}>
+    <details data-blackboard-bar className="tc-round-thread tc-chat-column">
       <summary className="group-setting-row">
         <ClipboardList size={16} aria-hidden="true" />
         <span>{t('chat.blackboard.title')}</span>
-        <small>{loadError ? t('chat.blackboard.loadFailed') : state.resolved_at ? t('chat.blackboard.resolved')
-          : state.progress.length ? t('chat.blackboard.repliedCount', { count: done }) : undefined}</small>
+        {loadError && <small>{t('chat.blackboard.loadFailed')}</small>}
         <ChevronRight size={14} aria-hidden="true" className="group-setting-chevron" />
       </summary>
       <div className="tc-round-details">{board}</div>
     </details>
-  </div>;
-}
-
-function Section({ title, items }: { title: string; items: string[] }) {
-  if (!items.length) return null;
-  return <div className="tc-round-section">
-    <span>{title}</span>
-    <div>{items.slice(-4).map((item, index) => <p key={index}>{concise(item)}</p>)}</div>
   </div>;
 }

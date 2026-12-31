@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../shared/assistant-session.js';
 import type { AssistantTeamChoice, AssistantTeamPreview } from '../shared/assistant-team.js';
 import { groupReplyOwnerOf } from '../shared/group-reply-owner.js';
-import { parseOrchestrationMode, usesGroupModelDefaults } from '../shared/orchestration.js';
+import { isOrdinaryGroupMode, parseOrchestrationMode } from '../shared/orchestration.js';
 import { isPermissionMode } from '../shared/scenarios.js';
 import { registry } from './agents/registry.js';
 import { getAllSessions, getSession, type DbSession } from './db.js';
@@ -12,7 +12,7 @@ import { inspectTeamRepository } from './team-checks.js';
 
 function teamOf(session: DbSession) {
   const orchestration = parseOrchestrationMode(session.orchestration);
-  if (session.kind !== 'group' || session.archived_at || !orchestration || !usesGroupModelDefaults(orchestration)) return;
+  if (session.kind !== 'group' || session.archived_at || !orchestration || !isOrdinaryGroupMode(orchestration)) return;
   try {
     const list = JSON.parse(session.agent_ids || '[]');
     if (!Array.isArray(list) || !list.every(id => typeof id === 'string' && id)) return;

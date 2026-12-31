@@ -97,6 +97,13 @@ export function resolveTargetPath(raw: string, cwd: string | null): string | nul
   return path.resolve(cwd, raw);
 }
 
+/** Normalize a claim for a snapshot lookup only. Never open the supplied path. */
+export function evidenceRelativePath(raw: string, root: string): string | undefined {
+  const rel = path.relative(root, path.resolve(root, raw));
+  if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return;
+  return rel.split(path.sep).join('/');
+}
+
 /** 展示路径：在 cwd 下就用相对路径，否则用绝对路径 */
 function displayPath(abs: string, cwd: string | null): string {
   if (!cwd) return abs;

@@ -52,6 +52,9 @@ contextBridge.exposeInMainWorld('clab', {
   openWorkBuddyWebsite() {
     return ipcRenderer.invoke('clab:open-workbuddy-website');
   },
+  parateraQuota(method) {
+    return ipcRenderer.invoke('clab:paratera-quota', method);
+  },
   openConversationWindow(id, local = false) {
     return ipcRenderer.invoke('clab:open-conversation-window', id, local);
   },
@@ -175,7 +178,8 @@ contextBridge.exposeInMainWorld('clab', {
     return ipcRenderer.invoke('clab:external-editors');
   },
   chatFileAction(messageId, source, action, editor, line) {
-    return ipcRenderer.invoke('clab:chat-file-action', messageId, source, action, editor, line);
+    // Read activation in the isolated preload, never from a renderer argument.
+    return ipcRenderer.invoke('clab:chat-file-action', messageId, source, action, editor, line, navigator.userActivation.isActive);
   },
   openImageTab(bytes, name) {
     return ipcRenderer.invoke('clab:open-image-tab', bytes, name);

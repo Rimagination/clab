@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Gauge, Layers3, MessagesSquare, Zap } from 'lucide-react';
+import { Activity, Coins, Gauge, Layers3, MessagesSquare, RefreshCw, Zap } from 'lucide-react';
+import { jimengContacts, type JimengCredits } from '../../shared/jimeng';
 import { formatTps, totalTps } from '../../shared/output-speed';
 import type { ChatMeter, MemberMeter, UsageSum, WindowReading } from '../../shared/chat-meter';
 import type { BackgroundTask } from '../hooks/useBackgroundTasks';
@@ -34,6 +35,40 @@ function Breakdown({ title, rows }: { title: string; rows: [string, number | und
       <span key={name} className={'cm-tone-' + i} style={{ flex: n }} /> : null)}</div>
     <div className="cm-legend">{rows.map(([name,n], i) => n == null ? null :
       <span key={name}><i className={'cm-tone-' + i}/>{name} <b>{number(n)}</b></span>)}</div>
+  </section>;
+}
+
+function PersonalCredits({en}: {en: boolean}) {
+  const [credits, setCredits] = useState<JimengCredits | null>();
+  const [version, refresh] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setCredits(undefined);
+    void api.get('/api/jimeng/credits', {signal:controller.signal}).then(async response => {
+      const body = await response.json();
+      if (!controller.signal.aborted) setCredits(response.ok && Number.isFinite(body.available) && Array.isArray(body.details) ? body : null);
+    }).catch(() => { if (!controller.signal.aborted) setCredits(null); });
+    return () => controller.abort();
+  }, [version]);
+  const label = en ? 'Refresh credits' : '刷新积分';
+  const when = (time: number) => new Date(time).toLocaleString(en ? 'en-GB' : 'zh-CN', {
+    year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23',
+  });
+  return <section data-jimeng-credits>
+    <div className="cm-heading">
+      <h3><Coins size={16}/>{en ? 'Jimeng personal credits' : '即梦个人积分'}</h3>
+      <div className="cm-reading">
+        {credits && <strong>{en ? 'Available ' : '余额 '}{number(credits.available)}</strong>}
+        <button type="button" className="tc-pane-button" disabled={credits === undefined}
+          title={label} aria-label={label} onClick={() => refresh(v => v+1)}><RefreshCw size={14}/></button>
+      </div>
+    </div>
+    {credits === undefined ? <p>{en ? 'Loading…' : '正在读取积分…'}</p> : credits === null ?
+      <p>{en ? 'Check your Jimeng sign-in and retry.' : '无法读取积分，请检查即梦登录状态后刷新。'}</p> :
+      credits.details.length ? credits.details.map(bucket => <p key={bucket.expiresAt}>
+        {en ? number(bucket.available) + ' credits expire ' + when(bucket.expiresAt)
+          : number(bucket.available) + ' 积分将于 ' + when(bucket.expiresAt) + ' 到期'}
+      </p>) : credits.available > 0 && <p>{en ? 'Expiry unavailable' : '即梦未提供到期时间'}</p>}
   </section>;
 }
 
@@ -164,6 +199,7 @@ export function ChatMeterButton({ session, busy, runs, getAgent }: Props) {
     </button>
     {open && <FeatureDialog title={title} width={620} onClose={() => setOpen(false)} closeOnOverlayClick anchor="data-chat-meter-dialog">
       <div className="cm-panel tc-scroll-fade">
+        {jimengContacts(session).length > 0 && <PersonalCredits en={en}/>}
         <section>
           <div className="cm-heading"><h3><Activity size={16}/>{en ? 'Session' : '本会话'}</h3>
             {speed && <strong className="cm-reading"><Zap size={14}/>{live ? en ? 'Live ≈' : '实时 ≈' : en ? 'Last ' : '最近输出 '}{speed}</strong>}</div>

@@ -3,7 +3,7 @@ import { Copy, Download, Pause, Play, RotateCw } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
 import { chatFileUrl } from '../../shared/chat-files';
 import { chatAudioFile } from '../../shared/chat-media';
-import { mediaTime, saveChatFile } from '../answer/media';
+import { mediaTime, openExternalMedia, saveChatFile } from '../answer/media';
 import { copyText } from '../clipboard';
 import { useTranslation } from '../i18n';
 import '../answer/reading.css';
@@ -51,10 +51,11 @@ export function AnswerAudio({ source, label, note, messageId, expanded = false }
 
   if (!url) return null;
 
-  function toggle() {
+  async function toggle() {
     const element = player.current;
     if (!element) return;
     if (failed) {
+      if (await openExternalMedia({ messageId, source }).catch(() => false)) return;
       setTime(0);
       setDuration(0);
       setStatus('loading');

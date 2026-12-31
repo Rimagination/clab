@@ -104,12 +104,12 @@ async function research(name: string, next: Record<string, Probe>) {
   probes = next; probed = []; streamed = [];
   const now = new Date().toISOString();
   db.createSession({ id: name, title: name, agent_id: null, model: '', sdk_session_id: null, kind: 'group',
-    agent_ids: '["opencode","codex"]', orchestration: 'research', created_at: now, updated_at: now } as never);
+    agent_ids: '["opencode","codex"]', permission_mode: 'plan', orchestration: 'research', created_at: now, updated_at: now } as never);
   const start = Date.now();
   const response = await fetch(`http://127.0.0.1:${address.port}/api/group-chat`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-clab-token': process.env.CLAB_LOCAL_TOKEN! },
     body: JSON.stringify({ sessionId: name, message: '研究站点气象观测在低温预警中的应用。',
-      agentIds: ['opencode', 'codex'], orchestration: 'research' }),
+      agentIds: ['opencode', 'codex'], permissionMode: 'plan', orchestration: 'research' }),
   });
   const text = await response.text();
   assert.equal(response.status, 200, text);

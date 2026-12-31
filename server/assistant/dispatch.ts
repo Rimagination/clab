@@ -9,7 +9,7 @@ import { isSessionWorkActive, runHub } from '../run-hub.js';
 import { assistantTaskIds, parentOf, setDelegationLink } from './session-links.js';
 
 export interface DispatchControl { childRun?: string; pausing?: boolean; pausedId?: string }
-const active = new Map<string, { run: string; reason: string; userId: string; control: DispatchControl }>();
+const active = new Map<string, { controller: string; run: string; reason: string; userId: string; control: DispatchControl }>();
 export function dispatchForTurn(id: string, userId: string, runId: string) {
   const entry = active.get(id);
   if (entry?.userId !== userId) return;
@@ -17,9 +17,9 @@ export function dispatchForTurn(id: string, userId: string, runId: string) {
   return entry;
 }
 
-export function pausedDispatch(messageId: string) {
+export function pausedDispatch(messageId: string, controller: string = owner) {
   const prompt = getMessage(messageId);
-  if (prompt?.role !== 'user' || parentOf(prompt.session_id) !== owner || !assistantTaskIds().includes(prompt.session_id)) return;
+  if (prompt?.role !== 'user' || parentOf(prompt.session_id) !== controller || !assistantTaskIds().includes(prompt.session_id)) return;
   const session = getSession(prompt.session_id);
   if (session?.paused_message_id === messageId && !session.archived_at && !isSessionWorkActive(session.id)) return session;
 }
@@ -28,14 +28,15 @@ export function pausedDispatch(messageId: string) {
 // The child gets its own session, permissions and receipt. It has no access
 // to the coordinator's native thread, private preferences or control token.
 export async function dispatchTask(input:{
-  run:string; agent:string; model?:string; permission:PermissionMode; message:string;
+  controller?:string; run:string; agent:string; model?:string; permission:PermissionMode; message:string;
   cwd?:string|null; reason:string; signal:AbortSignal;
   resumeId?: string; control: DispatchControl;
 }) {
   const host=getAssistantControlHost();
   if (!host || input.signal.aborted) throw new Error('助理调度服务未就绪，本轮未派发。');
   const now=new Date().toISOString();
-  const previous = input.resumeId ? pausedDispatch(input.resumeId) : undefined;
+  const controller = input.controller ?? owner;
+  const previous = input.resumeId ? pausedDispatch(input.resumeId, controller) : undefined;
   if (input.resumeId && (!previous || previous.agent_id !== input.agent || previous.cwd !== (input.cwd || null))) {
     throw new Error('原委派任务已变更，请在委派任务中核对进度。');
   }
@@ -46,7 +47,7 @@ export async function dispatchTask(input:{
     project_id:projectIdForCwd(input.cwd || null), created_at:now,updated_at:now,
     sdk_session_id:null, agent_ids:null,orchestration:null,reasoning_effort:null,scenario_id:null,system_prompt:null,
   });
-  if (!setDelegationLink(id,owner,input.run)) {
+  if (!setDelegationLink(id,controller,input.run)) {
     if (!previous) deleteSession(id);
     throw new Error('无法建立助理任务。');
   }
@@ -55,7 +56,7 @@ export async function dispatchTask(input:{
   const stop=()=>{
     if (control.childRun) runHub.stop(control.childRun, control.pausing);
   };
-  active.set(id,{run:input.run,reason:input.reason,userId,control});
+  active.set(id,{controller,run:input.run,reason:input.reason,userId,control});
   input.signal.addEventListener('abort',stop,{once:true});
   try {
     const result=await deliverConversationTurn(host,session,input.message,{

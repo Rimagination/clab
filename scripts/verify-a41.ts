@@ -144,6 +144,17 @@ console.log('\n[4] 原语 · broadcast / relay / debate');
   ok(calls[1].phase === 'relay', 'phase=relay');
 }
 {
+  const prompts: string[] = [];
+  const original = '记录。\n'.repeat(4000) + '更正重量 77 kg，依据 weigh.csv';
+  const {deps} = makeDeps({runAgent: async (id, prompt) => {
+    prompts.push(prompt);
+    return {status:'ok',text:id === 'a' ? original : id + ' 结果'};
+  }});
+  const result = await w.runWorkflow('export default async ctx => (await ctx.relay("核对重量"))[0].text',deps);
+  ok(result.output === original && prompts[2].includes('更正重量 77 kg') && prompts[2].includes('weigh.csv')
+    && prompts[2].includes('b 结果') && prompts[1].length < 2000, '工作流接力保留完整返回值，成员按需接收跨棒更正');
+}
+{
   const { deps, calls } = makeDeps();
   const r = await w.runWorkflow(`export default async function run(ctx) { return await ctx.debate('该不该上微服务'); }`, deps);
   ok(r.ok, 'debate 跑通（复用编排层）', r.error ?? '');

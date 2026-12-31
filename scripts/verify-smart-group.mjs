@@ -149,7 +149,7 @@ try {
   assert.deepEqual(modelsUsed(),{...defaults,...groupModels});
   for (const invalid of [{groupModels:{pi:{model:'',reasoningEffort:42}}},
       {groupModels:{pi:piModel, codex:'gpt-5.4'}},{groupModels:{pi:piModel,opencode:' bad '}},
-    {kind:'direct'},{orchestration:'review'},{orchestration:'research'},{orchestration:'ai-cross'}]) {
+    {kind:'direct'},{orchestration:'review'},{orchestration:'research',groupModels:{codex:'gpt-5.4'}},{orchestration:'ai-cross'}]) {
     const id=crypto.randomUUID();
     const res=await fetch(local+'/api/sessions',{method:'POST',headers:{...headers,'Content-Type':'application/json'},
       body:JSON.stringify({id,kind:'group',agentIds:agents,groupModels,...invalid})});
@@ -157,6 +157,125 @@ try {
     assert.ok(!db.getSession(id));
   }
   console.log('PASS first turn uses both chosen models and invalid defaults do not create a group');
+  {
+    const research = {orchestration:'research',permissionMode:'plan'};
+    const {session:{id}} = JSON.parse(await post('sessions',{kind:'group',...research,
+      agentIds:['antigravity','gemini','codex'],groupReplyOwner:'codex',
+      groupModels:{codex:{model:'gpt-5.4',reasoningEffort:'high'},gemini:'gemini-2.5-pro'}}));
+    const stream = registry.stream;
+    const study = async (room = id, lead = 'codex', permissionMode = 'plan') => {
+      const replies = [
+        {assignments:[{agentId:'gemini',subtask:'查阅原始材料',acceptance:'核对原文'}]},
+        {sources:[{title:'Fixture',url:'https://fixture.invalid/doc',excerpt:'Original text.',finding:'Scope limited.'}]},
+        {assessment:'证据已核对',nextStep:'建议比对不同年份的原始记录，确认这个范围是否稳定。',followUp:''}, '【报告正文】\n记录支持有限范围 [[S1]]。', {issues:[]},
+      ];
+      registry.stream = async function* (agent,ctx) {
+        calls.push({agent,...ctx});
+        const item = replies.shift();
+        yield {type:'init',sessionId:ctx.sessionId,model:ctx.model,resumeToken:ctx.resumeToken || agent+'-research-'+calls.length};
+        yield {type:'text',content:typeof item==='string' ? item : JSON.stringify(item)};
+        yield {type:'done',tokens:12};
+      };
+      try {
+        const r = await send('核对一项材料并总结证据',room,{...research,permissionMode,requireExistingSession:true});
+        const delivery = db.getMessagesBySession(room).at(-1);
+        assert.match(delivery.id,/^research-summary-/);
+        assert.doesNotMatch(delivery.content,/记录支持有限范围。/);
+        assert.ok(db.getMessagesBySession(room).some(m=>m.content.includes('记录支持有限范围')));
+        assert.match(delivery.content,/建议比对不同年份的原始记录，确认这个范围是否稳定。$/);
+        assert.ok(r.events.some(e=>e.type==='group_note' && e.messageId===delivery.id && e.text===delivery.content));
+        assert.deepEqual(r.agents,[lead,'gemini',lead,lead,lead]);
+        assert.equal(db.default.prepare('SELECT count(*) n FROM child_tracks WHERE session=?').get(room).n,0);
+        const [plan,search,review,writer,check] = calls;
+        assert.ok(!check.groupMember && !check.resumeToken, 'the final evidence check is fresh');
+        assert.match(writer.prompt,/Original text/);
+        if (lead==='codex') {
+          assert.ok(plan.groupMember && review.groupMember && writer.groupMember);
+          assert.equal(review.resumeToken,'codex-research-1');
+          assert.equal(writer.resumeToken,review.resumeToken);
+          assert.notEqual(search.resumeToken,review.resumeToken);
+          assert.equal(db.default.prepare("SELECT token FROM group_member_sessions WHERE session_id=? AND agent_id='codex'").get(room)?.token,
+            writer.resumeToken, 'removing the draft badge leaves the original native thread intact');
+        }
+        if (permissionMode !== 'plan') assert.ok(!plan.resumeToken, 'permission changes reset the native thread');
+        assert.ok(calls.every(c=>c.permissionMode===permissionMode));
+        assert.ok(calls.filter(c=>c.agent==='codex').every(c=>c.model==='gpt-5.4' && c.reasoningEffort==='high'));
+      } finally { registry.stream = stream; }
+    };
+    await study();
+    assert.equal(modelsUsed().gemini,'gemini-2.5-pro');
+    const {session:{id:branch}}=JSON.parse(await post('sessions',{kind:'group',...research,
+      agentIds:['codex','gemini'],groupReplyOwner:'codex'}));
+    const messages = [
+      {action:'investigate',assignments:[{agentId:'gemini',subtask:'找反证',independent:true}]},
+      {sources:[{url:'https://fixture.invalid/original',title:'实测',locator:'表 1',excerpt:'甲站为 4 吨。',finding:'观测值'}]},
+      {action:'report'},
+      '【报告正文】\\n甲站为 4 吨 [[S1.1]]。',
+      {issues:[]},
+      {action:'inspect',reusePrevious:true},
+      {action:'revise',corrections:[{ref:'S1.1',excerpt:'甲站更正为 2 吨。',finding:'勘误值'}]},
+      {issues:[{block:1,quote:'甲站为 4 吨',replacement:'甲站为 2 吨',reason:'项目组勘误'}],revisionSummary:'甲站修订为 2 吨。'},
+      {issues:[]},
+    ];
+    registry.stream=async function* (agent,ctx) {
+      calls.push({agent,...ctx});
+      const item=messages.shift();
+      yield {type:'init',sessionId:ctx.sessionId,model:ctx.model,resumeToken:agent+'-research-branch'};
+      yield {type:'text',content:typeof item==='string'?item:JSON.stringify(item)};
+      yield {type:'done',tokens:5};
+    };
+    try {
+      await send('核对甲站的年数据',branch,research);
+      assert.equal(calls.length,5);
+      assert.ok(!calls[1].groupMember && !calls[1].resumeToken && calls[1].sessionId!==branch);
+      await send('甲站更正为 2 吨。请核对原报告',branch,research);
+      assert.match(calls[0].prompt,/前次研究索引/);
+      assert.match(calls[1].prompt,/前次报告/);
+      assert.equal(messages.length,0);
+      const history=db.getMessagesBySession(branch);
+      assert.ok(history.some(m=>m.content.includes('甲站为 4 吨')));
+      assert.ok(history.some(m=>m.content.includes('甲站为 2 吨')));
+      assert.equal(history.at(-1).content,'甲站修订为 2 吨。');
+      assert.equal(db.default.prepare('SELECT count(*) n FROM child_tracks WHERE session=?').get(branch).n,0);
+      console.log('PASS model-directed isolated research and in-chat correction preserve both studies');
+    } finally {registry.stream=stream;}
+    await study();
+    const profile = {models:{codex:'gpt-5.3-codex',gemini:'gemini-profile'},
+      roles:{plan:'codex',search:'gemini',review:'codex',report:'codex'}};
+    db.default.prepare('INSERT INTO research_teams(session_id,profile) VALUES (?,?)').run(id,JSON.stringify(profile));
+    await post('team-blueprints/'+id+'/models',{agent:'gemini',model:'',expected:'gemini-2.5-pro'});
+    await study();
+    assert.equal(modelsUsed().gemini,'gemini-profile');
+    assert.equal(calls[0].resumeToken,'codex-research-1');
+    assert.match(calls[0].prompt,/建议比对不同年份/);
+    assert.doesNotMatch(calls[0].prompt,/记录支持有限范围/);
+    assert.match(calls[0].groupMember.fullPrompt,/记录支持有限范围/);
+    assert.doesNotMatch(calls[2].prompt,/recent-group-history/);
+    const priorReport=db.getMessagesBySession(id).find(row=>row.content.includes('记录支持有限范围'));
+    db.updateMessage(priorReport.id,{content:'实质性更正。',blocks:null});
+    assert.equal(db.default.prepare('SELECT count(*) n FROM group_member_sessions WHERE session_id=?').get(id).n,0);
+    await send('@Codex 解释一下',id,{...research,replyEfforts:{codex:'low'}});
+    assert.deepEqual(usedEfforts(),{codex:'low'});
+    assert.deepEqual(modelsUsed(),{codex:'gpt-5.4'});
+    assert.equal(db.getSession(id).orchestration,'research');
+    const queued = await fetch(local+'/api/sessions/'+id+'/followups',{method:'POST',
+      headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({action:'add',id:crypto.randomUUID(),message:'下一项'})});
+    assert.equal(queued.status,409);
+    console.log('PASS research coordinator, per-member models, effort, profile fallback, read-only filtering and separate queue');
+    const {session:{id:room}} = JSON.parse(await post('sessions',{kind:'group',orchestration:'research',
+      agentIds:['antigravity','gemini'],groupReplyOwner:'antigravity'}));
+    await study(room,'antigravity','default');
+    for (const permissionMode of ['acceptEdits','bypassPermissions']) {
+      const saved = await fetch(local+'/api/sessions/'+room,{method:'PATCH',
+        headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({permissionMode})});
+      assert.equal(saved.status,200);
+      await study(room,'antigravity',permissionMode);
+    }
+    const stale = await fetch(local+'/api/group-chat',{method:'POST',headers:{...headers,'Content-Type':'application/json'},
+      body:JSON.stringify({sessionId:room,...research,message:'过期窗口的研究',requireExistingSession:true})});
+    assert.equal(stale.status,409);
+    console.log('PASS research uses group permissions for Antigravity planning, evidence, review and report; stale permission rejected');
+  }
   assert.equal(decideGroup('RAG 是不是已经过时了？').mode,'discussion');
   assert.equal(decideGroup('简单说一下 RAG 是不是已经过时了？').mode,'solo');
   assert.equal(decideGroup('如何写一篇综述，需要检索和整理哪些资料？').mode,'solo');
@@ -567,6 +686,113 @@ try {
       assert.ok(await member('qoder').locator('button[data-settings-remove-member]').isDisabled());
       assert.deepEqual(JSON.parse(db.getSession(id).agent_ids), ['qoder']);
       console.log('PASS group settings remove, invite, reload and last-member protection');
+      // A failed search can be resumed from the same research task after switching models.
+      const {startResearchQueue,stopResearchQueue,researchQueueState}=await import('../server/research-queue.ts');
+      const room=make(['antigravity','codex']);
+      db.updateSession(room,{orchestration:'research',permission_mode:'plan'});
+      const originalStream=registry.stream;
+      const attempts=[];
+      const release=Promise.withResolvers();
+      registry.stream=async function*(agent,ctx) {
+        attempts.push([agent,ctx.model,ctx.permissionMode]);
+        if (attempts.length===1) {
+          await release.promise;
+          yield {type:'error',message:'fixture model unavailable'};
+          return;
+        }
+        yield {type:'text',content:'{"sources":[],"gaps":"无可引用原文"}'};
+        yield {type:'done'};
+      };
+      startResearchQueue(Number(new URL(local).port),headers['x-clab-token']);
+      try {
+        await page.route('**/api/agents/codex/models',r=>r.fulfill({json:{selectable:true,models:[
+          {modelId:'gpt-5.4',name:'GPT-5.4'},{modelId:'gpt-5.3-codex',name:'GPT-5.3 Codex'}]}}));
+        await page.goto(local+'/chat/'+room);
+        await page.locator('[data-permission-gap]').getByText(/Antigravity/).waitFor();
+        const selectPermission = async label => {
+          await page.locator('[data-permission-mode-select] .clab-chip-select').click();
+          const saved = page.waitForResponse(r=>r.url().endsWith('/api/sessions/'+room) && r.request().method()==='PATCH');
+          await page.locator('.permission-select-popup:visible').getByText(label,{exact:true}).click();
+          assert.equal((await saved).status(),200);
+        };
+        await selectPermission('默认模式');
+        await page.locator('[data-permission-gap]').waitFor({state:'hidden'});
+        assert.equal(db.getSession(room).permission_mode,'default');
+        assert.equal(db.getSession(room).orchestration,'research');
+        await selectPermission('只读');
+        await page.locator('[data-permission-gap]').getByText(/Antigravity/).waitFor();
+        await page.locator('[data-coordinator-picker]').click();
+        await page.locator('[data-coordinator-options]').getByRole('button',{name:'Codex',exact:true}).click();
+        const choose=async model=>{
+          await page.locator('[data-coordinator-model="codex"]').click();
+          const saved=page.waitForResponse(r=>r.url().endsWith('/'+room+'/models') && r.request().method()==='POST');
+          await page.locator('[data-model-popup] [data-model-id="'+model+'"]').click();
+          assert.equal((await (await saved).json()).defaults.codex,model);
+        };
+        await choose('gpt-5.4');
+        await sender.fill('请调查材料的适用范围');
+        await sender.press('Enter');
+        await page.locator('t-chat-sender .tc-chat-task-action').waitFor();
+        const task=page.locator('[data-research-task]');
+        await task.waitFor();
+        await sender.fill('下一项研究');
+        const queued=page.waitForResponse(r=>r.url().endsWith('/'+room+'/follow-up'));
+        await sender.press('Enter');
+        assert.equal((await queued).status(),201);
+        await task.locator('[data-research-activity] > summary').click();
+        await task.getByText('下一项研究',{exact:true}).waitFor();
+        assert.equal(await sender.inputValue(),'');
+        await task.getByRole('button',{name:'移除待办研究任务'}).click();
+        await task.getByText('下一项研究',{exact:true}).waitFor({state:'detached'});
+        assert.equal(researchQueueState(room).items.length,0);
+        release.resolve();
+        const resume=task.getByRole('button',{name:'继续研究'});
+        await resume.waitFor();
+        const outcome=page.locator('[data-message-id^="research-summary-"]');
+        await outcome.getByText(/未完成该方向的检索|还没取得可引用/).waitFor();
+        assert.equal(await page.locator('[data-blackboard-bar],.tc-round-board,.tc-round-actions,[data-group-progress]').count(),0);
+        assert.equal(await page.locator('[data-message-id]').last().getAttribute('data-message-id'),await outcome.getAttribute('data-message-id'));
+        await choose('gpt-5.3-codex');
+        await selectPermission('完全访问');
+        const resumed=page.waitForResponse(r=>r.url().endsWith('/continue') && r.request().method()==='POST');
+        await sender.fill('继续研究');
+        await sender.press('Enter');
+        assert.equal((await resumed).status(),202);
+        for(let i=0;i<100 && researchQueueState(room).active;i++) await new Promise(resolve=>setTimeout(resolve,50));
+        assert.equal(researchQueueState(room).active,false);
+        assert.deepEqual(attempts[0],['codex','gpt-5.4','plan']);
+        assert.ok(attempts.length>1 && attempts.slice(1).every(([, ,p])=>p==='bypassPermissions'));
+        assert.ok(attempts.some(([a,m,p])=>a==='codex' && m==='gpt-5.3-codex' && p==='bypassPermissions'));
+        assert.equal(db.getMessagesBySession(room).filter(m=>m.role==='user').length,1);
+        console.log('PASS research permission switch, capability warning, failure, model switch and continuation with updated permissions');
+
+        // Older interrupted reports have no persisted closing message.
+        const legacy=make(['codex']);
+        const goal='调查样本可以代表哪些地区？';
+        const id='legacy-research';
+        db.updateSession(legacy,{orchestration:'research',permission_mode:'plan'});
+        db.createMessage({id,session_id:legacy,role:'user',content:goal,author_agent_id:null,model:null,
+          created_at:new Date().toISOString(),tool_calls:null});
+        db.default.prepare("INSERT INTO research_tasks(id,session_id,goal,status,progress) VALUES (?,?,?,'partial',?)")
+          .run(id,legacy,goal,JSON.stringify({
+            plan:[],lanes:[{agentId:'codex',scope:'核对样本',failed:false,followUp:false,evidence:{gaps:'',sources:[
+              {title:'样本登记表',url:'https://fixture.invalid/doc',excerpt:'A',finding:'记录只涉及甲地。',locator:''}]}}],
+            review:{through:1,assessment:'目前的样本都来自甲地，不能直接推广到全省。',followUp:'比对各地的抽样框和覆盖率；再看人口结构。',reason:''},
+            reportDraft:{through:1,body:'旧稿',issue:'局部修订已保存，下一轮可直接复核。',candidate:{body:'未审内容',blocks:[1,2,3,4,5]}},
+          }));
+        await page.goto(local+'/chat/'+legacy);
+        const closing=page.locator('[data-message-id="research-summary-legacy-research"]');
+        await closing.waitFor({timeout:10000});
+        assert.match(await closing.innerText(),/目前的样本都来自甲地[\s\S]*5 个段落[\s\S]*比对各地的抽样框和覆盖率。[\s\S]*调用上限。$/);
+        assert.doesNotMatch(await closing.innerText(),/未审内容|标记任务已解决|归档到记忆/);
+        assert.equal(db.getMessagesBySession(legacy).length,1);
+        if(process.env.CLAB_CLOSING_SCREENSHOT) await closing.screenshot({path:process.env.CLAB_CLOSING_SCREENSHOT,animations:'disabled'});
+        console.log('PASS legacy research ends with evidence, next step and actual limit without rewriting history');
+      } finally {
+        release.resolve();
+        await stopResearchQueue();
+        registry.stream=originalStream;
+      }
       assert.deepEqual(errors,[]);
       console.log('PASS real composer-to-SSE discussion, named contributions, narrow draft and return to single reply');
     } finally { await browser.close(); }

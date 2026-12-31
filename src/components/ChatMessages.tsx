@@ -5,14 +5,14 @@ import { FeatureDialog } from './FeatureDialog';
 import { ContextMenu } from './ContextMenu';
 import { createPortal } from 'react-dom';
 import { Loading, MessagePlugin } from 'tdesign-react';
-import { ArrowLeftRight, ArrowRight, ChevronRight, ClipboardCheck, Copy, FileText, Pencil, Quote, RefreshCw, TextSelect, Undo2, X } from 'lucide-react';
+import { ArrowLeftRight, ArrowRight, ChevronRight, Copy, FileText, Pencil, Quote, RefreshCw, TextSelect, TriangleAlert, Undo2, X } from 'lucide-react';
 import { CompactButton } from './CompactButton';
 import { Message, Model, RegisteredAgent, Block, SessionSwitch } from '../types';
+import type { ResearchTask } from '../../shared/research-queue';
 import { legacyToBlocks, runActivity, textOfBlocks } from '../../shared/blocks';
 import { ProcessFlow, StreamPhaseText } from './ProcessFlow';
 import { isQuietRun, type BackgroundTask } from '../hooks/useBackgroundTasks';
 import { formatHandledDurationText, hasFileEdits } from '../../shared/trace';
-import { RoundAudit } from './RoundAudit';
 import { TurnReviewButton } from './TurnReview';
 import { ReportedTurnEdits } from './TurnEdits';
 import { ReviewChatMessages } from './ReviewFollowUp';
@@ -25,7 +25,7 @@ import { installAnswerLinkDecor } from '../answer/linkDecor';
 import { AgentAvatar } from './AgentAvatar';
 import { ModelAvatar } from './ModelAvatar';
 import { ClabAvatar } from './ClabAvatar';
-import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session';
+import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE, isAssistantChat, isAssistantTopic } from '../../shared/assistant-session';
 import { AssistantMessageActions, AssistantMessageRow, UserMessageRow } from './ChatMessageRows';
 import { useUserProfile } from '../userProfile';
 import { ImageBubble } from './ImageBubble';
@@ -51,7 +51,7 @@ import { usePermissionSnapshot } from '../permissions/permissionStore';
 import { ParticleStatusOrb } from './ParticleStatusOrb';
 import { assistantPolicyRejection, lastTurn, modelRejected, retryNeedsReview } from '../../shared/failed-turn';
 import { AssistantRouting } from './AssistantRouting';
-import { chatFailureOf, hasContentOutsideFailure, withoutFailureEcho } from '../utils/chatFailure';
+import { chatFailureOf, hasContentOutsideFailure, nativeFailureText, withoutFailureEcho } from '../utils/chatFailure';
 import { ZCODE_NATIVE_MODEL } from '../../shared/zcode-model';
 
 /* ── 消息呈现（A33）─────────────────────────────────────────────────────
@@ -1012,6 +1012,7 @@ interface MessageRowProps {
   /** 最新一条助手消息：只有它的思考块默认展开 */
   isLastAssistant: boolean;
   retryKey?: string;
+  restoreFailure?: React.ReactNode;
   videos?: VideoTask[];
   onRetrieveVideo?: (id: string) => void;
   userProfile: ReturnType<typeof useUserProfile>;
@@ -1057,6 +1058,7 @@ const MessageRow = memo(function MessageRow({
   message,
   researchReport,
   isLastAssistant,
+  restoreFailure,
   userProfile,
   verifications,
   hasReviewSnapshot,
@@ -1085,11 +1087,10 @@ const MessageRow = memo(function MessageRow({
   const { t, locale } = useTranslation();
   /**
    * 粒子状态行的「散开定格」是否在播（2026-11-18）。定格的 ~800ms 里，
-   * 操作行 / 核对行 / 用量行先不挂载 —— 否则回合结束那一帧它们先出现、
+   * 操作行先不挂载 —— 否则回合结束那一帧它们先出现、
    * 定格行卸载时同一位置又跳一次（见 TurnStatusSlot.onSettleChange）。
    * hooks 必须在 note 早退之前调用（条件早退不能跳过 hook）。
    */
-  const [auditOpen, setAuditOpen] = useState(false);
   const [statusSettling, setStatusSettling] = useState(false);
   // A fast reply can arrive in the same render as its first frame. Use its
   // live completion time so a remounted row never starts the sweep over.
@@ -1145,7 +1146,12 @@ const MessageRow = memo(function MessageRow({
       <ClabAvatar name="Clab" />
       <span className="text-secondary font-medium text-[var(--td-text-color-secondary)]" data-msg-agent="clab">Clab</span>
     </div>
-    <p className="whitespace-pre-wrap break-words text-body">{message.content}</p>
+    {message.id.startsWith('research-summary-') && /\]\(https?:\/\//i.test(message.content)
+      ? <div className="tc-bubble-assistant tc-answer min-w-0 max-w-full leading-relaxed break-words">
+          <AnswerMarkdown text={message.content} streaming={false} cwd={sessionCwd}
+            sessionId={currentSessionId} messageId={message.id} />
+        </div>
+      : <p className="whitespace-pre-wrap break-words text-body">{message.content}</p>}
   </div>;
   // 编排叙述行：不套气泡外壳，直接居中一行
   if (message.note) return <>{renderNoteRow(message)}</>;
@@ -1171,7 +1177,7 @@ const MessageRow = memo(function MessageRow({
     message.contentBlocks?.some(b => b.type === 'image')
   );
   // 有内联过程时，耗时已显示在活动行。用量只补充费用和 token。
-  const footerUsage = message.role === 'assistant'
+  const footerUsage = message.role === 'assistant' && !(failureOnly && failure?.native)
     ? formatUsage({
         cost: message.cost,
         tokens: message.tokens,
@@ -1206,6 +1212,8 @@ const MessageRow = memo(function MessageRow({
     const attachments = splitChatAttachmentPaths(message.content);
     return (
       <UserMessageRow id={message.id} rowRef={deliveryRow} profile={userProfile} sentAt={message.sentAt}
+        extraAction={restoreFailure}
+        clientSource={message.clientSource}
         text={message.content} timestamp={message.timestamp}
         attachments={attachments && <UserMessageAttachments paths={attachments.paths} sessionId={currentSessionId} />}
         onEdit={onEditMessage ? () => onEditMessage(message) : undefined}
@@ -1216,7 +1224,16 @@ const MessageRow = memo(function MessageRow({
   }
 
   const showFooter = !message.isStreaming && !statusSettling;
-  const canAudit = showFooter && !message.error && !!currentSessionId && !!message.id && hasFileEdits(blocks);
+  const reviewable = showFooter && !failureOnly && !imageMode && !!currentSessionId && !!message.id;
+  const checks = reviewable ? verifications.filter(row => row.message_id === message.id) : [];
+  const auditFiles = reviewable && !message.error && hasFileEdits(blocks);
+  // 有快照的文件卡独立保留。历史回复没有卡片时也可从操作栏进入审阅。
+  const editRound = reviewable && hasReviewSnapshot ? reviewRoundId : undefined;
+  const showChecks = reviewable && (auditFiles || (!editRound && (hasReviewSnapshot || checks.length > 0)));
+  const reviewProps = {
+    messageId: message.id, pending: reviewPending, rows: checks,
+    onUpdated: refreshVerifications, onAsk: onReviewAsk,
+  };
   return (
     <AssistantMessageRow id={message.id} rowRef={deliveryRow} agent={msgAgent} agentId={message.agentId}
       assistantName={assistantName} msgIsImage={msgIsImage} onShowAgentDetail={onShowAgentDetail}
@@ -1254,26 +1271,11 @@ const MessageRow = memo(function MessageRow({
         </div>
       ))}
 
-      {!failureOnly && showFooter && currentSessionId && message.id && !imageMode &&
-        (hasReviewSnapshot || verifications.some(row => row.message_id === message.id)) && (
-        <TurnReviewButton key={`${currentSessionId}:${message.id}`} sessionId={currentSessionId} messageId={message.id}
-          pending={reviewPending} hasSnapshot={hasReviewSnapshot} roundId={reviewRoundId} rows={verifications.filter(v => v.message_id === message.id)}
-          onUpdated={refreshVerifications} onAsk={onReviewAsk} />
+      {editRound && currentSessionId && (
+        <TurnReviewButton {...reviewProps} key={editRound} sessionId={currentSessionId} hasSnapshot roundId={editRound} />
       )}
 
-      {canAudit && (!(groupMode || reviewRoundId) || auditOpen) && (
-          <RoundAudit
-            embedded={groupMode || !!reviewRoundId}
-            sessionId={currentSessionId}
-            messageId={message.id}
-            cwd={sessionCwd ?? undefined}
-            rows={verifications.filter(v => v.message_id === message.id)}
-            stepCount={blocks.filter(b => b.type === 'tool').length}
-            onUpdated={refreshVerifications}
-          />
-        )}
-
-      {showFooter && ((!failureOnly && !message.error) || footerUsage) && (
+      {showFooter && ((!failureOnly && !message.error) || footerUsage || showChecks || restoreFailure) && (
         <AssistantMessageActions timestamp={failureOnly || message.error ? undefined : message.timestamp}
           actions={failureOnly || message.error ? undefined : {
             text: stripEmoji(readAnswerDocument(hideFormulaEvidence(textOfBlocks(blocks))).text),
@@ -1282,13 +1284,11 @@ const MessageRow = memo(function MessageRow({
             onBranch: onBranch ? () => onBranch(message) : undefined,
             onForward: onForward ? () => onForward(message) : undefined,
           }}>
-          {(groupMode || reviewRoundId) && canAudit && (
-            <button type="button" className="tc-act-btn" title={t('chat.audit.title')}
-              aria-label={t('chat.audit.title')} aria-expanded={auditOpen}
-              onClick={() => setAuditOpen(open => !open)}>
-              <ClipboardCheck size={16} aria-hidden="true" />
-            </button>
+          {showChecks && currentSessionId && (
+            <TurnReviewButton {...reviewProps} key={currentSessionId} sessionId={currentSessionId}
+              hasSnapshot={hasReviewSnapshot && !editRound} auditFiles={auditFiles} cwd={sessionCwd ?? undefined} />
           )}
+          {restoreFailure}
           {footerUsage && <span className="tc-msg-usage" data-usage={footerUsage} title={footerUsage}>{footerUsage}</span>}
         </AssistantMessageActions>
       )}
@@ -1360,7 +1360,8 @@ interface ChatMessagesProps {
   /** 群聊模式：在气泡上方显示作者名，并渲染编排叙述行 */
   groupMode?: boolean;
   researchMode?: boolean;
-  researchReportId?: string;
+  researchTask?: ResearchTask | null;
+  groupFollowup?: React.ReactNode;
   renderResearchActivity?: (process?: React.ReactNode) => React.ReactNode;
   groupActivity?: React.ReactNode;
   /**
@@ -1399,6 +1400,7 @@ interface ChatMessagesProps {
    * 当前会话显示名：审批卡卡头「{name} 请求」一行用它（2026-11-18 内嵌化，
    * 卡片回到消息流里，见下方 PermissionDock 挂载点的说明）。
    */
+  assistantDisplayName?: string;
   sessionTitle?: string;
   /**
    * 会话绑定的工作目录（A97）。验证面板据此探测「这个项目能跑哪些检查」；
@@ -1423,7 +1425,8 @@ export function ChatMessages({
   groupMode = false,
   onRetrieveVideo,
   researchMode = false,
-  researchReportId,
+  researchTask,
+  groupFollowup,
   renderResearchActivity,
   groupActivity,
   activeRuns,
@@ -1439,7 +1442,7 @@ export function ChatMessages({
   onAuthRecovered,
   onEditMessage,
   currentSessionId,
-  sessionTitle,
+  assistantDisplayName, sessionTitle,
   sessionCwd,
 }: ChatMessagesProps) {
   const { t, locale } = useTranslation();
@@ -1447,7 +1450,7 @@ export function ChatMessages({
   const pendingTools = useMemo(() => new Set(approvals
     .filter(item => item.sessionId === currentSessionId && item.state !== 'stale')
     .map(item => item.request.toolUseId).filter(Boolean)), [approvals, currentSessionId]);
-  const canHandoff = useContext(AssistantHandoffContext) && onForward && currentSessionId && currentSessionId !== ASSISTANT_SESSION_ID;
+  const canHandoff = useContext(AssistantHandoffContext) && onForward && currentSessionId && !isAssistantChat(currentSessionId);
   const [menu, setMenu] = useState<{ x: number; y: number; message: Message; text: string }>();
   const [preview, setPreview] = useState<string>();
   const [instruction, setInstruction] = useState('');
@@ -1749,8 +1752,9 @@ export function ChatMessages({
     const blocks = failure ? withoutFailureEcho(allBlocks, failure) : allBlocks;
     const failedAgent = failure ? resolveAgent(message.agentId) : undefined;
     const upstreamFailure = message.providerReceipt?.failure;
-    const accessBlocked = currentSessionId === ASSISTANT_SESSION_ID && !!failure && assistantPolicyRejection(failure.reason);
+    const accessBlocked = isAssistantChat(currentSessionId) && !!failure && assistantPolicyRejection(failure.reason);
     const missing = failure?.reason.match(/^本轮已中断，(\d+) 项操作未回传结果/);
+    const fileIssue = failure?.reason.match(/^文件核验未通过。(.+)/)?.[1];
     const auth = failure?.kind === 'auth' && (!upstreamFailure || upstreamFailure.kind === 'unknown') && !message.providerReceipt?.notCalled;
     const sessionMissing = failure?.kind === 'session-missing';
     const invalidModel = failure && !auth && !sessionMissing && modelRejected(failure.reason);
@@ -1762,16 +1766,24 @@ export function ChatMessages({
     const canRetry = latest && defaultOpen && !imageMode && !unsupported &&
       message.blocks?.some(block => block.type === 'error') && !!onRegenerate;
     const promptIndex = failure && canRetry ? lastTurn(messages)?.index ?? -1 : -1;
-    const errorBlock = !failure ? null : skippedReply === message.id ? (
-      <div className="tc-chat-skipped" data-skipped-failure>
-        {canSkip ? <button className="tc-chat-failure-reason" type="button" disabled={retryBusy}
-          title={t('chat.error.showAgain')} aria-label={t('chat.error.showAgain')}
-          onClick={() => onSkipFailure(message.id, false)}>
-          {t('chat.error.skipped')}<Undo2 size={14} aria-hidden="true" />
-        </button> : <details className="tc-chat-failure-details">
-          <summary>{t('chat.error.skipped')}</summary><pre>{failure.message}</pre>
-        </details>}
-      </div>
+    const errorBlock = !failure || dismissedReply === message ? null : failure.native ? (
+      <p className="tc-chat-failure flex select-text items-start gap-2" data-chat-failure={failure.native.kind}
+        role={failure.native.kind === 'free-limit' ? 'note' : 'alert'}>
+        {failure.native.kind !== 'free-limit' && (
+          <TriangleAlert className="mt-0.5 shrink-0 text-[var(--td-warning-color)]" size={16} aria-hidden="true" />
+        )}
+        <span className="min-w-0 whitespace-pre-wrap">{nativeFailureText(failure.native, t)}</span>
+      </p>
+    ) : fileIssue ? (
+      <p className="tc-chat-failure tc-file-issue" data-chat-failure="file" role="note">
+        {fileIssue}
+        {canSkip && <span className="tc-chat-failure-tools">
+          <button type="button" className="tc-act-btn" disabled={retryBusy} data-skip-failure
+            title={t('chat.error.skip')} aria-label={t('chat.error.skip')} onClick={() => onSkipFailure(message.id, true)}>
+            <X size={16} aria-hidden="true" />
+          </button>
+        </span>}
+      </p>
     ) : (
       <FailedTurn key={retryModel} message={message} kind={failure.kind} busy={retryBusy}
         title={usage ? t('chat.error.cliUsage')
@@ -1873,9 +1885,19 @@ export function ChatMessages({
     const grouped: (Message | Message[])[] = [];
     let lastQuestionIndex = -1;
     if (chunked) return { rows: grouped, lastQuestionIndex };
+    // Keep earlier checkpoints available under the process disclosure after a resume.
+    const prefix = researchTask && `research-summary-${researchTask.id}-`;
+    let latest: Message | undefined;
+    if (prefix) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].id.startsWith(prefix)) { latest = messages[i]; break; }
+      }
+    }
     for (const message of messages) {
-      const process = researchMode && message.role === 'assistant' && (
-        message.groupPhase === 'note' || /^research-(?:plan|search|review)$/.test(message.groupPhase ?? '') ||
+      const process = researchMode && message.id !== researchTask?.reportMessageId && message.role === 'assistant' && (
+        (prefix && message.id.startsWith(prefix) && (message !== latest || researchTask?.status === 'running' ||
+          (researchTask?.status === 'complete' && !researchTask.delivery))) ||
+        message.groupPhase === 'note' || /^research-(?:plan|search|independent|review)$/.test(message.groupPhase ?? '') ||
         /^## (?:研究计划|检索记录|证据审阅)(?:\s|$)/.test(message.content) ||
         message.error || message.blocks?.some(block => block.type === 'error')
       );
@@ -1889,7 +1911,7 @@ export function ChatMessages({
       }
     }
     return { rows: grouped, lastQuestionIndex };
-  }, [messages, researchMode, chunked]);
+  }, [messages, researchMode, chunked, researchTask?.id, researchTask?.status, researchTask?.delivery]);
 
   const switchModelLabel = useCallback((modelId: string) => {
     const id = (modelId ?? '').trim();
@@ -1965,14 +1987,29 @@ export function ChatMessages({
   const latest = onEditMessage ? lastTurn(messages) : undefined;
   const editablePrompt = latest && !latest.prompt.images?.length &&
     !latest.replies.some(row => row.images?.length || row.imageGeneration) ? latest.prompt : undefined;
-  const renderRow = (message: Message) => (
+  // 只有错误的空回复不占一行，恢复按钮随原提问的操作栏显示。
+  const dismissedIndex = skippedReply && onSkipFailure ? messages.findIndex(row => row.id === skippedReply) : -1;
+  const dismissedReply = messages[dismissedIndex];
+  const dismissedError = dismissedReply && chatFailureOf(dismissedReply);
+  const previous = messages[dismissedIndex - 1];
+  const restoreOnPrompt = dismissedError && previous?.role === 'user' && !dismissedReply.providerReceipt &&
+    !hasContentOutsideFailure(withoutFailureEcho(toBlocks(dismissedReply), dismissedError));
+  const restoreTarget = restoreOnPrompt ? previous : dismissedReply;
+  const renderRow = (message: Message) => restoreOnPrompt && message === dismissedReply ? null : (
     <MessageRow
       key={message.id}
       message={message}
-      researchReport={message.id === researchReportId && message.role === 'assistant'}
+      researchReport={message.id === researchTask?.reportMessageId && message.role === 'assistant'}
       videos={videoRows.get(message.id)}
       onRetrieveVideo={videoRows.has(message.id) ? onRetrieveVideo : undefined}
       isLastAssistant={message.id === lastAssistantId}
+      restoreFailure={dismissedError && message === restoreTarget && onSkipFailure ? (
+        <button className="tc-act-btn" type="button" disabled={retryBusy} data-skipped-failure
+          title={t('chat.error.showAgain')} aria-label={t('chat.error.showAgain')}
+          onClick={() => onSkipFailure(dismissedReply.id, false)}>
+          <Undo2 size={16} aria-hidden="true" />
+        </button>
+      ) : undefined}
       retryKey={message.id === lastAssistantId ? JSON.stringify([retryModel, retryBusy, skippedReply, messages.at(-1)?.id]) : undefined}
       userProfile={userProfile}
       verifications={verifications}
@@ -1980,7 +2017,7 @@ export function ChatMessages({
       reviewRoundId={reviewRounds.get(message.id)}
       refreshVerifications={refreshVerifications}
       currentSessionId={currentSessionId}
-      assistantName={message.assistantName ?? (currentSessionId === ASSISTANT_SESSION_ID ? sessionTitle || ASSISTANT_SESSION_TITLE : undefined)}
+      assistantName={message.assistantName ?? (isAssistantTopic(currentSessionId) ? assistantDisplayName || ASSISTANT_SESSION_TITLE : currentSessionId === ASSISTANT_SESSION_ID ? sessionTitle || ASSISTANT_SESSION_TITLE : undefined)}
       sessionCwd={sessionCwd}
       reviewPending={reviewPending}
       onReviewAsk={onReviewAsk}
@@ -2066,6 +2103,16 @@ export function ChatMessages({
     );
   };
 
+  const researchActivity = renderResearchActivity?.(recentSteps.length ? renderResearchProcess(recentSteps, true) : undefined);
+  const lastQuestion = rows[lastQuestionIndex];
+  // Old research runs retained their evidence and draft, but no visible closing
+  // message. Render it in place without rewriting history or attaching it to a later question.
+  const legacyDelivery = researchTask?.delivery && lastQuestion && !Array.isArray(lastQuestion) &&
+    lastQuestion.id === researchTask.id && !messages.some(m => m.id.startsWith(`research-summary-${researchTask.id}-`))
+    ? renderRow({ id: `research-summary-${researchTask.id}`, role: 'assistant', note: true,
+      timestamp: lastQuestion.timestamp, content: researchTask.delivery,
+      blocks: [{ id: researchTask.id, type: 'note', text: researchTask.delivery, level: 'info', speaker: 'clab' }] })
+    : null;
   return <ReviewChatMessages.Provider value={messages}>
     {menu && <ContextMenu x={menu.x} y={menu.y} onClose={() => setMenu(undefined)} items={[
       { key: 'copy', label: en ? 'Copy' : '复制', onSelect: () => {
@@ -2132,11 +2179,14 @@ export function ChatMessages({
               ? (!renderResearchActivity || item.index <= lastQuestionIndex) && renderResearchProcess(item.row)
               : renderHistoryRow(item.row, item.index)}
             {item.index === lastQuestionIndex && groupActivity}
+            {item.index === lastQuestionIndex && researchActivity}
           </Fragment>
         ))}
       </HistoryRenderer.Provider>
       {lastQuestionIndex < 0 && groupActivity}
-      {renderResearchActivity?.(recentSteps.length ? renderResearchProcess(recentSteps, true) : undefined)}
+      {lastQuestionIndex < 0 && researchActivity}
+      {legacyDelivery}
+      {groupFollowup}
       
       {/* 审批卡回到消息流（2026-11-18 内嵌化，ui-review P-1）：原右下角浮层
           盖住输入框、抢走视线，现在卡在消息列末尾、输入框上方，整列同宽。

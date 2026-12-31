@@ -95,6 +95,11 @@ export function visibleText(row: HistorySourceRow): string {
   if (row.role === 'assistant') {
     const blocks = parseBlocks(row.blocks);
     if (blocks?.length) {
+      // Research handoffs are visible Clab answers. Other notes are transient process messages.
+      if (row.id.startsWith('research-summary-') && !row.author_agent_id && blocks.length === 1 &&
+          blocks[0]?.type === 'note' && blocks[0].speaker === 'clab' && blocks[0].text === row.content) {
+        return safeText(row.content ?? '');
+      }
       // 报错前已输出的正文仍可用，原始错误和推理块不传给下一位 Agent。
       const text = safeText(blocks.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n'));
       return text && blocks.some(b => b?.type === 'error') ? '（回复中断）' + text : text;
@@ -170,6 +175,24 @@ function hints(row: HistorySourceRow, opts: HistoryHints) {
   return { semantic: opts.semantic?.get(row.id), taskPriority: opts.tasks?.get(row.id) };
 }
 
+// Only refer back to a full identical answer actually in the same payload.
+// Keep the HTTP pair and the attribution. Repetition in a user's input can be
+// intentional, and similar-looking answers can contain opposite conclusions.
+function compactAnswers(selected: ContextLine[], originals: ContextLine[], query?: string) {
+  if (requestsRecall(query ?? '')) return selected;
+  const source = new Map(originals.map(l => [l.index, l.text]));
+  const seen = new Map<string,number>();
+  return selected.map((line, position) => {
+    if (line.role !== 'assistant' || !line.round || line.text !== source.get(line.index) ||
+        estimateTokens(line.text) < 96) return line;
+    const key = line.label + '\n' + line.text;
+    const prior = seen.get(key);
+    if (prior) return { ...line, text: '（回复全文同本段历史的第' + prior + '条消息）' };
+    seen.set(key, position + 1);
+    return line;
+  });
+}
+
 export function assembleHistory(
   rows: HistorySourceRow[],
   opts: HistoryHints & { tokenBudget?: number; maxRounds?: number; query?: string } = {}
@@ -188,7 +211,7 @@ export function assembleHistory(
     paired: true, query: opts.query, budget: opts.tokenBudget ?? HISTORY_TOKEN_BUDGET,
     maxMessages: opts.maxRounds === undefined ? undefined : opts.maxRounds * 2,
   });
-  const messages = packed.map(({ role, text }) => ({ role, content: text }));
+  const messages = compactAnswers(packed, lines, opts.query).map(({ role, text }) => ({ role, content: text }));
   return {
     messages,
     stats: {
@@ -248,7 +271,7 @@ export function historySummary(rows: HistorySourceRow[], options: HistoryHints &
     const text = visibleText(row);
     if (text) lines.push({ ...hints(row, options), index, round, role: row.role, text, label: (row.role === 'user' ? '用户' : '助手') + '：' });
   }
-  const selected = packContext(lines, { budget: room, query: options.query });
+  const selected = compactAnswers(packContext(lines, { budget: room, query: options.query }), lines, options.query);
   if (options.coverage) {
     const source = new Map(lines.map(l => [l.index, l.text]));
     options.coverage.available = lines.length;
@@ -265,6 +288,7 @@ type GroupContextOptions = HistoryHints & {
   tokenBudget?: number;
   maxMessages?: number;
   since?: { cursor: number; replyId: string };
+  received?: ReadonlySet<string>;
   query?: string;
 };
 
@@ -289,6 +313,7 @@ export function assembleGroupTranscript(rows: GroupRow[], nameOf: (agentId: stri
     if (row.role === 'user') round++;
     if (i >= start && row.role === 'user') sameRound = false;
     if (row.role !== 'user' && row.role !== 'assistant') continue;
+    if (row.role === 'assistant' && opts.received?.has(row.id) && !requestsRecall(query)) continue;
     if (previous && (row === previous || (previous.author_agent_id && row.author_agent_id === previous.author_agent_id &&
         (i < start || (sameRound && row.assistant_name === previous.assistant_name))))) continue;
     if (row.role === 'assistant' && isFailedAssistantRow(row)) continue;
@@ -298,6 +323,7 @@ export function assembleGroupTranscript(rows: GroupRow[], nameOf: (agentId: stri
     const label = author.replace(/[\r\n<>]/g, ' ').slice(0, 64) + '：';
     lines.push({ ...hints(row, opts), index: i, round, role: row.role, label, text, recallOnly: i < start });
   }
-  const body = render(packContext(lines, { budget: room, maxMessages: opts.maxMessages, query }));
+  const selected = packContext(lines, { budget: room, maxMessages: opts.maxMessages, query });
+  const body = render(compactAnswers(selected, lines, query));
   return body ? wrap(body) : '';
 }

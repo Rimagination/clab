@@ -66,14 +66,32 @@ export function registerRunCheckpointRoutes(app: Express): void {
 
       // 1) 消息：截断到检查点当时的条数
       const copied = getMessagesBySession(cp.session_id).slice(0, cp.message_count);
+      const messageIds = new Map(copied.map(m => [m.id, randomUUID()]));
       for (const m of copied) {
-        createMessage({ ...m, id: randomUUID(), session_id: newId });
+        createMessage({ ...m, id: messageIds.get(m.id)!, session_id: newId });
       }
 
       // 2) 协议信封：同样截断到当时的条数，保证回放一致
       const envs = listAgentMessages(cp.session_id, cp.envelope_count);
+      const envelopeIds = new Map(envs.map(e => [e.id, randomUUID()]));
       for (const e of envs) {
-        insertAgentMessage({ ...e, id: randomUUID(), sessionId: newId });
+        // A branch keeps only links within its own snapshot. A running
+        // recipient's permission to read a source never travels with it.
+        const payload = { ...e.payload };
+        delete payload.lookup;
+        delete payload.runId;
+        for (const key of ['messageId','userMessageId']) {
+          if (typeof payload[key] === 'string') payload[key] = messageIds.get(payload[key]);
+        }
+        const refs = e.refs && { ...e.refs, artifacts: e.refs.artifacts?.flatMap(ref => {
+          if (ref.kind !== 'message') return [ref];
+          const id = messageIds.get(ref.id);
+          return id ? [{ ...ref, id }] : [];
+        }) };
+        insertAgentMessage({ ...e, id: envelopeIds.get(e.id)!, sessionId: newId,
+          threadId: e.threadId === cp.session_id ? newId : e.threadId, payload, refs,
+          dependsOn: e.dependsOn.flatMap(id => envelopeIds.get(id) ?? []),
+          correlationId: e.correlationId && (envelopeIds.get(e.correlationId) ?? messageIds.get(e.correlationId) ?? null) });
       }
 
       // 3) 黑板：恢复到当时的版本（作为新会话的 v1）

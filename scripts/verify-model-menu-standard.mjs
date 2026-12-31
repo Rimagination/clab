@@ -131,6 +131,19 @@ for (const [id, name] of [['pi', 'Pi'], ['zcode', 'ZCode']]) {
   };
 }
 
+for (const suffix of ['canvas','drama']) {
+  const id = 'jimeng-' + suffix;
+  const name = suffix === 'canvas' ? '即梦画布' : '即梦短剧';
+  AGENTS.push({...AGENTS[0], id, name});
+  SESSIONS.push({...SESSIONS[0], id:'s-'+id, title:name, agent_id:id, model:'jm.auto'});
+  MODEL_SOURCES[id] = {
+    models: [{modelId:'jm.auto',name:'自动'}, {modelId:'jm.text.script_bird',name:'DreamScript'},
+      {modelId:'jm.video.Seedance_2.6',name:'Seedance 2.6'}, {modelId:'jm.image.seedream',name:'Seedream'},
+      {modelId:'jm.audio.seed_audio',name:'SeedAudio'},
+      ...(suffix === 'canvas' ? [{modelId:'jm.model3d.demo',name:'3D Demo'}] : [])],
+    defaultModel:'jm.auto', selectable:true, source:'catalog',
+  };
+}
 const codexId = 'gpt-6.3-astra';
 AGENTS.push({ ...AGENTS[0], id: 'codex', name: 'Codex', kind: 'sdk', sdkProvider: 'codex' });
 SESSIONS.push({ ...SESSIONS[0], id: 's-codex', title: 'Codex', agent_id: 'codex', model: codexId });
@@ -458,6 +471,8 @@ try {
       await page.goto(base + '/chat/s-alpha', { waitUntil: 'networkidle' });
       const name = page.locator('[data-model-trigger]');
       const effort = page.locator('[data-model-effort]');
+      // The draft's initial model may render before the persisted session arrives.
+      await name.filter({hasText:'GPT-6.3 Astra'}).waitFor({timeout:5000});
       ok(await name.innerText() === 'GPT-6.3 Astra' && await effort.innerText() === '极高', '模型名与实时档位分开显示');
       await effort.click();
       const back = page.locator('[data-back-to-models]');
@@ -562,6 +577,26 @@ try {
   }
 
   console.log('\n[共享绑定和自动备用模型]');
+  for (const id of ['jimeng-canvas','jimeng-drama']) {
+    const {ctx,page,errors} = await newPage({viewport:{width:390,height:840}});
+    const trigger = await openModelPopup(page,'s-'+id);
+    const types = page.locator('[data-model-kind]');
+    ok(await types.count() === (id === 'jimeng-canvas' ? 5 : 4),id+' 分类来自实际模型清单');
+    for (const tab of await types.all()) {
+      await tab.click();
+      const type = await tab.getAttribute('data-model-kind');
+      const ids = await page.locator('[data-model-popup] [data-model-row]').evaluateAll(
+        nodes=>nodes.map(el=>el.dataset.modelId).filter(value=>value!=='jm.auto'));
+      ok(ids.length === 1 && ids[0].startsWith('jm.'+type+'.'),id+' 只显示所选类别 '+type);
+    }
+    await page.locator('[data-model-kind="video"]').click();
+    await page.locator('[data-model-id="jm.video.Seedance_2.6"]').click();
+    ok(await waitPopupClosedWithTrigger(page,'Seedance 2.6'),id+' 切换后回显型号');
+    await trigger.click();
+    await page.locator('[data-model-kind="video"][aria-pressed="true"]').waitFor({timeout:5000});
+    ok(errors.length===0,id+' 重新打开时定位到视频组',errors.join(' | '));
+    await ctx.close();
+  }
   for (const [id, theme] of [['pi', 'light'], ['zcode', 'dark']]) {
     const { ctx, page, errors } = await newPage({ theme });
     const trigger = await openModelPopup(page, 's-' + id);

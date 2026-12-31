@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Lightbulb, MessageCircle, PencilLine } from 'lucide-react';
+import { CalendarClock, ChevronDown, ChevronRight, Lightbulb, MessageCircle, PencilLine } from 'lucide-react';
 import { MessagePlugin, Popconfirm } from 'tdesign-react';
-import { discussionDraft, isLearningDiscussion, type LearnedPattern, type PersonalLearning } from '../../shared/personal-agent';
+import { discussionDraft, isLearningDiscussion, type LearnedPattern, type PersonalLearning, type UpcomingPlan } from '../../shared/personal-agent';
+import { daySeenKey } from '../../shared/assistant-day';
 import type { Message } from '../types';
 import { api } from '../api';
 import { useTranslation } from '../i18n';
@@ -43,7 +44,15 @@ export function useLearningBadge(running: number, enabled: boolean, viewing: boo
         const badge = await res.json();
         let seen: string | null = null;
         try { seen = localStorage.getItem(seenOfferKey); } catch { /* Show the suggestion if unsure. */ }
-        if (!req.signal.aborted) setOffer(badge.available && seen !== badge.offerId ? badge.offerId : undefined);
+        let id = badge.available && seen !== badge.offerId ? badge.offerId : undefined;
+        if (!badge.available) {
+          const day = await api.get('/api/assistant/personal/day?badge=1', { signal:req.signal, cache:'no-store' });
+          if (day.ok) {
+            const { stamp } = await day.json();
+            if (stamp && stamp !== localStorage.getItem(daySeenKey)) id = stamp;
+          }
+        }
+        if (!req.signal.aborted) setOffer(id);
       } catch { /* Keep the last known badge while reconnecting. */ }
     };
     void refresh();
@@ -54,7 +63,7 @@ export function useLearningBadge(running: number, enabled: boolean, viewing: boo
   return enabled && (!viewing || document.hidden) ? offer : undefined;
 }
 
-export function useAssistantLearning(open: boolean, revision: number, onDraft: (text: string) => void) {
+export function useAssistantLearning(open: boolean, revision: number, onDraft: (text: string, session?: string) => void) {
   const [view, setView] = useState<PersonalLearning>();
   const [reloadId, setReloadId] = useState(0);
   const [failed, setFailed] = useState(false);
@@ -93,6 +102,11 @@ export function useAssistantLearning(open: boolean, revision: number, onDraft: (
       setView(result);
       setFailed(false);
       if (action === 'draft' && view?.offer) onDraft(view.offer.draft);
+      if (action === 'topicDraft' && result.topic) onDraft(result.topic.draft, result.topic.id);
+      if (action === 'planDraft' && result.prepare) {
+        onDraft(preparationDraft(result.prepare, en), result.prepare.sessionId);
+      }
+      if (action === 'planRemind') void MessagePlugin.success(en ? 'Reminder set for 30 minutes before' : '已设好提醒，会提前 30 分钟提醒你');
       const feedback: Record<string, string> = en
         ? { correct: 'Private preference saved', dismiss: 'Ignored for 90 days', forget: 'Inference forgotten', clear: 'Learning history cleared' }
         : { correct: '已保存为私有偏好', dismiss: '90 天内不再使用这条判断', forget: '已忘记这条判断', clear: '已清空学习记录' };
@@ -105,6 +119,82 @@ export function useAssistantLearning(open: boolean, revision: number, onDraft: (
 }
 
 type Learning = ReturnType<typeof useAssistantLearning>;
+
+function planTime(due: number, en: boolean) {
+  const date = new Date(due);
+  const today = new Date();
+  const tomorrow = new Date(today);
+  tomorrow.setDate(today.getDate() + 1);
+  const day = date.toDateString() === today.toDateString() ? (en ? 'Today' : '今天')
+    : date.toDateString() === tomorrow.toDateString() ? (en ? 'Tomorrow' : '明天')
+    : date.toLocaleDateString(en ? 'en' : 'zh-CN', { month:'short', day:'numeric' });
+  return day + ' ' + date.toLocaleTimeString(en ? 'en-GB' : 'zh-CN', { hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
+}
+
+function preparationDraft(plan: UpcomingPlan, en: boolean) {
+  const task = en ? {
+    meeting:'Draft a short speaking outline with the main point, supporting evidence and decisions needed.',
+    reply:'Draft a reply covering the questions, commitments and next steps. Do not send it.',
+    delivery:'Check the deliverables against the requirements and list the missing pieces in priority order.',
+  } : {
+    meeting:'请按开场、关键依据、需要讨论的决定，帮我起草一份能直接照着讲的简短提纲。',
+    reply:'请逐项核对对方的问题，起草一份回复，标出需要我确认的承诺。不要代发。',
+    delivery:'请对照要求检查现有材料，按紧急程度列出还缺什么、怎么补。不要直接提交。',
+  };
+  const date = new Date(plan.due).toLocaleString(en ? 'en-GB' : 'zh-CN', { month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
+  return en ? `For “${plan.title}” on ${date}, use this conversation and check what has changed. ${task[plan.kind]} Flag missing facts.`
+    : `我在${date}要${plan.title}。结合这段对话，先核实之前提到的问题哪些已经解决。${task[plan.kind]}缺少实际材料时先标出待补项，不编造内容。`;
+}
+
+export function PlanSuggestion({ plan, learning, onOpen }: {
+  plan: UpcomingPlan; learning: Learning; onOpen: (session: string, message: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const { en, change, busy, error } = learning;
+  const help = en ? { meeting:'Shall we prepare an outline?', reply:'Shall we draft a reply?', delivery:'Shall we check what’s missing?' }
+    : { meeting:'要一起过一遍提纲吗？', reply:'要先拟一版回复吗？', delivery:'要先核对一下还缺什么吗？' };
+  const first = plan.points[0];
+  const hint = first && first.length <= 32 && !expanded
+    ? (en ? `Last time we noted “${first}”.` : `上次提到「${first}」。`) : help[plan.kind];
+  const text = planTime(plan.due, en) + ' ' + plan.title + (en ? '. ' : '。') + hint;
+  const remaining = plan.due - Date.now();
+  return <div data-plan-suggestion>
+    <button type="button" className="assistant-suggestion" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <span className="assistant-bulb"><CalendarClock size={16} aria-hidden="true" /></span>
+      <span className="assistant-suggestion-text" title={text}>{text}</span>
+      <span className="assistant-review">{expanded ? (en ? 'Less' : '收起') : en ? 'Prepare' : '看看准备项'}
+        {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
+    </button>
+    {expanded && <div className="assistant-plan-details">
+      {plan.points.length > 0 && <div className="assistant-plan-points">
+        <div className="flex items-center justify-between gap-1">
+          <span>{en ? 'From the earlier reply' : '上次提到的待确认项'}</span>
+          <CompactButton variant="text" onClick={() => onOpen(plan.sessionId, plan.answerId)}>{en ? 'See reply' : '查看回复'}</CompactButton>
+        </div>
+        {plan.points.map(point => <p key={point}>{point}</p>)}
+      </div>}
+      <div className="assistant-plan-source">
+        <details>
+          <summary><ChevronRight size={14} aria-hidden="true" />{en ? 'Preview draft' : '预览草稿'}</summary>
+          <p>{preparationDraft(plan, en)}</p>
+        </details>
+        <CompactButton variant="text" onClick={() => onOpen(plan.sessionId, plan.messageId)}>{en ? 'See plan' : '查看原话'}</CompactButton>
+      </div>
+      <div className="flex flex-wrap items-center gap-1">
+        <CompactButton disabled={busy} theme="primary" onClick={() => void change('planDraft', plan.id)}>
+          {en ? 'Draft in original chat' : '加入原对话草稿'}</CompactButton>
+        {remaining > 30 * 60000 && <CompactButton disabled={busy} variant="outline" onClick={() => void change('planRemind', plan.id)}
+          title={en ? 'Follows clear changes and cancellations in the source chat until manually edited' : '原对话明确改期或取消时同步调整，手动修改提醒后停止同步'}>
+          {en ? 'Remind 30 min before' : '提前半小时提醒'}</CompactButton>}
+        {remaining > 35 * 60000 && <CompactButton disabled={busy} variant="text" onClick={() => void change('planLater', plan.id)}>
+          {en ? 'Later' : '稍后再看'}</CompactButton>}
+        <CompactButton disabled={busy} variant="text" onClick={() => void change('planDismiss', plan.id)}>
+          {en ? 'Dismiss' : '不用了'}</CompactButton>
+      </div>
+      {error && <p role="alert">{error}</p>}
+    </div>}
+  </div>;
+}
 
 // A suggestion is editable text only. Only a local click on the form can save it.
 export function DiscussionPreference({ learning, messages, discussion, onClose }: {
@@ -269,7 +359,10 @@ export function LearningPanel({ learning, settings, onOpen, onLibrary, onLater, 
         <p className="learning-note">{en ? 'Discuss the plan first, or draft the task. You can edit both before sending.' : '不确定怎么做，可以先和助理商量。想直接交办就加入草稿，发送后才会执行。'}</p>
         <div className="learning-row">
           {basis && discuss(basis, offer.label)}
-          <CompactButton disabled={busy} theme="primary" onClick={() => void change('draft', offer.id)}>
+          <CompactButton disabled={busy} theme="primary" onClick={() => void change('topicDraft', offer.id)}>
+            {en ? 'Draft in a new chat' : '另开对话起草'}
+          </CompactButton>
+          <CompactButton disabled={busy} variant="outline" onClick={() => void change('draft', offer.id)}>
             {en ? 'Add to draft' : '加入草稿'}
           </CompactButton>
           <CompactButton disabled={busy} variant="outline" onClick={() => onLater(offer.id)}

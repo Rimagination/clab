@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, FileText, Globe, MessagesSquare, Search, SquareTerminal, UsersRound } from 'lucide-react';
+import { ArrowRight, FileText, Globe, MessagesSquare, PanelsTopLeft, Search, SquareTerminal, UsersRound } from 'lucide-react';
 import { requestOpenInWorkspace } from '../answer/linkRouter';
 import { sanitizeHttpUrl } from '../answer/renderPlan';
 import { useTranslation } from '../i18n';
@@ -12,6 +12,7 @@ import './group-sidebar.css';
 interface GroupSidebarStartProps {
   session: Session;
   onBrowser: () => void;
+  onCanvas?: () => void;
   onSettings: (view: GroupSettingsTarget) => void;
   onTerminal: () => void;
   onMessage: (id: string) => void;
@@ -24,8 +25,8 @@ function webAddress(value: string) {
   return null;
 }
 
-export function GroupSidebarStart({ session, onBrowser, onSettings, onTerminal, onMessage }: GroupSidebarStartProps) {
-  const { t } = useTranslation();
+export function GroupSidebarStart({ session, onBrowser, onCanvas, onSettings, onTerminal, onMessage }: GroupSidebarStartProps) {
+  const { t, locale } = useTranslation();
   const [input, setInput] = useState('');
   const query = input.trim();
   // A group has no shared file tree. Only link back to files already cited in this conversation.
@@ -35,6 +36,7 @@ export function GroupSidebarStart({ session, onBrowser, onSettings, onTerminal, 
   const address = webAddress(query);
   const terminalHint = !hasTerminal() ? t('titleBar.desktopTerminal') : !session.cwd ? t('titleBar.terminalNeedsFolder') : '';
   const items = [
+    ...(onCanvas ? [{ label: locale === 'en' ? 'Jimeng canvas' : '即梦画布', icon: PanelsTopLeft, open: onCanvas }] : []),
     { label: t('groupSidebar.browser'), icon: Globe, open: onBrowser },
     { label: t('groupSettings.timeline'), icon: MessagesSquare, open: () => onSettings('timeline') },
     { label: t('groupSidebar.terminal'), icon: SquareTerminal, open: onTerminal, disabled: terminalHint },

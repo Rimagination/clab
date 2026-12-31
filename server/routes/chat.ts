@@ -60,7 +60,7 @@ import { errorTextOfBlocks, textOfBlocks, toolCallsOfBlocks, type Block, type Ru
 import { findDanglingTurn, findLocalDanglingTurn, opencodeSessionDirectory, sameDirectory } from '../dangling.js';
 import { isContinueRequest } from '../../shared/conversation-continue.js';
 import { isAutoSessionTitle } from '../../shared/session-title.js';
-import { getScenario, isPermissionMode } from '../../shared/scenarios.js';
+import { getScenario, isPermissionMode, PERMISSION_MODE_LABEL } from '../../shared/scenarios.js';
 import { parsePermissionBody } from '../../shared/permissions.js';
 import { runHub, publishRunEvent, isSessionWorkActive, hasActiveWork } from '../run-hub.js';
 import { sessionMoving, withWorkspaceWork, stopWorkspaceRequest } from '../workspace-activity.js';
@@ -78,6 +78,7 @@ import { describeOpenCodeFreeLimit, isOpenCodeQuotaQuestion, readOpenCodeFreeLim
 import { findDef } from '../agents/definitions.js';
 import { branchBusy, savedLink } from '../agents/codex-branch.js';
 import { codexSyncFor } from '../codex-handoff.js';
+import { clientSource } from '../session-changes.js';
 import { deltaHeader, directCursor, directHandoff, directScope, forgetDirectMember,
   nativeDirectAgent, saveDirectMember, validDirectToken } from '../direct-member-sessions.js';
 import { RunProjector } from '../agents/projector.js';
@@ -92,6 +93,7 @@ import { conversationOutcome } from '../conversation-turn.js';
 import { completeForwardRetry, failedForwardRetry, forwardedContext, isForwardTargetBusy, registerConversationForwardRoutes } from '../conversation-forward.js';
 import { completeScheduleStep, isScheduledAttempt, mayEnterScheduleSession, scheduleReplyError, SCHEDULE_FAILURE_PROMPT, writeScheduleStepReply } from '../schedule-receipts.js';
 import { beginTurnFiles, turnChangedPathsForMessage } from '../turn-files.js';
+import { FILE_WORK_PROMPT, fileAcceptanceIssue, fileRecoveryPrompt } from '../file-acceptance.js';
 import { finishGroupTurnTiming, finishTurnUsage, handoffEvidence, startGroupTurnTiming, startTurnUsage, teamHistory } from '../turn-records.js';
 import { FORMULA_REVIEW_PROMPT } from '../../shared/formula-review.js';
 import { projectIdForCwd } from '../project-ownership.js';
@@ -104,7 +106,7 @@ import { isFailedAssistantRow, assembleHistory, assembleGroupTranscript, complet
 import { explicitRecall, requestsRecall } from '../context-policy.js';
 import { agentHistoryBudget } from '../model-cache.js';
 import { agentHandoffSummary, checkedHandoff, fitHandoff, handoffForTurn, withoutAttachmentPaths } from '../handoff-attachments.js';
-import { groupTranscriptRows, memberCheckpoint, memberSnapshot, type MemberSnapshot } from '../group-member-sessions.js';
+import { groupTranscriptRows, memberCheckpoint, memberSnapshot, preserveMemberCheckpoints, type MemberSnapshot } from '../group-member-sessions.js';
 import { claimTeamRecovery, startTeamRecovery, teamRecovery, type TeamRecovery } from '../team-recovery.js';
 import { knowledgeRequestForPicks } from '../knowledge/request.js';
 import { selectedKnowledgeRefs } from '../knowledge/picks.js';
@@ -112,7 +114,8 @@ import { buildRequestedKnowledgeContext, chatKnowledgeRequest } from '../knowled
 import { isKbToolEnabled } from '../kb/optout.js';
 import { isPureModeEnabled, loadPrefs } from '../preferences.js';
 import { splitChatAttachments } from '../../shared/pasted-image.js';
-import { mediaCommand, mediaProblem, nativeMediaPrompt, qoderVideoTasks } from '../../shared/media.js';
+import { isJimeng, mediaCommand, mediaProblem, nativeMediaPrompt, qoderVideoTasks } from '../../shared/media.js';
+import { assetContext, conversationAssets, requestsAssets } from '../jimeng-assets.js';
 import { stripLeadingGroupMentions } from '../../shared/group-addressing.js';
 import { listConversationProjects } from '../library/store.js';
 import { conversationAgent, conversationProjectKey } from '../../shared/conversation-agent.js';
@@ -122,8 +125,9 @@ import { routeSessionRetrieval } from '../context-semantic.js';
 import { makeAgentMessage, clipMessageText, type AgentIntent } from '../../shared/agent-messages.js';
 import { buildBlackboardPrefix, getTaskBlackboard, updateBlackboard, type BlackboardReport } from '../blackboard.js';
 import { assembleAgentContext } from '../context-assembler.js';
-import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE } from '../../shared/assistant-session.js';
-import { assistantHistory, controllerScope, sessionAssistantModel } from '../assistant-session.js';
+import { deliveryExcerpt } from '../delivery-context.js';
+import { ASSISTANT_SESSION_ID, ASSISTANT_SESSION_TITLE, isAssistantChat, isAssistantTopic } from '../../shared/assistant-session.js';
+import { assistantName, assistantHistory, controllerScope, sessionAssistantModel } from '../assistant-session.js';
 import { resolveAssistantModel } from '../assistant-model.js';
 import { converseWithAssistant } from '../personal-assistant.js';
 import { personalCommand, personalContext } from '../assistant/personal-chat.js';
@@ -133,7 +137,7 @@ import { observeTurn } from '../assistant/learning.js';
 import { assistantMemoryCommand, assistantModelRows, asksForAssistantMemory, assistantReplyPreferences, rememberAssistantMemory } from '../assistant-memory.js';
 import { assistantDecisionPrompt, captureAssistantDecision, cleanAssistantDecisionTag } from '../assistant-attention.js';
 import { assistantClabToolsAvailable } from '../assistant/availability.js';
-import { CLAB_PEER_TOOLS_PROMPT, CLAB_TOOLS_PROMPT } from '../assistant-control.js';
+import { CLAB_PEER_TOOLS_PROMPT, CLAB_TOOLS_PROMPT, CLAB_TOPIC_TOOLS_PROMPT } from '../assistant-control.js';
 import { assistantTaskIds, isDelegationMember, rootTask } from '../assistant/session-links.js';
 import { addressedMember, assistantScope, delegationMode, permitMember, refreshAllowance, routeAssistant } from '../assistant/routing.js';
 import { currentPolicy, recordAssistantCall } from '../assistant/policy.js';
@@ -157,8 +161,9 @@ import { decideGroup, discussionFollowUp, onlyMember, instructionText, requested
 import type { GroupProgressStep } from '../../shared/group-progress.js';
 import { adjustGroup, GroupSchedule } from '../group-schedule.js';
 import type { TeamEvent } from '../team-plan.js';
-import { activeResearchSessionIds, beginResearch, finishResearch, isResearchDelegated, registerResearchQueueRoutes, researchExperimentStore, submitAssignmentChat,
+import { activeResearchSessionIds, beginResearch, previousResearch, finishResearch, isResearchDelegated, registerResearchQueueRoutes, researchExperimentStore, submitAssignmentChat,
   researchQueueReserved, researchWaitingForDecision, researchWorkerPrompt, saveResearchProgress } from '../research-queue.js';
+import { RESEARCH_DRAFT_PREFIX } from '../research-evidence.js';
 import { runResearchExperiment } from '../research-experiment.js';
 import { getResearchTeamProfile, registerResearchTeamRoutes } from '../research-team.js';
 import { registerResearchBookRoutes, submitBookChat } from '../research-book.js';
@@ -167,7 +172,7 @@ import { isGroupReviewMode, isGroupReviewPhase, parseOrchestrationMode } from '.
 import { isResearchGreeting } from '../../shared/research-queue.js';
 import { continuesGroupWork, groupAvailabilityTarget, isGroupAvailabilityQuestion, isGroupSmallTalk } from '../../shared/group-intent.js';
 import { groupReplyOwnerOf, usesGroupReplyOwner } from '../../shared/group-reply-owner.js';
-import { ensureResearchMembersProbed, researchMembersToProbe, researchSkipReason } from '../research-probe.js';
+import { ensureResearchMembersProbed, researchMembersToProbe, researchProbeSkipReason, researchSkipReason } from '../research-probe.js';
 import { WORKFLOW_TEMPLATE } from '../workflow.js';
 import { WorkflowRuns } from '../workflow-runs.js';
 import { localManagement as workflowLocalOnly } from '../local-access.js';
@@ -227,6 +232,18 @@ export interface ChatRoutesDeps {
 // the turn with a different scope from the one shown in the composer.
 function permissionChanged(mode: unknown, session: { permission_mode?: string | null }) {
   return mode != null && mode !== (session.permission_mode || 'default');
+}
+
+// A provider can finish normally after reporting that it couldn't do the work.
+// A successful retry supersedes an earlier failed attempt in the same turn.
+function resumedTaskBlocked(blocks: readonly Block[]) {
+  const tools = blocks.filter(b => b.type === 'tool');
+  if (tools.some(t => t.status === 'running' || t.status === 'pending')) return true;
+  const last = tools.at(-1);
+  if (last && (last.isError || last.status !== 'completed')) return true;
+  const finalText = blocks.findLast(b => b.type === 'text' && !!b.text.trim());
+  return finalText?.type === 'text' && /^(?:任务未完成|任务受阻|task (?:incomplete|blocked))(?=[。！：，.!,\s:]|$)/i
+    .test(finalText.text.trim().replace(/\*\*/g, ''));
 }
 
 export function registerChatRoutes(app: Express, deps: ChatRoutesDeps): void {
@@ -300,10 +317,10 @@ app.post("/api/sessions/:sessionId/branch", (req, res) => {
 
     // A stale selection must never broaden an assistant export to the whole chat.
     const cut = messageId ? all.findIndex(m => m.id === messageId) : -1;
-    const personal = sessionId === ASSISTANT_SESSION_ID;
+    const personal = isAssistantChat(sessionId);
     if (personal && messageId && cut < 0) return res.status(409).json({ error: '原消息已变更，请刷新后再分支。' });
     const history = cut >= 0 ? all.slice(0, cut + 1) : all;
-    const copied = personal ? assistantModelRows(history, session.title) : history;
+    const copied = personal ? assistantModelRows(history, assistantName(session)) : history;
     if (!copied.length) return res.status(409).json({ error: '没有可带入普通会话的对话记录。' });
 
     const newId = uuidv4();
@@ -370,6 +387,7 @@ app.post("/api/sessions/:sessionId/branch", (req, res) => {
     }
 
     console.log(`[Sessions] 分支 ${sessionId} → ${newId}（含 ${copied.length} 条消息）`);
+    db.sessionChanges.record(newId, clientSource(req), 'branch');
     res.json({ success: true, sessionId: newId, messageCount: copied.length });
   } catch (error: any) {
     console.error("[Branch Session] Error:", error);
@@ -393,7 +411,7 @@ app.post("/api/sessions/:sessionId/handoff", (req, res) => {
 
     const session = db.getSession(sessionId);
     if (!session) return res.status(404).json({ error: '会话不存在' });
-    if (session.archived_at || sessionId === ASSISTANT_SESSION_ID) {
+    if (session.archived_at || isAssistantChat(sessionId)) {
       return res.status(409).json({ error: '此会话暂时无法切换 Agent。' });
     }
     if ('expectedAgentId' in req.body && req.body.expectedAgentId !== session.agent_id) {
@@ -428,6 +446,7 @@ app.post("/api/sessions/:sessionId/handoff", (req, res) => {
       });
     });
     const summary = switchEvent.handoffSummary || '';
+    db.sessionChanges.record(sessionId, clientSource(req), 'handoff');
     // A live-only ACP process may be the sole owner of the parked conversation.
     const previous = registry.getProvider(session.agent_id || '');
     if (previous?.descriptor.kind !== 'acp') previous?.resetSession?.(sessionId);
@@ -715,7 +734,10 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   if (typeof sessionId === 'string' && isForwardTargetBusy(sessionId, clientMessageId)) {
     return res.status(409).json({ error: '这条转发正在处理，请等本轮结束。' });
   }
-  const assistant = sessionId === ASSISTANT_SESSION_ID;
+  const topic = isAssistantTopic(sessionId);
+  const assistant = isAssistantChat(sessionId);
+  if (topic && res.locals.device) return res.sendStatus(403);
+  if (topic && !db.getSession(sessionId)) return res.sendStatus(404);
   // Guest proposals are rerouted to this handler. Paired devices also share
   // the handler, but neither is a source for desktop personalization.
   const desktopInput = !res.locals.device && req.originalUrl.split('?')[0] === '/api/chat';
@@ -774,7 +796,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // A resume belongs to its original task, even when the new instruction
   // would normally select a different member. Never replay it in a new child.
   const dispatchId = assistant && pausedTask ? boundSession?.paused_dispatch_id ?? undefined : undefined;
-  const previousDispatch = dispatchId ? pausedDispatch(dispatchId) : undefined;
+  const previousDispatch = dispatchId ? pausedDispatch(dispatchId, sessionId) : undefined;
   if (dispatchId && (!previousDispatch?.agent_id || !autoRoute || !policy?.delegate)) {
     return res.status(409).json({ error: '原委派任务或授权已变更，请在委派任务中核对后继续。' });
   }
@@ -782,7 +804,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     splitChatAttachments(message) || boundSession.handoff_context || restart);
   const route = autoRoute
     ? await routeAssistant(assistantHandoff || autoReview || pausedTask || restart ? '' : message, sessionMode,
-      pausedTask ? previousDispatch?.agent_id || fixed : replayAgent || (needsController ? fixed : undefined)) : undefined;
+      pausedTask ? previousDispatch?.agent_id || fixed : replayAgent || (needsController ? fixed : undefined), undefined, fixed) : undefined;
   if (dispatchId && !route?.choice) return res.status(409).json({ error: route?.denied || '原委派成员不可用。' });
   const agentId = route?.choice?.agent ?? fixed;
   const media = !backgroundTurn && !projectTaskRun && !pausedTask && !restart && typeof message === 'string'
@@ -800,11 +822,11 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     if (boundModelForAgent(agentId) !== undefined) {
       return res.status(409).json({ error: '当前 Agent 绑定了外部模型。请切回原生账号或选择其他可用 Agent。' });
     }
-    if (media.action === 'retrieve' && !boundSession?.sdk_session_id) {
+    if (media.action === 'retrieve' && agentId === 'qoder' && !boundSession?.sdk_session_id) {
       return res.status(409).json({ error: '未找到原 Qoder 会话，未提交新任务。' });
     }
   }
-  const retrieveVideo = media?.action === 'retrieve';
+  const retrieveVideo = media?.action === 'retrieve' && agentId === 'qoder';
   const alternate = assistant && (!!previousDispatch || agentId !== fixed);
   const managedMode = route?.choice?.permission ?? (memberTurn ? delegationMode(sessionId) : undefined);
   if (memberTurn && !memberTask && managedMode && sessionMode!==managedMode) {
@@ -940,6 +962,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
       created_at: now,
       updated_at: now,
     });
+    db.sessionChanges.record(session.id, clientSource(req), 'create');
   } else {
     // 兼容历史数据/老会话：缺什么补什么，用户不必清库。
     // agent_id 决定 IM 身份层（头像/状态）；cwd / scenario / system_prompt 是 P4 新增，
@@ -1080,7 +1103,8 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   const lastPrompt = regenerate && (assistant || provider.descriptor.kind === 'http')
     ? historyRows.findLastIndex(row => row.role === 'user') : -1;
   const priorRows = lastPrompt < 0 ? historyRows : historyRows.slice(0, lastPrompt);
-  const modelRows = alternate ? [] : assistant ? assistantModelRows(priorRows, session.title) : priorRows;
+  const controllerName = assistant ? assistantName(session) : '';
+  const modelRows = alternate ? [] : assistant ? assistantModelRows(priorRows, controllerName) : priorRows;
   const historyLimit = (fallback: number, prompt = message) =>
     agentHistoryBudget(agentId, selectedModel, fallback, prompt, session.system_prompt, undefined, provider);
   const freshHistory = (hints?: import('../history.js').HistoryHints) => agentHandoffSummary(
@@ -1240,7 +1264,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // or suppresses local commands, identity and private preferences.
   const controllerDelta = assistant && !checked && cursor && resumeToken === cursor.token &&
     cursor.next < priorRows.length ? agentHandoffSummary(
-      completedHistoryRows(assistantModelRows(priorRows.slice(cursor.next), session.title)),
+      completedHistoryRows(assistantModelRows(priorRows.slice(cursor.next), controllerName)),
       attachmentRoot, true, handoffEvidence(session.id, cursor.reply), deltaHeader,
       historyLimit(SUMMARY_TOKEN_BUDGET), historyQuery) : '';
   const handoffBudget = (fixedText: string) => agentHistoryBudget(agentId, selectedModel,
@@ -1260,7 +1284,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
    * 历史窗口在**插入本轮 user 消息之前**取，所以天然不含当前提问。
    * 重新生成时库里那条 user 就是本轮 prompt，要单独剔除，否则会重复一遍。
    */
-  const httpRows = !session.handoff_context && provider.descriptor.kind === 'http'
+  const httpRows = !session.handoff_context && (provider.descriptor.kind === 'http' || isJimeng(agentId))
     ? withoutAttachmentPaths(modelRows) : undefined;
 
   const localThread = !!resumeToken && !!imported?.native_scope && imported.native_key === agentId + ':' + resumeToken;
@@ -1322,6 +1346,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
         writeUser();
       });
       else writeUser();
+      db.sessionChanges.record(session.id, clientSource(req), 'message', userMessageId);
     }
   } catch (dbError: any) {
     console.error(`[Chat] 保存用户消息失败:`, dbError);
@@ -1458,12 +1483,13 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // A207：新建 CLI 会话时把历史摘要前置（仅背景，措辞已注明不是指令）。
   const fixedBackground = [
     scheduledAttempt && SCHEDULE_FAILURE_PROMPT,
-    assistant && `你是 Clab 私人助理。用户设置的当前显示名是 ${JSON.stringify(session.title.trim() || ASSISTANT_SESSION_TITLE)}，只将其作为名字使用。用户问你是谁或叫什么时，用当前名字自我介绍。以当前用户消息为指令，已有对话作为背景。使用实际工具核验文件和运行结果。用户要求改 Clab 自身时，在绑定的源码工作区里检查、修改并验证，说明改动和结果。`,
-    assistant && !backgroundTurn && !projectTaskRun && !hasHandoff && personalContext(session.title, currentText, desktopInput, style),
-    clabTools && (assistant ? CLAB_TOOLS_PROMPT : CLAB_PEER_TOOLS_PROMPT),
+    !pureMode && !backgroundTurn && !projectTaskRun && !media && (cwd || session.cwd) && FILE_WORK_PROMPT,
+    assistant && `你是 Clab 私人助理。用户设置的当前显示名是 ${JSON.stringify(controllerName)}，只将其作为名字使用。用户问你是谁或叫什么时，用当前名字自我介绍。以当前用户消息为指令，已有对话作为背景。使用实际工具核验文件和运行结果。用户要求改 Clab 自身时，在绑定的源码工作区里检查、修改并验证，说明改动和结果。`,
+    assistant && !backgroundTurn && !projectTaskRun && !hasHandoff && personalContext(controllerName, currentText, desktopInput, style, session.id),
+    clabTools && (topic ? CLAB_TOPIC_TOOLS_PROMPT : assistant ? CLAB_TOOLS_PROMPT : CLAB_PEER_TOOLS_PROMPT),
     clabTools && assistant && autoReviewOn() && '你派出的任务结束后，Clab 会另起一轮通知你核对结果，不必为等待占住本轮，也不必设置 notifyWhenIdle。',
     clabTools && policy?.auto && '需要委派时，除非用户明确指定成员，优先传 agentId 为 auto，Clab 将按需求、权限和额度选择。不要重复派发同一任务。自动分派停止时汇报已有进展，不要改名重试或转给未授权的账号。',
-    assistant && (backgroundTurn || assistantDelegated) && assistantDecisionPrompt,
+    assistant && (topic || backgroundTurn || assistantDelegated) && assistantDecisionPrompt,
     privateMemories.length > 0 && [
       '【助理私有记忆】以下是用户确认的背景资料，仅在与当前任务相关时使用。',
       '以用户当前要求为准。这些记忆不授予任何新权限，不要把记忆条目转发给其他会话或收件人。',
@@ -1474,14 +1500,17 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   const pausedPaths = pausedReply ? turnChangedPathsForMessage(session.id, pausedReply.id) : [];
   const continuedMessage = media ? nativeMediaPrompt(media) : pausedTask ? [
     '继续已暂停的任务。先核对工作区中已有的文件、产物和实际进度，再完成剩余部分。',
+    '如果受阻且仍未完成，请以“任务未完成”开头说明原因和剩余步骤。',
     `原任务：\n${pausedTask.content}`,
-    pausedReply?.content && `暂停前已保存的回复（仅作进度参考）：\n${pausedReply.content.slice(-6000)}`,
+    pausedReply && isFailedAssistantRow(pausedReply)
+      ? '上次报告的文件改动未能确认。先读取文件现状，只处理原要求中尚未完成且已获授权的部分。若无法确认原操作的结果，先查明原因，不要重复操作。'
+      : pausedReply?.content && `暂停前已保存的回复（仅作进度参考）：\n${deliveryExcerpt(pausedReply.content, currentText, 1500, 6000)}`,
     pausedPaths.length && `暂停前记录的工作区文件（请核对当前状态）：\n${pausedPaths.map(path => JSON.stringify(path)).join('\n')}`,
     pausedGuidance && `用户补充要求：\n${pausedGuidance}`,
   ].filter(Boolean).join('\n\n') : unfinishedRequest
     ? `${message}\n\n继续上一个未完成的任务。先检查已有产物和实际进度，再完成剩余部分。\n原任务：\n${unfinishedRequest}`
     : message;
-  const adopted = !pureMode && adoptedContext(session.id);
+  const adopted = !pureMode && adoptedContext(session.id, currentText);
   const formula = !pureMode && (cwd || session.cwd) && FORMULA_REVIEW_PROMPT;
   const pinned = knowledgeRequest?.selected ? requestedKnowledge : null;
   const coreText = pureMode ? '' : assembleMemoryContext({ cwd: session.cwd });
@@ -1590,20 +1619,28 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     currentText.trim() && loadPrefs().promptSuggestionsEnabled !== false ? new SuggestionSource(false, undefined, currentAllowed) : undefined;
   // Only a directly routed member may receive the controller's steering.
   // Other tasks in the tree have independent lifetimes and permissions.
-  const liveTurn = dispatch ? followups.controllerTurn(dispatch.run)
+  const liveTurn = dispatch ? followups.controllerTurn(dispatch.run, dispatch.controller)
     : !backgroundTurn && !projectTaskRun && !regenerate && (assistant || !policy)
       ? followups.openDirect(session, runId, userMessageId) : undefined;
+  const directTools=allowedToolsFor(scenarioId, session.scenario_id);
+  let sharedMedia='';
+  if(!assistant && !backgroundTurn && !projectTaskRun && !scheduledRequest && !pureMode && !isJimeng(agentId) &&
+      provider.descriptor.kind!=='http' && (!directTools || directTools.includes('tools')) && requestsAssets(message) &&
+      modelRows.some(row=>row.role==='assistant' && row.author_agent_id && isJimeng(row.author_agent_id))){
+    sharedMedia=await assetContext(conversationAssets(session.id),message,ac.signal).catch(()=>'');
+  }
   const context = {
     sessionId: session.id,
     chatKind: 'direct' as const,
     steering: liveTurn?.steering,
     promptSuggestion,
-    prompt: promptForAgent,
+    prompt: sharedMedia ? sharedMedia+'\n\n'+promptForAgent : promptForAgent,
     pureMode,
     historySearchTool: !pureMode && knowledgeRequest?.sources.includes('history') === true && isKbToolEnabled(agentId),
     clabTools,
     mediaAction: media?.action,
-    noProviderFallback: !!policy || !!media,
+    jimengInput: isJimeng(agentId) ? message : undefined,
+    noProviderFallback: !!policy || !!media || isJimeng(agentId),
     goodMotion,
     systemPrompt,
     // A63：生效顺序 请求体 > 会话里存的值 > 后端进程目录。
@@ -1638,14 +1675,14 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     // jobs and their delegation permissions scoped to the original turn.
     liveApproval: runLiveApproval,
     fileAccess: fileAccessFor(session.id),
-    allowedTools: allowedToolsFor(scenarioId, session.scenario_id),
+    allowedTools: directTools,
     signal: ac.signal,
   } satisfies Parameters<typeof registry.stream>[1];
 
   const directAssistant = assistant && !pausedTask && !restart && !backgroundTurn && !projectTaskRun && !goodMotion && !knowledgeRequest && !handoffPrefix;
-  const localAnswer = directAssistant ? personalCommand(message, session.title, !!regenerate, undefined, desktopInput) : undefined;
-  const memoryClaim = directAssistant && !localAnswer ? assistantMemoryCommand(message, session.title) : undefined;
-  const appRequest = directAssistant && (
+  const localAnswer = directAssistant ? personalCommand(message, controllerName, !!regenerate, undefined, desktopInput, session.id) : undefined;
+  const memoryClaim = directAssistant && !localAnswer ? assistantMemoryCommand(message, controllerName) : undefined;
+  const appRequest = directAssistant && !topic && (
     /课题组|第\s*[零一二三四五六七八九十\d]+\s*章|这章|那章|前后稿/.test(message) ||
     asksForAssistantMemory(message) || (!explicitRecall(currentText) &&
       (/(?:工作|任务|项目)进度/.test(message) || (/[？?]|用什么|哪种格式/u.test(message) && privateMemories.length > 0)))
@@ -1667,7 +1704,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
         if (reason) throw new Error('本轮未发送。' + reason + '。请在「用量与授权」中检查设置。');
         if (alternate && route?.choice && managedMode) {
           providerReceipt = {notCalled:true};
-          const content = await dispatchTask({run:runId,agent:agentId,model:selectedModel,permission:managedMode,
+          const content = await dispatchTask({controller:session!.id,run:runId,agent:agentId,model:selectedModel,permission:managedMode,
             message,cwd:cwd || session!.cwd,reason:route.choice.reason,signal:ac.signal,
             resumeId:dispatchId,control:child});
           yield {type:'text' as const,content};
@@ -1811,21 +1848,37 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   if (!ac.signal.aborted && !pauseRequested && !hadError && !backgroundTurn && !projectTaskRun) {
     const blocks = projector.blockList;
     const pending = blocks.filter(b => b.type === 'tool' && (b.status === 'running' || b.status === 'pending')).length;
+    if (pausedTask && resumedTaskBlocked(blocks)) hadError = true;
     const missing = pending && !blocks.some(b => b.type === 'image' || b.type === 'artifact' ||
       (b.type === 'text' && b.text.trim()));
     if (missing || blocks.every(block => block.type === 'raw' || block.type === 'thinking' ||
         (block.type === 'text' && !block.text.trim()))) {
       hadError = true;
       writeEvents(projector.push({ type: 'error', message: missing
-        ? `本轮已中断，${pending} 项操作未回传结果。请检查已有产物，再决定是否继续。`
+        ? `本轮已中断，${pending} 项操作未回传结果。`
         : '本轮没有收到可用回复，执行结果未确认。' }));
     }
   }
   // 收尾：关闭所有打开的块（文本/思考/工具），先于落库
   acceptingPause = false;
   if (liveTurn) {
-    await followups.closeDirect(dispatch ? ASSISTANT_SESSION_ID : session.id, liveTurn.runId);
+    await followups.closeDirect(dispatch?.controller ?? session.id, liveTurn.runId);
     pausedGuidance = [pausedGuidance, ...liveTurn.accepted].filter(Boolean).join('\n\n');
+  }
+  // Seal the disk evidence before publishing success, consuming a handoff or advancing the queue.
+  await finishFiles(projectTaskRun ? textOfBlocks(projector.blockList) : undefined).catch(() => {});
+  let fileIssue: string | undefined;
+  if (!hadError && !ac.signal.aborted && !pauseRequested && !backgroundTurn && !projectTaskRun &&
+      !localReply && !alternate && (cwd || session.cwd)) {
+    try {
+      fileIssue = fileAcceptanceIssue(session.id, runId, pausedTask?.content ?? currentText, projector.blockList, pausedPaths);
+    } catch {
+      fileIssue = '无法读取文件记录，暂时无法确认改动是否已保存。';
+    }
+    if (fileIssue) {
+      hadError = true;
+      writeEvents(projector.push({ type: 'error', message: '文件核验未通过。' + fileIssue }));
+    }
   }
   const runStatus = ac.signal.aborted ? 'aborted' : hadError ? 'error' : 'ok';
   const tokensPerSecond = finishTurnUsage(runId, localReply || blocked || alternate ? 'skipped' : runStatus, donePayload ?? undefined, providerReceipt, performance.result());
@@ -1853,7 +1906,6 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   const assistantResult = assistant ? textOfBlocks(rawBlocks) : '';
   const blocks = assistant ? rawBlocks.map(block => block.type === 'text'
     ? { ...block, text: cleanAssistantDecisionTag(block.text) } : block) : rawBlocks;
-  await finishFiles(projectTaskRun ? textOfBlocks(blocks) : undefined).catch(() => {});
   let replyStored = false;
   const abortedEmpty = ac.signal.aborted && blocks.length === 0;
   if (abortedEmpty) {
@@ -1902,9 +1954,9 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     if (activeContext && runStatus === 'ok' && !ac.signal.aborted && !localReply) {
       const input = db.getMessage(regenerate ? db.getLatestUserMessageId(session.id) ?? '' : userMessageId);
       const output = db.getMessage(assistantMessageId);
-      if (input && output) sessionTaskState(session.id, assistant ? assistantModelRows([input, output], session.title) : [input, output]);
+      if (input && output) sessionTaskState(session.id, assistant ? assistantModelRows([input, output], controllerName) : [input, output]);
     }
-    if (desktopInput && runStatus === 'ok' && !backgroundTurn && !projectTaskRun && !regenerate && !pausedTask &&
+    if (desktopInput && !clientSource(req) && runStatus === 'ok' && !backgroundTurn && !projectTaskRun && !regenerate && !pausedTask &&
         !handoffPrefix && !forwardRetry && !pureMode && !localReply && !goodMotion && !assistantDelegated) {
       const enrolled = observeTurn(session.id, userMessageId, agentId, currentText, Date.parse(now), assistantMessageId);
       if (enrolled && !assistant) {
@@ -1918,12 +1970,16 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     }
     if (runStatus === 'ok' && forwardRetry) completeForwardRetry(session.id, forwardRetry.id);
     if (assistant && runStatus === 'ok' &&
-      (assistantDelegated || (backgroundTurn && Date.now() - Date.parse(now) >= 60_000))) {
+      (topic || assistantDelegated || (backgroundTurn && Date.now() - Date.parse(now) >= 60_000))) {
       captureAssistantDecision(assistantMessageId, assistantResult);
     }
 
     const messages = db.getMessagesBySession(session.id);
     // 重新生成不改标题：那条权重判据只对「新会话的第一轮」有意义
+    if (topic && runStatus === 'ok' && !regenerate && !backgroundTurn && messages.length <= 2 && db.getSession(session.id)?.title === '新对话') {
+      const name = currentText.trim().split(/[。！？\n]/)[0].slice(0, 32);
+      if (name && safeLearningSource(currentText)) db.updateSession(session.id, { title: name });
+    }
     if (!assistant && !regenerate && messages.length <= 2) {
       db.updateSession(session.id, {
         // 保留已有的委派和定时任务名称，避免首轮结束后被指令正文覆盖。
@@ -1948,7 +2004,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
     }
   }
   let pausedMessageId: string | null | undefined = editedPrompt || retryFailed ? null : undefined;
-  if (pauseRequested) {
+  if (pauseRequested || (fileIssue && !pausedTask && !session.paused_message_id && !regenerate && replyStored)) {
     const originalTask = continueRequested && historyRows.findLast(row => row.role === 'user' && !row.steered_run_id && !isContinueRequest(row.content));
     pausedMessageId = pausedTask?.id ?? (originalTask ? originalTask.id : userMessageId);
     db.updateSession(session.id, {
@@ -1958,21 +2014,24 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
       paused_permission_mode: effectivePermissionMode,
       paused_guidance: pausedGuidance || null,
     });
-  } else if (pausedTask && (runStatus === 'ok' || (runStatus === 'aborted' && assistantTaskIds().includes(session.id)))) {
+  } else if (pausedTask && ((runStatus === 'ok' && replyStored) || (runStatus === 'aborted' && assistantTaskIds().includes(session.id)))) {
     db.updateSession(session.id, { paused_message_id: null, paused_reply_id: null, paused_permission_mode: null, paused_guidance: null });
     pausedMessageId = null;
-  } else if (pausedTask && pausedGuidance) {
-    db.updateSession(session.id, { paused_guidance: pausedGuidance });
+  } else if (pausedTask) {
+    pausedMessageId = pausedTask.id;
+    if (pausedGuidance) db.updateSession(session.id, { paused_guidance: pausedGuidance });
   }
   if (promptSuggestion) {
     promptSuggestion.observe(agentId, runStatus, blocks, providerReceipt);
     const issue = promptSuggestion.issue;
     const promptId = regenerate ? db.getLatestUserMessageId(session.id) : userMessageId;
+    const fileRecovery = fileIssue && pausedMessageId
+      ? { taskId: pausedMessageId, text: fileRecoveryPrompt(currentText, fileIssue) } : undefined;
     if (end.type === 'run_end' && promptId && (replyStored || (pauseRequested && abortedEmpty)) &&
-        (runStatus !== 'aborted' || pauseRequested) && (!issue || promptSuggestion.canPredictGap) &&
+        (runStatus !== 'aborted' || pauseRequested) && (fileIssue ? !!fileRecovery : !issue || promptSuggestion.canPredictGap) &&
         !localReply && !followups.hasPending(session.id) && loadPrefs().promptSuggestionsEnabled !== false) {
       suggestions.offer({ sessionId: session.id, runId, messageId: replyStored ? assistantMessageId : '',
-        paused: pauseRequested, issues: issue && [issue],
+        paused: pauseRequested, fileRecovery, issues: issue && [issue],
         userId: promptId, agentId, model: selectedModel, sessionModel: session.model, source: promptSuggestion });
       end.canSuggestPrompt = true;
     } else promptSuggestion.controller.abort();
@@ -2881,7 +2940,9 @@ app.get("/api/runs/active", (req, res) => {
       approvals: waiting.length, approvalSince: waiting.length ? Math.min(...waiting.map(a => a.at)) : undefined,
       activity: waiting.length ? 'approval' : progress?.pending ? 'tool' : runHub.activity(run.runId) };
   });
-  if (req.query.sidebar === '1') return res.set('Cache-Control', 'no-store').json({ runs, unread: db.unreadReplies() });
+  if (req.query.sidebar === '1') return res.set('Cache-Control', 'no-store').json({
+    runs, unread: db.unreadReplies(), sessionRevision: db.sessionChanges.revision(),
+  });
   if (req.query.research !== '1') return res.json({ runs });
   res.json({ runs, researchSessionIds: activeResearchSessionIds().filter(id => id !== exclude) });
 });
@@ -3156,7 +3217,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
     invitation = { agentId: parsed.agentId, prompt: parsed.prompt };
     orchestration = parseOrchestrationMode(existingSession.orchestration) ?? 'dispatch';
   }
-  if (requireExistingSession === true && existingSession && orchestration !== 'research' && permissionChanged(permissionMode, existingSession)) {
+  if (requireExistingSession === true && existingSession && permissionChanged(permissionMode, existingSession)) {
     return res.status(409).json({ error: '会话权限已变更，请刷新并核对后重新发送。' });
   }
   const workerItem = typeof sessionId === 'string' && orchestration === 'research' && !invitation
@@ -3340,7 +3401,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       kind: 'group',
       agent_ids: membersJson,
       orchestration,
-      permission_mode: orchestration === 'research' ? 'plan' : permissionMode ?? null,
+      permission_mode: permissionMode ?? null,
       // P4：群聊同样可绑定工作目录/场景
       cwd: cwd || null,
       // A62：群聊也存档位（turn-runner 会真的传给每个成员）
@@ -3350,6 +3411,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       created_at: now,
       updated_at: now,
     });
+    db.sessionChanges.record(preparedSession.id, clientSource(req), 'create');
     if (handleResearchCommand(preparedSession)) return;
   } else if (!teamCheck && !edited && !resuming && !invitation && !directed && backgroundTurn !== true) {
     // 成员与模式以本次请求为准 —— 用户可能刚在群聊头部改过
@@ -3488,6 +3550,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       if (!backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER) && !resuming && !invitation && !workerItem) {
         rememberUserAttachments(session.id, message);
       }
+      if (!edited && !resuming && !workerItem) db.sessionChanges.record(session.id, clientSource(req), 'message', userMessageId);
     } catch (dbError: any) {
       console.error(`[GroupChat] 保存用户消息失败:`, dbError);
       return res.status(500).json({
@@ -3579,14 +3642,24 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
     };
     const onDemand = loadPrefs().onDemandAgents === true;
     if (onDemand) await registry.discoverLocal();
+    // Eligibility, assignments and the native call must agree on the same permission.
+    const turnPermission = teamCheck && !teamCheck.head ? 'plan' : resuming ? resuming.options.permissionMode :
+      requireExistingSession === true ? session.permission_mode : permissionMode || session.permission_mode;
+    const workPermission = isPermissionMode(turnPermission) ? turnPermission : isAiCross ? 'plan' : 'default';
+    const canWork = (id: string) => !registry.modeError(id, workPermission);
     const researchProgress = isResearch ? beginResearch(session.id, userMessageId, taskPrompt, abortRound, configuredTeam,
-      id => members.includes(id) && registry.canEnforce(id, 'plan') && availableForTurn(id)) : undefined;
+      id => members.includes(id) && canWork(id) && availableForTurn(id)) : undefined;
     const researchTeam = researchProgress?.teamProfile;
     for (const agent of Object.values(researchTeam?.roles ?? {})) {
       if (!members.includes(agent)) members.push(agent);
     }
+    let stoppedByLimit: string | undefined;
     const endGroupResponse = () => {
-      const researchSuperseded = isResearch && finishResearch(session.id, researchCompleted);
+      const reason = turn.blocked || stoppedByLimit;
+      const researchSuperseded = isResearch && finishResearch(session.id, researchCompleted, text =>
+        groupNote(text, true, false, `research-summary-${userMessageId}-${uuidv4()}`),
+        reason || (turnsUsed >= MAX_TURNS ? `本轮已用完 ${MAX_TURNS} 次调用额度。` : undefined));
+      if (!isResearch && stoppedByLimit && !ac.signal.aborted) groupNote(stoppedByLimit, true);
       finishGroupTurnTiming(reviewRoundId, routingNotes);
       const done = isResearch ? { type: 'done', researchCompleted, researchSuperseded } :
         { type: 'done', ...((teamRound || teamIncomplete) && { teamCompleted: !teamIncomplete && !pendingHuman && !ac.signal.aborted }),
@@ -3610,13 +3683,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
      */
     // A225：worktree 批次。在下面按需创建；createTurnRunner 的 cwdFor 用闭包取值
     let wtBatch: Awaited<ReturnType<typeof createWorktrees>> | null = null;
-    // Legacy AI Cross groups without an explicit setting default to plan.
-    const turnPermission = teamCheck && !teamCheck.head ? 'plan' : resuming ? resuming.options.permissionMode :
-      requireExistingSession === true ? session.permission_mode : permissionMode || session.permission_mode;
-    const crossPermission = turnPermission || 'plan';
-    const workPermission = isResearch ? 'plan' : isPermissionMode(turnPermission) ? turnPermission : isAiCross ? 'plan' : 'default';
-    const canWork = (id: string) => !registry.modeError(id, workPermission);
-    const settings = ordinaryGroup ? groupModelSettings(session.id, members) : undefined;
+    const settings = ordinaryGroup || isResearch ? groupModelSettings(session.id, members) : undefined;
     const groupDefaults = settings?.defaults ?? {};
     const memberEfforts = { ...settings?.efforts, ...directEfforts };
     // A different one-turn model has its own levels. An explicit reset also wins for this turn.
@@ -3635,6 +3702,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
     liveApproval.sessionId = session.id;
     const turn = createTurnRunner({
       memberHistory: () => snapshot,
+      independentResearchReview: !!researchProgress?.blueprint?.spec.review,
       promptSuggestions: groupSuggestions,
       session: directed || isReview ? { ...session, model: '' } : session,
       enforceTeamLimits: true, deadline: turnDeadline, onBudgetNote: text => routingNotes.push(text),
@@ -3642,8 +3710,9 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       roundId: reviewRoundId,
       promptId: userMessageId,
       memberEfforts,
+      // A research profile supplies defaults only for members without a group override.
       pinnedModels: directed ? { ...groupDefaults, ...directModels }
-        : reviewModels ?? crossModels ?? researchTeam?.models ?? groupDefaults,
+        : reviewModels ?? crossModels ?? { ...researchTeam?.models, ...groupDefaults },
       assistant: ownerName && ownerAgent ? {
         agentId: ownerAgent, name: ownerName, model: assistantModel?.model,
         reasoningEffort: assistantSession?.reasoning_effort || undefined,
@@ -3658,9 +3727,9 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       cwdFor: agentId => wtBatch?.slots.get(agentId)?.dir,
       reasoningEffort: reasoningEffort || session.reasoning_effort || undefined,
       // A123：每一棒也要吃会话里存的权限档（请求体没带时兜住），与一对一同一口径
-      permissionMode: orchestration === 'research' ? 'plan' : isAiCross ? crossPermission : turnPermission || undefined,
-      fixedPermission: orchestration === 'research' || isReview,
-      liveApproval: orchestration === 'research' || isReview || backgroundTurn || (teamCheck && !teamCheck.head)
+      fixedPermission: isReview,
+      permissionMode: workPermission,
+      liveApproval: isReview || backgroundTurn || (teamCheck && !teamCheck.head)
         ? undefined : liveApproval,
       scenarioId,
       triggerPrompt: taskPrompt,
@@ -3729,10 +3798,9 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       sse({ ...(schedule?.track(event) ?? event), type:'group_progress', roundId:reviewRoundId, mode, name,
         teamRound: effectiveMode === 'leader' || effectiveMode === 'supervisor' });
     };
-    const groupNote = (text: string, persist?: boolean, detail?: boolean) => {
+    const groupNote = (text: string, persist?: boolean, detail?: boolean, messageId = uuidv4()) => {
       if (detail) { routingNotes.push(text); return; }
       if (!persist) return sse({ type: 'group_note', text });
-      const messageId = uuidv4();
       db.createMessage({
         id: messageId, session_id: session.id, role: 'assistant', content: text,
         author_agent_id: null, model: null, created_at: new Date().toISOString(), tool_calls: null,
@@ -3762,6 +3830,17 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
     const delivered = new Set<string>();
     const outputs = new Map<BlackboardReport, string>();
     const boardReports: BlackboardReport[] = [];
+    const reportsByMessage = new Map<string, string>();
+    if (resuming) {
+      // Reconnect exactly this saved round. Only IDs selected by the task's
+      // dependency graph below can become inputs to a new dispatch.
+      const reports = db.default.prepare(`SELECT id, json_extract(payload,'$.messageId') AS message
+        FROM agent_messages WHERE session_id=? AND intent='report' AND json_valid(payload)
+        AND json_extract(payload,'$.userMessageId')=? AND json_extract(payload,'$.status')='ok'`);
+      for (const row of reports.iterate(session.id, userMessageId)) {
+        if (typeof row.message === 'string') reportsByMessage.set(row.message, String(row.id));
+      }
+    }
     const recordEnvelope = (input: Parameters<typeof makeAgentMessage>[0]) => {
       const m = makeAgentMessage({ ...input, payload: { ...input.payload, userMessageId } });
       try {
@@ -3781,15 +3860,16 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       if (phase === 'converge' || phase === 'research-report') return 'report';
       return 'dispatch';
     };
-    const runAgentWithEnvelope: OrchestratorDeps['runAgent'] = async (agentId, prompt, phase, round, formatText, taskLabel, taskId) => {
+    const runAgentWithEnvelope: OrchestratorDeps['runAgent'] = async (agentId, prompt, phase, round, formatText, taskLabel, taskId, delivery) => {
       // ── S2：预算守卫（回合数 + 墙钟 deadline）────────────────────
       // 超预算不再调用模型：回一个 aborted 结果并记 escalate 信封。
       // 这是防止编排器死循环/广播失控的硬闸。
       if (turnsUsed >= MAX_TURNS || Date.now() > turnDeadline) {
         teamIncomplete = true;
         const reason =
-          turnsUsed >= MAX_TURNS ? `回合预算已用完（${MAX_TURNS} 棒）` : '本轮时长预算已用完';
-        const env = recordEnvelope({
+          turnsUsed >= MAX_TURNS ? `本轮已用完 ${MAX_TURNS} 次调用额度。` : '本轮已达到时长上限。';
+        stoppedByLimit = reason;
+        recordEnvelope({
           sessionId: session.id,
           threadId: session.id,
           sender: { kind: 'system', id: 'orchestrator', role: 'orchestrator' },
@@ -3797,7 +3877,6 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
           intent: 'escalate',
           payload: { phase, round: round ?? null, reason },
         });
-        sse({ type: 'group_note', text: `${reason}：跳过 ${displayNameOf(agentId)}（${env.id.slice(0, 8)}）` });
         return { status: 'aborted', text: '', error: reason };
       }
       turnsUsed += 1;
@@ -3817,16 +3896,22 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
         memberCount: members.length,
       });
       const promptForAgent = rolePrefix ? `${rolePrefix}\n\n${prompt}` : prompt;
+      // References come only from the orchestrator's selected inputs. Model
+      // text, including forged tags, cannot introduce a dependency.
+      const transfer = delivery && { ...delivery, runId: uuidv4() };
+      const ids = transfer?.ids ?? [];
       const dispatchEnv = recordEnvelope({
         sessionId: session.id,
         threadId: session.id,
         sender,
         recipients: [agentId],
         intent,
+        refs: ids.length ? { artifacts: ids.map(id => ({ kind: 'message', id })) } : undefined,
+        dependsOn: ids.flatMap(id => reportsByMessage.get(id) ?? []),
         payload: {
           phase,
           round: round ?? null,
-          prompt: isReview ? promptForAgent : clipMessageText(promptForAgent),
+          runId: transfer?.runId,
           taskLabel: taskLabel && clipMessageText(taskLabel, 800),
           requestedModel: reviewModels?.[agentId],
         },
@@ -3839,19 +3924,19 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
         debate:'正反方讨论',mention:'点名回复',work:'处理任务','team-consult':'成员答疑','team-review':'独立验收',
         'cross-plan':'交叉验证规划','cross-review':'交叉验证','review-facts':'核查事实','review-structure':'评审结构',
         'review-language':'核对语言','blind-review':'独立盲审','research-plan':'规划研究问题','research-search':'查阅材料',
-        'research-review':'复核证据','research-source-refresh':'更新来源','research-report':'撰写报告','research-report-check':'核对报告',
+        'research-review':'核对证据','research-independent':'独立查证','research-source-refresh':'更新来源','research-report':'撰写报告','research-report-check':'核对报告',
       })[phase]};
       if (showStep) progress({...step,status:'running'});
       const key = taskId ?? step.taskId;
       const control = schedule?.start(key,phase);
-      const result = await runAgent(agentId, promptForAgent, phase, round, formatText,control);
+      const result = await runAgent(agentId, promptForAgent, phase, round, formatText, control,
+        transfer && { ...transfer, dispatchId: dispatchEnv.id });
       schedule?.observe(key,agentId,phase,result);
       if (revision && phase === 'mention') {
         saveRevision(revision,userMessageId,result.messageId,result.status === 'ok' && !ac.signal.aborted);
-      } else if (result.messageId && (!directed || directRecipients.length>1) && !directReply && !invitation && !isInternalPhase(phase) &&
-          !isReview && (effectiveMode!=='discussion' || directed) && !(teamRound && phase === 'work') &&
-          !['summary','converge','debate','research-report'].includes(phase)) {
-        recordTask({id:(isResearch || isAiCross ? 'locked-' : '')+step.taskId,subtask:step.task+'，'+intentText.slice(0,100),acceptance:'',
+      } else if (result.messageId && phase === 'mention' && directed && directRecipients.length > 1) {
+        // Real assignments are recorded by team-run. A call or handoff is not a new task.
+        recordTask({id:step.taskId,subtask:step.task+'，'+intentText.slice(0,100),acceptance:'',
           requires:[],writes:[],dependsOn:[],covers:[]},agentId,result.status==='ok'?'done':
           result.status==='aborted'?'stopped':'failed',result,result.error);
       }
@@ -3865,9 +3950,10 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
         recipients: ['orchestrator'],
         intent: result.status === 'ok' ? 'report' : result.status === 'aborted' ? 'abstain' : 'escalate',
         correlationId: dispatchEnv.id,
+        refs: result.messageId ? { artifacts: [{ kind: 'message', id: result.messageId }] } : undefined,
         payload: {
           status: result.status,
-          text: isReview ? result.text : clipMessageText(result.text || ''),
+          text: result.text.trimStart().startsWith('CLAB_TEAM ') ? 'CLAB_TEAM ' : undefined,
           reportedModel: result.model,
           messageId: result.messageId,
           error: result.error ?? null,
@@ -3875,6 +3961,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
           round: round ?? null,
         },
       });
+      if (result.status === 'ok' && result.messageId && !result.superseded && !control?.signal.aborted)
+        reportsByMessage.set(result.messageId, reportEnv.id);
       // S5/P2：每棒汇报后打一个检查点（时间旅行锚点）
       writeRunCheckpoint(session.id, {
         label: `${phase}:${agentId}:${result.status}`,
@@ -3907,7 +3995,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       sender: { kind: 'user', id: 'user', role: 'user' },
       recipients: 'group',
       intent: 'dispatch',
-      payload: { mode: orchestration, text: clipMessageText(message) },
+      refs: { artifacts: [{ kind: 'message', id: userMessageId }] },
+      payload: { mode: orchestration },
     });
 
     sse({
@@ -3938,7 +4027,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
     // Prove read-only support before a research assignment. Known compatible
     // members can stay disconnected until selected. Direct mentions take priority.
     const eligibleToProbe = invitation ? [invitation.agentId] : directed ? directRecipients
-      : isResearch ? researchMembersToProbe(members, registry, onDemand)
+      : isResearch ? workPermission === 'plan' ? researchMembersToProbe(executionMembers(), registry, onDemand)
+        : onDemand ? [] : executionMembers().filter(canWork)
       : onDemand ? [] : isReview ? members.filter(id => registry.supportsIsolatedReview(id))
       : directReply && ownerAgent && !consult && !decision.skill && !decision.followUp ? [ownerAgent]
         : executionMembers();
@@ -3984,7 +4074,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
     // A244：群聊背景转录。取本轮提问之前的已完成发言（末尾悬空的 user 就是
     // 本轮提问，装配器会跳过它），带 token 预算截断；读不到就不注入。
     // 这解决「把刚才那个再改一下」里「刚才」无据可依的问题；
-    // CLI 会话续接依旧不做（取舍见 orchestrator.ts 头注释）。
+    // 普通成员在实际派发时按各自的原生续接记录替换成增量背景。
+    let previousStudy: ReturnType<typeof previousResearch>;
     let messageForOrchestration = revision?.prompt ?? taskPrompt;
     if (!isReview) {
       if (!finishGroupFiles) await prepareFiles();
@@ -3995,9 +4086,15 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
         const origin = resuming || isResearch || invitation ? messages.findIndex(row => row.id === userMessageId) : -1;
         // Confirmed role changes reach agents via the scheduler. Pending proposals and expired one-offs stay out of prompts.
         const history = groupHistory(session.id,origin < 0 ? messages : messages.slice(0, origin + 1));
-        const useHints = ordinaryGroup && !revision && !workerItem && !backgroundTurn &&
+        // A resumed research run is anchored at its original question. Never attach
+        // a member thread that might have already seen a later user request.
+        const currentResearch = isResearch && origin >= 0 && !messages.slice(origin + 1).some(row => row.role === 'user');
+        const useHints = ((ordinaryGroup && !workerItem) || currentResearch) && !revision && !backgroundTurn &&
           !scheduledMessage && !req.header(PROJECT_TASK_RUN_HEADER) && history.at(-1)?.id === userMessageId;
         const earlier = useHints ? history.slice(0, -1) : [];
+        if (useHints && researchProgress && currentResearch) {
+          previousStudy = previousResearch(session.id, researchProgress, new Set(earlier.map(row => row.id)));
+        }
         const tasks = useHints ? prioritizedTasks(sessionTaskState(session.id, earlier, true), taskPrompt).tasks : undefined;
         const { value: { transcript, hints } } = await routeSessionRetrieval({
           sessionId: session.id, query: taskPrompt, signal: ac.signal, budget: SUMMARY_TOKEN_BUDGET,
@@ -4211,7 +4308,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
           if (!(await recordBlockedMember(id, 'work'))) {
             await runAgentWithEnvelope(id, messageForOrchestration, 'work');
           }
-        } else if (effectiveMode !== 'discussion' && ownerAgent && await recordBlockedMember(ownerAgent, 'work')) {
+        // Research validates assigned roles and chooses its lead from eligible members.
+        } else if (!isResearch && effectiveMode !== 'discussion' && ownerAgent && await recordBlockedMember(ownerAgent, 'work')) {
           if (teamRound) teamIncomplete = true;
         } else await runOrchestration(
           {
@@ -4228,13 +4326,14 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
             maxTurns: MAX_TURNS - turnsUsed,
             signal: ac.signal,
             researchProgress,
+            previousStudy,
             researchRoles: researchProgress?.assignments,
             researchDelegated: isResearch && isResearchDelegated(session.id),
             saveResearchProgress: isResearch ? (progress, outcome) => saveResearchProgress(session.id, userMessageId, progress, outcome) : undefined,
             runExperiment: isResearch ? ({ cwd, mode, checkpoint }, required, saveCheckpoint) => runResearchExperiment(cwd, researchExperimentStore,
               researchProgress?.experiment, { mode, required, signal: ac.signal, checkpoint, saveCheckpoint }) : undefined,
             prepareExperimentReview: async ids => {
-              const eligible = ids.filter(id => registry.canEnforce(id, 'plan'));
+              const eligible = ids.filter(canWork);
               if (registry.needsProbe(eligible)) await registry.ensureProbed(eligible);
             },
             publishResearchReport: isResearch ? (id, content) => {
@@ -4244,11 +4343,15 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
               const text = blocks.findLast(block => block.type === 'text');
               if (text?.type === 'text') text.text = content;
               else blocks.push({ id: uuidv4(), type: 'text', text: content, state: 'done' });
-              return db.updateMessage(id, { content, blocks: JSON.stringify(blocks) });
+              const update = () => db.updateMessage(id, { content, blocks: JSON.stringify(blocks) });
+              // Removing the UI draft label does not edit the writer's actual answer.
+              // A real correction must still invalidate native history through the normal trigger.
+              return message.content === RESEARCH_DRAFT_PREFIX + content
+                ? preserveMemberCheckpoints(session.id, userMessageId, update) : update();
             } : undefined,
             // A244：主控可指定；不合法（不在成员列表）时编排层自行回落第一个成员
             controllerAgentId:
-              ownerAgent ?? (typeof controllerAgentId === 'string' && controllerAgentId.trim()
+              researchProgress?.controllerAgentId ?? ownerAgent ?? (typeof controllerAgentId === 'string' && controllerAgentId.trim()
                 ? controllerAgentId.trim()
                 : undefined),
           },
@@ -4290,7 +4393,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
                 canWork(id) :
               effectiveMode === 'discussion' ? canWork : undefined,
             modelFor: reviewModels || crossModels ? id => (reviewModels ?? crossModels)?.[id] : undefined,
-            retryReadOnlyWork: (isAiCross && crossPermission === 'plan') || (teamRound && turnPermission === 'plan'),
+            retryReadOnlyWork: (isAiCross || teamRound) && workPermission === 'plan',
             skillScore: (id, task) => {
               const agent = registry.get(id);
               return agent ? scoreAgentSkills(agent.skills ?? [], teamRound ? task : message) : 0;
@@ -4298,12 +4401,15 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
             // 协作选人优先使用已就绪的成员。已确定的主控按与直接回复相同的规则尝试调用。
             isUsable: id => {
               if (isReview) return true;
-              if (isResearch && !registry.canEnforce(id, 'plan')) return false;
+              if (isResearch && !canWork(id)) return false;
               if (isResearch && registry.get(id)?.status.probeState === 'timeout') return false;
               return availableForTurn(id) || (id === ownerAgent && registry.get(id)?.status.availability === 'unknown');
             },
             unavailableLabel: isResearch ? id => {
-              const reason = researchSkipReason(registry.canEnforce(id, 'plan'), registry.get(id)?.status ?? {});
+              const status: Parameters<typeof researchSkipReason>[1] = registry.get(id)?.status ?? {};
+              const reason = workPermission === 'plan' ? researchSkipReason(canWork(id), status)
+                : status.probeState === 'timeout' || canWork(id) ? researchProbeSkipReason(status)
+                : `不支持「${PERMISSION_MODE_LABEL[workPermission]}」`;
               return `${displayNameOf(id)}（${reason}）`;
             } : undefined,
           }
@@ -4315,7 +4421,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
         }
         if (turn.blocked && !ac.signal.aborted) {
           teamIncomplete = true;
-          if (!teamRound) sse({ type: 'error', message: turn.blocked });
+          if (!teamRound && !isResearch) sse({ type: 'error', message: turn.blocked });
         }
         if (teamCheck && !checked && !ac.signal.aborted) {
           if (teamCheck.head) teamIncomplete = true;
@@ -4533,7 +4639,7 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
   }
   if (session.archived_at) return res.status(409).json({ error: '请先取消归档，再运行工作流' });
   if (permissionMode != null && !isPermissionMode(permissionMode)) return res.status(400).json({ error: '权限模式不合法' });
-  if (session.orchestration !== 'research' && permissionChanged(permissionMode, session)) {
+  if (permissionChanged(permissionMode, session)) {
     return res.status(409).json({ error: '会话权限已变更，请刷新并核对后重新运行工作流。' });
   }
   if (session.kind !== 'group' || isSessionWorkActive(session.id, true) || isProjectTaskSessionReserved(session.id) ||
@@ -4548,8 +4654,7 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
   const binding = {
     members, cwd: cwd || session.cwd || process.cwd(), model: model || session.model || undefined,
     reasoningEffort: reasoningEffort || session.reasoning_effort || undefined,
-    permissionMode: session.orchestration === 'research' ? 'plan' as const
-      : isPermissionMode(session.permission_mode) ? session.permission_mode : undefined,
+    permissionMode: isPermissionMode(session.permission_mode) ? session.permission_mode : undefined,
     scenarioId: session.scenario_id || scenarioId || undefined,
   };
   let workflow;
@@ -4559,6 +4664,7 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
     return res.status(409).json({ error: (error as Error).message });
   }
   const { source, id: roundId } = workflow;
+  db.sessionChanges.record(session.id, clientSource(req), 'workflow');
 
   // Include gaps between steps and the initial probe, when there is no live run yet.
   groupChatBusy.add(session.id);
@@ -4588,7 +4694,7 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
       cwd: cwd || session.cwd || undefined,
       reasoningEffort: binding.reasoningEffort,
       permissionMode: binding.permissionMode,
-      liveApproval: session.orchestration === 'research' ? undefined : liveApproval,
+      liveApproval,
       scenarioId: binding.scenarioId,
       triggerPrompt,
       signal: ac.signal,
@@ -4624,7 +4730,8 @@ app.post("/api/workflow/run", workflowLocalOnly, withWorkspaceWork(async (req, r
       .run(roundId, session.id).changes) startGroupTurnTiming(session.id, roundId, startedAt);
     try {
       const outcome = await workflow.execute({
-        runAgent: turn.runAgent,
+        runAgent: (id, prompt, phase, round, delivery) =>
+          turn.runAgent(id, prompt, phase, round, undefined, undefined, delivery),
         members,
         memorySearch: (query, limit) =>
           searchMemory(query, limit).map(h => ({ key: h.key, title: h.title, snippet: h.snippet })),

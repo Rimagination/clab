@@ -10,7 +10,7 @@ import { aiCrossModelVendor } from './ai-cross.js';
 import { createTurnRunner } from './turn-runner.js';
 import { activeBlueprint, groupMembers } from './team-blueprints.js';
 import { teamLimitView } from './team-budget.js';
-import { strategies, type LabView, type LabStats, type LabCell, type LabAgent, type LabTask, type Strategy } from '../shared/team-lab.js';
+import { strategies, researchCriteria, checkLabels, type LabView, type LabStats, type LabCell, type LabAgent, type LabTask, type Strategy } from '../shared/team-lab.js';
 
 type Entry = LabCell & { stats: LabStats };
 interface Run extends LabView {
@@ -206,6 +206,14 @@ export function registerTeamLab(app: Express) {
         typeof m !== 'number' || !Number.isInteger(m) || m < 0 || m > 5) ||
         !Number.isInteger(grade.interventions) || grade.interventions < 0 || grade.interventions > 999)
         return res.status(400).json({error:'请逐项完成评分。'});
+      const checks = researchCriteria(run.task.rubric);
+      if (grade.checks !== undefined || grade.critical !== undefined) {
+        if (!checks.length || !Array.isArray(grade.checks) || grade.checks.length !== checks.length ||
+          grade.checks.some((value: unknown) => typeof value !== 'string' || !Object.hasOwn(checkLabels, value)) ||
+          typeof grade.critical !== 'boolean') return res.status(400).json({error:'请核对逐项判断结果。'});
+        cell.stats.checks = grade.checks;
+        cell.stats.critical = grade.critical;
+      }
       cell.stats.interventions = grade.interventions;
       cell.stats.marks = grade.marks;
       cell.stats.score = grade.marks.reduce((n:number,m:number)=>n+m,0)*5;

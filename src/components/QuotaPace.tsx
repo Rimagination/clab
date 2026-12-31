@@ -106,12 +106,12 @@ function duration(minutes: number, en: boolean) {
 
 export function UntilReset({ item }: { item: QuotaWindow }) {
   const en = useTranslation().locale === 'en';
-  const pace = history.get(item);
-  if (!pace || pace.reset <= Date.now()) return null;
-  return <span className="quota-muted block">{en ? 'In ' : '还有 '}{duration((pace.reset - Date.now()) / 60000, en)}</span>;
+  const end = item.resetsAt && Date.parse(item.resetsAt);
+  if (!end || end <= Date.now()) return null;
+  return <span className="quota-muted block">{en ? 'In ' : '还有 '}{duration((end - Date.now()) / 60000, en)}</span>;
 }
 
-export function QuotaPace({ item }: { item: QuotaWindow }) {
+export function QuotaPace({ item, compact }: { item: QuotaWindow; compact?: boolean }) {
   const en = useTranslation().locale === 'en';
   const pace = history.get(item);
   if (!pace || pace.reset <= Date.now()) return null;
@@ -121,8 +121,8 @@ export function QuotaPace({ item }: { item: QuotaWindow }) {
     : (en ? 'About ' : '预计可用 ') + duration(pace.minutesLeft!, en);
   return <span className="quota-pace text-secondary" data-risk={pace.risk}
     title={en ? 'Based on measured changes in this window over the last 30 minutes.' : '依据本周期近 30 分钟内的实测额度变化估算。'}>
-    {estimate}
-    {pace.perHour && pace.remaining > 0 && <>
+    {compact && pace.risk && pace.remaining > 0 ? (en ? 'May run out before reset' : '可能在重置前用尽') : estimate}
+    {!compact && pace.perHour && pace.remaining > 0 && <>
       <span>{pace.perHour.toLocaleString(undefined, { maximumFractionDigits: 2 })}{en ? ' pp/h' : ' 个百分点/小时'}</span>
       <span>{pace.risk ? (en ? 'May run out before reset' : '可能在重置前用尽') : (en ? 'On track until reset' : '预计可用至重置')}</span>
     </>}

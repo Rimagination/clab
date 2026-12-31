@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { splitChatAttachments } from '../../shared/pasted-image.js';
 import { isLearningDiscussion, type LearnedPattern, type PersonalLearning } from '../../shared/personal-agent.js';
 import { eligible, settings } from './learning-access.js';
+import { observePlan } from './plans.js';
 import { controlReview, enqueueReview, includeReview, requestReview } from './review.js';
 import { configureNative } from './review-native.js';
 import { reviewBudget } from './review-budget.js';
@@ -25,7 +26,11 @@ export function observeTurn(session: string, message: string, agent: string, tex
       "AND m.role='user' AND m.author_agent_id IS NULL AND s.kind='direct' AND s.archived_at IS NULL").get(message, session);
     if (!row || !eligible()(session, agent)) return;
     if (text.trim().endsWith(draftSuffix) || isLearningDiscussion(text)) return;
-    if (answer) enqueueReview(message, answer, agent, started);
+    if (answer) {
+      try { observePlan(session, message, answer, agent, text, started); }
+      catch { /* Optional plan suggestions must never block the reply or learning. */ }
+      enqueueReview(message, answer, agent, started);
+    }
     if (!observe(text)) return true;
     db.prepare('INSERT OR IGNORE INTO assistant_observations VALUES(?,?,?,?)').run(message, agent, started, '{}');
     db.prepare('DELETE FROM assistant_observations WHERE at<?').run(Date.now() - 90 * day);
@@ -222,7 +227,7 @@ export function changeLearning(action: string, id?: string, preference?: unknown
   } else if (action === 'clear') {
     withTransaction(() => {
       controlReview('clear');
-      db.exec('DELETE FROM assistant_observations; DELETE FROM assistant_ignored; DELETE FROM assistant_forgotten');
+      db.exec('DELETE FROM assistant_observations; DELETE FROM assistant_ignored; DELETE FROM assistant_forgotten; DELETE FROM assistant_plans');
       db.prepare('INSERT OR REPLACE INTO assistant_learning VALUES(1,?,?)').run(Number(settings().enabled), now);
     });
   } else if (action === 'forget' || action === 'correct') {

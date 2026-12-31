@@ -66,8 +66,12 @@ const { recoveryHintFor } = await import('../server/agents/recovery.js');
    全仓只有 server/index.ts 引用 env.js，本脚本不 import index.ts，
    因此这里拿到的是首次加载，不会被 ESM 缓存跳过。 */
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+process.env.CODEX_WINDOWS_REGISTERED_CORE = '1';
+const codexHome = process.env.CODEX_HOME;
 const { describeStrippedVars, sanitizeEnv } = await import('../server/env.js');
 const tlsStrippedOnLoad = process.env.NODE_TLS_REJECT_UNAUTHORIZED === undefined;
+ok(process.env.CODEX_WINDOWS_REGISTERED_CORE === undefined && process.env.CODEX_HOME === codexHome,
+  '[8] 独立 Codex 不继承桌面进程的包身份标记，保留原有用户目录');
 
 console.log('\n[1] 定义表：凭据声明与识别口径一致');
 {

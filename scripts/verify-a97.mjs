@@ -1,7 +1,7 @@
 /**
  * A97 验证闭环的浏览器验证。
  *
- *   [1] 未验证是**显式状态**：改过文件就挂条，不能因为没数据就整块消失
+ *   [1] 从操作栏打开核对窗口，尚未运行时明确显示「未验证」
  *   [2] 命令列表来自探测；build（slow 档）默认不勾
  *   [3] 点运行 → SSE 流式 → 全通过时状态翻成「已验证」
  *   [4] 请求体只带 commandId，**不带命令字符串**（后端不接受任意 shell）
@@ -228,55 +228,37 @@ await ctx.route('**/api/**', async route => {
   return json({});
 });
 
-/**
- * D1：验证面板现在是「本轮核对」合并行里的一层。
- * 原先页面一打开 `[data-verify-status]` 就在；现在要先展开合并行。
- * 这里把「展开」收进 open()，其余断言全部保持原样 —— 展开只是多一次点击，
- * 面板本身的行为（状态词、命令列表、运行、落库）一点没变。
- */
+const audit = () => page.locator('.tc-actions-assistant [data-round-audit]');
 async function expandAudit() {
-  const bar = page.locator('[data-round-audit-bar]').first();
-  if ((await bar.count()) === 0) return;
-  if ((await bar.getAttribute('aria-expanded')) !== 'true') {
-    await bar.click();
-    await page.waitForTimeout(300);
-  }
+  await page.locator('.tc-msg-assistant').first().hover();
+  await audit().click();
+  await page.locator('[data-round-audit-body]').waitFor();
 }
 
-async function open(sessionId) {
+async function open(sessionId, inspect = true) {
   await page.goto(`${base}/chat/${sessionId}`, { waitUntil: 'networkidle' });
-  await page.waitForTimeout(700);
-  await expandAudit();
+  await page.locator('#msg-m-' + sessionId + ' .tc-actions-assistant').waitFor();
+  if (inspect) await expandAudit();
 }
 
 const panel = () => page.locator('[data-verify-status]').first();
 
-// ── [0] D1：两条状态行并成一条「本轮核对」 ─────────────────────
-console.log('\n[0] D1：验证与文件核对并成一条');
-await page.goto(`${base}/chat/s1`, { waitUntil: 'networkidle' });
-await page.waitForTimeout(700);
-ok((await page.locator('[data-round-audit-bar]').count()) === 1, '只有一条核对行');
-ok(
-  (await page.locator('.tc-verify-bar').count()) === 1,
-  '默认状态条 1 条（原：验证条 + 文件核对条 = 2）',
-  String(await page.locator('.tc-verify-bar').count())
-);
-ok((await page.locator('[data-verify-status]').count()) === 0, '验证面板默认不渲染（不制造噪音）');
-ok((await page.locator('[data-file-evidence]').count()) === 0, '文件核对面板也默认收起');
-const auditMeta = ((await page.locator('[data-round-audit-meta]').textContent()) ?? '').trim();
-ok(
-  /^\d+ 步 · 0 验证 · 文件未核对$/.test(auditMeta),
-  '摘要 = N 步 · 0 验证 · 文件未核对',
-  auditMeta
-);
-await page.locator('[data-round-audit-bar]').click();
-await page.waitForTimeout(350);
-ok((await page.locator('[data-verify-status]').count()) === 1, '展开后验证面板出现');
-ok((await page.locator('[data-file-evidence]').count()) === 1, '展开后文件核对面板出现');
-ok(
-  ((await page.locator('[data-round-audit-meta]').textContent()) ?? '').includes('文件未核对'),
-  '未跑核对时摘要仍如实写「文件未核对」'
-);
+console.log('\n[0] 核对只在操作栏提供入口');
+await open('s1', false);
+const actions = page.locator('.tc-actions-assistant');
+await audit().waitFor();
+ok(await audit().count() === 1, '只有一个核对入口');
+ok(await actions.evaluate(el => getComputedStyle(el).opacity === '0'), '阅读时操作栏隐藏');
+ok(await page.locator('.tc-verify-bar, [data-verify-status], [data-file-evidence]').count() === 0,
+  '回复下方没有核对摘要或面板');
+await audit().focus();
+await audit().press('Enter');
+await page.locator('[data-round-audit-body]').waitFor();
+ok(await panel().count() === 1, '键盘可以打开验证面板');
+ok(await page.locator('[data-file-evidence="idle"]').count() === 1, '文件核对仍未运行');
+await page.keyboard.press('Escape');
+await page.locator('[data-turn-review-dialog]').waitFor({ state: 'hidden' });
+ok(await page.locator('.tc-verify-bar').count() === 0, '关闭后不留下状态行');
 
 // ── [1] 未验证是显式状态 ──────────────────────────────────────────
 console.log('\n[1] 未验证是显式状态');
@@ -343,6 +325,16 @@ const meta = (await panel().locator('.tc-verify-meta').first().textContent()) ??
 ok(meta.includes('失败'), '摘要里点名哪条没过', meta.trim());
 ok(meta.includes('2.3s'), '摘要带耗时', meta.trim());
 
+// 只有验证记录，没有编辑类工具时也不在回复下方挂文字入口。
+state.results = [{ ...state.results[0], session_id: 's4', message_id: 'm-s4' }];
+await open('s4', false);
+await audit().waitFor();
+ok(await page.locator('#msg-m-s4 .tc-verify-bar').count() === 0, '仅有验证记录时也没有常驻文字');
+await page.locator('#msg-m-s4').hover();
+await audit().click();
+await page.locator('[data-review-verdict]').waitFor();
+ok(await page.locator('[data-file-evidence]').count() === 0, '可查看已有结果，不显示无关的文件核对');
+
 // ── [6] 失败时保留退出码与输出 ───────────────────────────────────
 console.log('\n[6] 失败详情');
 state.results = [];
@@ -388,8 +380,8 @@ ok((await page.locator('.tc-verify-btn').count()) === 0, '没有可跑命令时�
 
 // ── [9] 纯问答不挂验证条 ────────────────────────────────────────
 console.log('\n[9] 没改过文件就不挂');
-await open('s4');
-ok((await page.locator('[data-verify-status]').count()) === 0, '只有 Read 的回答不出现验证条（不制造噪音）');
+await open('s4', false);
+ok(await page.locator('[data-round-audit], [data-verify-status]').count() === 0, '只有 Read 的回答没有核对入口');
 
 // ── [10] 只有一条 slow 档命令时也要能点 ─────────────────────────
 console.log('\n[10] 只有 build 一条（slow）');
@@ -406,8 +398,7 @@ ok((await runBtn.isDisabled()) === false, '按钮可用（不是一打开就是�
 // ── [12] C2：窄窗工作区改成浮层抽屉 ─────────────────────────────
 console.log('\n[12] C2：窄窗（≤900）工作区变浮层抽屉');
 await page.setViewportSize({ width: 1440, height: 1000 });
-await open('s1');
-// 先把可能残留的展开态收起来，保证从「关」到「开」
+await open('s1', false);
 if ((await page.locator('[data-workspace-toggle="collapse"]').count()) > 0) {
   await page.locator('[data-workspace-toggle="collapse"]').first().click();
   await page.waitForTimeout(250);

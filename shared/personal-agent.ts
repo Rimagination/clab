@@ -3,6 +3,7 @@ export const REMINDER_EXAMPLE_ZH = '明天上午九点提醒我准备会议材�
 export type PersonalKind = 'watch' | 'reminder' | 'todo';
 export type PersonalRepeat = 'once' | 'daily' | 'weekdays' | 'weekly';
 export interface PersonalItem {
+  owner?: string;
   id: number;
   version: number;
   kind: PersonalKind;
@@ -60,8 +61,21 @@ export function discussionDraft(item: LearnedPattern, en: boolean, offer?: strin
     question].filter(Boolean).join('\n');
 }
 
+// A short-lived, local preparation suggestion. Never included in learned preferences.
+export interface UpcomingPlan {
+  id: string;
+  sessionId: string;
+  messageId: string;
+  answerId: string;
+  due: number;
+  title: string;
+  kind: 'meeting' | 'delivery' | 'reply';
+  points: string[];
+}
+
 export interface PersonalLearning {
   enabled: boolean;
+  plan?: UpcomingPlan;
   unavailable?: boolean;
   review?: {
     reviewer: string;

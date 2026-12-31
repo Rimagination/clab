@@ -58,7 +58,7 @@ export interface AgentSender {
 }
 
 export interface AgentArtifactRef {
-  kind: 'file' | 'diff' | 'run' | 'artifact' | 'conversation' | 'memory';
+  kind: 'file' | 'diff' | 'run' | 'artifact' | 'conversation' | 'memory' | 'message';
   id: string;
   label?: string;
 }

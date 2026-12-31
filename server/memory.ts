@@ -772,8 +772,9 @@ function firstHeading(md: string): string {
  *
  * `cwd` 传会话的工作目录：它决定「要不要带上项目记忆」。不传 = 只注入全局层。
  */
-export function withMemoryContext(systemPrompt: string | undefined, cwd?: string | null): string {
+export function withMemoryContext(systemPrompt: string | undefined, cwd?: string | null | false): string {
   const base = (systemPrompt ?? '').trim();
+  if (cwd === false) return base;
   const mem = assembleMemoryContext({ cwd });
   return base && mem ? `${base}\n\n${mem}` : base || mem;
 }

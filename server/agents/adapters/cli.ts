@@ -1323,13 +1323,7 @@ export class CliAdapter implements AgentProvider {
     let receivedFrame = false;
     /** 是否已经由行映射给出过 error 事件（避免再补一条「没有任何输出」的废话） */
     let sawError = false;
-    /**
-     * 最后一条结构化错误。
-     *
-     * opencode 这类 CLI 把真正的失败原因（429 / quota / 模型不存在）写进自己的
-     * 服务进程日志，主进程退出时 stderr 是空的 —— 于是界面只剩「退出码 1」。
-     * 结构化输出里既然带了 error 事件，就把它留到最后拼进文案（A206）。
-     */
+    /** 为没有独立终局事件的 CLI 保留最后一条结构化错误。 */
     let lastStructuredError = '';
     /** 适配器是否已自行给出 done（带用量）；给了就不再由 close 兜底重复发 */
     let sawDone = false;
@@ -1799,7 +1793,10 @@ export class CliAdapter implements AgentProvider {
         queue.close();
         return;
       }
-      if (shared && (killed === 'fatal' || code !== 0)) {
+      // OpenCode emits its terminal error before exiting with 1. The projector
+      // keeps only the last error, so an exit summary would erase that message.
+      const nativeError = agentId === 'opencode' && sawError;
+      if (shared && !nativeError && (killed === 'fatal' || code !== 0)) {
         const diagnostic = stderrBuf + '\n' + lastStructuredError;
         const status = /(?:status(?:Code)?\s*[:=]\s*|HTTP\s+)(401|402|403|429)\b/i.exec(diagnostic)?.[1];
         if (status || /provider authentication failed/i.test(diagnostic)) {
@@ -1832,7 +1829,7 @@ export class CliAdapter implements AgentProvider {
         queue.push({ type: 'error', message: [
           'OpenCode 返回了命令帮助，未收到模型回复。', detail, usagePage.trim(),
         ].filter(Boolean).join('\n') });
-      } else if (code !== 0) {
+      } else if (code !== 0 && !nativeError) {
         const tail = stderrBuf.trim().split(/\r?\n/).slice(-6).join('\n');
         const isAuth = AUTH_HINT_RE.test(stderrBuf);
         const message = isAuth

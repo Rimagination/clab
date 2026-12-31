@@ -82,7 +82,10 @@ function contract(s) {
 }
 
 const read = file => fs.readFileSync(path.join(ROOT, file), 'utf8');
-let chat = stripComments(read('src/components/ChatInput.tsx'));
+// Isolate the selector before stripping comments. File accept patterns such as image/* are not comments.
+const input = read('src/components/ChatInput.tsx');
+let chat = stripComments(input.slice(0, input.indexOf('export function ChatInput')) +
+  input.slice(input.indexOf('<div data-permission-mode-select>')));
 const zh = read('src/i18n/zh.ts');
 const en = read('src/i18n/en.ts');
 const styles = stripComments(read('src/index.css'));
@@ -97,7 +100,7 @@ const c = {
   labelKeyUsed: option.includes("shortKey: 'chat.permission.bypass'"),
   renderUsesI18n: composer.includes('label={t(config.shortKey)}') && composer.includes('>{t(config.shortKey)}</span>'),
   bypassWarning: option.includes("descKey: 'chat.permission.bypassDesc'") &&
-    composer.includes('content={t(currentModeConfig.descKey)}') &&
+    /content=\{continuation \? <>\{t\(currentModeConfig\.descKey\)\}.*: t\(currentModeConfig\.descKey\)\}/.test(composer) &&
     /'chat.permission.bypassDesc': '[^']*危险/.test(zh) && /'chat.permission.bypassDesc': '[^']*dangerous/.test(en),
   fullAccess: zh.includes("'chat.permission.bypass': '完全访问'") &&
     en.includes("'chat.permission.bypass': 'Full access'") &&

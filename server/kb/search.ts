@@ -9,7 +9,7 @@
  */
 
 import * as chatDb from '../db.js';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID, ASSISTANT_TOPIC_PREFIX } from '../../shared/assistant-session.js';
 import { normalizeProjectPath } from '../project-key.js';
 import { getKbDb, getScopePolicy, countChunkVectors, type KbScopePolicy } from './store.js';
 import { findRedactionResidue, redactForStorage } from './redact.js';
@@ -386,8 +386,8 @@ export function searchKnowledge(options: KbSearchOptions): KbSearchResponse {
   if (options.excludeCurrentSession) excludedSessions.add(context.sessionId);
   const where = {
     ...scopeWhere,
-    sql: [`(${scopeWhere.sql})`, ...Array.from(excludedSessions, () => 'c.session_id <> ?')].join(' AND '),
-    params: [...scopeWhere.params, ...excludedSessions],
+    sql: [`(${scopeWhere.sql})`, 'c.session_id NOT LIKE ?', ...Array.from(excludedSessions, () => 'c.session_id <> ?')].join(' AND '),
+    params: [...scopeWhere.params, ASSISTANT_TOPIC_PREFIX + '%', ...excludedSessions],
   };
 
   // P3：群聊切片（source_only）从「仅本群可见」放开到「用户可见的群聊内容」。

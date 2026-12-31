@@ -4,7 +4,7 @@ import { chatFileUrl } from '../../shared/chat-files';
 import { useTranslation } from '../i18n';
 import '../answer/reading.css';
 
-import { mediaTime as formatTime } from '../answer/media';
+import { mediaTime as formatTime, openExternalMedia } from '../answer/media';
 
 function drawVideoFrame(video: HTMLVideoElement, width: number) {
   const canvas = document.createElement('canvas');
@@ -77,7 +77,8 @@ export function AnswerVideo({ source, label, note, messageId, expanded = false }
     if (video.current?.paused) start();
     else video.current?.pause();
   };
-  const retry = () => {
+  const retry = async () => {
+    if (await openExternalMedia({ messageId, source }).catch(() => false)) return;
     preview.current = null;
     setPoster(undefined);
     setFailed(false);

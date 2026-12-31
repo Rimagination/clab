@@ -239,6 +239,17 @@ function codexChildEnv(provider: SharedCodexProvider | undefined, extra?: Record
   return env;
 }
 
+// Codex executes its own commands. Give it the Windows shell constraint before
+// tool selection, including when a busy thread is retried with rebuilt history.
+export function codexTurnPrompt(ctx: SendContext, platform = process.platform): string {
+  const prompt = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
+  if (platform !== 'win32' || ctx.pureMode || ctx.conversationOnly ||
+      codexSandboxFor(ctx.permissionMode) === 'danger-full-access') return prompt;
+  return '[Windows shell] PowerShell may run in ConstrainedLanguage. For file reads use Get-Content -LiteralPath $path -Raw. ' +
+    'For exact bytes or line endings add -AsByteStream (PowerShell 6+) or -Encoding Byte (5.1). ' +
+    'Avoid .NET file, encoding and BitConverter methods in this shell.\n\n' + prompt;
+}
+
 // The SDK has no ephemeral ThreadOption. Use the same JSON event protocol
 // for isolated steps on providers that cannot use the regular worker.
 async function* temporaryGroupEvents(binary: string | null, prompt: string, options: ThreadOptions,
@@ -584,7 +595,7 @@ export class CodexSdkAdapter implements AgentProvider {
       try {
         const binary = await this.locateBinary();
         const clabSpec = ctx.clabTools && !ctx.conversationOnly ? clabMcpServerSpec(ctx.sessionId) : undefined;
-        const prompt = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
+        const prompt = codexTurnPrompt(ctx);
         const complete = (total: number, turnId?: string, breakdown?: { input: number; generated: number; cachedInput?: number },
           meter?: CallMeter) => {
           doneSent = true;
@@ -675,7 +686,7 @@ export class CodexSdkAdapter implements AgentProvider {
             const thread = ctx.resumeToken
               ? codex.resumeThread(ctx.resumeToken, threadOptions)
               : codex.startThread(threadOptions);
-            const input = withAnswerLanguagePrefix(ctx.prompt, ctx.answerLanguage);
+            const input = codexTurnPrompt(ctx);
             return (await thread.runStreamed(input, { signal: controller.signal })).events;
           }, writerBusy, () => queue.push({ type: 'note', level: 'info', text: codexBusyNote }));
         }

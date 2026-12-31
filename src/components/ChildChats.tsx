@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowUpLeft, ChevronRight, GitBranch, LockKeyhole, Pin, PinOff, RotateCw } from 'lucide-react';
 import { api } from '../api';
+import { playSound } from '../sounds';
 import { useTranslation } from '../i18n';
 import { AnswerMarkdown } from './AnswerMarkdown';
 import { CompactButton } from './CompactButton';
@@ -106,10 +107,13 @@ type SidebarHub = ChildHub & {
   unread: { counts: Map<string, number>; totals: Map<string, number> };
 };
 
-function ChildUnread({ count }: { count?: number }) {
-  const { t } = useTranslation();
-  return count ? <span className="tc-unread-count text-caption tabular-nums" data-child-unread={count}
-    role="img" aria-label={t('chat.history.unreadCount', { count })}>{count > 99 ? '99+' : count}</span> : null;
+export function ChildUnread({ count, summary }: { count?: number; summary?: boolean }) {
+  const { t, locale } = useTranslation();
+  if (!count) return null;
+  const label = summary ? (locale === 'en' ? `${count} unread in subchats` : `子对话有 ${count} 条未读回复`)
+    : t('chat.history.unreadCount', { count });
+  return <span className="tc-unread-count text-caption tabular-nums" data-child-unread={count}
+    role="img" aria-label={label}>{count > 99 ? '99+' : count}</span>;
 }
 
 export async function changeChildRecord(node: ChildNode, change: { pinned: boolean } | { title: string } | { remove: true }) {
@@ -158,17 +162,67 @@ function childCountLabel(count: number, en: boolean) {
   return en ? `${count} ${count === 1 ? 'subchat' : 'subchats'}` : `${count} 个子对话`;
 }
 
-export function ChildBranches({parent,hub,depth=0}:{parent:string;hub:SidebarHub;depth?:number}) {
+export function ConversationBranch({ parent, hub, hover, children }: {
+  parent: string; hub?: SidebarHub; hover: boolean; children: ReactNode;
+}) {
+  if (!hub?.children.has(parent)) return children;
+  if (!hover) return <>{children}<ChildBranches parent={parent} hub={hub}/></>;
+  return <HoverBranch parent={parent} hub={hub}>{children}</HoverBranch>;
+}
+
+// Keep the temporary disclosure local so filtering the tree also cancels pending hovers.
+function HoverBranch({ parent, hub, children }: { parent: string; hub: SidebarHub; children: ReactNode }) {
+  const [view, setView] = useState<'hidden' | 'collapsed' | 'expanded'>('hidden');
+  const timer = useRef<number>();
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  return <div className="flow-root min-w-0"
+    onPointerEnter={event => {
+      if (event.pointerType === 'touch' || event.buttons || view !== 'hidden') return;
+      timer.current = window.setTimeout(() => {
+        setView('expanded');
+        playSound('expand');
+      }, 260);
+    }}
+    onPointerLeave={event => {
+      window.clearTimeout(timer.current);
+      if (!event.currentTarget.matches(':has(:focus-visible)')) setView('hidden');
+    }}
+    onFocus={event => {
+      if (event.target.matches(':focus-visible') && view === 'hidden') {
+        window.clearTimeout(timer.current);
+        setView('collapsed');
+      }
+    }}
+    onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget) && !event.currentTarget.matches(':hover')) setView('hidden');
+    }}
+    onKeyDown={event => {
+      if (event.key !== 'Escape' || view !== 'expanded') return;
+      event.currentTarget.querySelector<HTMLElement>('.tc-task-row')?.focus({ preventScroll: true });
+      setView('collapsed');
+    }}>
+    {children}
+    {view !== 'hidden' && <ChildBranches parent={parent} hub={hub} expanded={view === 'expanded'}
+      onToggle={() => setView(view === 'expanded' ? 'collapsed' : 'expanded')}/>}
+  </div>;
+}
+
+function ChildBranches({parent,hub,depth=0,expanded=hub.expanded.has(parent),onToggle=()=>hub.toggle(parent)}:{
+  parent:string;hub:SidebarHub;depth?:number;expanded?:boolean;onToggle?:()=>void;
+}) {
   const en=useTranslation().locale==='en';
   const list=hub.children.get(parent);
   const [limit,setLimit]=useState(12);
   if (!list?.length) return null;
-  const expanded = hub.expanded.has(parent);
   const attention=hub.attention.get(parent);
   const working=hub.working.get(parent);
   return <div className="mb-1 min-w-0" data-child-tree={parent}>
     <button type="button" className="tc-child-toggle flex min-h-8 w-full items-center gap-1.5 rounded-md pr-2.5 text-left text-secondary hover:bg-[var(--tc-fill-hover)]"
-      onClick={()=>hub.toggle(parent)} aria-expanded={expanded}>
+      onClick={() => {
+        onToggle();
+        if (!expanded) playSound('expand');
+      }} aria-expanded={expanded}>
       <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5">
         <span className="whitespace-nowrap">{childCountLabel(list.length, en)}</span>
         {!expanded && <ChildUnread count={hub.unread.totals.get(parent)} />}

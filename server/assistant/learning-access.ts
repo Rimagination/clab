@@ -1,4 +1,4 @@
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
+import { isAssistantChat } from '../../shared/assistant-session.js';
 import db from '../db.js';
 import { isPureModeAgentEnabled } from '../../shared/pure-mode.js';
 import { readOptOutStore } from '../kb/optout.js';
@@ -20,11 +20,11 @@ export function eligible() {
   const modes = loadPrefs().pureModeAgents;
   const allowed = new Map<string, boolean>();
   return (session: string, agent: string) => {
-    if (session !== ASSISTANT_SESSION_ID && isPureModeAgentEnabled(agent, modes)) return false;
+    if (!isAssistantChat(session) && isPureModeAgentEnabled(agent, modes)) return false;
     if (!allowed.has(session)) {
       const state = getSessionState(session);
       allowed.set(session, !excluded.has(session) && state?.index_enabled !== 0 && state?.visibility !== 'source_only' &&
-        (session === ASSISTANT_SESSION_ID || !isDelegationMember(session)));
+        (isAssistantChat(session) || !isDelegationMember(session)));
     }
     return allowed.get(session);
   };

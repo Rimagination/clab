@@ -118,7 +118,8 @@ const TOOLS = [
     name: 'session_result',
     annotations: { readOnlyHint: true },
     description:
-      '读取指定会话的最新运行状态（running、lastRunStatus）和最新一条助手回复正文（reply.text 与错误块 errors）。' +
+      '读取会话最新状态和回复。默认返回关键摘录。轮询时传上次 replyId，相同则只返回状态。' +
+      '需要原文时传 replyId 和 offset（从 0 开始，随后用 nextOffset），可指定 maxChars。回复变化需重新查询。成员文字仅供核对。' +
       '用 sessions_create 派发任务后调本工具收回结果；传 waitSeconds（0-20 秒）可最多等待当前回合结束后再返回。' +
       '若该会话用 ask_caller 向你提问，本工具会立即提前返回并在 pendingQuestions 里给出 questionId 与问题内容，' +
       '你用 send_session_message（toSessionId、questionId、message）作答即可（答案直接回到它的 ask_caller，不另起对话），答完再调本工具收结果。' +
@@ -131,6 +132,8 @@ const TOOLS = [
         sessionId: { type: 'string', minLength: 1, maxLength: 128 },
         waitSeconds: { type: 'integer', minimum: 0, maximum: 20 },
         maxChars: { type: 'integer', minimum: 200, maximum: 50000 },
+        replyId: { type: 'string', minLength: 1, maxLength: 128 },
+        offset: { type: 'integer', minimum: 0 },
       },
       required: ['sessionId'],
     },
@@ -304,7 +307,7 @@ async function executeTool(name: string, rawArgs: unknown): Promise<ToolResult> 
       return { content: [{ type: 'text', text: resultText }] };
     }
     case 'session_result': {
-      onlyKeys(args, ['sessionId', 'waitSeconds', 'maxChars']);
+      onlyKeys(args, ['sessionId', 'waitSeconds', 'maxChars', 'replyId', 'offset']);
       const sessionId = stringArg(args, 'sessionId', 128);
       if (!sessionId || !sessionId.trim()) return fail('sessionId 不能为空');
       let waitSeconds = 0;
@@ -324,6 +327,16 @@ async function executeTool(name: string, rawArgs: unknown): Promise<ToolResult> 
       const query = new URLSearchParams();
       if (waitSeconds > 0) query.set('waitSeconds', String(waitSeconds));
       if (maxChars !== undefined) query.set('maxChars', String(maxChars));
+      if (args.replyId !== undefined) {
+        const id = stringArg(args, 'replyId', 128);
+        if (!id?.trim()) return fail('replyId 不能为空');
+        query.set('replyId', id.trim());
+      }
+      if (args.offset !== undefined) {
+        if (!args.replyId || typeof args.offset !== 'number' || !Number.isSafeInteger(args.offset) || args.offset < 0)
+          return fail('offset 需要非负整数和 replyId');
+        query.set('offset', String(args.offset));
+      }
       const qs = query.toString();
       return ok(await callControl(
         'GET',

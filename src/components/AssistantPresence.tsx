@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Lightbulb } from 'lucide-react';
+import { CalendarDays, Lightbulb } from 'lucide-react';
+import { assistantTaskGroup } from '../../shared/assistant-tasks';
 import type { ChildNode } from '../../shared/child-chats';
 import { useTranslation } from '../i18n';
 import { desktopMonitor } from '../monitor/bridge';
@@ -10,7 +11,7 @@ import { useLearningBadge } from './AssistantLearning';
 import { assistantAttention, type AssistantInbox } from './WorkInbox';
 
 export function useAssistantPresence(inbox: AssistantInbox, nodes: ChildNode[], running: number,
-  enabled: boolean, viewing: boolean) {
+  enabled: boolean, viewing: boolean, controller?: string) {
   const [monitoring, setMonitoring] = useState(false);
   useEffect(() => {
     if (!desktopMonitor?.assistant) return;
@@ -25,18 +26,21 @@ export function useAssistantPresence(inbox: AssistantInbox, nodes: ChildNode[], 
   const { events, phase } = useMemo(() => assistantAttention({ pending, ready, history }, tasks),
     [pending, ready, history, tasks]);
   const active = useMemo(() => tasks.filter(task => task.status === 'running' || task.status === 'starting'), [tasks]);
+  const members = new Set(active.map(item=>item.agentId).filter(Boolean)).size;
   const delegates = useMemo(() => {
     // A member can have several parallel tasks. Keep its place and animate it
     // while at least one of those tasks is actually working.
     const phases = new Map<string, 'running' | 'approval' | 'question'>();
+    const visible = new Set(assistantTaskGroup(tasks,controller).map(task=>task.id));
     for (const task of active) {
+      if (!visible.has(task.id)) continue;
       if (task.agentId && phases.get(task.agentId) !== 'running') {
         phases.set(task.agentId, task.waiting ?? 'running');
       }
     }
     return Array.from(phases, ([id, phase]) => ({ id, phase }))
       .sort((a, b) => Number(b.phase === 'running') - Number(a.phase === 'running'));
-  }, [active]);
+  }, [active,tasks,controller]);
 
   // Only celebrate observed completions. An initial list of old results is not a new delivery.
   const previous = useRef<ChildNode[]>([]);
@@ -58,7 +62,7 @@ export function useAssistantPresence(inbox: AssistantInbox, nodes: ChildNode[], 
   useEffect(() => {
     desktopMonitor?.assistant?.(!!offer, !!phase && phase !== 'failed');
   }, [offer, phase, monitoring]);
-  return { offer, members: delegates.length, delegates, delivered, count: events.size, phase };
+  return { offer, members, delegates, delivered, count: events.size, phase };
 }
 
 export type AssistantPresence = ReturnType<typeof useAssistantPresence>;
@@ -106,6 +110,7 @@ export function AssistantPreview({ state }: { state: AssistantPresence }) {
   else if (members > 1) text = en ? `Coordinating ${members} agents…` : `正在协调 ${members} 位成员…`;
   else if (members) text = en ? 'Following up on delegated work…' : '正在跟进委派的任务…';
   else if (delivered) text = en ? 'Delegated results are in' : '委派的任务有结果了';
+  else if (state.offer?.startsWith('day:')) text = en ? 'Your daily brief is ready' : '今日简报有更新';
   else text = en ? 'I have a suggestion for you' : '想到一件可以帮你的事';
   return <span className="truncate text-caption" role="status"
     data-assistant-preview={phase ?? (members ? 'coordinating' : delivered ? 'finished' : 'suggestion')}
@@ -114,10 +119,12 @@ export function AssistantPreview({ state }: { state: AssistantPresence }) {
 
 let lastLit: string | undefined;
 export function AssistantIdea({ id }: { id: string }) {
-  const label = useTranslation().locale === 'en' ? 'New suggestion' : '新建议';
+  const en = useTranslation().locale === 'en';
+  const day = id.startsWith('day:');
+  const label = day ? (en ? 'Daily brief' : '今日简报') : (en ? 'New suggestion' : '新建议');
   const [light] = useState(() => lastLit !== id && !document.activeElement?.matches('textarea, input, [contenteditable=true]'));
   useEffect(() => { lastLit = id; }, [id]);
   return <span data-learning-badge="" data-light={light || undefined} className="shrink-0 self-center" role="img" aria-label={label}>
-    <Lightbulb size={14} aria-hidden="true" />
+    {day ? <CalendarDays size={14} aria-hidden="true"/> : <Lightbulb size={14} aria-hidden="true" />}
   </span>;
 }

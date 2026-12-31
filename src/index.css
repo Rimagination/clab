@@ -1555,6 +1555,12 @@ svg.t-icon {
    两者都跑在**框架面**上（会话列表、通讯录），所以用 chrome 系列的交互色。
    沿用 --td-bg-color-component-hover(#eeeeee) 的话，在 #f0f0f0 的栏底上
    只深 1%，鼠标划过几乎看不出反馈。 */
+/* Keep the larger canvas viewport local to the active Jimeng tab. */
+[data-tc-column="workspace"]:has([data-jimeng-page]) {
+  --canvas-width: min(62%, calc(var(--tc-workspace-width, 300px) + 22vw));
+  --canvas-drawer: 100%;
+}
+
 .tc-list-item {
   border-radius: var(--td-radius-medium);
   /* 2026-11-27：轻微的内描边让列表行在悬停/选中时像一张「被拿起的卡片」，
@@ -1608,6 +1614,11 @@ svg.t-icon {
 
 .tc-conversation-row {
   position: relative;
+}
+
+/* 展开后由子对话入口或各子项显示未读，主行不重复计数。 */
+.tc-conversation-row:has(+ [data-child-tree]) [data-child-unread] {
+  display: none;
 }
 
 /* 顶层从上方 36px 头像的中线引出，嵌套层从 14px 子项图标的中线引出。 */
@@ -1873,7 +1884,7 @@ svg.t-icon {
   .t-button.tc-btn-compact { --tc-compact-control-height: 44px; }
 }
 
-.tc-chat-failure, .tc-chat-skipped {
+.tc-chat-failure {
   min-width: 0;
   overflow-wrap: anywhere;
   font-size: var(--text-body);
@@ -1888,6 +1899,14 @@ svg.t-icon {
   min-height: 32px;
 }
 .tc-chat-failure-line strong { font-weight: 400; }
+.tc-file-issue {
+  margin: 0;
+  font-family: var(--tc-type-reading-font);
+  font-size: var(--tc-type-reading-size);
+  line-height: var(--tc-type-reading-line);
+  color: var(--tc-markdown-ink, var(--td-text-color-primary));
+}
+.tc-file-issue .tc-chat-failure-tools { vertical-align: middle; }
 .tc-chat-failure-reason {
   display: inline-flex;
   align-items: center;
@@ -1905,8 +1924,7 @@ svg.t-icon {
 .tc-chat-failure-reason:hover, .tc-chat-failure-reason:focus-visible { color: var(--td-text-color-primary); }
 .tc-chat-failure-tools { display: inline-flex; align-items: center; gap: 2px; }
 @media (hover: hover) and (pointer: fine) {
-  .tc-chat-failure:not(:hover, :focus-within, :has([aria-expanded="true"])) .tc-chat-failure-tools,
-  .tc-chat-skipped:not(:hover, :focus-within) .tc-chat-failure-reason svg { opacity: 0; }
+  .tc-chat-failure:not(:hover, :focus-within, :has([aria-expanded="true"])) .tc-chat-failure-tools { opacity: 0; }
 }
 .tc-chat-failure-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .tc-chat-failure-details { min-width: 0; margin-block: 4px; }
@@ -4283,6 +4301,13 @@ html[data-clab-glass='1'] .tc-bubble-user {
 }
 
 .tc-actions-assistant > span:not(:first-child) { margin-inline-start: 8px; }
+.tc-actions :is([data-round-audit], [data-skipped-failure]) { color: var(--td-text-color-secondary); }
+@media (hover: none) {
+  .tc-actions:has([data-round-audit], [data-skipped-failure]) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
 .tc-msg-usage,
 .tc-msg-time {
   font-size: var(--text-secondary);
@@ -5782,9 +5807,7 @@ t-chat-sender .tc-chat-task-action {
   background-color: var(--tc-fill-selected);
 }
 
-/* ── 验证状态条（A97）────────────────────────────────────────────
-   挂在每条改过文件的消息底部。四种状态各一个颜色，且**未验证也要显示** ——
-   整块消失会让用户默认「应该没问题」，而那正是这个功能要防的误判。 */
+/* 验证与文件核对窗口 */
 .tc-verify {
   margin-top: 2px;
 }
@@ -5793,16 +5816,12 @@ t-chat-sender .tc-chat-task-action {
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  /* 2026-11-15 排版收敛把孪生的 .tc-steps-bar 改成上下 4px 时漏了这一条
-     （verify:a102 [6] 实测 32/28 判红才暴露）。两条「消息底部状态行」
-     必须同高 —— 改 padding 只能成对改。 */
+  min-height: 32px;
   padding: 4px 0;
-  /* 2026-10-30：与过程执行流统一（14px / 行高 1.7）。
-     它紧贴在轨迹汇总行下面，两条「消息底部状态行」高度必须一样，
-     否则一高一矮像两个系统的东西。 */
-  font-size: var(--text-body-lg);
-  line-height: 1.7;
-  color: var(--td-text-color-placeholder);
+  font-family: var(--font-ui);
+  font-size: var(--text-body);
+  line-height: var(--leading-normal);
+  color: var(--td-text-color-secondary);
   background: none;
   border: none;
   cursor: pointer;
@@ -5827,12 +5846,10 @@ t-chat-sender .tc-chat-task-action {
   flex-shrink: 0;
   color: var(--td-text-color-placeholder);
 }
-/* D1：合并行（本轮核对）展开后的详情容器。
-   两个子面板各自带自己的 bar（与合并行同一套 .tc-verify-bar 样式），
-   这里只负责纵向间距，让它们读起来是「同一块里的两条」。 */
 .tc-round-audit-body {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   gap: 6px;
   padding: 4px 0 2px;
 }
@@ -5842,8 +5859,9 @@ t-chat-sender .tc-chat-task-action {
   border: 1px solid var(--tc-hairline);
   border-radius: 8px;
   background: var(--tc-surface-rail, transparent);
-  font-size: 12px;
+  font-size: var(--text-secondary);
 }
+.tc-verify-body .turn-review-summary-only { margin-bottom: 8px; }
 .tc-verify-note {
   color: var(--td-text-color-secondary);
   line-height: 1.65;
@@ -7856,11 +7874,7 @@ details[open] > .tc-research-summary > svg { transform: rotate(90deg); }
 .tc-answer-table-scroll {
   max-height: 360px;
   overflow: auto;
-}
-
-/* 弹窗里的表格滚到头时，不带动后面的会话。 */
-.tc-answer-table-dialog .tc-answer-table-scroll {
-  overscroll-behavior: contain;
+  overscroll-behavior-x: contain;
 }
 
 .tc-answer-table table {

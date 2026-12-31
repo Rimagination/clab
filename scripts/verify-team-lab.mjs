@@ -116,7 +116,8 @@ try {
   }
   registry.stream = stream;
   await test(kit,{action:'apply',version:first.id,expected:active,picks});
-  const start = {action:'start',primary:'codex',peer:'gemini',models:{codex:'gpt-5.4',gemini:'gemini-2.5-pro'},task:tasks[2],confirm:true};
+  const research = JSON.parse(readFileSync(new URL('../research/deep-research/cases.json',import.meta.url),'utf8')).tasks;
+  const start = {action:'start',primary:'codex',peer:'gemini',models:{codex:'gpt-5.4',gemini:'gemini-2.5-pro'},task:research[4],confirm:true};
   await test(lab,{...start,confirm:false},400);
   await test(lab,{...start,models:{...start.models,gemini:'gpt-5.4'}},400);
   process.env.CLAB_GROUP_MAX_TURNS='3';
@@ -140,8 +141,10 @@ try {
   assert.ok(calls.every(c => c.isolatedReview && c.permissionMode === 'plan' && !c.allowedTools.length && !c.prompt.includes(start.task.rubric)));
   await test(lab.replace('science','other')+'?id='+id,undefined,404);
   await test(lab,{action:'grade',id,grades:{}},400);
-  const grade = r => test(lab,{action:'grade',id:r.id,grades:Object.fromEntries(r.cells.map(c => [c.id,{marks:[5,4,3,4],interventions:1}]))});
+  const checks = ['pass','pass','fail','pass','unknown'];
+  const grade = r => test(lab,{action:'grade',id:r.id,grades:Object.fromEntries(r.cells.map(c => [c.id,{marks:[5,4,3,4],interventions:1,checks,critical:true}]))});
   const revealed = await grade(blind);
+  assert(revealed.cells.every(c => c.stats.critical && c.stats.checks.join() === checks.join()));
   assert.deepEqual(revealed.cells.map(c => c.stats.strategy).sort(),['cross','review','same','solo']);
   assert.ok(revealed.cells.every(c => c.stats.checked && c.stats.score === 80 && c.stats.tokens === c.stats.calls*10));
   const review = revealed.cells.find(c => c.stats.strategy === 'review').stats;

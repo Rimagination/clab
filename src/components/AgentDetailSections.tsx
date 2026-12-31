@@ -101,7 +101,8 @@ export function AgentDetailSections({
     .filter((c): c is { key: typeof c.key; meta: NonNullable<typeof c.meta> } => !!c.meta);
 
   const view = agentStatusViewOf(agent);
-  const mediaNote = agent.id === 'qoder' ? t('media.qoder')
+  const mediaNote = agent.id === 'jimeng-canvas' || agent.id === 'jimeng-drama' ? t('media.jimeng')
+    : agent.id === 'qoder' ? t('media.qoder')
     : agent.id === 'workbuddy' ? t('media.workbuddy')
     : agent.id === 'hermes' ? t('media.hermes')
     : agent.id === 'muse-code' || agent.id === 'qoder-cn' ? t('media.unconfirmed')

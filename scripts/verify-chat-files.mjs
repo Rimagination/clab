@@ -1,7 +1,8 @@
 import './lib/temp-data-dir.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { link, mkdir, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
+import { link as hardlink, mkdir, mkdtemp, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { LIBRARY_FILE_PREFIX } from '../shared/chat-media.ts';
@@ -10,8 +11,10 @@ import { chatFileTarget, chatFileUrl } from '../shared/chat-files.ts';
 import db, { createMessage, createSession } from '../server/db.ts';
 import { upsertConversation } from '../server/library/store.ts';
 import { app } from '../server/index.ts';
+import { jimengSessionDir } from '../server/jimeng-output.ts';
 import { runHub } from '../server/run-hub.ts';
 import { previewReferences, readPreviewAssets } from '../electron/chat-preview-assets.ts';
+import { requestChatFile } from '../electron/chat-file-request.ts';
 
 const root = join(process.env.CLAB_DATA_DIR, 'workspace');
 const at = new Date().toISOString();
@@ -82,6 +85,89 @@ try {
   createMessage({ ...reply, id: 'shortcut', session_id: 'direct', content: '![图](shortcut/outside.png)' });
   await check(chatFileUrl('shortcut', 'shortcut/outside.png'), 404);
   await check(chatFileUrl('shortcut', 'shortcut/outside.png') + '&locate=1', 404);
+  const projects = await mkdtemp(join(tmpdir(), 'clab-projects-'));
+  const tempKey = process.platform === 'win32' ? 'TEMP' : 'TMPDIR';
+  const oldTemp = process.env[tempKey];
+  try {
+    process.env[tempKey] = join(projects, 'temp');
+    const image = join(projects, '参考 图 10.jpeg');
+    const folder = pathToFileURL(projects).href;
+    const source = pathToFileURL(image).href.replaceAll('%20', ' ');
+    const model = folder + '/building.blend';
+    const doc = folder + '/brief.md';
+    const audio = folder + '/voice.mp3';
+    await writeFile(image, 'correct image');
+    await writeFile(join(root, '参考 图 10.jpeg'), 'wrong image');
+    await writeFile(join(projects, 'building.blend'), 'model');
+    await writeFile(join(projects, 'brief.md'), 'report');
+    await writeFile(join(projects, 'voice.mp3'), 'audio');
+    await writeFile(join(projects, 'outside.png'), 'uncited');
+    const content = '[目录](' + folder + ') [白天](' + source + ') [模型](' + model + ') [报告](' + doc + ') [录音](' + audio + ')';
+    const items = planAnswer(content, { localFiles: true, desktopLinks: true }).flatMap(s => s.kind === 'links' ? s.items : []);
+    assert.deepEqual(items.map(i => i.url), [folder, source, model, doc, audio]);
+    assert.deepEqual(items.filter(i => i.revealOnly).map(i => i.url), [folder, model]);
+    const desktop = (id, src, activated = true, locate = false) => {
+      const url = new URL(chatFileUrl(id, src) ?? '/api/chat/reveal?' + new URLSearchParams({ messageId: id, source: src }), origin);
+      if (locate) url.searchParams.set('locate', '1');
+      return requestChatFile(url, {}, activated);
+    };
+    const key = 'claude:other-directory';
+    upsertConversation({ conv_key: key, source: 'claude', source_id: 'other-directory', agent: 'claude',
+      title: '本机历史', project_dir: root, message_count: 1, created_at: Date.now(), updated_at: Date.now() },
+      [{ seq: 0, role: 'assistant', author: null, content, ts: null }]);
+    for (const id of ['direct', 'group']) createMessage({ ...reply, id: id + '-external', session_id: id, content });
+    for (const id of ['direct-external', 'group-external', LIBRARY_FILE_PREFIX + '0:' + key]) {
+      await check(chatFileUrl(id, source), 404);
+      await check(chatFileUrl(id, source) + '&desktop=1', 403);
+      assert.equal((await desktop(id, source, false)).ok, false);
+      assert.equal(await (await desktop(id, source)).text(), 'correct image');
+      assert.equal((await (await desktop(id, image, true, true)).json()).path, image);
+      assert.equal(await (await desktop(id, doc)).text(), 'report');
+      assert.equal((await (await desktop(id, audio, true, true)).json()).external, true);
+      assert.equal((await (await desktop(id, folder, true, true)).json()).directory, true);
+      assert.equal((await (await desktop(id, model, true, true)).json()).directory, false);
+      assert.equal((await desktop(id, folder + '/outside.png')).ok, false);
+    }
+    for (const dir of [process.env.CLAB_DATA_DIR, tmpdir()]) {
+      await mkdir(dir, { recursive: true });
+      const file = join(dir, 'private.json');
+      await writeFile(file, 'private');
+      const id = 'restricted-' + (dir === tmpdir() ? 'temp' : 'app');
+      createMessage({ ...reply, id, session_id: 'direct', content: '[文件](' + pathToFileURL(file).href + ')' });
+      assert.equal((await desktop(id, file)).ok, false);
+    }
+    await hardlink(image, join(projects, 'alias.jpeg'));
+    assert.equal((await desktop('direct-external', source)).ok, false);
+    if (process.platform === 'win32') {
+      await hardlink(image, join(root, 'reused.jpeg'));
+      assert.equal(await (await desktop('direct-external', source)).text(), 'correct image');
+      assert.equal((await desktop('direct-external', source, false)).ok, false);
+      await check(chatFileUrl('direct-external', source), 404);
+    }
+    const table = '| 资料 | 入口 |\n|---|---|\n| [报告](' + doc + ':42) | [目录](./other/) |\n' +
+      '| [同一份](' + doc + '#L8-L15) | [示例](https://example.com/a_(b)) |';
+    createMessage({ ...reply, id: 'table-links', session_id: 'direct', content: table });
+    const [grid, links] = planAnswer(table, { localFiles: true, desktopLinks: true });
+    assert.equal(grid.kind, 'table');
+    assert.deepEqual([...grid.files.values()].flat().map(link => [link.index, link.line]),
+      [[0, 42], [1, undefined], [0, 8]]);
+    assert.deepEqual(links.items.map(item => item.url), [doc, './other/']);
+    assert.equal(await (await desktop('table-links', doc)).text(), 'report');
+    assert.equal((await (await desktop('table-links', './other/', true, true)).json()).path, join(root, 'other'));
+    assert.equal((await desktop('table-links', './other/', false, true)).ok, false);
+    assert.equal((await desktop('table-links', './shortcut/', true, true)).ok, false);
+    await symlink(outside, join(projects, 'shortcut'), process.platform === 'win32' ? 'junction' : 'dir');
+    const alias = pathToFileURL(join(projects, 'shortcut', 'outside.png')).href;
+    createMessage({ ...reply, id: 'external-alias', session_id: 'direct', content: '[链接](' + alias + ')' });
+    assert.equal((await desktop('external-alias', alias)).ok, false);
+    createMessage({ ...reply, id: 'external-code', session_id: 'direct', content: '~~~md\n' + content + '\n~~~' });
+    assert.equal((await desktop('external-code', doc)).ok, false);
+    console.log('PASS explicit desktop actions open only the cited path across projects, no HTTP or automatic access');
+  } finally {
+    if (oldTemp == null) delete process.env[tempKey];
+    else process.env[tempKey] = oldTemp;
+    await rm(projects, { recursive: true, force: true });
+  }
   for (const source of ['../hidden.png', 'dir/%2e%2e/hidden.png', '//host/share/x.png', 'file://remote/x.png', 'x%00.png', 'file:///C:/x.png?foo']) {
     assert.equal(chatFileUrl('direct-png', source), undefined);
     await check('/api/chat/image?' + new URLSearchParams({ messageId: 'direct-png', source }), 400);
@@ -137,8 +223,6 @@ try {
 
   // A workspace-bound assistant may deliver one temporary image twice in the same reply.
   const scratch = join(process.env.CLAB_DATA_DIR, 'system-temp');
-  const tempKey = process.platform === 'win32' ? 'TEMP' : 'TMPDIR';
-  const oldTemp = process.env[tempKey];
   try {
     process.env[tempKey] = scratch;
     const folder = join(scratch, 'rag-feishu-test');
@@ -225,7 +309,7 @@ try {
         if (ext === 'docx') {
           createMessage({ ...record, id: 'temp-wrong-session', session_id: 'group', content: text });
           await check(chatFileUrl('temp-wrong-session', uri), 403);
-          await link(file, join(folder, 'alias.docx'));
+          await hardlink(file, join(folder, 'alias.docx'));
           await check(request, 403);
         }
         if (ext === 'xlsx') {
@@ -275,6 +359,38 @@ try {
     // The default test temp tree lives under the checkout. Keep the projectless
     // fallback workspace separate from the simulated home and its private files.
     process.chdir(root);
+    for (const [id, agent, kind] of [['crab','jimeng-canvas','direct'], ['team','jimeng-drama','group']]) {
+      createSession({id, kind, title:id, model:'', created_at:at, updated_at:at, agent_id:kind==='group'?null:agent,
+        cwd:kind==='group'?root:null, agent_ids:JSON.stringify(['jimeng-drama','jimeng-canvas','codex'])});
+      const dir=join(jimengSessionDir(agent,id),'output','1b999716-acf0-45ed-a8e5-ef1b6a53f2e1');
+      await mkdir(dir,{recursive:true});
+      const media=join(dir,'sample.mp4');
+      await writeFile(media,'abcdefgh');
+      const url=(suffix,file=media,author=agent,session=id,cited=true)=>{
+        const source=file.replaceAll('\\','/');
+        const key=id+suffix;
+        createMessage({id:key,session_id:session,role:'assistant',author_agent_id:author,
+          content:cited?'[视频]('+source+')':'未引用',created_at:at});
+        return chatFileUrl(key,source);
+      };
+      const preview=url('-video');
+      assert.equal((await (await check(preview+'&locate=1')).json()).path.replaceAll('\\','/'),media.replaceAll('\\','/'));
+      const range=await fetch(origin+preview,{headers:{Range:'bytes=2-5'}});
+      assert.equal(range.status,206);
+      assert.equal(range.headers.get('content-type'),'video/mp4');
+      assert.equal(await range.text(),'cdef');
+      await check(url('-other',media,'claude'),403);
+      await check(url('-quoted',media,'codex'),kind==='group'?200:403);
+      const unrelated=join(dir,'unrelated.mp4');
+      await writeFile(unrelated,'unrelated');
+      await check(url('-unlisted',unrelated,'codex'),403);
+      await check(url('-session',media,agent,'direct'),403);
+      await check(url('-uncited',media,agent,id,false),404);
+      await check(url('-state',join(jimengSessionDir(agent,id),'latest.json')),403);
+      await hardlink(media,join(dir,'alias.mp4'));
+      await check(preview,403);
+    }
+    console.log('PASS Jimeng media, byte ranges, message and session isolation, private job state and hardlinks');
     const home = join(process.env.CLAB_DATA_DIR, 'fixture-home');
     const token = '9b3f1f40-57fe-4c33-b7a5-26540307fcfe';
     const folder = join(home, '.gemini', 'antigravity-cli', 'brain', token);

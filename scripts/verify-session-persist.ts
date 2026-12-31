@@ -256,12 +256,13 @@ async function main() {
     eq(legacy?.blocks ?? null, null, 'blocks：老消息读出 NULL');
   }
 
-  // 收尾：尽力删除临时目录（连接仍打开，Windows 上可能删不掉，忽略即可）
-  try {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  } catch {
-    /* ignore */
-  }
+  db.sessionChanges.record('new-1', 'Codex', 'message', 'msg-blocks');
+  eq(db.deleteSession('new-1'), true, '老库可以按普通流程删除测试会话');
+  eq(db.getMessagesBySession('new-1').length, 0, '老库缺少级联外键时也清理会话消息');
+  eq(db.sessionChanges.actions('new-1').length, 0, '删除会话同时清理调用来源');
+  ok(!!db.getSession('legacy-1'), '删除测试会话不影响原有会话');
+  db.default.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 });
 }
 
 main()

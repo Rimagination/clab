@@ -1,6 +1,7 @@
 import { modelLogoKey } from '../agentLogos';
 import { AgentAvatar } from './AgentAvatar';
 import { parseModelRouteValue } from '../../shared/model-route';
+import { jimengAuto, jimengChoice } from '../../shared/jimeng';
 
 export function ModelAvatar({ id, name = id, provider, agentId, size = 20 }: {
   id: string;
@@ -9,11 +10,12 @@ export function ModelAvatar({ id, name = id, provider, agentId, size = 20 }: {
   agentId?: string;
   size?: number;
 }) {
-  const icon = modelLogoKey(id, name, provider, agentId);
+  const nativeId = jimengChoice(id)?.id ?? id;
+  const icon = id === jimengAuto ? agentId : modelLogoKey(nativeId, name, provider, agentId);
   let fallback;
   if (!icon && agentId) {
     // 新档位保留闪电轮廓，用本地首字母区分。仅绘制一个字符，不加载远程头像。
-    const label = (parseModelRouteValue(id)?.modelId ?? id).split(/[/:]/).pop()?.trim();
+    const label = (parseModelRouteValue(nativeId)?.modelId ?? nativeId).split(/[/:]/).pop()?.trim();
     const initial = label?.match(/^[a-z]/i)?.[0].toUpperCase();
     if (label && initial && !/^(?:unknown|default|none|null|undefined)$/i.test(label)) {
       // 设计系统 §4 的单图例外。闪电右下留出开口，首字母嵌在轮廓内。

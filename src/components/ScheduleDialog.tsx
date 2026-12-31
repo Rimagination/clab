@@ -15,7 +15,7 @@ import { useTranslation, type MessageKey } from '../i18n';
 import { api } from '../api';
 import type { Session } from '../types';
 import { MAX_SCHEDULE_STEPS, SSH_SCHEDULE_API, type ScheduleMode, type ScheduleOptions, type ScheduleRun, type ScheduleTiming } from '../../shared/schedule';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
+import { isAssistantChat } from '../../shared/assistant-session';
 
 interface ScheduleManagerProps {
   scope: 'all' | 'settings' | { id: string; title: string; kind: 'direct' | 'group' };
@@ -137,7 +137,7 @@ function SchedulePanel({ scope, sessions, onOpenSession, onClose, hosts, host, o
     [hostId, hostSessions, sessions]);
   const targetKind = session?.kind ?? tasks.find(item => item.id === editingId)?.sessionKind
     ?? targetSessions?.find(item => item.id === targetSessionId)?.kind;
-  const allowStandalone = supportsModes && targetSessionId !== ASSISTANT_SESSION_ID && targetKind !== 'group';
+  const allowStandalone = supportsModes && !isAssistantChat(targetSessionId) && targetKind !== 'group';
   const effectiveMode = allowStandalone ? mode : 'thread';
   const targetLabel = t(effectiveMode === 'standalone' ? 'sched.source' : 'sched.target');
   const recentRuns = useMemo(() => view !== 'recent' ? [] : tasks.flatMap(task =>

@@ -1,15 +1,17 @@
+import { AnswerChoices } from './AnswerChoices';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PullRequestWatchItem } from '../../shared/pull-request-watch';
 import type { RemoteScheduleInbox, ScheduleAttention } from '../../shared/schedule';
 import { ArrowUpRight } from 'lucide-react';
 import type { ResearchAttentionItem } from '../../shared/research-queue';
 import type { AssistantTask } from '../../shared/assistant-tasks';
-import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session';
+import { ASSISTANT_SESSION_ID, isAssistantChat } from '../../shared/assistant-session';
 import type { InboxRecord, WorkNotice } from '../../shared/workbench';
 import type { FleetNotice } from '../../shared/fleet';
 import { openWorkspace, fleetRequest, refreshFleet, useFleet, type WorkspaceHost } from '../fleet';
 import type { PermissionRequest } from '../types';
 import { api } from '../api';
+import { playSound } from '../sounds';
 import { useTranslation } from '../i18n';
 import { type PendingPermission, answer, getSnapshot, push, remove, rememberClosedPermissions, usePermissionSnapshot } from '../permissions/permissionStore';
 import { PermissionCard } from './PermissionCard';
@@ -31,6 +33,8 @@ export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[],
   const { items: permissions } = usePermissionSnapshot();
   const recovered = useRef(new Set<string>());
   const closed = useRef(new Set<string>());
+  const lastCompletion = useRef(Date.now());
+  const lastAttention = useRef(Date.now());
   const current = useRef<AbortController>();
   const refresh = useCallback(async () => {
     current.current?.abort();
@@ -45,6 +49,11 @@ export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[],
       setOffline(false);
       setNotices(data.items);
       setRecords(data.history ?? []);
+      const completedAt = data.lastWorkflowCompletedAt;
+      if (Number.isFinite(completedAt) && completedAt > lastCompletion.current) {
+        lastCompletion.current = completedAt;
+        if (Date.now() - completedAt < 30_000) playSound('complete');
+      }
       const incoming = new Set<string>();
       for (const approval of data.approvals as PermissionRequest[]) {
         if (closed.current.has(approval.requestId)) continue;
@@ -173,6 +182,16 @@ export function useWorkInbox(open: boolean, decisions?: ResearchAttentionItem[],
     return { hosts, pending: records || offline ? pending : [], history, visibleWatches };
   }, [local, locale, remote.hosts, permissions, decisions, notices, records, watches, workspaces, offline, visibleChatId]);
 
+  useEffect(() => {
+    // The inbox is newest first. Changing chats or restoring history must not replay old alerts.
+    const next = pending.find(row => !row.host && (row.type === 'approval' || row.type === 'research' ||
+      (row.type === 'notice' && ['question', 'decision', 'personal'].includes(row.item.kind))));
+    if (!next || next.at <= lastAttention.current) return;
+    lastAttention.current = next.at;
+    // The OS already notifies the user about background approval requests.
+    if (document.hasFocus() && !document.hidden && Date.now() - next.at < 30_000) playSound('attention');
+  }, [pending]);
+
   async function update(state: InboxRecord['state'] | 'restore', ids: string[], title?: string) {
     const response = await api.post('/api/workbench/inbox/history', {
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ state, ids, title }),
@@ -215,11 +234,11 @@ export type WorkInbox = ReturnType<typeof useWorkInbox>;
 export type AssistantInbox = Pick<WorkInbox, 'pending' | 'history' | 'ready'>;
 
 /** The sidebar and the assistant toolbar receive the same requests on different refresh cycles. */
-export function assistantAttention(inbox: AssistantInbox, tasks: Pick<AssistantTask, 'id' | 'waiting' | 'waitingId' | 'requestId'>[]) {
-  const members = new Set([ASSISTANT_SESSION_ID, ...tasks.map(task => task.id)]);
+export function assistantAttention(inbox: AssistantInbox, tasks: Pick<AssistantTask, 'id' | 'waiting' | 'waitingId' | 'requestId'>[], controller:string = ASSISTANT_SESSION_ID) {
+  const members = new Set([controller, ...tasks.map(task => task.id)]);
   const pending = inbox.pending.filter(row => !row.host &&
     (row.type === 'approval' || row.type === 'notice' || row.type === 'research') &&
-    members.has(row.item.sessionId));
+    (members.has(row.item.sessionId) || controller === ASSISTANT_SESSION_ID && isAssistantChat(row.item.sessionId)));
   const events = new Set(pending.map(row => row.id));
   let approval = pending.some(row => row.type === 'approval');
   let question = pending.some(row => row.type === 'notice' && row.item.kind === 'question');
@@ -269,15 +288,9 @@ export function WorkInboxDetail({ row, title, work, onSession, onReview, onOpen,
     const response = await api.post(url, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!response.ok) throw new Error((await response.json().catch(() => null))?.error || t('attention.submitFailed'));
   }
-  const editor = (options: string[], maxLength: number) => <>
-    {options.length > 0 && <div className="flex flex-wrap gap-2">
-      {options.map((option, i) => <button key={i} type="button" className="tc-btn-secondary"
-        aria-pressed={draft === option} onClick={() => setDraft(option)}>{option}</button>)}
-    </div>}
-    <textarea className="tc-input min-h-16 w-full p-2" maxLength={maxLength}
-      aria-label={t('attention.answerAria')} value={draft} placeholder={t('attention.answerPlaceholder')}
-      onChange={event => setDraft(event.currentTarget.value)} />
-  </>;
+  const editor = (options: string[], maxLength: number) =>
+    <AnswerChoices options={options} maxLength={maxLength} value={draft} onChange={setDraft}
+      label={t('attention.answerAria')} busy={busy} />;
 
   if (row.type === 'record') return null;
   if (row.type === 'schedule') return <>

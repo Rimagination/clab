@@ -8,12 +8,14 @@ import { applyActiveBookAssignment } from './research-book.js';
 import { activeBlueprint } from './team-blueprints.js';
 import { registry } from './agents/registry.js';
 import { researchReviewConflict, researchRoleIssue, researchTeamSnapshot } from './research-blueprint.js';
+import { getResearchTeamProfile } from './research-team.js';
 import { RESEARCH_ROLES } from '../shared/research-team.js';
 import db, { getSession } from './db.js';
 import { CLAB_TOKEN_HEADER } from '../shared/harness-protocol.js';
 import { isResearchGreeting, pendingResearchDecision, type ResearchAttentionItem, type ResearchDecision, type ResearchFollowUpMode,
   type ResearchProgress, type ResearchQueueState, type ResearchTask } from '../shared/research-queue.js';
 import { researchRegister, researchSourceUrl } from './research-evidence.js';
+import { researchDelivery } from './research-delivery.js';
 import { experimentBlob } from './research-experiment.js';
 import { dataDirPath } from './paths.js';
 
@@ -98,6 +100,18 @@ function currentRecord(id: string) {
   return null;
 }
 
+// Only offer the prior study if the original question still belongs to the
+// visible history preceding this user turn. Never follow an ID from a model.
+export function previousResearch(sessionId: string, progress: ResearchProgress, visible: Set<string>) {
+  const id = progress.previousTaskId;
+  if (!id || !visible.has(id) || progress.blueprint || (progress.lanes.length && progress.reusedFrom !== id)) return;
+  const row = db.prepare('SELECT goal, progress FROM research_tasks WHERE session_id=? AND id=?').get(sessionId, id);
+  if (!row) return;
+  const saved = JSON.parse(String(row.progress)) as ResearchProgress;
+  if (!saved.lanes.length || saved.experimentRequest || saved.evidenceRefresh) return;
+  return { id, goal: String(row.goal), progress: saved };
+}
+
 function currentTask(id: string): ResearchTask | null {
   const record = currentRecord(id);
   if (!record) return null;
@@ -105,7 +119,7 @@ function currentTask(id: string): ResearchTask | null {
   const { blueprint: _blueprint, decisions: _decisions, reportDraft, sourceRevisions, evidenceRefresh, experiment, experimentRequest, experimentReportPending, ...published } = progress;
   const decision = pendingResearchDecision(progress);
   const register = researchRegister(progress.lanes, sourceRevisions);
-  return { ...published, ...task, decision, reportIssue: reportDraft?.issue,
+  return { ...published, ...task, decision, reportIssue: reportDraft?.issue, delivery: researchDelivery(progress, task.status),
     canRefreshEvidence: !decision && !experimentRequest && !experimentReportPending && reportDraft?.accepted === true && !!progress.reportMessageId && reportDraft.through === progress.lanes.length,
     canRunExperiment: !decision && !!getSession(id)?.cwd && !experimentRequest && !evidenceRefresh && !experimentReportPending && (!reportDraft || reportDraft.accepted === true),
     experimentPending: experimentRequest && {
@@ -123,6 +137,7 @@ function currentTask(id: string): ResearchTask | null {
 
 function state(id: string): ResearchQueueState {
   return {
+    profileModels: getResearchTeamProfile(id)?.models,
     delegated: isResearchDelegated(id),
     active: active.has(id) || draining.has(id),
     steering: active.get(id)?.steering ?? false,
@@ -211,7 +226,8 @@ export function beginResearch(id: string, taskId: string, prompt: string, abort:
       const steering = db.prepare('SELECT snapshot FROM research_steer_assignments WHERE item_id=?').get(taskId) as {snapshot:string} | undefined;
       const snapshot = steering ? JSON.parse(steering.snapshot)
         : researchTeamSnapshot(team, takeResearchAssignments(id), activeBlueprint(id));
-      progress = { plan: [], lanes: [], ...snapshot };
+      const previousTaskId = currentRecord(id)?.id;
+      progress = { plan: [], lanes: [], ...snapshot, previousTaskId };
     }
     db.prepare(`INSERT INTO research_tasks(id, session_id, goal, status, progress)
       VALUES (?, ?, ?, 'running', ?) ON CONFLICT(id) DO UPDATE SET status='running', progress=excluded.progress`)
@@ -233,7 +249,7 @@ export function submitAssignmentChat(session: NonNullable<ReturnType<typeof getS
   const reply = handleAssignmentMessage(session, text, run && (owners => {
     if (run.steering) return '正在切换研究方向，请在切换完成后再发本次分工。';
     const missing = Object.values(owners).find(agent => !run.canAssign(agent));
-    if (missing) return missing + ' 当前无法参与本轮只读研究，本次分工未变更。';
+    if (missing) return missing + ' 当前无法参与本轮研究，请检查成员状态和群聊权限。本次分工未变更。';
     const assignments = { ...run.progress.assignments, ...owners };
     const template = run.progress.blueprint;
     if (template) {
@@ -261,7 +277,7 @@ export function saveResearchProgress(id: string, taskId: string, progress: Resea
     .run(JSON.stringify(progress), outcome ?? 'running', taskId, id);
 }
 
-export function finishResearch(id: string, completed: boolean): boolean {
+export function finishResearch(id: string, completed: boolean, deliver?: (text: string) => void, stopReason?: string): boolean {
   const run = active.get(id);
   if (!run) return false;
   db.prepare("UPDATE research_tasks SET status = ? WHERE id = ? AND session_id = ? AND status = 'running'")
@@ -271,6 +287,13 @@ export function finishResearch(id: string, completed: boolean): boolean {
   revisions.set(id, randomUUID());
   if (!completed && !run.steering && loopback) pause(id);
   kick(id);
+  if (deliver && !run.steering) {
+    const record = currentRecord(id);
+    if (record?.id === run.taskId) {
+      const text = researchDelivery(record.progress, record.status, stopReason);
+      if (text) deliver(text);
+    }
+  }
   return run.steering;
 }
 
@@ -405,6 +428,9 @@ export function registerResearchQueueRoutes(app: Express): void {
     }
     if (session.archived_at && !['GET', 'HEAD'].includes(req.method)) {
       return res.status(409).json({ error: '请先取消归档，再继续研究' });
+    }
+    if (req.body?.permissionMode != null && req.body.permissionMode !== (session.permission_mode ?? 'default')) {
+      return res.status(409).json({ error: '会话权限已变更，请刷新并核对后再继续研究。' });
     }
     res.set('Cache-Control', 'no-store');
     next();

@@ -2,6 +2,7 @@
 // CLAB_PERF_BASELINE=1 measures the previous version without imposing new limits.
 // CLAB_PERF_TURNS=1000 CLAB_PERF_BUDGET=1 checks the desktop target on an idle machine.
 import './lib/temp-data-dir.ts';
+import { closeTestDatabases } from './lib/close-test-databases.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -20,14 +21,16 @@ assert.ok(Number.isInteger(turns) && turns >= 80);
 const result = { turns };
 const at = i => new Date(1700000000000 + i * 1000).toISOString();
 const stepCount = 240;
-for (const id of ['short', 'long', 'tools']) {
+for (const id of ['short', 'long', 'tools', 'wheel']) {
   db.createSession({ id, title: 'Fixture ' + id, agent_id: 'codex', model: 'gpt-5.4',
     sdk_session_id: null, kind: 'direct', agent_ids: null, orchestration: null, cwd: null,
     reasoning_effort: null, scenario_id: null, system_prompt: null, created_at: at(0), updated_at: at(2 * turns) });
-  const length = id === 'long' ? turns : 1;
+  const length = id === 'long' ? turns : id === 'wheel' ? 12 : 1;
   for (let i = 0; i < length * 2; i++) {
     const user = i % 2 === 0;
     const content = user ? 'Question ' + i + ' 检查这份长会话中的滚动位置。'
+      : id === 'wheel' && (i === 9 || i === 13)
+        ? '|Name|Length|\n|---|---|\n' + '|Sample|100 km|\n'.repeat(i === 9 ? 2 : 30)
       : '**Reply ' + i + '**\n\n' + 'The answer contains inline code like \x60data.id\x60, a few words and 中文。'.repeat(i % 4 + 1)
         + (i % 9 === 1 ? '\n\n- first\n- second\n- third' : '');
     const blocks = id === 'tools' && !user ? [
@@ -50,6 +53,8 @@ registry.prewarm = () => {};
 registry.probeAll = async () => agents;
 registry.needsProbe = () => false;
 let release;
+let grow;
+const nextChunk = new Promise(resolve => { grow = resolve; });
 let first;
 let finished;
 const streamDone = new Promise(resolve => { finished = resolve; });
@@ -58,6 +63,8 @@ registry.stream = async function* () {
   yield { type: 'init', resumeToken: 'perf' };
   first = Date.now();
   yield { type: 'text', content: 'First output' };
+  await nextChunk;
+  yield { type: 'text', content: '\n\n' + 'Additional text for the streaming answer. '.repeat(15) };
   await gate;
   for (let i = 0; i < 64; i++) {
     await delay(24);
@@ -105,6 +112,29 @@ try {
     await page.waitForFunction(target => !!document.getElementById('msg-' + target)?.querySelector('[data-answer-markdown]'), target);
     return Math.round(await page.evaluate(() => window.afterFrame()) - start);
   };
+  await page.goto(base + '/chat/wheel');
+  const body = page.locator('[data-chat-scroll]');
+  await page.locator('#msg-wheel-23 [data-answer-markdown]').waitFor();
+  await page.waitForFunction(() => document.fonts.status === 'loaded');
+  await delay(400);
+  for (const inner of [page.locator('#msg-wheel-9 .tc-answer-table-scroll'),
+    page.locator('#msg-wheel-13 .tc-answer-table-scroll'), page.locator('.tc-turn-rail-track')]) {
+    await inner.evaluate(el => el.scrollIntoView({ block: 'center' }));
+    await inner.hover();
+    await delay(350);
+    if (await inner.evaluate(el => el.scrollHeight > el.clientHeight)) {
+      await page.mouse.wheel(0, 128);
+      await delay(350);
+      assert.ok(await inner.evaluate(el => el.scrollTop > 0), 'Scrollable table moves first');
+      await inner.evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await delay(300);
+    }
+    const top = await body.evaluate(el => el.scrollTop);
+    assert.ok(await inner.evaluate(el => el.matches(':hover')), 'Wheel target must remain under the pointer');
+    await page.mouse.wheel(0, 128);
+    await page.waitForFunction(y => document.querySelector('[data-chat-scroll]').scrollTop > y, top, { timeout: 2500 });
+    await delay(300);
+  }
   await page.goto(base + '/chat/short');
   await page.locator('#msg-short-1 [data-answer-markdown]').waitFor();
   await page.locator('[data-conversation-item="long"]').waitFor();
@@ -185,6 +215,18 @@ try {
   const [visible, sent] = await page.evaluate(async () => [await window.firstVisible, window.sentAt]);
   result.firstVisibleMs = visible - sent;
   result.deltaToFrameMs = visible - first;
+  await delay(350);
+  await scroller.hover();
+  await page.mouse.wheel(0, -24);
+  await page.locator('[data-jump-latest]').waitFor({ timeout: 2500 });
+  await delay(150);
+  const position = await scroller.evaluate(el => [el.scrollTop, el.scrollHeight]);
+  grow();
+  await page.waitForFunction(height => document.querySelector('[data-chat-scroll]').scrollHeight > height, position[1]);
+  await delay(200);
+  assert.equal(await scroller.evaluate(el => el.scrollTop), position[0], 'Small wheel input must suspend streaming follow');
+  await page.locator('[data-jump-latest]').click();
+  assert.ok(await hasBottom());
   await show('short');
   await delay(300);
   const commits = await page.evaluate(() => window.commits);
@@ -245,12 +287,13 @@ try {
   failed = true;
   console.error(error);
 } finally {
+  grow();
   release();
   await browser.close();
   const closed = once(server, 'close');
   server.close();
   server.closeAllConnections();
   await closed;
-  db.default.close();
+  await closeTestDatabases(process.env.CLAB_DATA_DIR);
 }
 process.exitCode = failed ? 1 : 0;

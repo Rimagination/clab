@@ -1,3 +1,4 @@
+import { AnswerChoices } from './AnswerChoices';
 import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, RefreshCw } from 'lucide-react';
 import type { ResearchProjectTask, ResearchProjectView } from '../../shared/research-project';
@@ -158,9 +159,8 @@ function CurrentActions({ en, task, post, busy, active, paused, taskPath }: Rese
   const experiment = task.experimentPending;
   if (decision) return <div className="rp-box rp-stack">
     <strong>{decision.question}</strong><p>{decision.reason}</p>
-    <div className="rp-row">{decision.options.map((option, i) =>
-      <CompactButton key={i} variant="outline" onClick={() => setAnswer(option)}>{option}</CompactButton>)}</div>
-    <textarea rows={2} value={answer} maxLength={1000} aria-label={en ? 'Decision' : '研究决策'} onChange={e => setAnswer(e.target.value)} />
+    <AnswerChoices options={decision.options} value={answer} onChange={setAnswer} busy={busy || active}
+      label={en ? 'Decision' : '研究决策'} />
     <button type="button" className="tc-btn-brand" disabled={busy || active || !answer.trim()} onClick={async () => {
       if (await post(taskPath + '/decision/' + encodeURIComponent(decision.id), { text: answer })) setAnswer('');
     }}>{en ? 'Answer & continue' : '答复并继续'}</button>

@@ -29,6 +29,8 @@ import { join } from 'node:path';
 import { CliAdapter } from '../server/agents/adapters/cli.js';
 import { classifyFailure, appendFailureAdvice } from '../server/agents/recovery.js';
 import { classifyErrorMessage } from '../shared/diagnostics.js';
+import { openCodeFailure, openCodeRefusalOnly } from '../shared/failed-turn.js';
+import { classifyProviderFailure } from '../shared/turn-provider-receipt.js';
 import { permissionSupportFor } from '../server/agents/permissions.js';
 import { findDef } from '../server/agents/definitions.js';
 import { isOpenCodeQuotaQuestion, openCodeFreeLimitReader, readOpenCodeFreeLimit } from '../server/agents/opencode-free-limit.js';
@@ -127,19 +129,58 @@ ok(classifyFailure(appendFailureAdvice('opencode', 'HTTP 429')) === 'quota' &&
 ok(!permissionSupportFor('opencode', '1.2.0', false).enforced.includes('bypassPermissions') &&
   permissionSupportFor('opencode', '1.2.0', true).enforced.includes('bypassPermissions'), '按本机命令帮助判定旧版本的完全访问支持');
 const usage = 'opencode run [message..]\nOptions:\n--model model to use\n--format default or json\n--thinking show thinking blocks';
+const nativeErrors = new Map([
+  ['free', { type: 'provider.free-limit', status: 429, message: 'Free usage limit reached. Connect a provider or switch models.' }],
+  ['region', { type: 'provider.auth', status: 403, message: 'This model is not available in your country' }],
+  ['rate', { type: 'provider.rate-limit', status: 429, message: 'Too many requests. Retry in 30 seconds.' }],
+]);
+const envelope = map({ type: 'error', error: { name: 'APIError', data: { statusCode: 403,
+  message: 'Error: ' + JSON.stringify({ error: { message: 'This model is not available in your country' }, request }),
+} } }) as AgentEvent;
+ok(envelope?.type === 'error' && envelope.message === nativeErrors.get('region')?.message && envelope.httpStatus === 403 &&
+  envelope.providerCode === 'APIError', '旧版 OpenCode 只提取 JSON 错误说明，忽略请求数据');
+const oldFree = 'OpenCode 退出码 1（疑似上游限流/额度用尽）：\nCLI 未在 stderr 输出原因，最后一次结构化错误：\n' +
+  nativeErrors.get('free')!.message + '\n可查看该 CLI 自己的日志：\nprivate-path\n怎么恢复：请登录';
+ok(openCodeFailure(oldFree)?.kind === 'free-limit' && openCodeFailure(oldFree)?.reason === nativeErrors.get('free')!.message,
+  '旧记录能从退出说明中取回免费额度错误');
 const cli = new CliAdapter({
   ...def,
   backendHosts: undefined,
   cli: {
     ...def.cli,
     bin: process.execPath,
-    buildArgs: prompt => ['--eval', prompt === 'usage'
+    buildArgs: prompt => ['--eval', nativeErrors.has(prompt)
+      ? `console.log(JSON.stringify(${JSON.stringify({ type: 'error', error: { ...nativeErrors.get(prompt), response: { body: 'PRIVATE_PROMPT' } } })})); process.exitCode = 1;`
+      : prompt === 'usage'
       ? `console.log(${JSON.stringify(usage)}); process.exitCode = 1;`
       : prompt === 'limit'
       ? `process.stderr.write(${JSON.stringify(freeLimitLog)}); setInterval(() => {}, 60_000);`
       : `process.stdout.write(${JSON.stringify(JSON.stringify({ type: 'text', part: { text: '正常回复' } }) + '\n')});`],
   },
 });
+for (const [id, error] of nativeErrors) {
+  const result: AgentEvent[] = [];
+  for await (const event of cli.send({
+    sessionId: 'native-' + id, prompt: id, model: freeModel, signal: AbortSignal.timeout(10_000),
+  })) result.push(event);
+  const failures = result.filter(event => event.type === 'error');
+  const failure = failures[0];
+  ok(failures.length === 1 && failure.message === error.message && failure.httpStatus === error.status &&
+    failure.providerCode === error.type && !JSON.stringify(result).includes('PRIVATE_PROMPT') &&
+    result.at(-1)?.type === 'done', `${id} 只发一次原生错误，退出码不覆盖原因，不泄漏响应正文`);
+  const receipt = classifyProviderFailure(error.message, error.status, error.type);
+  ok(receipt.kind === (id === 'free' ? 'quota' : id === 'rate' ? 'rate-limit' : 'permission'),
+    `${id} 回执区分额度、限流与地区限制`);
+  const blocks = [{ type: 'error', message: error.message, providerCode: error.type }];
+  ok(!!openCodeRefusalOnly(blocks) === (id !== 'rate') && !openCodeRefusalOnly([{type: 'tool'}, ...blocks]),
+    `${id} 不隐藏工具操作或普通限流后的失败提醒`);
+}
+ok(openCodeFailure('HTTP 429') === undefined && !openCodeFailure(oldError) &&
+  openCodeFailure('Limit reached', 'provider.free-limit')?.kind === 'free-limit',
+  '只有明确的原生错误才判定免费额度用完');
+ok(classifyFailure('HTTP 403 This model is not available in your country') !== 'auth' &&
+  classifyErrorMessage('HTTP 403 This model is not available in your country') !== 'auth_expired',
+  '模型地区限制不触发重新登录');
 const helpEvents: AgentEvent[] = [];
 for await (const event of cli.send({
   sessionId: 'usage', prompt: 'usage', model: freeModel, signal: AbortSignal.timeout(10_000),

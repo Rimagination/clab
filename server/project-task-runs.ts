@@ -293,7 +293,7 @@ async function execute(row: StoredRun, task: DbProjectTask, source: string, hist
     if (session) reservedSessions.delete(session.id);
     db.prepare("UPDATE project_task_runs SET status=?, result=?, error=?, completed_at=? WHERE id=? AND status='running'")
       .run(status, result, error, Date.now(), row.id);
-    notifyWorkflowResult(session?.id ?? '', task.title, status === 'review' ? '结果待审查' : '执行失败', task.id);
+    notifyWorkflowResult(session?.id ?? '', task.title, status, task.id);
   }
 }
 

@@ -1,6 +1,5 @@
 /**
- * 验证状态条（A97）—— 挂在每条回答的底部，回答「这轮改动真的能跑吗」。
- *
+ * 回复操作栏中的验证详情。
  * ## 三态口径（这是整个功能的重点）
  *
  * | 状态 | 含义 | 触发条件 |
@@ -8,10 +7,6 @@
  * | 未验证 | 什么都没跑过 | 没有结果，或用户从没点过运行 |
  * | 已验证 | 跑过的都通过了 | 至少一条 pass，且没有 fail |
  * | 验证失败 | 至少一条没过 | 有 fail / timeout / error |
- *
- * **「未验证」必须是一个显式状态，不能因为没数据就不显示。** 用户看到
- * 一条回答底下什么都没有，会默认「应该没问题」；而实际上「没验证」和
- * 「验证通过」是两件事 —— 这正是这个功能要解决的核心问题。
  *
  * ## 为什么默认只勾 test / typecheck / lint
  *
@@ -24,7 +19,7 @@
  * 所以这个组件只负责「选哪些」，不负责「跑什么」。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Loader2, Play, XCircle } from 'lucide-react';
 import type { VerificationRow, VerifyStatus } from '../hooks/useVerifications';
 import { useTranslation, type MessageKey } from '../i18n';
@@ -66,6 +61,7 @@ export interface VerifyPanelProps {
   cwd?: string;
   /** 这条消息已有的验证结果（来自 /api/verify/results） */
   rows: VerificationRow[];
+  resultDetails?: ReactNode;
   /** 一轮跑完后刷新上层数据 */
   onUpdated?: () => void;
 }
@@ -96,7 +92,7 @@ const STATUS_KEY: Record<VerifyStatus, MessageKey> = {
   error: 'chat.verify.error',
 };
 
-export function VerifyPanel({ sessionId, messageId, cwd, rows, onUpdated, defaultExpanded = false, embedded = false }: VerifyPanelProps) {
+export function VerifyPanel({ sessionId, messageId, cwd, rows, resultDetails, onUpdated, defaultExpanded = false, embedded = false }: VerifyPanelProps) {
   const { t } = useTranslation();
   const [detected, setDetected] = useState<DetectResult | null>(null);
   const [detectError, setDetectError] = useState<string | null>(null);
@@ -243,7 +239,7 @@ export function VerifyPanel({ sessionId, messageId, cwd, rows, onUpdated, defaul
     overall === 'running'
       ? { icon: Loader2, text: t('chat.verify.running'), color: 'var(--td-brand-color)', spin: true }
       : overall === 'passed'
-        ? { icon: CheckCircle2, text: t('chat.verify.passed'), color: 'var(--td-success-color)', spin: false }
+        ? { icon: CheckCircle2, text: t(resultDetails ? 'chat.review.verificationOnly' : 'chat.verify.passed'), color: 'var(--td-success-color)', spin: false }
         : overall === 'failed'
           ? { icon: XCircle, text: t('chat.verify.failed'), color: 'var(--td-error-color)', spin: false }
           : { icon: CircleDashed, text: t('chat.verify.unverified'), color: 'var(--td-text-color-placeholder)', spin: false };
@@ -284,6 +280,7 @@ export function VerifyPanel({ sessionId, messageId, cwd, rows, onUpdated, defaul
 
       {(expanded || embedded) && (
         <div className="tc-verify-body">
+          {resultDetails}
           {detectError && <div className="tc-verify-note is-error">{detectError}</div>}
 
           {!cwd && <div className="tc-verify-note">{t('chat.verify.bindCwd')}</div>}

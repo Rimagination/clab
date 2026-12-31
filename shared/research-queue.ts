@@ -13,6 +13,12 @@ export interface ResearchSource {
   excerpt: string;
   finding: string;
   locator: string;
+  documentId?: string;
+  datasetId?: string;
+  relation?: 'original' | 'reprint' | 'reanalysis' | 'correction' | 'retracted';
+  ref?: string;
+  overlap?: string[];
+  supplied?: boolean;
 }
 
 export interface ResearchSourceRevision {
@@ -20,21 +26,29 @@ export interface ResearchSourceRevision {
   records: ResearchSource[];
 }
 
+export interface ResearchDependency {
+  claim: string;
+  reliesOn: string;
+}
+
 export interface ResearchClaimBinding {
   start: number;
   end: number;
   versions: Record<string, string>;
+  inherited?: string[];
 }
 
 export interface ResearchEvidence {
   sources: ResearchSource[];
   gaps: string;
+  incomplete?: boolean;
 }
 
 export interface ResearchAssignment {
   agentId: string;
   subtask: string;
   acceptance?: string;
+  independent?: boolean;
 }
 
 export interface ResearchLane {
@@ -43,10 +57,13 @@ export interface ResearchLane {
   evidence: ResearchEvidence;
   failed: boolean;
   followUp: boolean;
+  independent?: boolean;
 }
 
 export interface ResearchReview {
   assessment: string;
+  summary?: string;
+  nextStep?: string;
   followUp: string;
   reason: string;
   through: number;
@@ -78,7 +95,11 @@ export interface ResearchReportDraft {
   accepted?: boolean;
   issue?: string;
   claims?: ResearchClaimBinding[];
-  candidate?: { body: string; blocks: { id: number; text: string }[] };
+  dependencies?: ResearchDependency[];
+  changes?: { before: string; after: string; reason: string }[];
+  revisionSummary?: string;
+  candidate?: { body: string; blocks: { id: number; text: string }[];
+    changes?: ResearchReportDraft['changes']; dependencies?: ResearchDependency[]; revisionSummary?: string };
 }
 
 export interface ResearchProgress {
@@ -95,6 +116,14 @@ export interface ResearchProgress {
     reviewers?: string[];
   };
   controllerAgentId?: string;
+  pendingSearches?: ResearchAssignment[];
+  directAnswer?: string;
+  pausedForEvidence?: boolean;
+  previousTaskId?: string;
+  reportOwner?: string;
+  checkOwner?: string;
+  reusedFrom?: string;
+  dispatch?: { reason: string; through: number; action: string }[];
   plan: ResearchAssignment[];
   lanes: ResearchLane[];
   review?: ResearchReview;
@@ -117,6 +146,8 @@ export interface ResearchTask extends Omit<ResearchProgress, 'blueprint' | 'deci
   status: ResearchTaskStatus;
   decision?: ResearchDecision;
   reportIssue?: string;
+  /** Plain text for the conversation, including tasks saved before summaries were persisted. */
+  delivery?: string;
   canRefreshEvidence?: boolean;
   canRunExperiment?: boolean;
   experimentPending?: { reviewing: boolean; total: number; saved: number; currentStep?: string };
@@ -129,6 +160,7 @@ export interface ResearchTask extends Omit<ResearchProgress, 'blueprint' | 'deci
 }
 
 export interface ResearchQueueState {
+  profileModels?: ResearchTeamProfile['models'];
   proposal?: ResearchAssignmentProposal | null;
   delegated?: boolean;
   active: boolean;
@@ -141,4 +173,8 @@ export interface ResearchQueueState {
 
 export function pendingResearchDecision(progress: ResearchProgress | undefined) {
   return progress?.decisions?.find(decision => !decision.answer);
+}
+
+export function isResearchContinuation(text: string) {
+  return /^(?:请)?(?:继续(?:研究|复核|核对(?:报告)?)?|接着研究|resume(?: research)?|continue(?: research)?)[。！.!]?$/i.test(text.trim());
 }

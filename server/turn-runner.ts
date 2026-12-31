@@ -31,6 +31,9 @@ import { observeTurnText } from './agents/runTimingMeta.js';
 import { FORMULA_REVIEW_PROMPT } from '../shared/formula-review.js';
 import { isGroupReviewPhase } from '../shared/orchestration.js';
 import { registry } from './agents/registry.js';
+import { isJimeng } from '../shared/media.js';
+import { assetContext, conversationAssets, requestsAssets } from './jimeng-assets.js';
+import { JimengAdapter } from './agents/adapters/jimeng.js';
 import { requestsGoodMotion } from './extensions/inject.js';
 import { runProfileOf } from './agents/capability.js';
 import { resolveStoredModelForAgent } from './model-routing.js';
@@ -41,10 +44,14 @@ import { buildRequestedKnowledgeContext } from './knowledge/request-context.js';
 import { assistantClabToolsAvailable } from './assistant/availability.js';
 import { CLAB_TOOLS_PROMPT } from './assistant-control.js';
 import type { KnowledgeRequest } from './knowledge/request.js';
-import { isKbToolEnabled } from './kb/optout.js';
+import { isKbToolEnabled, readOptOutStore } from './kb/optout.js';
 import { scheduleContext } from './context-scheduler.js';
 import { agentHistoryBudget } from './model-cache.js';
 import { SUMMARY_TOKEN_BUDGET } from './history.js';
+import { kbToolSupported } from './kb/tool.js';
+import { findDef } from './agents/definitions.js';
+import { replaceDelivery, type DeliveryContext } from './delivery-context.js';
+import { estimateTokens } from './context-tokens.js';
 import { getScenario } from '../shared/scenarios.js';
 import { errorTextOfBlocks, textOfBlocks, toolCallsOfBlocks, type RunEvent } from '../shared/blocks.js';
 // auth 类错误（401/凭据失效）的自动善后：对该 Agent 立刻 re-probe 一次，
@@ -55,7 +62,14 @@ import { maybeReprobeOnAuthError } from './agents/auth-recovery.js';
 import { classifyProviderFailure, mergeProviderReceipt, retainProviderFailure, type TurnProviderReceipt } from '../shared/turn-provider-receipt.js';
 import type { TurnUsageReport } from '../shared/turn-usage.js';
 
+function withResearchHistory(phase: TurnPhase, independent = false) {
+  return phase === 'research-plan' || phase === 'research-search' || phase === 'research-report' ||
+    (phase === 'research-review' && !independent);
+}
+
 export interface TurnRunnerDeps {
+  /** An inbound A2A task has no implicit right to the host's startup memories. */
+  remoteTask?: boolean;
   memberHistory?: () => MemberSnapshot | undefined;
   promptSuggestions?: import('./prompt-suggestions.js').GroupSuggestions;
   /** 所属会话 */
@@ -65,6 +79,7 @@ export interface TurnRunnerDeps {
   pinnedModels?: Partial<Record<string, string>>;
   assistant?: { agentId: string; name: string; model?: string; reasoningEffort?: string; sessionId: string };
   researchTrial?: boolean;
+  independentResearchReview?: boolean;
   /** Evaluation calls use fresh, tool-free isolated review sessions. */
   isolatedTrial?: boolean;
   allowedTools?: import('./agents/types.js').SendContext['allowedTools'];
@@ -134,6 +149,7 @@ export interface TurnRunnerDeps {
   emitFrame?: (payload: Record<string, unknown>) => void;
 }
 
+type Transfer = DeliveryContext & { runId?: string; dispatchId?: string };
 export interface TurnRunner {
   readonly budget?: TeamBudget;
   readonly blocked?: string;
@@ -144,7 +160,8 @@ export interface TurnRunner {
     phase: TurnPhase,
     round?: number,
     formatText?: (text: string) => string,
-    control?: TaskControl
+    control?: TaskControl,
+    transfer?: Transfer
   ): Promise<AgentTurnResult>;
   /** 正在跑的 runId。调用方（断开宽限逻辑）只读它 */
   readonly activeRuns: ReadonlySet<string>;
@@ -190,7 +207,8 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     formatText?: (text: string) => string,
     skipReason?: string,
     signal = deps.signal,
-    steering?: TaskControl['steering']
+    steering?: TaskControl['steering'],
+    transfer?: Transfer
   ): Promise<AgentTurnResult> => {
     const messageId = randomUUID();
     // 内部阶段（如 dispatch 的 route）只服务于编排决策：不建气泡、不落库。
@@ -202,14 +220,14 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     const crossReadOnly = phase === 'cross-plan' || phase === 'cross-review' ||
       !!(coordination && (isolatedReview || registry.canEnforce(agentId, 'plan')));
     const assistant = deps.assistant?.agentId === agentId ? deps.assistant : undefined;
-    const clabTools = Boolean(assistant && !isolatedReview && !coordination && assistantClabToolsAvailable(agentId));
+    const clabTools = Boolean(assistant && !isolatedReview && !coordination && !phase.startsWith('research-') && assistantClabToolsAvailable(agentId));
     // 旧会话可能存着已下线的模型名（如 `claude-sonnet-4`）。Tencent SDK 的
     // 失效名在这里回退 `undefined`，不传 `--model`，交给 SDK 自己的默认。
     const pinnedModel = assistant?.model ?? deps.pinnedModels?.[agentId];
     const resolvedModel = resolveStoredModelForAgent(agentId, pinnedModel || deps.model || session.model || undefined);
     const pinnedProblem = pinnedModel && resolvedModel !== pinnedModel ? `指定模型 ${pinnedModel} 当前不可用` : undefined;
     const visible = !internal && !deps.researchTrial;
-    const blockedReason = skipReason || pinnedProblem || (peer && !crossReadOnly ? '成员无法保证只读协作' : undefined);
+    let blockedReason = skipReason || pinnedProblem || (peer && !crossReadOnly ? '成员无法保证只读协作' : undefined);
 
     /**
      * 每一棒一个独立的 run（E1）。
@@ -218,9 +236,10 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
      * 所以块序列必须按 run 隔离。`messageId` 就是气泡 id：前端靠 run_start
      * 把它和 runId 绑定，后续所有 block_* 事件只带 runId。
      */
-    const runId = randomUUID();
+    const runId = transfer?.runId ?? randomUUID();
     const promptSuggestion = visible ? deps.promptSuggestions?.start(runId, messageId, agentId, phase, resolvedModel) : undefined;
-    const agentSessionId = isolatedReview || peer ? runId : assistant?.sessionId ?? session.id;
+    const independentResearch = phase === 'research-independent';
+    const agentSessionId = isolatedReview || peer || independentResearch ? runId : assistant?.sessionId ?? session.id;
     const memberPermission = isolatedReview || crossReadOnly ? 'plan' as const : deps.permissionMode || 'default';
     const projector = new RunProjector({
       runId,
@@ -284,32 +303,65 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     const knowledgeRequest = visible && !isolatedReview && !blockedReason ? deps.knowledgeRequest : null;
     const snapshot = deps.memberHistory?.();
     const worktree = deps.cwdFor?.(agentId);
+    // Formatting a public research response as evidence does not make it an isolated trial.
+    // Keep internal checks, explicitly independent reviews and separate worktrees fresh.
+    const researchMember = withResearchHistory(phase, deps.independentResearchReview) &&
+      snapshot && prompt.includes(snapshot.full);
     const ordinary = snapshot && !blockedReason && !assistant && !worktree && visible && !isolatedReview &&
-      !crossReadOnly && !formatText && !peer;
-    const memberProvider = ordinary ? registry.getProvider(agentId) : undefined;
+      !crossReadOnly && (!formatText || researchMember) && !peer;
+    const memberProvider = ordinary || transfer || snapshot ? registry.getProvider(agentId) : undefined;
     const requested = knowledgeRequest
       ? await (requestedContext ??= buildRequestedKnowledgeContext(session.id, knowledgeRequest))
       : null;
     const pinned = knowledgeRequest?.selected ? requested : null;
-    const allowBackground = !isolatedReview && !peer && !blockedReason;
+    const allowBackground = !isolatedReview && !peer && !independentResearch && !blockedReason;
     const required = allowBackground ? [
       assistant && `你是本群的 Clab 私人助理，显示名为 ${JSON.stringify(assistant.name)}。用户问你是谁时，用这个名字自我介绍。按本轮分工要求处理请求，保留群聊的权限与工作目录。`,
       clabTools && CLAB_TOOLS_PROMPT,
       session.group_memory && `【本群记忆】\n${session.group_memory}\n【本群记忆结束】\n按当前任务要求使用上述背景与约定。`,
       visible && !formatText && deps.cwd && FORMULA_REVIEW_PROMPT,
     ].filter(Boolean).join('\n\n') : '';
-    const fixed = ordinary ? prompt.replace(snapshot.full, () => snapshot.request) : prompt;
-    const allowance = agentHistoryBudget(agentId, resolvedModel, SUMMARY_TOKEN_BUDGET,
+    const withHistory = snapshot && !peer && !independentResearch && !blockedReason && prompt.includes(snapshot.full);
+    const historySearchTool = knowledgeRequest?.sources.includes('history') === true && isKbToolEnabled(agentId);
+    const definition = historySearchTool && findDef(agentId);
+    let lookup = false;
+    if (definition && transfer?.dispatchId && transfer.ids.length && agentSessionId === session.id && allowBackground &&
+        visible && !crossReadOnly && kbToolSupported(definition) && !explicitlyTextOnly(deps.triggerPrompt ?? '') &&
+        !readOptOutStore().sessions.includes(session.id)) {
+      // Only this live run may resolve its own upstream message references.
+      try {
+        lookup = !!db.default.prepare(`UPDATE agent_messages SET payload=json_set(payload,'$.lookup',1)
+          WHERE id=? AND session_id=? AND json_extract(payload,'$.runId')=?`)
+          .run(transfer.dispatchId, session.id, runId).changes;
+      } catch { /* No ledger, no live retrieval. Still provide the excerpts. */ }
+    }
+    const capacity = (fixed: string) => agentHistoryBudget(agentId, resolvedModel, SUMMARY_TOKEN_BUDGET,
       [fixed, required, pinned?.promptPrefix].filter(Boolean).join('\n\n'), undefined, undefined, memberProvider);
+    const withoutHistory = (text: string) => withHistory ? text.replace(snapshot.full, () => snapshot.request) : text;
+    // Shrink only the typed delivery block. Never parse user-supplied markup
+    // or shorten the new request, approval rules, or selected material.
+    let incoming;
+    if (transfer?.block && prompt.includes(transfer.block)) {
+      const base = withoutHistory(replaceDelivery(prompt, transfer.block, ''));
+      const budget = Math.floor(capacity(base) * (withHistory && snapshot.full !== snapshot.request ? .58 : .82));
+      const packed = transfer.pack(budget, undefined, lookup);
+      if (!packed.available) blockedReason ??= '模型可用上下文不足以接收前序交付，请缩短任务或更换模型。';
+      prompt = replaceDelivery(prompt, transfer.block, packed.block);
+      incoming = { ...packed, budget, lookup, pack: transfer.pack };
+    }
+    const fixed = withoutHistory(prompt);
+    const allowance = incoming ? Math.max(0, Math.min(capacity(fixed),
+      capacity(replaceDelivery(fixed, incoming.block, '')) - estimateTokens(incoming.block))) : capacity(fixed);
     const scheduled = scheduleContext({
       sessionId: session.id, cwd: deps.cwd ?? session.cwd, query: deps.triggerPrompt || fixed,
-      budget: allowance, fixed: session.group_memory ?? '', knowledge: pinned ? null : requested,
-      memory: allowBackground && visible && !deps.researchTrial && !crossReadOnly ? 'startup' : undefined,
-      history: !!ordinary,
+      budget: allowance, fixed: [session.group_memory, incoming?.block].filter(Boolean).join('\n'), knowledge: pinned ? null : requested,
+      memory: allowBackground && visible && !deps.remoteTask && !deps.researchTrial && !crossReadOnly ? 'startup' : undefined,
+      history: !!withHistory,
     });
     const kbInjection = pinned ?? scheduled.knowledge;
     const injectedPrefix = allowBackground ? [required, scheduled.memory?.promptPrefix, kbInjection?.promptPrefix]
       .filter(Boolean).join('\n\n') : '';
+    if (withHistory && !ordinary) prompt = prompt.replace(snapshot.full, () => snapshot.bounded(scheduled.historyBudget));
     const promptForAgent = injectedPrefix ? `${injectedPrefix}\n\n${prompt}` : prompt;
 
     // ── A244 闸门②：单棒空闲超时 ────────────────────────────────────
@@ -348,16 +400,39 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
     });
     const performance = observeTurnText();
     const allowedTools = deps.allowedTools ?? allowedToolsFor(deps.scenarioId || undefined, session.scenario_id);
+    let mediaContext='';
+    const ask=deps.triggerPrompt??'';
+    const members=visible && allowBackground && !isJimeng(agentId) && requestsAssets(ask)
+      ? db.getSession(session.id)?.agent_ids : null;
+    if(visible && allowBackground && !crossReadOnly && !assistant && !deps.remoteTask && !deps.researchTrial &&
+        members?.includes('"jimeng-') &&
+        !explicitlyTextOnly(ask) && (!allowedTools || allowedTools.includes('tools')) &&
+        registry.getProvider(agentId)?.descriptor.kind!=='http'){
+      try {
+        const request=ask.replace(/@(?:即梦画布|jimeng-canvas)/gi,'');
+        if(/画布/.test(request) && members.includes('"jimeng-canvas"')){
+          const canvas=registry.getProvider('jimeng-canvas');
+          const source=canvas instanceof JimengAdapter && await canvas.nativeAsset(session.id,request,signal);
+          mediaContext=source ? await assetContext([source],request,signal) : '当前即梦画布没有找到指定的素材，请勿凭空描述画面。';
+        } else {
+          mediaContext=await assetContext(conversationAssets(session.id),request,signal);
+        }
+      } catch { mediaContext='未能读取本群即梦素材。请说明无法查看，不要猜测画面。'; }
+    }
     const context: SendContext = {
       sessionId: agentSessionId,
       chatKind: 'group',
+      jimengInput: isJimeng(agentId) && visible && !peer && !isolatedReview ? deps.triggerPrompt : undefined,
+      jimengTranscript: isJimeng(agentId) && visible && !peer && !isolatedReview
+        ? snapshot?.bounded(1800).split('【本次请求】')[0] : undefined,
+      noProviderFallback: isJimeng(agentId),
       steering,
       promptSuggestion,
       resumeToken: null,
       textOnlyRequest: (phase === 'mention' || (ordinary && snapshot.full === prompt)) && !knowledgeRequest && !clabTools &&
         explicitlyTextOnly(deps.triggerPrompt ?? ''),
-      prompt: promptForAgent,
-      historySearchTool: knowledgeRequest?.sources.includes('history') === true && isKbToolEnabled(agentId),
+      prompt: mediaContext ? mediaContext+'\n\n'+promptForAgent : promptForAgent,
+      historySearchTool,
       clabTools,
       goodMotion: visible && !isolatedReview && requestsGoodMotion(deps.triggerPrompt ?? prompt),
       isolatedReview,
@@ -366,11 +441,14 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       model: resolvedModel,
       // A225：群聊隔离时每个成员各用各的检出；未命中回落共享目录
       cwd: worktree || deps.cwd || process.cwd(),
+      memoryCwd: deps.remoteTask || peer || independentResearch || phase === 'cross-review' ? false : undefined,
       reasoningEffort: assistant ? assistant.reasoningEffort : (deps.memberEfforts?.[agentId] ?? deps.reasoningEffort) || undefined,
       permissionMode: memberPermission,
       fileAccess: fileAccessFor(session.id),
       liveApproval: isolatedReview || crossReadOnly || deps.researchTrial ? undefined : deps.liveApproval,
-      liveWebSearch: phase === 'research-search' || phase === 'research-source-refresh' ||
+      liveWebSearch: phase === 'research-search' || phase === 'research-independent' || phase === 'research-source-refresh' ||
+        ((phase === 'research-plan' || phase === 'research-review') && !deps.researchTrial &&
+          !deps.independentResearchReview && (!allowedTools || allowedTools.includes('tools') || allowedTools.includes('search'))) ||
         (phase === 'work' && !!deps.lookupOnline && (!allowedTools || allowedTools.includes('tools') || allowedTools.includes('search'))),
       // 群聊/工作流同样受场景白名单约束：进了群不等于放开
       allowedTools,
@@ -383,8 +461,8 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       answerLanguage: internal ? 'auto' : undefined,
       signal,
     };
-    const saveMember = ordinary && beginMemberTurn(snapshot, agentId,
-      memberProvider?.descriptor.kind, context, injectedPrefix, memberProvider, scheduled.historyBudget);
+    const saveMember = !blockedReason && ordinary && beginMemberTurn(snapshot, agentId,
+      memberProvider?.descriptor.kind, context, injectedPrefix, memberProvider, scheduled.historyBudget, incoming);
     let memberToken: string | undefined;
     const stream = !blockedReason && registry.stream(agentId, context);
 
@@ -578,7 +656,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
 
   // 对外暴露的 runAgent：过并发信号量（A244 闸门①）。排队中的棒不计入
   // activeRuns——它还没开始跑，断线宽限与「停止」都不需要看见它。
-  const runAgent: TurnRunner['runAgent'] = async (agentId, prompt, phase, round, formatText, control) => {
+  const runAgent: TurnRunner['runAgent'] = async (agentId, prompt, phase, round, formatText, control, transfer) => {
     const signal = control ? AbortSignal.any([deps.signal,control.signal]) : deps.signal;
     const slot = await teamScheduler.acquire({ session: session.id, agent: agentId, signal,
       maxConcurrent, reduceConcurrency: budget && (() => budget.pressure), deadline: deps.deadline });
@@ -596,7 +674,7 @@ export function createTurnRunner(deps: TurnRunnerDeps): TurnRunner {
       if (admission && 'error' in admission) return { text: '', status: 'aborted', error: admission.error, skipped: true };
       let result: AgentTurnResult | undefined;
       try {
-        result = await runAgentImpl(agentId, prompt, phase, round, formatText, undefined, signal, control?.steering);
+        result = await runAgentImpl(agentId, prompt, phase, round, formatText, undefined, signal, control?.steering, transfer);
         return result;
       } finally {
         admission?.settle(result ?? {});

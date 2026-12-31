@@ -1,8 +1,8 @@
 import type { Express, Response } from 'express';
 import { validate as isUuid } from 'uuid';
-import { ASSISTANT_SESSION_ID } from '../shared/assistant-session.js';
+import { ASSISTANT_SESSION_ID, isAssistantChat } from '../shared/assistant-session.js';
 import type { ChatFollowup, FollowupPause, FollowupSnapshot, QueuedGroupOptions } from '../shared/chat-followups.js';
-import { parseOrchestrationMode, usesGroupModelDefaults } from '../shared/orchestration.js';
+import { isOrdinaryGroupMode, parseOrchestrationMode } from '../shared/orchestration.js';
 import { extractMentioned } from '../shared/group-addressing.js';
 import { CHAT_ATTACHMENT_ONLY_PROMPT, splitChatAttachmentPaths } from '../shared/pasted-image.js';
 import { registry } from './agents/registry.js';
@@ -26,7 +26,7 @@ interface Row extends ChatFollowup {
 
 function ordinaryGroup(session: DbSession) {
   const mode = parseOrchestrationMode(session.orchestration ?? 'dispatch');
-  return session.kind === 'group' && !!mode && usesGroupModelDefaults(mode);
+  return session.kind === 'group' && !!mode && isOrdinaryGroupMode(mode);
 }
 
 function members(session: DbSession): string[] {
@@ -50,7 +50,7 @@ function scope(session: DbSession) {
     session.orchestration, session.agent_ids, session.group_reply_owner, session.group_auto_review,
     session.model, session.reasoning_effort, groupModelSettings(session.id, members(session)), activeBlueprint(session.id)]);
   const direct = [session.agent_id, session.cwd, session.permission_mode || 'default', session.model];
-  return JSON.stringify(session.id === ASSISTANT_SESSION_ID ? [...direct, currentPolicy()] : direct);
+  return JSON.stringify(isAssistantChat(session.id) ? [...direct, currentPolicy()] : direct);
 }
 
 function eligible(session: DbSession | undefined): session is DbSession {
@@ -59,7 +59,7 @@ function eligible(session: DbSession | undefined): session is DbSession {
 }
 
 function addressedToMember(sessionId: string, message: string) {
-  return sessionId === ASSISTANT_SESSION_ID && !!addressedMember(splitChatAttachmentPaths(message)?.text ?? message);
+  return isAssistantChat(sessionId) && !!addressedMember(splitChatAttachmentPaths(message)?.text ?? message);
 }
 
 // A group has multiple runs. Keep the round's framing here and replay each member
@@ -228,7 +228,7 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
     const { sessionId } = req.params;
     // Queued messages are delivered by the local host. Never turn remote
     // input into a desktop personalization command.
-    if (sessionId === ASSISTANT_SESSION_ID && res.locals.device) return res.sendStatus(403);
+    if (isAssistantChat(sessionId) && res.locals.device) return res.sendStatus(403);
     const session = getSession(sessionId);
     if (!eligible(session)) return res.status(409).json({ error: '该会话暂时无法使用待发送队列' });
     const { action, id, message, version } = req.body ?? {};
@@ -285,12 +285,12 @@ export function registerChatFollowups(app: Express, server: () => TurnServer) {
   return {
     openDirect(session: DbSession, runId: string, userId: string) {
       const live = { runId, userId, steering: {} as ActiveSteering, accepted: [] as string[],
-        controllerScope: session.id === ASSISTANT_SESSION_ID ? scope(session) : undefined };
+        controllerScope: isAssistantChat(session.id) ? scope(session) : undefined };
       direct.set(session.id, live);
       return live;
     },
-    controllerTurn(runId: string) {
-      const live = direct.get(ASSISTANT_SESSION_ID);
+    controllerTurn(runId: string, controller: string = ASSISTANT_SESSION_ID) {
+      const live = direct.get(controller);
       return live?.runId === runId ? live : undefined;
     },
     async closeDirect(sessionId: string, runId: string) {

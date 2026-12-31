@@ -7,11 +7,17 @@ export type MediaAction = MediaKind | 'retrieve';
 // Protocols tested with the built-in integrations. This says nothing about
 // whether a particular account has credits or has enabled the required tools.
 export const nativeMedia = {
+  'jimeng-canvas': ['image', 'video'],
+  'jimeng-drama': ['image', 'video'],
   workbuddy: ['image', 'video'],
   qoder: ['image', 'video'],
   codex: ['image'],
   antigravity: ['image'],
 } as const;
+
+export function isJimeng(id: string): id is 'jimeng-canvas' | 'jimeng-drama' {
+  return id === 'jimeng-canvas' || id === 'jimeng-drama';
+}
 
 export function supportsNativeMedia(agent: string, kind: MediaKind) {
   if (!Object.prototype.hasOwnProperty.call(nativeMedia, agent)) return false;
@@ -53,7 +59,7 @@ export function mediaProblem(cmd: MediaCommand, agentId: string, options?: {
   if (options?.directOnly) return 'media.directOnly';
   if (cmd.action === 'cogview' && cmd.attached) return 'media.textOnly';
   if (cmd.action === 'retrieve') {
-    if (agentId !== 'qoder' || cmd.attached || !validVideoId(cmd.prompt)) return 'media.invalidTask';
+    if (cmd.attached || (isJimeng(agentId) ? !!cmd.prompt : agentId !== 'qoder' || !validVideoId(cmd.prompt))) return 'media.invalidTask';
   } else if (!cmd.prompt) return 'media.missingPrompt';
   else if (cmd.action !== 'cogview' && !supportsNativeMedia(agentId, cmd.action)) return 'media.unverified';
   if (cmd.action !== 'cogview' && options?.externalModel) return 'media.external';

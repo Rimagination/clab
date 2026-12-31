@@ -1,7 +1,7 @@
 /**
  * A99 文件核对的浏览器验证。
  *
- *   [1] 改过文件的消息下面出现「文件核对」条，默认是**未核对**
+ *   [1] 核对入口只在消息操作栏显示
  *   [2] 默认不读盘（没展开就不发请求）—— 一个会话几十条消息时这很关键
  *   [3] 展开后自动核对一次，列出每个文件的结论
  *   [4] 三种结论的文案分得开（已核对 / 对不上 / 无法判定）
@@ -51,10 +51,11 @@ const SESSIONS = [
 ];
 
 const now = Date.now();
+const answer = '更新了设置页，新增的代码保存在 [new.ts](D:/work/demo/app/src/new.ts)。\n\n[SettingsPage.tsx](D:/work/demo/app/src/components/SettingsPage.tsx)';
 const MESSAGES = [
   { id: 'm1', session_id: 's1', role: 'user', content: '改一下这三个文件', created_at: new Date(now - 6e4).toISOString() },
   {
-    id: 'm2', session_id: 's1', role: 'assistant', content: '改好了。', model: 'claude-sonnet-4-5',
+    id: 'm2', session_id: 's1', role: 'assistant', content: answer, model: 'claude-sonnet-4-5',
     author_agent_id: 'workbuddy', created_at: new Date(now).toISOString(),
     blocks: [
       {
@@ -72,7 +73,8 @@ const MESSAGES = [
         input: { file_path: `${CWD}/src/gone.ts`, content: 'export const z = 1;' },
         output: 'written', startedAt: now - 4600, endedAt: now - 4400,
       },
-      { id: 'b4', type: 'text', text: '改好了。', state: 'done' },
+      { id: 'b4', type: 'text', text: answer, state: 'done' },
+      { id: 'b5', type: 'error', message: '网络连接中断' },
     ],
   },
 ];
@@ -157,7 +159,10 @@ await ctx.route('**/api/**', async route => {
   if (/\/api\/models/.test(url)) return json({ models: MODELS });
   // A97 的验证条也在这一页，得给它喂一份最小可用的探测结果
   if (url.includes('/api/verify/commands')) return json({ cwd: CWD, projectTypes: ['node'], commands: [], notes: [] });
-  if (url.includes('/api/verify/results')) return json({ verifications: [] });
+  if (url.includes('/api/verify/results')) return json({ verifications: [{
+    id: 'check1', session_id: 's1', message_id: 'm2', command_id: 'node:test:test',
+    command: 'npm test', status: 'pass', label: '单元测试', duration_ms: 312, output: 'ok',
+  }] });
   if (/\/api\/sessions\/[^/]+$/.test(url)) {
     const id = url.split('/api/sessions/')[1].split('?')[0];
     return json({
@@ -172,19 +177,26 @@ await ctx.route('**/api/**', async route => {
 await page.goto(base + '/chat/s1', { waitUntil: 'networkidle' });
 await page.waitForTimeout(1200);
 
-console.log('\n[1] 合并行存在，默认收起且明确写「文件未核对」');
-const auditBar = page.locator('[data-round-audit-bar]').first();
-ok((await page.locator('[data-round-audit]').count()) === 1, '改过文件的消息下面出现「本轮核对」行');
-ok((await auditBar.count()) === 1, '合并行有可点击的条');
-ok((await auditBar.getAttribute('aria-expanded')) === 'false', '默认收起（aria-expanded=false）');
-const auditMeta = ((await page.locator('[data-round-audit-meta]').first().textContent()) ?? '').trim();
-ok(auditMeta.includes('文件未核对'), '合并行写明「文件未核对」（显式状态，不靠留白）', auditMeta);
-/* D1 改口径：
-   原期望：页面一打开就能看到 `[data-file-evidence]` 这个独立的「文件核对」条
-   新期望：它收在「本轮核对」合并行里，展开前不渲染
-   依据：两条并列的状态行（0 验证 / 未核对）各自都是「没有结论的结论」，
-         合并成一行后默认收起，信息在展开后一点没少（下面 [3][4][5] 全部照旧）。 */
-ok((await page.locator('[data-file-evidence]').count()) === 0, '合并行收起时核对面板不渲染');
+console.log('\n[1] 核对与恢复提醒都在回复操作栏里');
+const reply = page.locator('#msg-m2');
+const actions = reply.locator('.tc-actions-assistant');
+const auditBar = actions.locator('[data-round-audit]');
+await reply.locator('[data-skip-failure]').click();
+await actions.locator('[data-skipped-failure]').waitFor();
+await page.mouse.move(0, 0);
+await page.waitForFunction(() => getComputedStyle(document.querySelector('#msg-m2 .tc-actions-assistant')).opacity === '0');
+ok(await auditBar.count() === 1, '验证记录与文件核对共用一个图标');
+ok(await reply.locator('[data-chat-failure], .tc-verify-bar, [data-file-evidence]').count() === 0,
+  '关闭错误提示后没有常驻状态行');
+ok(!/已跳过这轮|本轮验证记录|本轮核对/.test(await reply.innerText()), '不显示旧状态文案');
+ok(await reply.getByText('更新了设置页', { exact: false }).count() > 0, '保留已有正文');
+ok(await reply.locator('[data-answer-document-card]').count() === 2, '保留两张交付文件卡');
+const before = await reply.boundingBox();
+await reply.screenshot({ path: join(OUT, 'a99-reply.png'), animations: 'disabled', scale: 'css' });
+await reply.hover();
+await auditBar.waitFor();
+await reply.screenshot({ path: join(OUT, 'a99-reply-hover.png'), animations: 'disabled', scale: 'css' });
+ok((await reply.boundingBox()).height === before.height, '操作栏显隐不改变消息高度');
 
 console.log('\n[2] 没展开就不读盘');
 ok(evidenceCalls === 0, '默认不请求 /api/files/evidence', `${evidenceCalls} 次`);
@@ -193,8 +205,16 @@ console.log('\n[3] 展开后自动核对');
 await auditBar.click();
 await page.waitForTimeout(400);
 const panel = page.locator('[data-file-evidence]').first();
-ok((await panel.count()) === 1, '展开合并行后核对面板出现');
-ok(evidenceCalls === 0, '展开合并行只是露出入口，仍不读盘', `${evidenceCalls} 次`);
+ok((await panel.count()) === 1, '点击操作栏图标即可打开核对窗口');
+const checks = page.locator('[data-verify-status] .tc-verify-bar');
+const fonts = await page.locator('[data-round-audit-body] .tc-verify-bar').evaluateAll(bars =>
+  bars.map(bar => getComputedStyle(bar).font));
+ok(fonts.length === 2 && fonts[0] === fonts[1], '两项检查使用相同字体和字号');
+ok(await page.locator('[data-review-verdict]').count() === 0, '窗口内不重复展示验证结论');
+await checks.click();
+ok(await page.locator('[data-review-verdict]').count() === 1, '展开验证记录可以查看版本信息');
+await checks.click();
+ok(evidenceCalls === 0, '只打开窗口时不读盘', `${evidenceCalls} 次`);
 ok((await panel.getAttribute('data-file-evidence')) === 'idle', '面板初始状态是 idle', await panel.getAttribute('data-file-evidence'));
 await panel.locator('.tc-verify-bar').click();
 await page.waitForTimeout(600);
@@ -230,9 +250,6 @@ ok(headColor !== 'rgb(0, 0, 0)', '告警文字有独立颜色（不是默认黑�
 const alarm = await panel.locator('.tc-verify-note.is-error').count();
 ok(alarm >= 1, '正文里有告警句', String(alarm));
 
-// D1：核对结果要回写到合并行 —— 收起后仍然能看到「文件有对不上」
-const auditMeta2 = ((await page.locator('[data-round-audit-meta]').first().textContent()) ?? '').trim();
-ok(auditMeta2.includes('文件有对不上'), '合并行的第三个字段同步成「文件有对不上」', auditMeta2);
 
 console.log('\n[6] 与验证条并存');
 const verifyBars = await page.locator('[data-verify-status]').count();
@@ -244,6 +261,16 @@ await page.waitForTimeout(500);
 ok(evidenceCalls === 2, '手动重新核对会再读一次盘', `${evidenceCalls} 次`);
 
 await page.screenshot({ path: join(OUT, 'a99-file-evidence.png'), fullPage: false });
+
+await page.keyboard.press('Escape');
+await page.locator('[data-turn-review-dialog]').waitFor({ state: 'hidden' });
+ok(await page.locator('.tc-verify-bar, [data-file-evidence]').count() === 0, '关闭后核对结果不占聊天空间');
+await page.setViewportSize({ width: 390, height: 780 });
+await reply.hover();
+ok(await actions.evaluate(el => el.scrollWidth <= el.clientWidth + 1), '窄屏下检查与恢复按钮仍能放进原操作栏');
+await actions.locator('[data-skipped-failure]').click();
+await reply.locator('[data-chat-failure]').waitFor();
+ok(await actions.locator('[data-skipped-failure]').count() === 0, '可从回复操作栏恢复错误提示');
 
 console.log('\n[7] 控制台');
 ok(errors.length === 0, '无控制台错误', errors.slice(0, 3).join(' | '));
