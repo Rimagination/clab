@@ -98,6 +98,7 @@ import { matchesConversationProject } from '../shared/conversation-agent';
 import { SettingsPage } from './components/SettingsPage';
 import { setSessionTitleResolver } from './permissions/permissionStore';
 import { bootPref, getAgentDefaultModels, pushPrefs } from './prefs';
+import { useNewChatAgent } from './newChatAgent';
 import {
   clearPendingWorkspaceRequest,
   hasInAppBrowser,
@@ -1693,7 +1694,8 @@ function AppContent() {
   const firstTask = useMemo(() => isFirstTask(sessions), [sessions]);
   const firstAgent = useMemo(() => firstTask ? firstTaskAgent(registry.agents) : undefined, [firstTask, registry.agents]);
   const draftAgents = registry.agents.filter(agent => agentEntryAction(agent) === 'chat');
-  const defaultDraftAgent = firstAgent?.id ?? draftAgents.find(agent => agent.diagnostic?.source === 'runtime' &&
+  const newChatAgent = useNewChatAgent();
+  const defaultDraftAgent = draftAgents.find(agent => agent.id === newChatAgent)?.id ?? firstAgent?.id ?? draftAgents.find(agent => agent.diagnostic?.source === 'runtime' &&
     agent.diagnostic.class === 'ok')?.id ?? draftAgents.find(agent => agent.status.availability === 'ready')?.id ?? draftAgents[0]?.id;
 
   const handleNewTask = () => handleStartChatWith(defaultDraftAgent ?? '', true);

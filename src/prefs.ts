@@ -68,6 +68,8 @@ export interface Prefs {
   pureModeAgents?: Record<string, boolean>;
   /** 名片设置的逐 Agent 新会话默认模型 */
   agentDefaultModels?: Record<string, string>;
+  /** 新会话默认 Agent。缺键时自动选择 */
+  newChatAgent?: string;
   favoriteExtensions?: string[];
 }
 

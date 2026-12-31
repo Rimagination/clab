@@ -117,6 +117,8 @@ export interface Prefs {
   pureModeAgents?: Record<string, boolean>;
   /** 名片设置的逐 Agent 新会话默认模型（只影响 Clab 新开会话，不改写 CLI 自身配置）。 */
   agentDefaultModels?: Record<string, string>;
+  /** 新会话与看板任务默认使用的 Agent；缺键时自动选择。 */
+  newChatAgent?: string;
   favoriteExtensions?: string[];
 }
 
@@ -180,6 +182,12 @@ function qoderModelOverridesOf(value: unknown): Record<string, boolean> | undefi
 function extensionFavorites(value: unknown): string[] | undefined {
   if (Array.isArray(value) && value.length <= 2000 && value.every(key =>
     typeof key === 'string' && key.length <= 512 && /^(plugin|skill|mcp):.+$/.test(key))) return [...new Set(value)];
+}
+
+function agentIdOf(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const id = value.trim();
+  return id && id.length <= 100 && !/[\u0000-\u001f]/.test(id) ? id : undefined;
 }
 
 function agentDefaultModelsOf(value: unknown): Record<string, string> | undefined {
@@ -256,6 +264,8 @@ export function normalizePrefs(input: unknown): Prefs {
   if (pureModeAgents) out.pureModeAgents = pureModeAgents;
   const agentDefaultModels = agentDefaultModelsOf(o.agentDefaultModels);
   if (agentDefaultModels) out.agentDefaultModels = agentDefaultModels;
+  const newChatAgent = agentIdOf(o.newChatAgent);
+  if (newChatAgent) out.newChatAgent = newChatAgent;
   const favorites = extensionFavorites(o.favoriteExtensions);
   if (favorites) out.favoriteExtensions = favorites;
   const g = o.glow as Record<string, unknown> | undefined;
@@ -358,6 +368,12 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
         const map = agentDefaultModelsOf(v);
         if (!map) return { ok: false, error: 'agentDefaultModels 必须是 agentId 到模型名的映射（模型名非空且 ≤200 字）' };
         patch.agentDefaultModels = map;
+        break;
+      }
+      case 'newChatAgent': {
+        const id = v === null ? null : agentIdOf(v);
+        if (id === undefined) return { ok: false, error: 'newChatAgent 必须是非空的 Agent ID（≤100 字）' };
+        patch.newChatAgent = id;
         break;
       }
       case 'pureModeAgents': {

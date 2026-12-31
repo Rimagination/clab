@@ -20,8 +20,11 @@ const { registry } = await import('../server/agents/registry.ts');
 const originalGet = registry.get.bind(registry);
 const codex = originalGet('codex');
 const agent = { ...codex, diagnostic: undefined, status: { ...codex.status, installed: true, availability: 'needs-auth' } };
-registry.list = () => [agent];
-registry.get = id => id === agent.id ? agent : originalGet(id);
+const claude = { ...originalGet('claude'), diagnostic: undefined };
+claude.status = { ...claude.status, installed: true, availability: 'ready' };
+const roster = [agent];
+registry.list = () => roster;
+registry.get = id => roster.find(a => a.id === id) ?? originalGet(id);
 registry.prewarm = registry.ensureProbedInBackground = () => {};
 registry.needsProbe = () => false;
 const calls = [];
@@ -42,7 +45,7 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/api/agents*', async route => {
     if (new URL(route.request().url()).pathname !== '/api/agents') return route.continue();
-    await route.fulfill({ json: { agents: [agent] } });
+    await route.fulfill({ json: { agents: roster } });
   });
   const first = page.locator('[data-first-task]:visible');
   const textarea = page.locator('t-chat-sender textarea');
@@ -100,8 +103,56 @@ try {
   await page.goto(origin);
   await page.locator('[data-conversation-item]').nth(1).waitFor();
   assert.equal(await first.count(), 0);
-  assert.deepEqual(errors, []);
   console.log('PASS ready Codex is offered in both layouts and hidden after chat. Fixture elapsed ms:', ms);
+
+  // Codex precedes Claude in the registry, so automatic selection picks Codex.
+  roster.push(claude);
+  const chip = page.locator('[data-draft-agent]');
+  const newChat = async expected => {
+    await page.goto(origin);
+    await page.locator('[data-conversation-add]').click();
+    await page.locator('[data-conversation-add-menu] button').first().click();
+    await chip.filter({ hasText: expected }).waitFor();
+  };
+  const choose = async (label, id) => {
+    await page.goto(origin + '/contacts');
+    const saved = page.waitForResponse(r => r.url().endsWith('/api/preferences') && r.request().method() === 'PATCH');
+    await page.locator('[data-agent-row="' + id + '"]').click({ button: 'right' });
+    await page.getByRole('menuitem', { name: label }).click();
+    assert.equal((await saved).status(), 200);
+  };
+  const post = async (path, data) => {
+    const response = await page.request.post(origin + path, { data });
+    assert.ok(response.ok(), path + ' ' + response.status());
+    return response.json();
+  };
+  const cwd = join(process.env.CLAB_DATA_DIR, 'project');
+  await mkdir(cwd);
+  const { project } = await post('/api/projects', { cwd, name: 'Default agent' });
+  const { task } = await post('/api/projects/' + project.id + '/tasks', { title: 'Default agent task' });
+  const boardAgent = async expected => {
+    await page.goto(origin);
+    await page.locator('[data-conversation-add]').click();
+    await page.locator('[data-open-task-board]').click();
+    const panel = page.locator('[data-task-board]:visible').first();
+    await panel.locator('[data-task-row="' + task.id + '"]').click();
+    await panel.getByRole('combobox', { name: '执行 Agent' }).filter({ hasText: expected }).waitFor();
+  };
+  await newChat(/Codex/);
+  await boardAgent(/Codex/);
+  await choose(/^(设为新会话默认|Use for new chats)$/, 'claude');
+  await page.locator('[data-agent-row="claude"]').filter({ hasText: /新会话默认|New chat default/ }).waitFor();
+  await newChat(/Claude/);
+  await boardAgent(/Claude/);
+  console.log('PASS chosen default is used by new chats and the task board after reload');
+  claude.status.availability = 'needs-auth';
+  await newChat(/Codex/);
+  await choose(/^(取消新会话默认|Stop using for new chats)$/, 'claude');
+  claude.status.availability = 'ready';
+  await newChat(/Codex/);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(errors, []);
+  console.log('PASS unavailable or cleared default falls back to automatic selection');
 } finally {
   await browser.close();
   server.closeAllConnections();
