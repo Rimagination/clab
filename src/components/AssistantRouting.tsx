@@ -19,7 +19,7 @@ import './assistant-routing.css';
 const path = '/api/assistant/routing';
 const english = { plan:'Read only', default:'Default', acceptEdits:'Auto edit', bypassPermissions:'Full access' };
 const reasons: Record<string,string> = { chat:'对话',code:'编程',write:'写作',image:'图像',tools:'工具',search:'搜索',
-  control:'协作',unknown:'额度未知',delegate:'委派',fixed:'主控',review:'复盘',planning:'规划' };
+  control:'协作',unknown:'额度未知',delegate:'委派',preferred:'默认成员',fixed:'主控',review:'复盘',planning:'规划' };
 
 export function AssistantRouting({ recovery = false }: { recovery?: boolean }) {
   const en = useTranslation().locale === 'en';
@@ -99,7 +99,7 @@ function RoutingDialog({ label, en, close }: { label: string; en: boolean; close
       agents.push(agent.id);
       if (!draft.allowApi && agent.apiRoute) apiGrants[agent.id] = agent.apiRoute;
     }
-    patch({ agents, apiGrants });
+    patch({ agents, apiGrants, preferred: agents.includes(draft.preferred ?? '') ? draft.preferred : undefined });
   }
 
   function toggle(key: 'auto' | 'delegate' | 'allowUnknown' | 'allowApi', text: string, hint: string) {
@@ -118,6 +118,7 @@ function RoutingDialog({ label, en, close }: { label: string; en: boolean; close
     .sort((a,b) => Number(b.id === view.fixed) - Number(a.id === view.fixed) || Number(b.ready) - Number(a.ready));
   const selected = (a: AssistantRouteMember) => !!draft && draft.agents.includes(a.id) && memberApiAllowed(draft, a);
   const reviewer = en ? 'Private reviewer' : '独立复盘通道';
+  const preferred = en ? 'Default agent for tasks' : '默认派发成员';
   const reserve = en ? 'Reserve (%)' : '保留额度 (%)';
 
   return <FeatureDialog title={label} width={792} height={654} anchor="data-assistant-routing"
@@ -191,6 +192,18 @@ function RoutingDialog({ label, en, close }: { label: string; en: boolean; close
           : '追问由主控接收，独立任务按能力和额度分派，也可用 @ 指定成员。')}
         {toggle('delegate', en ? 'Allow delegation' : '允许委派', en ? 'Let the assistant send tasks to other selected agents.'
           : '允许助理把任务交给其他已选成员。')}
+        <div className="routing-rule">
+          <div className="font-medium mb-1.5">{preferred}</div>
+          <EnumSelect size="compact" label={preferred} value={draft.preferred ?? ''} align="start"
+            disabled={!!busy || !draft.auto || !draft.delegate} triggerAttrs={{ 'data-routing-preferred': '' }}
+            options={[{ value: '', label: en ? 'By ability and quota' : '按能力和额度选择' },
+              ...arranged.filter(a => draft.agents.includes(a.id)).map(a => ({ value: a.id, label: a.name }))]}
+            onChange={id => patch({ preferred: id || undefined })} />
+          <p>{!draft.auto || !draft.delegate
+            ? (en ? 'Turn on auto-assign and delegation to use this.' : '开启自动分派和允许委派后可用。')
+            : (en ? 'Takes independent tasks first, using its own default model. Others step in if it is unavailable.'
+              : '独立任务优先交给该成员，模型沿用其名片中的默认模型。不可用时改选其他已选成员。')}</p>
+        </div>
         {toggle('allowApi', en ? 'Allow APIs by default' : '统一允许使用 API', en ? 'Covers the controller and selected agents. When off, grant API access individually.'
           : '开启后，主控和已选成员均可使用直连和共享 API。关闭时可单独授权。')}
         <h3>{en ? 'Provider quota' : '服务商额度'}</h3>

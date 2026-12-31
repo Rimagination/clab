@@ -492,6 +492,18 @@ try {
     assert.equal(await routing.locator('[data-route-agent] input[type="number"]').count(),0);
     await routing.getByText('剩余额度',{exact:true}).waitFor();
     await routing.getByText('今日调用',{exact:true}).waitFor();
+    const preferred=routing.getByRole('combobox',{name:'默认派发成员'});
+    const choosePreferred=async label=>{
+      await preferred.click();
+      await routing.getByRole('option',{name:label}).click();
+      await routing.getByText('保存设置').click();
+      await routing.getByText('已保存，下次调用生效').waitFor();
+    };
+    await choosePreferred('Codex');
+    assert.equal((await request('/api/assistant/routing')).policy.preferred,'codex');
+    if (process.env.CLAB_ROUTING_PREVIEW) await routing.screenshot({path:'output/playwright/routing-preferred.png'});
+    await choosePreferred('按能力和额度选择');
+    assert.equal((await request('/api/assistant/routing')).policy.preferred,undefined);
     await routing.getByLabel('保留额度 (%)').fill('12');
     await routing.getByText(/主控为 Codex，当前为完全访问/).waitFor();
     await routing.getByText(/今日共调用 \d+ 次/).waitFor();

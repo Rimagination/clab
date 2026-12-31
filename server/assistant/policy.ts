@@ -33,11 +33,14 @@ export function validatePolicy(value: AssistantPolicy, rows: AssistantRouteMembe
   const {auto,delegate,allowApi,allowUnknown,reserve,reviewAgent} = value;
   const agents = [...new Set(value.agents)];
   if (auto && !agents.length) throw new Error('请至少选择一位可参与自动选择的成员。');
+  const preferred = value.preferred || undefined;
+  if (preferred !== undefined && !agents.includes(preferred)) throw new Error('默认派发成员需要先勾选授权。');
   const grants = value.apiGrants === undefined ? {} : value.apiGrants;
   if (!grants || typeof grants !== 'object' || Array.isArray(grants) ||
       Object.entries(grants).some(([id,route]) => !agents.includes(id) || typeof route !== 'string' ||
         route !== members.get(id)?.apiRoute)) throw new Error('成员的 API 连接已变更，请重新打开并核对授权。');
   return {auto,agents,delegate,allowApi,allowUnknown,reserve,reviewAgent,
+    ...(preferred && { preferred }),
     ...(Object.keys(grants).length && { apiGrants: grants })};
 }
 

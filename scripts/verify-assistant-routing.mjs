@@ -161,6 +161,26 @@ try {
   assert.equal((await repeat('新一轮')).status,200);
   finishNext();
   await request(settings,policy);
+  // The user's default wins over quota, including when it is the controller's own agent.
+  await request(settings,{...policy,agents:['codex'],preferred:'qoder'},400);
+  updateSession(owner,{permission_mode:'default'});
+  assert.equal((await createTask('auto',owner,200,'修复代码')).agent_id,'codex','without a default, ranking is unchanged');
+  assert.equal((await request(settings,{...policy,preferred:'workbuddy'})).policy.preferred,'workbuddy');
+  assert.equal((await createTask('auto',owner,200,'修复代码')).agent_id,'workbuddy');
+  await turn('修复这个 bug','default','workbuddy');
+  await turn('你好','default','opencode');
+  await turn('@codex 检查这段代码','default','codex');
+  await request(settings,{...policy,preferred:'opencode'});
+  const own=await createTask('auto',owner,200,'修复代码');
+  assert.equal(own.agent_id,'opencode','the controller may use a fresh session of its own agent');
+  assert.notEqual(own.id,owner);
+  assert.notEqual((await createTask('auto',own.id,200,'修复代码')).agent_id,'opencode','a member cannot loop back');
+  amounts.opencode=5;
+  assert.equal((await createTask('auto',owner,200,'修复代码')).agent_id,'codex','an exhausted default falls back');
+  amounts.opencode=65;
+  updateSession(owner,{permission_mode:'bypassPermissions'});
+  assert.equal('preferred' in (await request(settings,policy)).policy,false);
+  console.log('PASS default member first, controller own agent, fallback, mentions and loop guard');
   console.log('PASS delegation cycles blocked, concurrent duplicates stopped, separate tasks and later turns unaffected');
   await request('/api/chat',{sessionId:child.id,backgroundTurn:true,message:'重新执行',permissionMode:'plan'});
   assert.equal(calls.at(-1).permissionMode,'bypassPermissions');
