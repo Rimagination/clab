@@ -134,7 +134,9 @@ export function rankMembers(p: AssistantPolicy, rows: Member[], fixed: string,
     const matches = needs.filter(has);
     // Plain conversation stays with the controller. The user's default only takes tasks.
     const preferred = row.id===p.preferred && (delegated || needs.length>0);
-    const score = (preferred ? 10000 : 0) + matches.length * 150 + (row.remaining ?? -5) + (fixed===row.id ? (needs.length ? 12 : 150) : 0);
+    // Staying with the controller only helps its own conversation. A delegated task starts fresh.
+    const home = fixed===row.id && !delegated ? (needs.length ? 12 : 150) : 0;
+    const score = (preferred ? 10000 : 0) + matches.length * 150 + (row.remaining ?? -5) + home;
     const reason = [...preferred ? ['preferred'] : [],...matches.length ? matches : ['chat'],permission,row.remaining === null ? 'unknown' : row.remaining+'%'].join(' ');
     return [{agent:row.id,permission,score,reason}];
   }).sort((a,b)=>b.score-a.score || a.agent.localeCompare(b.agent));
@@ -169,23 +171,11 @@ export async function routeAssistant(text:string, sessionMode:string, required?:
     return {policy,permission,fixed,choice:undefined,denied:'当前上下文需要留在原会话，无法转给指定成员'};
   required=required ?? addressed;
   if (!required && !callerSession && needsConversation(text)) required=fixed;
-  // A new session ID must not let an automatic delegation return to an ancestor agent.
-  const excluded=new Set<string>();
-  if (callerSession) {
-    for (const id of delegationChain(callerSession)) {
-      const agent=getSession(id)?.agent_id;
-      if (agent) excluded.add(agent);
-    }
-    // The controller may hand work to a fresh session of its own agent when the user chose it as
-    // the default. Only this first hop is allowed, so deeper members still cannot loop back.
-    if (callerSession===owner && policy.preferred) excluded.delete(policy.preferred);
-    if (required ? excluded.has(required) : policy.agents.every(id=>excluded.has(id)))
-      return {policy,permission,fixed,choice:undefined,denied:'已停止自动分派，避免把任务派回当前成员或上级。请汇报已有进展。'};
-  }
-  const ids=policy.agents.filter(id=>!excluded.has(id) && (!required||id===required));
+  // Runaway chains are stopped by the level limit where the session is created, not by agent.
+  const ids=policy.agents.filter(id=>!required||id===required);
   if (ids.length && registry.needsProbe(ids)) await registry.ensureProbed(ids,2200);
   await refresh(ids);
-  const rows=members().filter(a=>!excluded.has(a.id));
+  const rows=members();
   const choice=rankMembers(policy,rows,fixed,text,permission,required,!!callerSession);
   if (required && !choice) {
     const row=rows.find(a=>a.id===required);

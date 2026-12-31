@@ -101,7 +101,7 @@ const TOOLS = [
       '在 Clab 中新建一个一对一会话。如果提供 message，会在后台向该会话发送首条消息并开始执行，' +
       '本工具不会等待回答完成；需要发起别的对话或把任务派给其他 Agent 时使用。' +
       '派发后用返回的 session.id 调 session_result 收回结果并向用户汇报。' +
-      '不能创建群聊，也不能指定权限档或提权。',
+      '不能创建群聊，也不能指定权限档或提权。助理往下最多派 3 层，超出时不会新建会话。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
