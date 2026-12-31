@@ -1265,7 +1265,7 @@ function honestEmptySummary(catalogSrc: string): boolean {
      （见 agentAcceptsModel），所以这里写的是「为什么枚举不出来」，
      不是「为什么界面上什么都没有」。 */
   const NO_ENUMERATION: Record<string, string> = {
-    claude: 'claude 无枚举命令；且本机 native binary 缺失，CLI 直接报错 ⇒ 走手动填',
+    claude: 'claude 无枚举命令；清单来自启动握手的 models，读不到时走手动填',
     antigravity: '模型由官方 ACP session/new 的 configOptions 发现，不走静态目录',
     kimicli: 'kimi 只有 -m，无枚举命令；默认模型从 ~/.kimi-code/config.toml 只读（2026-11-15 实测）',
     hermes: 'hermes 没有 cli 通道（走 ACP），无法传 --model',

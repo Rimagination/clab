@@ -86,7 +86,8 @@ import { resolveVendorComponentBinary } from '../vendorComponents.js';
 import { locateClaudeSdk, refreshClaudeSdkRoot, CLAUDE_SDK_INSTALL_HINT } from '../claudeSdkLocator.js';
 import { alternateWindowsProgramDirs, findAgentExecutable, findClaudeDesktop, findExecutable, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget, resolveLaunchTarget, runCapture } from '../probe.js';
 import { CliAdapter } from './cli.js';
-import { CLAUDE_STDIO_APPROVAL_ARGS, claudeStdioMode } from './claude-control.js';
+import { CLAUDE_DEFAULT_MODEL, CLAUDE_STDIO_APPROVAL_ARGS, claudeModels, claudeStdioMode, initializeReply } from './claude-control.js';
+import type { ModelOption } from '../modelCatalog.js';
 import { claudeProfileEnv, effectiveClaudeCredential } from '../claudeCredentials.js';
 import { claudeMessageReceipt } from '../provider-receipt.js';
 import { providerForTurn } from '../../shared-providers.js';
@@ -286,6 +287,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
   private localStatus: AgentStatus | null | undefined;
   private localProbe?: Promise<AgentStatus | null>;
   private localIssue?: AgentStatus;
+  /** 本机 Claude Code 握手时上报的模型 */
+  private models: ModelOption[] = [];
   private status: AgentStatus | null = null;
   private active = new Map<string, { abort: () => void }>();
   private replies = new PendingReplies<PermissionDecision>();
@@ -300,6 +303,18 @@ export class ClaudeSdkAdapter implements AgentProvider {
   constructor(def: AgentDefinition) {
     this.descriptor = def.descriptor;
     this.localCli = def.cli?.bidi ? new CliAdapter(def) : undefined;
+  }
+
+  /** 网关只认自己的模型名，本机账号的清单对它没有意义，交给用户手动填写。 */
+  async listModels(refresh = false): Promise<ModelOption[]> {
+    if (claudeProfileEnv(process.env).ANTHROPIC_BASE_URL?.trim()) return [];
+    return await this.resolveLocalCli(refresh) ? this.models : [];
+  }
+
+  /** 只有读到清单时才有「默认」这一项 */
+  get defaultModel(): string | undefined {
+    return this.models.some(model => model.modelId === CLAUDE_DEFAULT_MODEL) &&
+      !claudeProfileEnv(process.env).ANTHROPIC_BASE_URL?.trim() ? CLAUDE_DEFAULT_MODEL : undefined;
   }
 
   private resolveLocalCli(refresh = false): Promise<AgentStatus | null> {
@@ -341,14 +356,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
       this.localIssue.message = '已找到 Claude Code，本次连接检查超时。请稍后重新检测。';
     }
     // A valid protocol reply proves compatibility even on a slow --version probe.
-    if (!status.installed || status.availability === 'unsupported' ||
-        !handshake.stdout.split(/\r?\n/).some(line => {
-          try {
-            const event = JSON.parse(line);
-            return event.type === 'control_response' && event.response?.request_id === requestId &&
-              event.response?.subtype === 'success';
-          } catch { return false; }
-        })) return null;
+    const reply = initializeReply(handshake.stdout, requestId);
+    if (!status.installed || status.availability === 'unsupported' || !reply) return null;
+    this.models = claudeModels(reply);
     let loggedIn: boolean | undefined;
     try {
       const result = JSON.parse(auth.stdout);
@@ -447,7 +457,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
     const shared = providerForTurn('claude', ctx.sharedProviderFallbackId, ctx.model);
     const profile = effectiveClaudeCredential(shared);
     if (shared && ctx.promptSuggestion) ctx.promptSuggestion.shared = shared;
-    const model = profile.shared ? profile.model : ctx.model || profile.model;
+    const chosen = ctx.model === CLAUDE_DEFAULT_MODEL ? undefined : ctx.model;
+    const model = profile.shared ? profile.model : chosen || profile.model;
     const applyProfile = (env: NodeJS.ProcessEnv) => claudeProfileEnv(env, model, profile);
     const configured = applyProfile(process.env);
     let host: string | undefined;
