@@ -194,7 +194,9 @@ npm run verify:package # 打包产物逐字节核对
 
 ## 贡献者
 
-感谢 [@bluelwk](https://github.com/bluelwk) 改进会话滚动，补充文件权限和模型列表的测试，并为深度研究的成员检测、新会话默认助手和助理派发带来改进。
+- [@MeiChern](https://github.com/MeiChern)  适配 Apple Silicon Mac 的原生窗口、终端环境和安装包，增加 macOS 自动化测试。 [#1](https://github.com/Rimagination/clab/pull/1)
+- [@liujiayuGIS](https://github.com/liujiayuGIS)  完善 Mac 运行依赖和打包流程，验证从 DMG 启动、终端交互和会话恢复。 [#2](https://github.com/Rimagination/clab/pull/2)
+- [@bluelwk](https://github.com/bluelwk)  改进会话滚动、文件权限、模型发现、深度研究的成员检测、默认助手选择和任务派发。 [#5](https://github.com/Rimagination/clab/pull/5) [#6](https://github.com/Rimagination/clab/pull/6) [#7](https://github.com/Rimagination/clab/pull/7) [#8](https://github.com/Rimagination/clab/pull/8)
 
 ## 致谢
 

@@ -160,7 +160,9 @@ Open the permissions section in Settings to review custom rules, persistent gran
 
 ## Contributors
 
-Thanks to [@bluelwk](https://github.com/bluelwk) for improving chat scrolling, testing file permissions and model discovery, and contributing to research readiness checks, default agent selection and assistant delegation.
+- [@MeiChern](https://github.com/MeiChern)  Added native windows, shell discovery, packaging and automated tests for Apple Silicon Macs. [#1](https://github.com/Rimagination/clab/pull/1)
+- [@liujiayuGIS](https://github.com/liujiayuGIS)  Improved Mac runtime dependencies and packaging, and tested launching from a DMG, terminal interaction and session recovery. [#2](https://github.com/Rimagination/clab/pull/2)
+- [@bluelwk](https://github.com/bluelwk)  Improved scrolling, file permissions, model discovery, research readiness checks, default agent selection and assistant delegation. [#5](https://github.com/Rimagination/clab/pull/5) [#6](https://github.com/Rimagination/clab/pull/6) [#7](https://github.com/Rimagination/clab/pull/7) [#8](https://github.com/Rimagination/clab/pull/8)
 
 ## Acknowledgments
 
