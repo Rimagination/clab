@@ -14,6 +14,8 @@ import {
   X,
   MessagesSquare,
   MessageSquarePlus,
+  Pin,
+  PinOff,
 } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
 import { runtimeBusy, runtimeSetup } from '../../shared/agent-runtime';
@@ -32,6 +34,7 @@ import { AddAcpAgentDialog } from './AddAcpAgentDialog';
 import { LoginTerminalDialog } from './LoginTerminalDialog';
 import { EmptyState } from './EmptyState';
 import { useAgentRemarks, setAgentRemark } from '../agentRemarks';
+import { setNewChatAgent, useNewChatAgent } from '../newChatAgent';
 import {
   SEARCH_PILL_CLASS,
   SEARCH_ROW_CLASS,
@@ -629,6 +632,7 @@ function ContactRow({
     ok => { if (ok) void onProbeOne?.(agent.id); }, agent.id === 'workbuddy');
   const [checking, setChecking] = useState(false);
   const statusId = useId();
+  const isNewChatDefault = useNewChatAgent() === agent.id;
   const remark = remarks[agent.id] ?? '';
   const displayName = remark || contactName(agent);
   const view = agentStatusViewOf(agent);
@@ -736,7 +740,7 @@ function ContactRow({
               {displayName}
             </span>
             <span id={statusId} className="block text-caption [overflow-wrap:anywhere]" style={{ color: view.color }} data-agent-status={view.key}>
-              {statusLabel}{runtime?.update ? '（有更新）' : ''}
+              {statusLabel}{runtime?.update ? '（有更新）' : ''}{isNewChatDefault ? `（${t('contacts.newChatDefault')}）` : ''}
             </span>
           </span>
         </button>
@@ -792,6 +796,15 @@ function ContactRow({
                   label: t('contacts.newChatFull'),
                   icon: <MessageSquarePlus size={14} />,
                   onSelect: onStartChat,
+                }]
+              : []),
+            // 已设为默认的条目即使暂时不可用，也要能取消
+            ...(canChat || isNewChatDefault
+              ? [{
+                  key: 'new-chat-default',
+                  label: t(isNewChatDefault ? 'contacts.unsetNewChatDefault' : 'contacts.setNewChatDefault'),
+                  icon: isNewChatDefault ? <PinOff size={14} /> : <Pin size={14} />,
+                  onSelect: () => setNewChatAgent(isNewChatDefault ? null : agent.id),
                 }]
               : []),
             // 自定义条目才有声明可编辑（ACP 本地/Registry 条目只提供移除）；

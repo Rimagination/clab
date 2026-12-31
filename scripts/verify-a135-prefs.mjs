@@ -223,6 +223,7 @@ try {
       glow: { enabled: true, size: 520, brightness: 120 },
       defaultModel: 'glm-4.6',
       agentDefaultModels: { workbuddy: 'wb-pref-model' },
+      newChatAgent: 'claude',
       favoriteExtensions: ['plugin:easyrag', 'skill:alpha', 'skill:alpha'],
     };
     const r = await fetch(`${base}/api/preferences`, {
@@ -257,6 +258,7 @@ try {
     ok(after.theme === 'dark' && after.sidebarWidth === 380, '★ 主题与栏宽也还在');
     ok(after.glow?.enabled === true && after.glow?.size === 520, '★ 光斑设置还在');
     ok(after.agentDefaultModels?.workbuddy === 'wb-pref-model', '★ 逐 Agent 默认模型重启后仍在（不是 localStorage）');
+    ok(after.newChatAgent === 'claude', '★ 新会话默认 Agent 重启后仍在');
     ok(after.favoriteExtensions?.join(',') === 'plugin:easyrag,skill:alpha', '扩展收藏去重并保留到下次启动');
     const mergeRes = await fetch(`${base}/api/preferences`, {
       method: 'PATCH',
@@ -299,6 +301,8 @@ try {
       [{ agentDefaultModels: { workbuddy: '' } }, 'agentDefaultModels 模型空串'],
       [{ agentDefaultModels: { workbuddy: 123 } }, 'agentDefaultModels 值非字符串'],
       [{ agentDefaultModels: [] }, 'agentDefaultModels 数组'],
+      [{ newChatAgent: ' ' }, 'newChatAgent 空白'],
+      [{ newChatAgent: 1 }, 'newChatAgent 非字符串'],
     ];
     for (const [body, label] of bad) {
       const r = await fetch(`${base}/api/preferences`, {

@@ -5,6 +5,7 @@ import { mobileTaskLabel } from '../../shared/mobile-review';
 import { api } from '../api';
 import { hasNativeDialogs, pickDirectory } from '../workspace';
 import { useMediaQuery } from '../hooks/useMediaQuery';
+import { useNewChatAgent } from '../newChatAgent';
 import { CompactButton } from './CompactButton';
 import { EnumSelect } from './EnumSelect';
 import { FeatureDialog } from './FeatureDialog';
@@ -215,7 +216,8 @@ function TaskDetail({ task, project, busy, agents, revision, onOpen, operate, on
   const { id, state, runId } = task;
   const path = `/api/tasks/${id}`;
   const action = `${path}/runs/${runId}`;
-  const chosen = agents.find(a => a.id === (agent || task.agentId)) ?? agents[0];
+  const preferred = useNewChatAgent();
+  const chosen = agents.find(a => a.id === (agent || task.agentId)) ?? agents.find(a => a.id === preferred) ?? agents[0];
   const current = runs[0]?.id === runId && runs[0].status === state ? runs[0] : undefined;
   const shown = runs.find(r => r.id === version) ?? current;
   const latest = shown === current;
