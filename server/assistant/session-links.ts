@@ -16,6 +16,8 @@ import { ASSISTANT_SESSION_ID } from '../../shared/assistant-session.js';
 
 const MAX_LINKS = 2000;
 const MAX_DEPTH = 32;
+/** How many levels of new tasks may be created below the assistant. */
+export const MAX_DELEGATION_DEPTH = 3;
 
 let links: Map<string, string> | null = null;
 // 发消息也会建立上下级关系，但不能据此接管原有会话。只给明确委派的任务授予
@@ -125,6 +127,15 @@ export function childTasksOfRun(parent: string, runId: string): string[] {
 
 export function parentOf(sessionId: string): string | undefined {
   return ensureLoaded().get(sessionId);
+}
+
+/** Levels between a session and the assistant. 0 is the assistant, undefined means it is not below it. */
+export function delegationDepth(sessionId: string): number | undefined {
+  let cursor: string | undefined = sessionId;
+  for (let depth = 0; cursor && depth <= MAX_DEPTH; depth++) {
+    if (cursor === ASSISTANT_SESSION_ID) return depth;
+    cursor = parentOf(cursor);
+  }
 }
 
 export function rootTask(sessionId: string): string | undefined {

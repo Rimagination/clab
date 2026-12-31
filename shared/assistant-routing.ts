@@ -9,6 +9,10 @@ export interface AssistantPolicy {
   auto: boolean;
   agents: string[];
   delegate: boolean;
+  /** Receives independent tasks first. Falls back to ranking when it cannot take one. */
+  preferred?: string;
+  /** Wake the controller to check finished assignments. Missing means on. */
+  autoReview?: boolean;
   allowApi: boolean;
   /** Explicit member grants, scoped to the connection in use when selected. */
   apiGrants?: Record<string, string>;

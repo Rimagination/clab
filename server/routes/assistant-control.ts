@@ -28,6 +28,7 @@ import { projectIdForCwd } from '../project-ownership.js';
 import { isSessionWorkActive, runHub } from '../run-hub.js';
 import { registerAssistantTaskRoutes } from '../assistant/task-tree.js';
 import { collectedDelegation, trackDelegation } from '../assistant/personal.js';
+import { noteCollected } from '../assistant/auto-review.js';
 import { deliverConversationTurn } from '../conversation-turn.js';
 import { AUTO_SESSION_TITLE } from '../../shared/session-title.js';
 import { errorTextOfBlocks, textOfBlocks, type Block } from '../../shared/blocks.js';
@@ -42,7 +43,7 @@ import {
   verifyAssistantControlToken,
   verifyCallerToken,
 } from '../assistant-control.js';
-import { relatedSessionIds, setDelegationLink } from '../assistant/session-links.js';
+import { delegationDepth, MAX_DELEGATION_DEPTH, relatedSessionIds, setDelegationLink } from '../assistant/session-links.js';
 import { assistantScope, delegationMode, permitMember, refreshAllowance, routeAssistant } from '../assistant/routing.js';
 import { currentPolicy } from '../assistant/policy.js';
 import {
@@ -338,10 +339,12 @@ export function registerAssistantControlRoutes(app: Express): void {
       }
 
       const result = snapshot();
+      const reviewed = caller.isAdmin && !result.running && !!result.lastRunStatus && !result.pendingQuestions.length;
       if (caller.isAdmin && !result.running && result.lastRunStatus === 'finished' &&
           result.reply?.afterLastUser && typeof result.reply.id === 'string' && !result.pendingQuestions.length) {
         collectedDelegation(sessionId, result.reply.id);
       }
+      if (reviewed) noteCollected(sessionId);
       res.json(result);
     } catch (error) {
       console.error('[AssistantControl] 读取会话结果失败:', error);
@@ -365,6 +368,9 @@ export function registerAssistantControlRoutes(app: Express): void {
       return res.status(400).json({ error: 'cwd 必须是字符串' });
     }
     const callerId=callerOf(res).sessionId;
+    if ((delegationDepth(callerId) ?? 0) >= MAX_DELEGATION_DEPTH) {
+      return res.status(409).json({error:`助理往下最多派 ${MAX_DELEGATION_DEPTH} 层，当前会话已在第 ${MAX_DELEGATION_DEPTH} 层，未新建会话。请自己完成这项任务，或把需要分出去的部分汇报给上级。`});
+    }
     const policy=assistantScope(callerId) ? currentPolicy() : undefined;
     const level=delegationMode(callerId);
     const ownerRun=runHub.activeRuns().find(run=>run.sessionId===callerId);
@@ -372,7 +378,7 @@ export function registerAssistantControlRoutes(app: Express): void {
     if (level) {
       if (automatic) {
         const route=await routeAssistant(String(body.message ?? body.title ?? ''),level,undefined,callerId);
-        if (!route?.choice) return res.status(409).json({error:route?.denied ?? '没有其他符合条件的已授权成员，已停止自动分派。请汇报已有进展。'});
+        if (!route?.choice) return res.status(409).json({error:route?.denied ?? '没有符合条件的已授权成员，已停止自动分派。请汇报已有进展。'});
         agentId=route.choice.agent;
       }
       await refreshAllowance(agentId);
@@ -444,7 +450,7 @@ export function registerAssistantControlRoutes(app: Express): void {
         onAccepted: () => {
           accepted = true;
           settle(true);
-          if (callerId === ASSISTANT_SESSION_ID && ownerRun) trackDelegation(session.id);
+          if (callerId === ASSISTANT_SESSION_ID && ownerRun) trackDelegation(session.id, ownerRun.runId);
         },
       }).then(outcome => {
         if (outcome.error) {

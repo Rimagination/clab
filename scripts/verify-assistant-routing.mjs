@@ -107,6 +107,7 @@ async function submitTask(agentId,parent,title,message) {
     body:JSON.stringify({agentId,title,message,permissionMode:'bypassPermissions'})});
   return {status:r.status,result:await r.json()};
 }
+const countSessions=()=>db.prepare('SELECT count(*) n FROM sessions').get().n;
 async function createTask(agentId,parent,expected=200,title='测试分派') {
   const {status,result}=await submitTask(agentId,parent,title);
   assert.equal(status,expected,result.error);
@@ -136,13 +137,24 @@ try {
   const grandchild=await createTask('workbuddy',child.id);
   assert.equal(grandchild.permission_mode,'bypassPermissions','new delegations follow the composer');
   await request(settings,{...policy,agents:['opencode','codex','workbuddy']});
+  // Levels, not agents, limit a chain. A member may use its own agent or its controller's again.
   const branch=await createTask('auto',child.id);
-  assert.equal(branch.agent_id,'workbuddy','automatic routing must skip both the caller and its controller');
-  const tasksBeforeLoop=assistantTaskIds(), usageBeforeLoop=assistantUsage();
-  assert.match(await createTask('auto',branch.id,409),/派回/);
-  assert.match(await createTask('auto',child.id,409,'@opencode 继续分派'),/派回/);
+  assert.equal(branch.agent_id,'codex','automatic routing ranks the caller and its controller like anyone else');
+  assert.equal((await createTask('auto',child.id,200,'@opencode 核对结论')).agent_id,'opencode');
+  const third=await createTask('auto',branch.id);
+  assert.equal(third.agent_id,'codex','the third level is still allowed');
+  const tasksBeforeLoop=assistantTaskIds(), usageBeforeLoop=assistantUsage(), sessionsBeforeLoop=countSessions();
+  for (const target of ['auto','workbuddy']) assert.match(await createTask(target,third.id,409),/最多派 3 层.*未新建会话/);
   assert.deepEqual(assistantTaskIds(),tasksBeforeLoop);
   assert.deepEqual(assistantUsage(),usageBeforeLoop);
+  assert.equal(countSessions(),sessionsBeforeLoop,'a refused delegation leaves no session behind');
+  // The limit covers new tasks only. Members at the last level still talk to their caller.
+  const peer=await fetch(base+CLAB_CONTROL_BASE_PATH+'/sessions/'+branch.id+'/messages',{method:'POST',
+    headers:{...headers,[CLAB_CALLER_SESSION_HEADER]:third.id,[CLAB_CONTROL_TOKEN_HEADER]:deriveCallerToken(third.id)},
+    body:JSON.stringify({message:'第三层汇报进展'})});
+  assert.equal(peer.status,200,await peer.text());
+  for (let i=0; i<100 && !calls.some(c=>c.sessionId===branch.id && c.prompt.includes('第三层汇报进展')); i++) await new Promise(r=>setTimeout(r,50));
+  assert.ok(calls.some(c=>c.sessionId===branch.id && c.prompt.includes('第三层汇报进展')),'messages are not limited by level');
   const beginRun=()=>{
     const runId=randomUUID();
     runHub.create(runId,'bypassPermissions');
@@ -155,13 +167,37 @@ try {
   assert.deepEqual(concurrent.map(r=>r.status).sort(),[200,409]);
   assert.match(concurrent.find(r=>r.status===409).result.error,/已自动分派相同任务/);
   assert.equal(assistantTaskIds().length,tasksBeforeLoop.length+1);
-  assert.equal((await createTask('auto',child.id,200,'独立任务')).agent_id,'workbuddy');
+  assert.equal((await createTask('auto',child.id,200,'独立任务')).agent_id,'codex');
   finish();
   const finishNext=beginRun();
   assert.equal((await repeat('新一轮')).status,200);
   finishNext();
   await request(settings,policy);
-  console.log('PASS delegation cycles blocked, concurrent duplicates stopped, separate tasks and later turns unaffected');
+  // The user's default wins over quota, including when it is the controller's own agent.
+  await request(settings,{...policy,agents:['codex'],preferred:'qoder'},400);
+  updateSession(owner,{permission_mode:'default'});
+  assert.equal((await createTask('auto',owner,200,'修复代码')).agent_id,'codex','without a default, ranking is unchanged');
+  assert.equal((await request(settings,{...policy,preferred:'workbuddy'})).policy.preferred,'workbuddy');
+  assert.equal((await createTask('auto',owner,200,'修复代码')).agent_id,'workbuddy');
+  await turn('修复这个 bug','default','workbuddy');
+  await turn('你好','default','opencode');
+  await turn('@codex 检查这段代码','default','codex');
+  await request(settings,{...policy,preferred:'opencode'});
+  const own=await createTask('auto',owner,200,'修复代码');
+  assert.equal(own.agent_id,'opencode','the controller may use a fresh session of its own agent');
+  assert.notEqual(own.id,owner);
+  assert.equal((await createTask('auto',own.id,200,'修复代码')).agent_id,'opencode','the default also applies one level down');
+  amounts.opencode=5;
+  assert.equal((await createTask('auto',owner,200,'修复代码')).agent_id,'codex','an exhausted default falls back');
+  amounts.opencode=99;
+  await request(settings,policy);
+  assert.equal((await createTask('auto',owner,200,'整理一份说明')).agent_id,'opencode','without a default the controller agent competes on quota');
+  amounts.opencode=65;
+  assert.equal((await createTask('auto',owner,200,'随便聊聊')).agent_id,'codex','a delegated task has no reason to prefer the controller');
+  updateSession(owner,{permission_mode:'bypassPermissions'});
+  assert.equal('preferred' in (await request(settings,policy)).policy,false);
+  console.log('PASS default member first, controller own agent, fallback and mentions');
+  console.log('PASS three-level limit, same-agent delegation, concurrent duplicates stopped, separate tasks and later turns unaffected');
   await request('/api/chat',{sessionId:child.id,backgroundTurn:true,message:'重新执行',permissionMode:'plan'});
   assert.equal(calls.at(-1).permissionMode,'bypassPermissions');
   assert.equal(getSession(child.id).permission_mode,'bypassPermissions');

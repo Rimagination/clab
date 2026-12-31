@@ -30,14 +30,19 @@ export function validatePolicy(value: AssistantPolicy, rows: AssistantRouteMembe
       [value.auto,value.delegate,value.allowApi,value.allowUnknown].some(v => typeof v !== 'boolean') ||
       !Number.isInteger(value.reserve) || value.reserve < 0 || value.reserve > 100 ||
       !members.get(value.reviewAgent)?.isolated) throw new Error('请检查成员、复盘通道和保留额度。');
+  if (value.autoReview !== undefined && typeof value.autoReview !== 'boolean') throw new Error('请检查自动验收设置。');
   const {auto,delegate,allowApi,allowUnknown,reserve,reviewAgent} = value;
   const agents = [...new Set(value.agents)];
   if (auto && !agents.length) throw new Error('请至少选择一位可参与自动选择的成员。');
+  const preferred = value.preferred || undefined;
+  if (preferred !== undefined && !agents.includes(preferred)) throw new Error('默认派发成员需要先勾选授权。');
   const grants = value.apiGrants === undefined ? {} : value.apiGrants;
   if (!grants || typeof grants !== 'object' || Array.isArray(grants) ||
       Object.entries(grants).some(([id,route]) => !agents.includes(id) || typeof route !== 'string' ||
         route !== members.get(id)?.apiRoute)) throw new Error('成员的 API 连接已变更，请重新打开并核对授权。');
   return {auto,agents,delegate,allowApi,allowUnknown,reserve,reviewAgent,
+    ...(preferred && { preferred }),
+    ...(value.autoReview === false && { autoReview: false }),
     ...(Object.keys(grants).length && { apiGrants: grants })};
 }
 
