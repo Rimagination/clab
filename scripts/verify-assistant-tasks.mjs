@@ -509,7 +509,8 @@ try {
     assert.equal(await review.isChecked(),true);
     await routing.getByText(/每次验收都会使用主控额度/).waitFor();
     if (process.env.CLAB_ROUTING_PREVIEW) {
-      await review.scrollIntoViewIfNeeded();
+      await page.locator('.t-message').first().waitFor({state:'hidden'});
+      await review.evaluate(el=>el.scrollIntoView({block:'center'}));
       await page.screenshot({path:'output/playwright/auto-review-narrow.png'});
       await page.setViewportSize({width:1260,height:800});
       await review.scrollIntoViewIfNeeded();
