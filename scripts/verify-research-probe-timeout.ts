@@ -51,5 +51,79 @@ check('版本不明的 Antigravity 不因检测超时获得只读能力',
 check('明确不支持只读的成员继续被能力门禁拒绝',
   !permissionSupportFor('cursor', 'latest').enforced.includes('plan'));
 
+// Cold start through the real route: no status has been probed yet, so the version is unknown.
+// Only the probe itself and the model call are replaced.
+process.env.CLAB_AUTO_REFLECT = '0';
+process.env.CLAB_LOCAL_TOKEN = 'research-cold-start';
+const { once } = await import('node:events');
+const { app } = await import('../server/index.js');
+const db = await import('../server/db.js');
+const { registry } = await import('../server/agents/registry.js');
+const inner = registry as unknown as {
+  statuses: Map<string, Record<string, unknown>>; probedAt: Map<string, number>;
+  probeOne: (id: string) => Promise<unknown>; prewarm: () => void; probeAll: () => Promise<unknown>;
+};
+inner.prewarm = () => {};
+inner.probeAll = async () => [];
+type Probe = { version?: string; hang?: boolean };
+let probes: Record<string, Probe> = {};
+let probed: string[] = [];
+inner.probeOne = async id => {
+  probed.push(id);
+  const result = probes[id] ?? {};
+  if (result.hang) return new Promise(() => {});
+  await new Promise(resolve => setTimeout(resolve, 60));
+  inner.statuses.set(id, { availability: 'ready', installed: true, version: result.version, probedAt: new Date().toISOString() });
+  inner.probedAt.set(id, Date.now());
+};
+let streamed: { id: string; mode?: string }[] = [];
+registry.stream = async function* (id: string, ctx: { prompt: string; permissionMode?: string }) {
+  streamed.push({ id, mode: ctx.permissionMode });
+  const content = ctx.prompt.includes('<report-data>') ? '{"issues":[]}'
+    : ctx.prompt.includes('只输出 JSON {"assessment"') ? '{"assessment":"已核对。","followUp":"","reason":""}'
+    : ctx.prompt.includes('依据下列带编号的原文摘录写一份') ? '【报告正文】\n站点数据可用 [[S1]]。'
+    : JSON.stringify({ sources: [{ url: 'https://example.org/' + id, title: 'fixture', excerpt: 'Daily measurements.', finding: 'Available.', locator: 'Table 1' }] });
+  yield { type: 'text', content };
+  yield { type: 'done' };
+} as unknown as typeof registry.stream;
+const server = app.listen(0, '127.0.0.1');
+await once(server, 'listening');
+const address = server.address() as { port: number };
+async function research(name: string, next: Record<string, Probe>) {
+  inner.statuses.clear();
+  inner.probedAt.clear();
+  probes = next; probed = []; streamed = [];
+  const now = new Date().toISOString();
+  db.createSession({ id: name, title: name, agent_id: null, model: '', sdk_session_id: null, kind: 'group',
+    agent_ids: '["antigravity","codex"]', orchestration: 'research', created_at: now, updated_at: now } as never);
+  const start = Date.now();
+  const response = await fetch(`http://127.0.0.1:${address.port}/api/group-chat`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-clab-token': process.env.CLAB_LOCAL_TOKEN! },
+    body: JSON.stringify({ sessionId: name, message: '研究站点气象观测在低温预警中的应用。',
+      agentIds: ['antigravity', 'codex'], orchestration: 'research' }),
+  });
+  const text = await response.text();
+  assert.equal(response.status, 200, text);
+  return { text, elapsed: Date.now() - start, agy: streamed.filter(call => call.id === 'antigravity') };
+}
+
+const cold = await research('cold', { codex: { version: '1.0.0' }, antigravity: { version: '1.6.6' } });
+check('刚启动、尚未检测过的 Antigravity 先检测', probed.includes('antigravity'));
+check('检测到支持只读的版本后参与研究，且全程只读',
+  cold.agy.length > 0 && cold.agy.every(call => call.mode === 'plan') && !/Antigravity[^"]*（/.test(cold.text));
+
+const old = await research('old', { codex: { version: '1.0.0' }, antigravity: { version: '1.5.18' } });
+check('检测后版本不支持只读的成员仍被跳过', probed.includes('antigravity') && !old.agy.length && /Antigravity[^"]*（无法保证只读）/.test(old.text));
+
+const unclear = await research('unclear', { codex: { version: '1.0.0' }, antigravity: {} });
+check('检测后版本仍不明确的成员仍被跳过', probed.includes('antigravity') && !unclear.agy.length && /Antigravity[^"]*（无法保证只读）/.test(unclear.text));
+
+const hung = await research('hung', { codex: { version: '1.0.0' }, antigravity: { hang: true } });
+check('检测卡住时按 8 秒上限结束，写明检测超时且不放行',
+  !hung.agy.length && hung.elapsed >= 7_500 && hung.elapsed < 12_000 && /Antigravity[^"]*（检测超时）/.test(hung.text));
+server.close();
+server.closeAllConnections();
+
 console.log(`PASS ${passed.length} research probe timeout checks`);
 for (const name of passed) console.log(`  ✓ ${name}`);
+process.exit(0);

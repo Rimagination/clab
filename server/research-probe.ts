@@ -14,6 +14,25 @@ export function ensureResearchMembersProbed(
   return ensureProbed(ids, RESEARCH_PROBE_BUDGET_MS);
 }
 
+/**
+ * Read-only support depends on the client version. A member that has never been probed, or whose
+ * version is still unknown, must be checked first instead of being ruled out. Whether it may join
+ * is decided again after the probe, by the same `canEnforce` gate as before.
+ */
+export function researchMembersToProbe(ids: string[], members: {
+  canEnforce(id: string, mode: 'plan'): boolean;
+  hasProbedResult(id: string): boolean;
+  get(id: string): { status: { version?: string } } | undefined;
+}): string[] {
+  return ids.filter(id => members.canEnforce(id, 'plan') || !members.hasProbedResult(id) || !members.get(id)?.status.version);
+}
+
+/** An unfinished check says nothing about read-only support, so do not claim it is missing. */
+export function researchSkipReason(canPlan: boolean, status: Parameters<typeof researchProbeSkipReason>[0] & { version?: string }): string {
+  const undecided = status.probeState === 'timeout' && !status.version;
+  return canPlan || undecided ? researchProbeSkipReason(status) : '无法保证只读';
+}
+
 export function researchProbeSkipReason(status: {
   availability?: AgentAvailability;
   probeState?: string;
