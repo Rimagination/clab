@@ -386,7 +386,9 @@ export function ChatPage({
     setShowJumpToLatest(true);
   }, []);
 
+  const wheelUpAt = useChatBottomPin(scrollContainerRef, stickToBottomRef);
   const lastScrollExtentRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
   const handleScrollFollow = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
@@ -394,18 +396,20 @@ export function ChatPage({
     const gap = scrollExtent - container.scrollTop;
     // 回复或输入框增高时，可滚动距离会增加，继续跟随最新消息。
     const grew = scrollExtent - lastScrollExtentRef.current > 8;
+    const movedUp = container.scrollTop < lastScrollTopRef.current - 0.5 && scrollExtent >= lastScrollExtentRef.current;
+    const movedDown = container.scrollTop > lastScrollTopRef.current + 0.5;
+    const wheelingUp = performance.now() - wheelUpAt.current < 250;
     lastScrollExtentRef.current = scrollExtent;
-    if (gap > SCROLL_UNSTICK_GAP && !grew) {
-      if (stickToBottomRef.current) {
-        stickToBottomRef.current = false;
-        setShowJumpToLatest(true);
-      }
-    } else if (gap <= SCROLL_RESTICK_GAP) {
+    lastScrollTopRef.current = container.scrollTop;
+    // 输出期间用户一上滑就停止跟随，不等超过阈值，否则下一次增高又会拉回底部。
+    if ((gap > SCROLL_UNSTICK_GAP && !grew) || movedUp || (wheelingUp && gap > 1)) {
+      leaveLatest();
+    } else if (!wheelingUp && (gap <= SCROLL_RESTICK_GAP || (movedDown && gap <= SCROLL_UNSTICK_GAP))) {
       stickToBottomRef.current = true;
       // 同一个值不重复提交，滚动事件每帧都在触发
       setShowJumpToLatest(prev => (prev ? false : prev));
     }
-  }, []);
+  }, [leaveLatest, wheelUpAt]);
 
   // 新对话页面状态
   /**
@@ -661,8 +665,6 @@ export function ChatPage({
      */
     if (stickToBottomRef.current) snapToBottom();
   }, [currentSession?.id, currentSession?.messages, currentSession?.switches, research.queue?.proposal?.id, location.key, messageAnchor, leaveLatest]);
-
-  useChatBottomPin(scrollContainerRef, stickToBottomRef);
 
   const sendEdited = (message: string, onAccepted?: () => void, replyTargets?: GroupReplyTarget[], confirmed = false) => {
     if (!currentSession || !editing || loading || agentSwitching || pausing || !messagesLoaded || messagesFailed) return;

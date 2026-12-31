@@ -7856,6 +7856,10 @@ details[open] > .tc-research-summary > svg { transform: rotate(90deg); }
 .tc-answer-table-scroll {
   max-height: 360px;
   overflow: auto;
+}
+
+/* 弹窗里的表格滚到头时，不带动后面的会话。 */
+.tc-answer-table-dialog .tc-answer-table-scroll {
   overscroll-behavior: contain;
 }
 
