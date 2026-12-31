@@ -158,6 +158,10 @@ Open the permissions section in Settings to review custom rules, persistent gran
 
 ![Clab settings showing permissions, approvals and notification channels](docs/screenshots/04-settings.png)
 
+## Contributors
+
+Thanks to [@bluelwk](https://github.com/bluelwk) for improving chat scrolling, testing file permissions and model discovery, and contributing to research readiness checks, default agent selection and assistant delegation.
+
 ## Acknowledgments
 
 Thanks to the teams and creators who shared their products, designs, and engineering work.

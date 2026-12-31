@@ -192,6 +192,10 @@ npm run verify:package # 打包产物逐字节核对
 
 ![Clab 权限与审批设置，展示自定义规则、持久授权和通知渠道](docs/screenshots/04-settings.png)
 
+## 贡献者
+
+感谢 [@bluelwk](https://github.com/bluelwk) 改进会话滚动，补充文件权限和模型列表的测试，并为深度研究的成员检测、新会话默认助手和助理派发带来改进。
+
 ## 致谢
 
 感谢以下团队和创作者分享他们的产品、设计与开发经验。
