@@ -67,6 +67,7 @@
     "verify:connect": "node --require=./scripts/lib/test-temp-root.cjs --import tsx scripts/verify-clab-connect.mjs",
     "verify:render": "node --require=./scripts/lib/test-temp-root.cjs scripts/render-check.mjs",
     "verify:orchestrator": "tsx --require=./scripts/lib/test-temp-root.cjs scripts/verify-orchestrator.ts && node --require=./scripts/lib/test-temp-root.cjs --import tsx scripts/verify-team-round.mjs && node --require=./scripts/lib/test-temp-root.cjs scripts/verify-team-memory.mjs && node --require=./scripts/lib/test-temp-root.cjs --import tsx scripts/verify-team-scheduler.mjs && node --require=./scripts/lib/test-temp-root.cjs --import tsx scripts/verify-team-budget.mjs && node --require=./scripts/lib/test-temp-root.cjs --import tsx scripts/verify-workflow-recovery.mjs",
+    "verify:research-probe-timeout": "tsx --require=./scripts/lib/test-temp-root.cjs scripts/verify-research-probe-timeout.ts",
     "verify:routing": "tsx --require=./scripts/lib/test-temp-root.cjs scripts/verify-agent-routing.ts",
     "verify:model-catalog": "tsx --require=./scripts/lib/test-temp-root.cjs scripts/verify-model-catalog.ts",
     "verify:model-route": "tsx --require=./scripts/lib/test-temp-root.cjs scripts/verify-model-route.ts",
