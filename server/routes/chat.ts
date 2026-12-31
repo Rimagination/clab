@@ -166,6 +166,7 @@ import { isGroupReviewMode, isGroupReviewPhase, parseOrchestrationMode } from '.
 import { isResearchGreeting } from '../../shared/research-queue.js';
 import { continuesGroupWork, groupAvailabilityTarget, isGroupAvailabilityQuestion, isGroupSmallTalk } from '../../shared/group-intent.js';
 import { groupReplyOwnerOf, usesGroupReplyOwner } from '../../shared/group-reply-owner.js';
+import { ensureResearchMembersProbed, researchMembersToProbe, researchSkipReason } from '../research-probe.js';
 import { WORKFLOW_TEMPLATE } from '../workflow.js';
 import { WorkflowRuns } from '../workflow-runs.js';
 import { localManagement as workflowLocalOnly } from '../local-access.js';
@@ -3930,7 +3931,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
     const consult = !resuming && auto && decision.uncertain && !backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER) && MAX_TURNS >= 4 && members.length > 1;
     const eligibleToProbe = isReview ? members.filter(id => registry.supportsIsolatedReview(id))
       : invitation ? [invitation.agentId] : directed ? directRecipients : directReply && ownerAgent && !consult && !decision.skill && !decision.followUp ? [ownerAgent]
-        : isResearch ? members.filter(id => registry.canEnforce(id, 'plan')) : executionMembers();
+        : isResearch ? researchMembersToProbe(members, registry) : executionMembers();
     const checking = !researchProgress?.experimentRequest && registry.needsProbe(eligibleToProbe);
     const prepareFiles = async () => {
       const start = Date.now();
@@ -3940,7 +3941,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
     const checkMembers = async () => {
       const start = Date.now();
       sse({ type: 'group_stage', stage: 'checking' });
-      await registry.ensureProbed(eligibleToProbe);
+      if (isResearch) await ensureResearchMembersProbed(eligibleToProbe, registry.ensureProbed.bind(registry));
+      else await registry.ensureProbed(eligibleToProbe);
       console.log('[GroupChat] probeMs=%d', Date.now() - start);
       if (!ac.signal.aborted) sse({ type: 'group_stage', stage: 'preparing' });
     };
@@ -4291,9 +4293,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
               return availability === 'ready' || (id === ownerAgent && availability === 'unknown');
             },
             unavailableLabel: isResearch ? id => {
-              const availability = registry.get(id)?.status.availability;
-              const reason = !registry.canEnforce(id, 'plan') ? '无法保证只读' : availability === 'needs-auth' ? '需重新登录'
-                : availability === 'not-installed' ? '未安装' : '未就绪';
+              const reason = researchSkipReason(registry.canEnforce(id, 'plan'), registry.get(id)?.status ?? {});
               return `${displayNameOf(id)}（${reason}）`;
             } : undefined,
           }
