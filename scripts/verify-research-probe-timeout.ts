@@ -46,8 +46,8 @@ check('需登录成员保留登录原因', researchProbeSkipReason({ availabilit
 check('未安装成员保留未安装原因', researchProbeSkipReason({ availability: 'not-installed' }) === '未安装');
 check('网络不可达显示探测给出的具体原因',
   researchProbeSkipReason({ availability: 'unreachable', statusDetail: '网络不通' }) === '网络不通');
-check('版本不明的 Antigravity 不因检测超时获得只读能力',
-  !permissionSupportFor('antigravity', undefined).enforced.includes('plan'));
+check('版本不明的 OpenCode 不因检测超时获得只读能力',
+  !permissionSupportFor('opencode', undefined).enforced.includes('plan'));
 check('明确不支持只读的成员继续被能力门禁拒绝',
   !permissionSupportFor('cursor', 'latest').enforced.includes('plan'));
 
@@ -95,32 +95,32 @@ async function research(name: string, next: Record<string, Probe>) {
   probes = next; probed = []; streamed = [];
   const now = new Date().toISOString();
   db.createSession({ id: name, title: name, agent_id: null, model: '', sdk_session_id: null, kind: 'group',
-    agent_ids: '["antigravity","codex"]', orchestration: 'research', created_at: now, updated_at: now } as never);
+    agent_ids: '["opencode","codex"]', orchestration: 'research', created_at: now, updated_at: now } as never);
   const start = Date.now();
   const response = await fetch(`http://127.0.0.1:${address.port}/api/group-chat`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-clab-token': process.env.CLAB_LOCAL_TOKEN! },
     body: JSON.stringify({ sessionId: name, message: '研究站点气象观测在低温预警中的应用。',
-      agentIds: ['antigravity', 'codex'], orchestration: 'research' }),
+      agentIds: ['opencode', 'codex'], orchestration: 'research' }),
   });
   const text = await response.text();
   assert.equal(response.status, 200, text);
-  return { text, elapsed: Date.now() - start, agy: streamed.filter(call => call.id === 'antigravity') };
+  return { text, elapsed: Date.now() - start, calls: streamed.filter(call => call.id === 'opencode') };
 }
 
-const cold = await research('cold', { codex: { version: '1.0.0' }, antigravity: { version: '1.6.6' } });
-check('刚启动、尚未检测过的 Antigravity 先检测', probed.includes('antigravity'));
+const cold = await research('cold', { codex: { version: '1.0.0' }, opencode: { version: '2.6.7' } });
+check('刚启动、尚未检测过的 OpenCode 先检测', probed.includes('opencode'));
 check('检测到支持只读的版本后参与研究，且全程只读',
-  cold.agy.length > 0 && cold.agy.every(call => call.mode === 'plan') && !/Antigravity[^"]*（/.test(cold.text));
+  cold.calls.length > 0 && cold.calls.every(call => call.mode === 'plan') && !/OpenCode[^"]*（/.test(cold.text));
 
-const old = await research('old', { codex: { version: '1.0.0' }, antigravity: { version: '1.5.18' } });
-check('检测后版本不支持只读的成员仍被跳过', probed.includes('antigravity') && !old.agy.length && /Antigravity[^"]*（无法保证只读）/.test(old.text));
+const old = await research('old', { codex: { version: '1.0.0' }, opencode: { version: '2.6.6' } });
+check('检测后版本不支持只读的成员仍被跳过', probed.includes('opencode') && !old.calls.length && /OpenCode[^"]*（无法保证只读）/.test(old.text));
 
-const unclear = await research('unclear', { codex: { version: '1.0.0' }, antigravity: {} });
-check('检测后版本仍不明确的成员仍被跳过', probed.includes('antigravity') && !unclear.agy.length && /Antigravity[^"]*（无法保证只读）/.test(unclear.text));
+const unclear = await research('unclear', { codex: { version: '1.0.0' }, opencode: {} });
+check('检测后版本仍不明确的成员仍被跳过', probed.includes('opencode') && !unclear.calls.length && /OpenCode[^"]*（无法保证只读）/.test(unclear.text));
 
-const hung = await research('hung', { codex: { version: '1.0.0' }, antigravity: { hang: true } });
+const hung = await research('hung', { codex: { version: '1.0.0' }, opencode: { hang: true } });
 check('检测卡住时按 8 秒上限结束，写明检测超时且不放行',
-  !hung.agy.length && hung.elapsed >= 7_500 && hung.elapsed < 12_000 && /Antigravity[^"]*（检测超时）/.test(hung.text));
+  !hung.calls.length && hung.elapsed >= 7_500 && hung.elapsed < 12_000 && /OpenCode[^"]*（检测超时）/.test(hung.text));
 server.close();
 server.closeAllConnections();
 
