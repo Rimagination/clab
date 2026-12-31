@@ -571,6 +571,8 @@ export const en: Record<MessageKey, string> = {
   'permission.action.agent': 'Always allow',
   'permission.queue.more': '{n} more awaiting approval — they queue up after this one',
   'permission.list.waiting': 'Waiting for approval: {detail}',
+  'permission.gate.credential': 'This file may contain keys or sign-in credentials. Every access needs your approval.',
+  'permission.gate.outside': 'This file is outside the working directory. The session choice covers the same kind of action in the same directory, or the same command, until you change permissions.',
   'permission.scope.title': 'Pick a scope — one click takes effect immediately:',
   'permission.scope.agentHint': 'Applies across chats only to this tool for this Agent. Revoke in Settings → Permissions → Persistent grants. High-risk operations are still blocked.',
 
@@ -2512,9 +2514,11 @@ export const en: Record<MessageKey, string> = {
   'chat.permission.acceptEdits': 'Auto-edit',
   'chat.permission.acceptEditsDesc': 'Automatically allow file edits',
   'chat.permission.bypass': 'Full access',
-  'chat.permission.bypassDesc': 'Auto-approve allowed actions this turn, even dangerous commands. Tool limits and explicit denials still apply.',
+  'chat.permission.bypassDesc': 'Read and write files outside the working directory, credentials included. Auto-approves allowed actions this turn, even dangerous commands. Tool limits and explicit denials still apply.',
   'chat.permission.default': 'Default',
   'chat.permission.liveChange': 'New rules apply. Pending requests still need a decision.',
+  'chat.permission.pending': 'This turn still uses “{current}”. “{next}” applies from the next message.',
+  'chat.permission.pendingGroup': '{names}: this turn still uses “{current}”. “{next}” applies from the next message.',
   'chat.permission.saveFailed': 'Save failed. Previous permissions restored.',
   'chat.permission.defaultDesc': 'Use the client’s default approval policy',
   'chat.permission.plan': 'Read-only',
@@ -2990,7 +2994,7 @@ export const en: Record<MessageKey, string> = {
   // T3-1: title of the first group after the split
   'settings.permission.groupRules': 'Custom rules',
   // T3-2: mechanism notes collapse into a 1-line intro + ⓘ (T3-3 updates the section reference)
-  'settings.permission.intro': 'Dangerous commands are always blocked. Rules cover the rest.',
+  'settings.permission.intro': 'Dangerous commands are always blocked. Except in full access, files outside the working directory and credential files need your approval.',
   'settings.permission.introDetail': 'Clab reviews only actions submitted by WorkBuddy, Claude Code and ACP clients. Clients handle the rest. ACP commands, edits and reads map to Bash, Edit and Read. Denials and high-risk blocks take priority.',
   'settings.permission.empty': 'No custom rules. Clab classifies and prompts per request.',
   'settings.permission.footerNote': 'Rules file: data/permission-rules.json (up to 50 rules)',

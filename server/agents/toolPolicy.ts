@@ -57,7 +57,7 @@ export function fullAccessReply(
   if (allow && toolName.trim() && !expired && !ctx.signal?.aborted && event.risk !== 'dangerous' &&
       !isClabMcpToolTitle(toolName) && !/^mcp__kb__/i.test(toolName) &&
       decideToolAccess(ctx.allowedTools, toolName).allowed &&
-      evaluateToolCall({ toolName, input, cwd: ctx.cwd, rules }).decision === 'allow') {
+      evaluateToolCall({ toolName, input, cwd: ctx.cwd, rules, mode: 'bypassPermissions' }).decision === 'allow') {
     return { behavior: 'allow', optionId: allow.id };
   }
   return { behavior: 'deny', reasonCode: expired ? 'timeout' : 'rule_blocked',

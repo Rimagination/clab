@@ -26,8 +26,8 @@
  */
 
 import type { CapabilityProfile } from './capabilities';
-import type { PermissionOption } from './permissions';
-import type { PermissionMode } from './types';
+import type { PermissionGate, PermissionOption } from './permissions';
+import type { PermissionMode, RunPermissionScope } from './types';
 import type { TurnProviderReceipt } from './turn-provider-receipt';
 
 // ============= 块 =============
@@ -329,6 +329,9 @@ export type RunEvent = Seq &
         agentId: string;
         assistantName?: string;
         model?: string;
+        /** 本轮启动时的权限，以及之后切换会话权限对它是否有效 */
+        permissionMode?: PermissionMode;
+        permissionScope?: RunPermissionScope;
         /**
          * P1：这一轮**真正交给 Agent 的模型名**（服务端 resolve 之后的值）。
          *
@@ -408,6 +411,8 @@ export type RunEvent = Seq &
         risk?: 'safe' | 'risky' | 'dangerous';
         /** 命中的规则名（人话），弹窗上显示「为什么问这一句」 */
         rule?: string;
+        /** 因工作目录外的文件或凭据文件而问，界面不提供永久授权 */
+        gate?: PermissionGate;
         /** P4：本次真实可选的答复档位；缺省 = 适配器没声明，前端用两按钮兜底 */
         options?: PermissionOption[];
       }

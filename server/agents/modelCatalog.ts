@@ -197,7 +197,8 @@ interface CatalogSource {
  *
  * 其他来源：
  *   - Antigravity 模型由 ACP `session/new` 返回，见 AcpAdapter；
- *   - claude / zcode / kimi 确实没有枚举命令（kimi 只有 `-m`，默认值在
+ *   - claude 没有枚举命令，清单取自启动握手，见 ClaudeSdkAdapter.listModels；
+ *   - zcode / kimi 确实没有枚举命令（kimi 只有 `-m`，默认值在
  *     config.toml；zcode 的模型在 provider_config.json，由配置读取层接入，
  *     通过临时 provider overlay 按轮切换）。
  * 硬塞一份 models.dev 清单等于给用户一堆本机跑不通的选项 —— 那是把一个假控件

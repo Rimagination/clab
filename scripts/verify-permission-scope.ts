@@ -545,7 +545,10 @@ section('[F] 源码契约：查表顺序、落库键来源、选择器条件渲�
   const acpSrc = src('../server/agents/adapters/acp.ts');
   const aWhitelist = acpSrc.indexOf('decideAcpToolAccess(');
   const aGrant = acpSrc.indexOf('hasAgentGrant(this.descriptor.id, title)');
-  const aPush = acpSrc.indexOf("type: 'permission_request'");
+  // 文件范围审批先于持久授权弹出，这里核对的是其后的工具级审批。
+  const aPush = acpSrc.indexOf("type: 'permission_request'", aGrant);
+  ok(acpSrc.indexOf('fileApproval(permissions') > aWhitelist && acpSrc.indexOf('fileApproval(permissions') < aGrant,
+    'ACP 的文件范围审批在场景白名单之后、持久授权之前');
   ok(aWhitelist > -1 && aGrant > -1 && aPush > -1, 'ACP 的三个判定点都在');
   ok(aGrant > aWhitelist, 'ACP 查表在场景白名单之后');
   ok(aGrant < aPush, 'ACP 命中时永远不会走到弹卡（查表在 push 之前）');

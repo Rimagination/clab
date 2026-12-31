@@ -386,7 +386,9 @@ export function ChatPage({
     setShowJumpToLatest(true);
   }, []);
 
+  const wheelUpAt = useChatBottomPin(scrollContainerRef, stickToBottomRef);
   const lastScrollExtentRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
   const handleScrollFollow = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
@@ -394,18 +396,20 @@ export function ChatPage({
     const gap = scrollExtent - container.scrollTop;
     // 回复或输入框增高时，可滚动距离会增加，继续跟随最新消息。
     const grew = scrollExtent - lastScrollExtentRef.current > 8;
+    const movedUp = container.scrollTop < lastScrollTopRef.current - 0.5 && scrollExtent >= lastScrollExtentRef.current;
+    const movedDown = container.scrollTop > lastScrollTopRef.current + 0.5;
+    const wheelingUp = performance.now() - wheelUpAt.current < 250;
     lastScrollExtentRef.current = scrollExtent;
-    if (gap > SCROLL_UNSTICK_GAP && !grew) {
-      if (stickToBottomRef.current) {
-        stickToBottomRef.current = false;
-        setShowJumpToLatest(true);
-      }
-    } else if (gap <= SCROLL_RESTICK_GAP) {
+    lastScrollTopRef.current = container.scrollTop;
+    // 输出期间用户一上滑就停止跟随，不等超过阈值，否则下一次增高又会拉回底部。
+    if ((gap > SCROLL_UNSTICK_GAP && !grew) || movedUp || (wheelingUp && gap > 1)) {
+      leaveLatest();
+    } else if (!wheelingUp && (gap <= SCROLL_RESTICK_GAP || (movedDown && gap <= SCROLL_UNSTICK_GAP))) {
       stickToBottomRef.current = true;
       // 同一个值不重复提交，滚动事件每帧都在触发
       setShowJumpToLatest(prev => (prev ? false : prev));
     }
-  }, []);
+  }, [leaveLatest, wheelUpAt]);
 
   // 新对话页面状态
   /**
@@ -661,8 +665,6 @@ export function ChatPage({
      */
     if (stickToBottomRef.current) snapToBottom();
   }, [currentSession?.id, currentSession?.messages, currentSession?.switches, research.queue?.proposal?.id, location.key, messageAnchor, leaveLatest]);
-
-  useChatBottomPin(scrollContainerRef, stickToBottomRef);
 
   const sendEdited = (message: string, onAccepted?: () => void, replyTargets?: GroupReplyTarget[], confirmed = false) => {
     if (!currentSession || !editing || loading || agentSwitching || pausing || !messagesLoaded || messagesFailed) return;
@@ -955,6 +957,21 @@ export function ChatPage({
   const groupAvatarImage = useGroupAvatarImage(currentSession?.id);
   const jumpRunning = loading || currentSession?.messages.at(-1)?.isStreaming;
   const sessionRuns = currentSession ? activeRuns?.filter(run => run.sessionId === currentSession.id) ?? [] : [];
+
+  // What the running turn really uses. Only differs from the selector when the change waits for the next message.
+  const pendingPermission = (() => {
+    const waiting = sessionRuns.filter(run => run.permissionScope === 'turn' && run.permissionMode &&
+      run.permissionMode !== effectivePermissionMode);
+    if (!waiting.length) return null;
+    const next = t(PERMISSION_MODE_TEXT[effectivePermissionMode]);
+    return [...new Set(waiting.map(run => run.permissionMode!))].map(mode => {
+      const names = waiting.filter(run => run.permissionMode === mode)
+        .map(run => groupMembers.find(member => member.id === run.agentId)?.name ?? run.agentId ?? '');
+      const current = t(PERMISSION_MODE_TEXT[mode]);
+      return isGroup ? t('chat.permission.pendingGroup', { names: [...new Set(names)].join(t('contacts.memberSeparator')), current, next })
+        : t('chat.permission.pending', { current, next });
+    }).join(' ');
+  })();
 
   // A team's assignments belong after the question, before the replies they explain.
   const assignments = !isResearch && (orchestration === 'leader' || orchestration === 'supervisor' ||
@@ -1334,6 +1351,7 @@ export function ChatPage({
             groupControls={isGroup ? { mode: orchestration, owner: replyOwner, members: coordinatorOptions, assistant: groupAssistant, models: groupModels,
               disabled: loading || savingGroup, onOwnerChange: changeCoordinator, onSettings: () => openCollaboration.current?.() } : undefined}
             permissionGap={livePermissionGap}
+            pendingPermission={pendingPermission}
             permissionSupport={isGroup ? undefined : currentAgent?.permissionSupport}
             // A73：模型浮层底部的「添加模型」—— 去设置页刷新模型清单
             onAddModel={() => navigate('/settings?section=providers&sources=1')}

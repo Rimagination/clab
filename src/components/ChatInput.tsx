@@ -144,6 +144,8 @@ interface ChatInputProps {
    * 提示跟它同屏，用户切换后立刻能看到承诺有没有落空。
    */
   permissionGap?: string | null;
+  /** 运行中的一轮仍用旧权限时的说明 */
+  pendingPermission?: string | null;
   permissionSupport?: RegisteredAgent['permissionSupport'];
   /**
    * A73：「添加模型」按钮。跳「设置 → 模型清单」去刷新枚举。
@@ -301,6 +303,7 @@ export function ChatInput({
   groupControls,
   materialOnly = false,
   permissionGap,
+  pendingPermission,
   permissionSupport,
   onAddModel,
   onRefreshModelList,
@@ -1015,6 +1018,7 @@ export function ChatInput({
           }}
           onSelect={insertMention} onDone={() => setMention(undefined)} />}
         <PermissionGapNotice message={permissionGap ?? modeGap} testId="live-permission-gap" />
+        <PermissionGapNotice message={pendingPermission} testId="pending-permission" />
         {mediaHint && <div role="status" data-media-route={media?.action}
           className="mb-2 px-2.5 text-caption text-[var(--td-text-color-secondary)]">{mediaHint}</div>}
 

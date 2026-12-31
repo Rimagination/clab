@@ -1149,6 +1149,7 @@ export function useChat(options: UseChatOptions) {
                 timestamp: Date.now(),
                 risk: data.risk,
                 rule: data.rule,
+                gate: data.gate,
                 // 缺省保持缺省：没声明选项 ≠ 给了 0 个选项
                 options: Array.isArray(data.options) ? data.options : undefined,
                 // 没有超时兜底的适配器（ACP）不带这个字段，UI 画「无超时」——

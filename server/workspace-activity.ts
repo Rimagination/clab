@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import type { PermissionMode } from '../shared/types.js';
+import { clearFileGrants } from './agents/file-grants.js';
 import { getSession } from './db.js';
 import { runHub, withSessionWork } from './run-hub.js';
 
@@ -76,6 +77,7 @@ interface LiveApproval { sessionId: string; mode?: PermissionMode }
 const liveApprovals = new Set<LiveApproval>();
 
 export function updateLiveApprovals(sessionId: string, mode: PermissionMode) {
+  clearFileGrants(sessionId);
   for (const approval of liveApprovals) {
     if (approval.sessionId === sessionId) approval.mode = mode;
   }

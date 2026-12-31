@@ -29,6 +29,7 @@ import { createProvider } from '../server/agents/adapters/index.js';
 import { ClaudeSdkAdapter, bundledBinary } from '../server/agents/adapters/claude-sdk.js';
 import { inspectClaudeCredentials } from '../server/agents/credentialStatus.js';
 import { SdkAdapter } from '../server/agents/adapters/sdk.js';
+import { hostApprovedMode } from '../server/agents/adapters/sdkApproval.js';
 import { toUnpackedPath } from '../server/agents/sdkRuntime.js';
 import { resolveModelForAgent, PLATFORM_DEFAULT_MODEL } from '../server/model-routing.js';
 import type { AgentEvent } from '../server/agents/types.js';
@@ -182,13 +183,12 @@ console.log('\n[2] 源码契约：共享审批桥 / 事件映射复用 / 权限�
   ok(!claude.some(l => l.includes('PLATFORM_DEFAULT_MODEL')),
     '适配器里没有平台默认模型的硬编码');
 
-  // bypass 必须显式确认，否则 SDK 拒绝启动
-  ok(claude.some(l =>
-    l.includes("permissionMode: 'bypassPermissions'") &&
-    l.includes('allowDangerouslySkipPermissions: true')),
-  '★ bypass 模式显式 allowDangerouslySkipPermissions');
-  ok(claude.some(l => l.includes("permissionMode: 'plan'")), 'plan → permissionMode=plan');
-  ok(claude.some(l => l.includes("permissionMode: 'acceptEdits'")), 'acceptEdits → permissionMode=acceptEdits');
+  // 自动编辑和完全访问由 Clab 逐次审批，不交给 SDK 自行放行，运行中切换权限才能立即生效。
+  ok(claude.some(l => l.includes('permissionMode: hostApprovedMode(ctx.permissionMode)')) &&
+    !claude.some(l => l.includes("'bypassPermissions'") && l.includes('permissionMode:')),
+  '★ 权限由 Clab 审批，不启用 SDK 的 bypass 模式');
+  ok(hostApprovedMode('plan') === 'plan', 'plan → 原生只读');
+  ok(hostApprovedMode('acceptEdits') === 'default' && hostApprovedMode('bypassPermissions') === 'default', '自动编辑和完全访问 → 逐次交给 Clab');
 
   ok(factory.some(l => l.includes("case 'claude'")), '工厂有 claude 分支');
   ok(factory.some(l => l.includes('new ClaudeSdkAdapter(def)')), '★ 工厂传完整 def 给 ClaudeSdkAdapter');

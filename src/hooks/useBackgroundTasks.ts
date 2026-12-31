@@ -21,7 +21,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
-import type { Session } from '../types';
+import type { PermissionMode, Session } from '../types';
+import type { RunPermissionScope } from '../../shared/types';
 
 export interface UnreadReply {
   sessionId: string;
@@ -47,6 +48,8 @@ export interface BackgroundTask {
   agentId?: string;
   activity?: 'approval' | 'thinking' | 'writing' | 'tool' | 'idle';
   startedAt: number;
+  permissionMode?: PermissionMode;
+  permissionScope?: RunPermissionScope;
 }
 
 // Informational only. A silent tool can still be running normally.
@@ -133,6 +136,7 @@ export function useBackgroundActivity(includeResearch = false, sidebar = false) 
           const sameRuns = previous.runs.length === runs.length && previous.runs.every((run, index) => {
             const next = runs[index];
             return run.runId === next.runId && run.sessionId === next.sessionId &&
+              run.permissionMode === next.permissionMode && run.permissionScope === next.permissionScope &&
               run.messageId === next.messageId && run.lastProgressAt === next.lastProgressAt &&
               run.pending === next.pending && run.completed === next.completed && run.failed === next.failed &&
               run.approvals === next.approvals && run.approvalSince === next.approvalSince &&

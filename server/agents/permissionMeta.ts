@@ -28,7 +28,7 @@
  * 有明确期限的请求遵从适配器期限，ACP 等无独立超时的请求随本轮结束而失效。
  */
 
-import type { PermissionOption } from '../../shared/permissions.js';
+import type { PermissionGate, PermissionOption } from '../../shared/permissions.js';
 
 export interface PendingPermissionMeta {
   requestId: string;
@@ -50,6 +50,8 @@ export interface PendingPermissionMeta {
   inputSummary?: string;
   options?: readonly PermissionOption[];
   expiresAt?: number;
+  /** 文件范围审批不能换成对整个工具的永久授权 */
+  gate?: PermissionGate;
 }
 
 const MAX_ENTRIES = 512;

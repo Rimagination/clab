@@ -58,6 +58,7 @@ import { FS_ERROR_TEXT, imageMimeOf, listDir, MAX_IMAGE_BYTES, readFileInside, r
 import { resolveLibraryImage, resolveMessageImage } from '../library/images.js';
 import { resolveAntigravityFile } from '../library/antigravity-file.js';
 import { readOfficePreview } from '../office-preview.js';
+import { forgetUserAttachments } from '../attachment-access.js';
 import { messageProviderReceipts, messageSpeeds } from '../turn-records.js';
 import { deleteNativeConversation, NativeDeletionError, nativeDeletionInProgress, nativeDeletionOptions, sessionNativeIdentity } from '../native-conversation-delete.js';
 
@@ -1122,6 +1123,7 @@ export function registerSessionRoutes(app: Express): void {
       }) : [];
       const success = db.deleteSession(sessionId);
       deleteLibraryConversation(`own:${sessionId}`);
+      forgetUserAttachments(sessionId);
 
       if (!success) {
         return res.status(404).json({ error: "会话不存在" });

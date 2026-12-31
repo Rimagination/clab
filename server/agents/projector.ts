@@ -31,7 +31,7 @@ import type { AgentEvent } from './types.js';
 // permission_request 事件经过投影器的唯一收口点在这里记下 agentId+toolName，
 // 供 POST /api/permission-response 落「该 Agent 永久」授权时取用。
 import { closeRunPermissions, recordPendingPermissionMeta } from './permissionMeta.js';
-import type { PermissionMode } from '../../shared/types.js';
+import type { PermissionMode, RunPermissionScope } from '../../shared/types.js';
 // A228：输入摘要的敏感扫描。safety 是纯函数模块（正则表 + 无 IO），
 // 不会把脱机闸门拖进网络/磁盘——符合本文件「纯逻辑」的约束。
 import { scanSensitive } from '../extensions/safety.js';
@@ -103,6 +103,8 @@ const MAX_RAW_ENTRY_BYTES = 4096;
 export interface RunMeta {
   runId: string;
   permissionMode?: PermissionMode;
+  /** 会话切换权限对本轮的作用，见 shared/types.ts 的 RunPermissionScope */
+  permissionScope?: RunPermissionScope;
   sessionId: string;
   messageId: string;
   agentId: string;
@@ -332,6 +334,9 @@ export class RunProjector {
             messageId: this.meta.messageId,
             agentId: this.meta.agentId,
             model: this.meta.model,
+            ...(this.meta.permissionMode && this.meta.permissionScope
+              ? { permissionMode: this.meta.permissionMode, permissionScope: this.meta.permissionScope }
+              : {}),
             ...(this.meta.modelEffective !== undefined
               ? { modelEffective: this.meta.modelEffective }
               : {}),
@@ -552,6 +557,7 @@ export class RunProjector {
           inputSummary: summarizePermissionInput(ev.input),
           options: ev.options,
           expiresAt: ev.expiresAt,
+          gate: ev.gate,
         });
         return [
           this.make({
@@ -563,6 +569,7 @@ export class RunProjector {
             input: ev.input,
             risk: ev.risk,
             rule: ev.rule,
+            ...(ev.gate ? { gate: ev.gate } : {}),
             // 缺省保持缺省：没有选项和「给了 0 个选项」是两种事实
             ...(ev.options ? { options: ev.options } : {}),
             /**

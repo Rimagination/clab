@@ -28,6 +28,9 @@
  * 永远没有回复的请求上（超时是 8 分钟级的，用户等不起）。
  */
 
+import { effortLabel, nativeEffort } from '../../../shared/model-effort.js';
+import type { ModelOption } from '../modelCatalog.js';
+
 /** CLI 主动发来的 can_use_tool 权限请求（已归一化） */
 export interface CanUseToolAsk {
   kind: 'can_use_tool';
@@ -85,6 +88,41 @@ export const CLAUDE_STDIO_APPROVAL_ARGS = [
   '--input-format', 'stream-json', '--permission-prompt-tool', 'stdio',
   '--setting-sources', '', '--strict-mcp-config',
 ] as const;
+
+/** "Default" follows the account. Sent as "no model" so a profile's own model still applies. */
+export const CLAUDE_DEFAULT_MODEL = 'default';
+
+/** The reply to `initialize`, or undefined if the client did not accept the protocol. */
+export function initializeReply(stdout: string, requestId: string): Record<string, unknown> | undefined {
+  for (const line of stdout.split(/\r?\n/)) {
+    try {
+      const { type, response } = JSON.parse(line);
+      if (type === 'control_response' && response?.request_id === requestId && response.subtype === 'success') return response.response ?? {};
+    } catch { /* Other output lines. */ }
+  }
+}
+
+/** Models the signed-in client reports. There is no list command, only this reply. */
+export function claudeModels(reply: Record<string, unknown> | undefined): ModelOption[] {
+  const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+  const reported = (Array.isArray(reply?.models) ? reply.models : [])
+    .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object' && !!text(item.value));
+  const seen = new Set<string>();
+  return reported.flatMap(item => {
+    const modelId = text(item.value);
+    if (seen.has(modelId)) return [];
+    seen.add(modelId);
+    const same = modelId === CLAUDE_DEFAULT_MODEL && reported.find(other => other !== item && other.resolvedModel && other.resolvedModel === item.resolvedModel);
+    const levels = (Array.isArray(item.supportedEffortLevels) ? item.supportedEffortLevels : [])
+      .flatMap(value => nativeEffort('claude', text(value)) ?? []).map(value => ({ value, label: effortLabel(value, value) }));
+    return [{
+      modelId,
+      name: same ? `Default (${text(same.displayName)})` : text(item.displayName) || modelId,
+      ...(text(item.description) ? { description: text(item.description) } : {}),
+      ...(item.supportsEffort === true && levels.length ? { reasoning: { levels } } : { supportsReasoning: false }),
+    }];
+  });
+}
 
 /** 把一行 stdout JSON 归类成控制请求；普通事件返回 null。 */
 export function classifyControlMessage(obj: unknown): ControlAsk | null {

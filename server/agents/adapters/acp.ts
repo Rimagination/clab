@@ -33,7 +33,7 @@ import {
   killProcessTree,
 } from '../probe.js';
 import type { AgentDefinition } from '../definitions.js';
-import { kbMcpServerSpec, KB_MCP_SERVER_NAME } from '../../kb/tool.js';
+import { kbMcpServerSpec, KB_MCP_SERVER_NAME, webReadServerSpec } from '../../kb/tool.js';
 import { clabMcpServerSpec } from '../../assistant-control.js';
 import { CLAB_MCP_SERVER_NAME, isClabMcpToolTitle } from '../../../shared/assistant-control.js';
 import type {
@@ -47,12 +47,16 @@ import type {
 import { withoutNativeSession } from '../types.js';
 import { decideAcpToolAccess, singleUseOption, toolApprovalMode } from '../toolPolicy.js';
 import { evaluateToolCall } from '../permission-gate.js';
+import { commandOf, type FileAccess } from '../file-access.js';
+import { fileApproval, type FileApproval } from '../file-grants.js';
 import { currentPermissionRules } from '../../permission-rules.js';
 // 「该 Agent 永久」的落库查询（2026-11-12 变体 A）：命中即在弹卡前自动放行
 import { hasAgentGrant } from '../../permission-grants.js';
 import { appendFailureAdvice, classifyFailure, recoveryHintFor } from '../recovery.js';
 import { dataDirPath } from '../../paths.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
+import { prepareReadOnly, readOnlyPrompt } from '../antigravity-readonly.js';
+import { nativeRestrictions } from '../native-modes.js';
 import { checkDesktopWriters, reserveDesktopThread } from '../antigravity-desktop-thread.js';
 import { desktopInstallations as findDesktops } from '../desktopInstallations.js';
 import { ANTIGRAVITY_GOOGLE_CONNECTION_ERROR, agentNetworkEnv, googleLoginUnreachable, loadAgentProxySettings } from '../agentNetwork.js';
@@ -680,6 +684,11 @@ export class AcpAdapter implements AgentProvider {
   private sendsInProgress = 0;
   private desktopTurn?: { sessionId: string; adapter: AcpAdapter };
   private desktopLease?: Awaited<ReturnType<typeof reserveDesktopThread>>;
+  /** Antigravity 的只读轮次用单独的进程，配置不同，不能与普通轮次共用 */
+  private readOnlyAdapter?: AcpAdapter;
+  private readOnly = false;
+  /** 名称带随机段，用户自己的同名 MCP 不会被当成 Clab 的网页工具放行。 */
+  private readonly webServer = `clab-web-${randomUUID().slice(0, 8)}`;
 
   /** 本应用的会话 ID → ACP 的 sessionId */
   private acpSessions = new Map<string, { id: string; historySearchTool: boolean; clabTools: boolean; defaultModel?: string; effort?: ReturnType<typeof reportedEffort> }>();
@@ -694,13 +703,15 @@ export class AcpAdapter implements AgentProvider {
    * 那时手里只有 acpSessionId，拿不到当初的 SendContext，
    * 所以必须在这里按会话存一份，否则白名单在 ACP 上无从判断。
    */
-  private turnPermissions = new Map<string, Pick<SendContext, 'permissionMode' | 'liveApproval'> & {
+  private turnPermissions = new Map<string, Pick<SendContext, 'sessionId' | 'permissionMode' | 'liveApproval' | 'fileAccess'> & {
     allowedTools?: ScenarioTool[]; cwd?: string; clabTools: boolean;
   }>();
   /** 待答复的权限请求：requestId → { rpcId, acpSessionId, options } */
   private pendingPerms = new Map<
     string,
-    { rpcId: unknown; sessionId: string; options: PermissionOption[] }
+    { rpcId: unknown; sessionId: string; options: PermissionOption[];
+      /** 文件范围审批：展示的是 Clab 的选项，回给客户端的只能是它的单次选项 */
+      file?: FileApproval; once?: { allow: PermissionOption; reject?: PermissionOption } }
   >();
   private agentInfo: { name?: string; version?: string } | null = null;
   private readonly resumable = new WeakSet<JsonRpcStdio>();
@@ -737,7 +748,7 @@ export class AcpAdapter implements AgentProvider {
    */
   private retryBudget = 1;
 
-  constructor(def: AgentDefinition, options: AcpAdapterOptions = {}) {
+  constructor(def: AgentDefinition, private readonly options: AcpAdapterOptions = {}) {
     this.def = def;
     this.descriptor = def.descriptor;
     this.requestTimeoutMs = resolveTimeoutMs(options.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT);
@@ -765,6 +776,7 @@ export class AcpAdapter implements AgentProvider {
     if (this.sendsInProgress || this.desktopTurn || this.discovery || this.streams.size ||
         this.pendingPerms.size || this.rpc?.hasPendingRequests || (this.starting && !this.rpc)) return false;
     if (!this.acpSessions.size && this.rpc) this.destroyConnection();
+    this.readOnlyAdapter?.prepareExternalDiscovery();
     this.discoveredAt = 0;
     this.models = [];
     this.modelRoutes = [];
@@ -910,6 +922,7 @@ export class AcpAdapter implements AgentProvider {
     const acpArgs = standaloneDsh ? ['--profile', 'acp'] :
       (this.def.acp?.args ?? []).map(a => a.replace('{exeDir}', exeDir));
     if (this.desktopLease) acpArgs.push('--app-data-dir', 'antigravity');
+    if (this.readOnly) acpArgs.push(...prepareReadOnly());
     // env 叠加次序：process.env → 启动垫片 env → 定义表 acp.env；
     // deleteEnv 最后剔除（DSH：NODE_OPTIONS 会干扰 exe-as-node 启动）。
     const spawnEnv: NodeJS.ProcessEnv = {
@@ -1122,8 +1135,9 @@ export class AcpAdapter implements AgentProvider {
         outcome: option ? { outcome: 'selected', optionId: option.id } : { outcome: 'cancelled' },
       });
       const control = isClabMcpToolTitle(title);
+      const webRead = this.readOnly && (toolCall.rawInput as Json | undefined)?.ServerName === this.webServer;
       const allowed = control ? permissions?.clabTools : decideAcpToolAccess(
-        permissions?.allowedTools, toolCall.kind as string | undefined, title
+        permissions?.allowedTools, webRead ? 'fetch' : toolCall.kind as string | undefined, title
       ).allowed;
       if (!allowed) {
         console.log(`[ACP] 工具被场景白名单拦截: ${title} (kind=${String(toolCall.kind ?? '未提供')})`);
@@ -1134,12 +1148,24 @@ export class AcpAdapter implements AgentProvider {
       // ACP titles are free-form. Only apply an allow rule to a typed operation
       // with structured arguments. A matching denial always takes precedence.
       const input = (toolCall.rawInput ?? {}) as Record<string, unknown>;
+      // 只读轮次不交给用户或已有授权放行。MCP 工具无法判断会不会写入，只留 Clab 自己的。
+      if (this.readOnly && !control && !webRead && input.ServerName !== KB_MCP_SERVER_NAME &&
+          !['read', 'search', 'fetch'].includes(String(toolCall.kind))) {
+        queue.push({ type: 'note', level: 'warn', text: `只读模式已拦截「${title}」。` });
+        reply(once('reject_once'));
+        return;
+      }
       const file = typeof input.file_path === 'string' || typeof input.path === 'string';
-      const canonical = toolCall.kind === 'execute' && typeof input.command === 'string' ? 'Bash'
+      const canonical = webRead ? 'WebFetch' : toolCall.kind === 'execute' && typeof input.command === 'string' ? 'Bash'
         : file && toolCall.kind === 'edit' ? 'Edit'
         : file && toolCall.kind === 'read' ? 'Read' : undefined;
+      const mode = permissions ? toolApprovalMode(permissions) : 'default';
+      const locations = (Array.isArray(toolCall.locations) ? toolCall.locations : [])
+        .map(location => (location as Json | null)?.path).filter((path): path is string => typeof path === 'string');
       const check = (toolName: string) => evaluateToolCall({
-        toolName, input, cwd: permissions?.cwd, rules: currentPermissionRules(),
+        toolName, input: webRead ? (input.Arguments ?? {}) as Record<string, unknown> : input, cwd: permissions?.cwd, rules: currentPermissionRules(),
+        mode: control ? 'bypassPermissions' : mode, access: webRead ? undefined : ACP_FILE_ACCESS[String(toolCall.kind)], locations,
+        attachments: permissions?.fileAccess?.attachments,
       });
       const verdict = check(canonical ?? title);
       const denied = verdict.decision === 'deny' || (canonical && canonical !== title && check(title).decision === 'deny');
@@ -1149,9 +1175,41 @@ export class AcpAdapter implements AgentProvider {
         return;
       }
       const allow = once('allow_once');
-      const mode = permissions ? toolApprovalMode(permissions) : 'default';
+      // 文件范围要用户单独表态，针对整个工具的放行都不能代答。「本会话允许」由
+      // Clab 记住，绝不替用户选客户端自己的长期授权。
+      if (permissions && verdict.decision === 'ask' && verdict.files) {
+        const file = fileApproval(permissions, this.descriptor.id, mode,
+          { toolName: canonical ?? title, command: commandOf(input), cwd: permissions.cwd }, verdict.files);
+        if (!allow) {
+          queue.push({ type: 'note', level: 'warn',
+            text: `${this.descriptor.name} 未提供明确的单次授权选项，已跳过「${title}」。${verdict.reason ?? ''}` });
+          reply(once('reject_once'));
+          return;
+        }
+        if (file.granted) {
+          reply(allow);
+          return;
+        }
+        const requestId = randomUUID();
+        this.pendingPerms.set(requestId, { rpcId: msg.id, sessionId: acpSessionId, options: [...file.options], file,
+          once: { allow, reject: once('reject_once') } });
+        this.rpc?.noteActivity('session/prompt', acpSessionId, true);
+        queue.push({
+          type: 'permission_request',
+          requestId,
+          permissionMode: mode,
+          toolUseId: toolCall.toolCallId as string | undefined,
+          toolName: title,
+          input: Object.keys(input).length || !locations.length ? input : { path: locations[0] },
+          risk: verdict.risk,
+          rule: verdict.rule,
+          gate: verdict.files.kind,
+          options: [...file.options],
+        });
+        return;
+      }
       if (mode === 'bypassPermissions' || (mode === 'acceptEdits' && toolCall.kind === 'edit') || control ||
-          (canonical && verdict.auto)) {
+          (canonical && verdict.auto) || verdict.attachment || (webRead && verdict.decision === 'allow')) {
         if (allow) {
           reply(allow);
           return;
@@ -1268,7 +1326,8 @@ export class AcpAdapter implements AgentProvider {
     if (!options) return;
     const set = (configId: string, value: string) =>
       rpc.request('session/set_config_option', { sessionId, configId, value }, this.requestTimeoutMs);
-    const mode = options.modes[ctx.permissionMode ?? 'default'] ?? options.modes.default;
+    // The native plan mode asks for a plan file instead of an answer. The deny rules already keep it read-only.
+    const mode = this.readOnly ? options.modes.default : options.modes[ctx.permissionMode ?? 'default'] ?? options.modes.default;
     if (mode) await set(options.mode, mode);
 
     const preferred = this.models.find(model => model.modelId === this.def.defaultModel)?.modelId;
@@ -1498,11 +1557,35 @@ export class AcpAdapter implements AgentProvider {
   async *send(ctx: SendContext): AsyncIterable<AgentEvent> {
     this.sendsInProgress++;
     try {
-      if (ctx.antigravityDesktop) yield* this.sendDesktop(ctx);
+      if (this.descriptor.id === 'antigravity' && !this.readOnly && ctx.permissionMode === 'plan' &&
+          !ctx.conversationOnly && !ctx.isolatedReview) yield* this.sendReadOnly(ctx);
+      else if (ctx.antigravityDesktop) yield* this.sendDesktop(ctx);
       else yield* this.sendTurn(ctx);
     } finally {
       this.sendsInProgress--;
     }
+  }
+
+  private async *sendReadOnly(ctx: SendContext): AsyncIterable<AgentEvent> {
+    if (ctx.antigravityDesktop) {
+      yield { type: 'error', message: 'Antigravity 桌面会话不支持只读，本轮未调用。请切换权限或新建会话。' };
+      return;
+    }
+    const adapter = this.readOnlyAdapter ??= new AcpAdapter(this.def, this.options);
+    adapter.readOnly = true;
+    try {
+      // The roster can be stale. Trust only the version of the process that will run.
+      await adapter.ensureRpc();
+      if (!nativeRestrictions(this.descriptor.id, adapter.agentInfo?.version)) {
+        adapter.dispose();
+        yield { type: 'error', message: '只读需要 Antigravity CLI 1.6.6 或更高兼容版本，本轮未调用。' };
+        return;
+      }
+    } catch (err) {
+      yield { type: 'error', message: `无法以只读方式启动 Antigravity：${(err as Error).message}` };
+      return;
+    }
+    yield* adapter.send({ ...ctx, prompt: `${await readOnlyPrompt(ctx.cwd, adapter.webServer)}\n\n${ctx.prompt}` });
   }
 
   // A desktop connection owns the shared desktop index for this turn only.
@@ -1611,7 +1694,14 @@ export class AcpAdapter implements AgentProvider {
       // 会话 id 随进程环境注入，工具侧不接受调用方传 sessionId。
       // Clab MCP 令牌经 ACP JSON-RPC 的 env 数组只传给 MCP 子进程，不进 argv 也不写文件。
       const kbSpec = historySearchTool ? kbMcpServerSpec(ctx.sessionId, this.descriptor.id) : undefined;
+      const webSpec = this.readOnly ? webReadServerSpec(this.antigravityEnvs.get(rpc)) : undefined;
       const mcpServers = [
+        ...(webSpec ? [{
+          name: this.webServer,
+          command: webSpec.command,
+          args: webSpec.args,
+          env: Object.entries(webSpec.env).map(([name, value]) => ({ name, value })),
+        }] : []),
         ...(kbSpec ? [{
           name: KB_MCP_SERVER_NAME,
           command: kbSpec.command,
@@ -1809,6 +1899,8 @@ export class AcpAdapter implements AgentProvider {
     const queue = new AsyncQueue<AgentEvent>();
     this.streams.set(acpSessionId, queue);
     this.turnPermissions.set(acpSessionId, {
+      sessionId: ctx.sessionId,
+      fileAccess: ctx.fileAccess,
       cwd: ctx.cwd,
       allowedTools: ctx.conversationOnly ? [] : ctx.allowedTools,
       permissionMode: ctx.conversationOnly ? 'default' : ctx.permissionMode,
@@ -1938,6 +2030,7 @@ export class AcpAdapter implements AgentProvider {
 
   abort(sessionId: string): void {
     if (this.desktopTurn?.sessionId === sessionId) this.desktopTurn.adapter.abort(sessionId);
+    this.readOnlyAdapter?.abort(sessionId);
     const acpSessionId = this.acpSessions.get(sessionId)?.id;
     if (acpSessionId && this.rpc) {
       this.rpc.cancelPrompt(acpSessionId);
@@ -1947,6 +2040,7 @@ export class AcpAdapter implements AgentProvider {
 
   async resetSession(sessionId: string): Promise<void> {
     if (this.desktopTurn?.sessionId === sessionId) return this.desktopTurn.adapter.resetSession(sessionId);
+    await this.readOnlyAdapter?.resetSession(sessionId);
     const acpSessionId = this.acpSessions.get(sessionId)?.id;
     if (!acpSessionId) return;
     this.acpSessions.delete(sessionId);
@@ -1955,6 +2049,7 @@ export class AcpAdapter implements AgentProvider {
 
   resolvePermission(requestId: string, decision: PermissionDecision): boolean {
     if (this.desktopTurn?.adapter.resolvePermission(requestId, decision)) return true;
+    if (this.readOnlyAdapter?.resolvePermission(requestId, decision)) return true;
     const pending = this.pendingPerms.get(requestId);
     if (!pending || !this.rpc) return false;
     this.pendingPerms.delete(requestId);
@@ -1966,7 +2061,11 @@ export class AcpAdapter implements AgentProvider {
     // A policy rejection with no unique single-use choice must never select reject_always.
     const cancel = decision.behavior === 'deny' && !decision.optionId &&
       (decision.reasonCode === 'rule_blocked' || decision.reasonCode === 'timeout');
-    const picked = cancel ? null : selectAcpOption(pending.options, decision);
+    let picked = cancel ? null : selectAcpOption(pending.options, decision);
+    if (pending.once) {
+      if (picked?.kind === 'allow_always') pending.file?.remember();
+      picked = picked?.kind.startsWith('allow') ? pending.once.allow : pending.once.reject ?? null;
+    }
     this.rpc.respond(
       pending.rpcId,
       picked
@@ -1979,6 +2078,7 @@ export class AcpAdapter implements AgentProvider {
   /** 进程退出时清理，供 registry 在服务关闭时调用 */
   dispose(): void {
     this.desktopTurn?.adapter.dispose();
+    this.readOnlyAdapter?.dispose();
     const rpc = this.rpc;
     if (rpc && !rpc.isClosed) {
       for (const sessionId of this.streams.keys()) rpc.cancelPrompt(sessionId);
@@ -1988,6 +2088,11 @@ export class AcpAdapter implements AgentProvider {
     this.destroyConnection();
   }
 }
+
+/** ACP 的操作类型 → 文件操作。其余类型按参数推断。 */
+const ACP_FILE_ACCESS: Record<string, FileAccess | undefined> = {
+  read: 'read', search: 'read', edit: 'write', delete: 'write', move: 'write', execute: 'run',
+};
 
 // ============= 协议 → 统一事件 映射 =============
 

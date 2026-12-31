@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject, type WheelEvent as ReactWheelEvent } from 'react';
 import { ArrowDown } from 'lucide-react';
 import { splitChatAttachmentPaths } from '../../shared/pasted-image';
 import { textOfBlocks } from '../../shared/blocks';
@@ -88,6 +88,18 @@ export function TurnRail({ turns, activeId, onJump, disabled }: {
     if (windowed) measureTrack();
   }, [active, turns.length, range.height, windowed]);
 
+  // 刻度滚到头（或本来就不用滚）时，把滚轮交给会话。
+  const passWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+    const { currentTarget: list, deltaY } = event;
+    if (event.ctrlKey || !deltaY) return;
+    if (deltaY < 0 ? list.scrollTop > 0 : list.scrollTop + list.clientHeight < list.scrollHeight - 1) return;
+    let chat: Element | null = null;
+    for (let node = list.parentElement; node && !chat; node = node.parentElement) chat = node.querySelector('[data-chat-scroll]');
+    if (!chat) return;
+    chat.dispatchEvent(new WheelEvent('wheel', { deltaY }));
+    chat.scrollBy({ top: deltaY, behavior: 'instant' });
+  };
+
   if (turns.length < 2) return null;
   const openPreview = (id: string, button: HTMLButtonElement) => {
     const bounds = rail.current?.getBoundingClientRect();
@@ -126,7 +138,7 @@ export function TurnRail({ turns, activeId, onJump, disabled }: {
   }
   return (
     <nav ref={rail} className="tc-turn-rail" data-turn-rail aria-label={t('chat.turnNav.label')}>
-      <div ref={track} className="tc-turn-rail-track" onPointerLeave={() => setPreview(undefined)}
+      <div ref={track} className="tc-turn-rail-track" onWheel={passWheel} onPointerLeave={() => setPreview(undefined)}
         onScroll={() => { setPreview(undefined); if (windowed) measureTrack(); }}>
         {windowed && <div aria-hidden="true" style={{ height: turns.length * range.height }} />}
         {indices.map(index => {

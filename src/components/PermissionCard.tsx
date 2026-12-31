@@ -96,7 +96,8 @@ export function PermissionCard({ item, sessionLabel, onResolve }: PermissionCard
    */
   const allowOnce = options.find(o => o.kind === 'allow_once');
   const allowAlways = options.find(o => o.kind === 'allow_always');
-  const scopeSelectable = Boolean(allowOnce && allowAlways);
+  // 文件范围审批只针对这个目录或这次操作，按服务端下发的选项画，不合成「永久允许」。
+  const scopeSelectable = !request.gate && Boolean(allowOnce && allowAlways);
   /** 拒绝类按钮维持服务端下发顺序原样渲染，不合并不重排；allow 两档由三个动作按钮替代 */
   const renderedOptions = scopeSelectable
     ? options.filter(o => !o.kind.startsWith('allow'))
@@ -171,6 +172,11 @@ export function PermissionCard({ item, sessionLabel, onResolve }: PermissionCard
       {request.rule && (
         <div className="pt-1 text-secondary" style={{ color: 'var(--td-text-color-secondary)' }}>
           命中规则：{request.rule}
+        </div>
+      )}
+      {request.gate && (
+        <div className="pt-1 text-secondary" data-permission-gate={request.gate} style={{ color: 'var(--td-text-color-secondary)' }}>
+          {t(request.gate === 'credential' ? 'permission.gate.credential' : 'permission.gate.outside')}
         </div>
       )}
 

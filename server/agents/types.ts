@@ -15,7 +15,7 @@
 import type { RiskLevel } from './permission-gate.js';
 import type { EventSource } from '../../shared/blocks.js';
 import type { EventCapability, CapabilityProfile } from '../../shared/capabilities.js';
-import type { PermissionDecision, PermissionOption } from '../../shared/permissions.js';
+import type { PermissionDecision, PermissionGate, PermissionOption } from '../../shared/permissions.js';
 import type { Provenance } from '../../shared/provenance.js';
 import type { TurnProviderReceipt } from '../../shared/turn-provider-receipt.js';
 import type { TurnUsageReport } from '../../shared/turn-usage.js';
@@ -170,6 +170,8 @@ export type AgentEvent =
       risk?: RiskLevel;
       /** 命中的规则原文 / 分类器说明，供审批弹窗解释「凭什么卡你」 */
       rule?: string;
+      /** 因文件范围而问：只针对这个目录或这次操作，不能换成永久授权 */
+      gate?: PermissionGate;
       /**
        * 本次请求**真实可选**的答复档位（P4）。
        *
@@ -810,6 +812,12 @@ export interface SendContext {
   permissionMode?: PermissionMode;
   /** Session changes affect subsequent host approval checks, not native launch settings. */
   liveApproval?: Readonly<{ mode?: PermissionMode }>;
+  /**
+   * Whose files and answers this turn may reuse. Built by the server.
+   * `attachments` lists what the user sent in this conversation (read only).
+   * `sessionId` is the conversation that holds "allow for this session" answers.
+   */
+  fileAccess?: Readonly<{ sessionId: string; attachments: () => readonly string[] }>;
   /** Enable the provider's web search for the research retrieval phase. */
   liveWebSearch?: boolean;
   /** 我的助理本轮可调用宿主提供的 Clab 受控能力（按轮 stdio MCP）。 */

@@ -86,7 +86,8 @@ import { resolveVendorComponentBinary } from '../vendorComponents.js';
 import { locateClaudeSdk, refreshClaudeSdkRoot, CLAUDE_SDK_INSTALL_HINT } from '../claudeSdkLocator.js';
 import { alternateWindowsProgramDirs, findAgentExecutable, findClaudeDesktop, findExecutable, isIdeLauncher, isUnresolvedShim, resolveAnyLaunchTarget, resolveLaunchTarget, runCapture } from '../probe.js';
 import { CliAdapter } from './cli.js';
-import { CLAUDE_STDIO_APPROVAL_ARGS, claudeStdioMode } from './claude-control.js';
+import { CLAUDE_DEFAULT_MODEL, CLAUDE_STDIO_APPROVAL_ARGS, claudeModels, claudeStdioMode, initializeReply } from './claude-control.js';
+import type { ModelOption } from '../modelCatalog.js';
 import { claudeProfileEnv, effectiveClaudeCredential } from '../claudeCredentials.js';
 import { claudeMessageReceipt } from '../provider-receipt.js';
 import { providerForTurn } from '../../shared-providers.js';
@@ -94,7 +95,7 @@ import { withMemoryContext } from '../../memory.js';
 import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
 import { SDK_PERMISSION_OPTIONS } from '../../../shared/permissions.js';
-import { createCanUseToolBridge, SessionApprovals } from './sdkApproval.js';
+import { ASK_HOST, createCanUseToolBridge, hostApprovedMode, needsHostApproval, SessionApprovals } from './sdkApproval.js';
 import {
   createStreamTextState,
   isDuplicateWholeMessage,
@@ -172,8 +173,10 @@ interface ClaudeWarmEntry {
 class ClaudeSteering {
   private pending: string[] = [];
   private channel?: SendContext['steering'];
-  bind(channel: SendContext['steering']) {
-    this.channel = channel;
+  private turn?: SendContext;
+  bind(turn: SendContext) {
+    this.turn = turn;
+    const channel = this.channel = turn.steering;
     if (channel) channel.submit = async text => { this.pending.push(text); };
   }
   close() {
@@ -183,6 +186,8 @@ class ClaudeSteering {
     return '用户刚刚在本轮补充了要求，请按新要求接着处理，保留已有权限限制。\n' + this.pending.splice(0).join('\n\n');
   }
   readonly hooks: ClaudeOptions['hooks'] = {
+    PreToolUse: [{ hooks: [async input => input.hook_event_name === 'PreToolUse' && this.turn &&
+      needsHostApproval(this.turn, input.tool_name, input.tool_input) ? ASK_HOST : {}] }],
     PostToolUse: [{ hooks: [async input => {
       if (input.agent_id || !this.pending.length) return {};
       return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: this.take() } };
@@ -261,31 +266,14 @@ function claudeKeyStatus(): Pick<AgentStatus, 'availability' | 'message' | 'stat
     : { availability: 'needs-auth', message: CLAUDE_KEY_REQUIRED };
 }
 
-/** 权限模式 → Claude SDK 的 `PermissionMode` */
-function claudePermissionMode(ctx: SendContext): {
-  permissionMode: 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
-  allowDangerouslySkipPermissions?: boolean;
-} {
-  switch (ctx.permissionMode) {
-    case 'plan':
-      return { permissionMode: 'plan' };
-    case 'acceptEdits':
-      return { permissionMode: 'acceptEdits' };
-    case 'bypassPermissions':
-      // SDK 要求 bypass 必须显式确认，否则直接拒绝启动；
-      // 这里的「确认」不是绕过门禁：canUseTool 里高危检查仍在 bypass 之前
-      return { permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true };
-    default:
-      return { permissionMode: 'default' };
-  }
-}
-
 export class ClaudeSdkAdapter implements AgentProvider {
   readonly descriptor: AgentDescriptor;
   private readonly localCli: CliAdapter | undefined;
   private localStatus: AgentStatus | null | undefined;
   private localProbe?: Promise<AgentStatus | null>;
   private localIssue?: AgentStatus;
+  /** 本机 Claude Code 握手时上报的模型 */
+  private models: ModelOption[] = [];
   private status: AgentStatus | null = null;
   private active = new Map<string, { abort: () => void }>();
   private replies = new PendingReplies<PermissionDecision>();
@@ -300,6 +288,18 @@ export class ClaudeSdkAdapter implements AgentProvider {
   constructor(def: AgentDefinition) {
     this.descriptor = def.descriptor;
     this.localCli = def.cli?.bidi ? new CliAdapter(def) : undefined;
+  }
+
+  /** 网关只认自己的模型名，本机账号的清单对它没有意义，交给用户手动填写。 */
+  async listModels(refresh = false): Promise<ModelOption[]> {
+    if (claudeProfileEnv(process.env).ANTHROPIC_BASE_URL?.trim()) return [];
+    return await this.resolveLocalCli(refresh) ? this.models : [];
+  }
+
+  /** 只有读到清单时才有「默认」这一项 */
+  get defaultModel(): string | undefined {
+    return this.models.some(model => model.modelId === CLAUDE_DEFAULT_MODEL) &&
+      !claudeProfileEnv(process.env).ANTHROPIC_BASE_URL?.trim() ? CLAUDE_DEFAULT_MODEL : undefined;
   }
 
   private resolveLocalCli(refresh = false): Promise<AgentStatus | null> {
@@ -341,14 +341,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
       this.localIssue.message = '已找到 Claude Code，本次连接检查超时。请稍后重新检测。';
     }
     // A valid protocol reply proves compatibility even on a slow --version probe.
-    if (!status.installed || status.availability === 'unsupported' ||
-        !handshake.stdout.split(/\r?\n/).some(line => {
-          try {
-            const event = JSON.parse(line);
-            return event.type === 'control_response' && event.response?.request_id === requestId &&
-              event.response?.subtype === 'success';
-          } catch { return false; }
-        })) return null;
+    const reply = initializeReply(handshake.stdout, requestId);
+    if (!status.installed || status.availability === 'unsupported' || !reply) return null;
+    this.models = claudeModels(reply);
     let loggedIn: boolean | undefined;
     try {
       const result = JSON.parse(auth.stdout);
@@ -447,7 +442,8 @@ export class ClaudeSdkAdapter implements AgentProvider {
     const shared = providerForTurn('claude', ctx.sharedProviderFallbackId, ctx.model);
     const profile = effectiveClaudeCredential(shared);
     if (shared && ctx.promptSuggestion) ctx.promptSuggestion.shared = shared;
-    const model = profile.shared ? profile.model : ctx.model || profile.model;
+    const chosen = ctx.model === CLAUDE_DEFAULT_MODEL ? undefined : ctx.model;
+    const model = profile.shared ? profile.model : chosen || profile.model;
     const applyProfile = (env: NodeJS.ProcessEnv) => claudeProfileEnv(env, model, profile);
     const configured = applyProfile(process.env);
     let host: string | undefined;
@@ -554,13 +550,13 @@ export class ClaudeSdkAdapter implements AgentProvider {
             warmController = warmEntry.controller;
             claimed = warmEntry;
             steering = warmEntry.steering;
-            steering.bind(ctx.steering);
+            steering.bind(ctx);
             q = spare.query(ctx.prompt);
           }
         }
 
         if (!q) {
-          steering.bind(ctx.steering);
+          steering.bind(ctx);
           q = sdk.query({
             prompt: ctx.prompt,
             options: this.claudeOptions(ctx, extraPrompt, binary, configured, controller, canUseTool, steering, data => {
@@ -824,7 +820,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
       nativeEffort('claude', ctx.reasoningEffort) || '',
       ctx.resumeToken || '',
       ctx.chatKind === 'group' && !ctx.groupMember ? 'temporary' : '',
-      ctx.permissionMode || 'default',
+      hostApprovedMode(ctx.permissionMode),
       ...(ctx.historySearchTool ? ['history'] : []),
       ...(ctx.clabTools ? ['clab'] : []),
       ...(wantsSuggestions(ctx) ? ['promptSuggestions'] : []),
@@ -863,7 +859,7 @@ export class ClaudeSdkAdapter implements AgentProvider {
       effort: nativeEffort('claude', ctx.reasoningEffort),
       ...(ctx.resumeToken ? { resume: ctx.resumeToken } : {}),
       ...(ctx.chatKind === 'group' && !ctx.groupMember && !ctx.resumeToken ? { persistSession: false } : {}),
-      ...claudePermissionMode(ctx),
+      permissionMode: hostApprovedMode(ctx.permissionMode),
       ...(binary ? { pathToClaudeCodeExecutable: binary } : {}),
       abortController,
       canUseTool,

@@ -13,6 +13,7 @@ import { claimThread, nativeThreadBusy } from '../library/thread-guard.js';
 import { AGENT_DEFS, RETIRED_AGENT_IDS, findDef, eventSourceOf } from './definitions.js';
 import type { AgentDefinition } from './definitions.js';
 import { createProvider, AcpAdapter, CliAdapter, HttpAdapter } from './adapters/index.js';
+import { ClaudeSdkAdapter } from './adapters/claude-sdk.js';
 import { CodexSdkAdapter } from './adapters/codex-sdk.js';
 import { familyHintsFor } from './familyHints.js';
 import { installEnv } from './installEnv.js';
@@ -441,6 +442,9 @@ class AgentRegistry {
       }
     }
 
+    const provider = this.providers.get(id);
+    if (provider instanceof ClaudeSdkAdapter) return provider.listModels(refresh);
+
     const declared = def?.models ?? [];
     const catalog = await getModelsForAgent(id, refresh);
     if (catalog.length === 0) {
@@ -451,6 +455,7 @@ class AgentRegistry {
 
   runtimeDefaultModel(id: string): string | undefined {
     const provider = this.providers.get(id);
+    if (provider instanceof ClaudeSdkAdapter) return provider.defaultModel;
     return provider instanceof AcpAdapter ? provider.defaultModel : undefined;
   }
 

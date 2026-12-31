@@ -490,6 +490,8 @@ export interface PermissionRequest {
   risk?: 'safe' | 'risky' | 'dangerous';
   /** 命中的规则名（人话），弹窗上解释「凭什么问这一句」 */
   rule?: string;
+  /** 因工作目录外的文件或凭据文件而问，不提供永久允许 */
+  gate?: import('../shared/permissions').PermissionGate;
   /**
    * A132：服务端兜底兑现的时刻（epoch ms）。
    *

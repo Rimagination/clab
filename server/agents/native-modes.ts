@@ -12,6 +12,8 @@ export function nativeRestrictions(id: string, version?: string) {
   const [major, minor, patch] = version.split('.').map(Number);
   if (id === 'opencode') return major === 2 && (minor > 6 || minor === 6 && patch >= 7);
   if (id === 'pi') return major === 1 && minor >= 11;
+  // ACP 从 1.5.30 起遵守 permissions.deny，只读方式在 1.6.6 上验证过。
+  if (id === 'antigravity') return major === 1 && (minor > 6 || minor === 6 && patch >= 6);
   if (id === 'zcode') return major === 0 && (minor > 17 || minor === 17 && patch >= 1);
   return isQoderCli(id) && major === 1 && (minor > 2 || minor === 2 && patch >= 6);
 }

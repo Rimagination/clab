@@ -22,7 +22,7 @@ import { withAnswerLanguage } from '../../answer-language.js';
 import { withExtensionsContext } from '../../extensions/inject.js';
 import { SDK_PERMISSION_OPTIONS } from '../../../shared/permissions.js';
 import { makeProvenance, type Provenance } from '../../../shared/provenance.js';
-import { createCanUseToolBridge, SessionApprovals } from './sdkApproval.js';
+import { ASK_HOST, createCanUseToolBridge, hostApprovedMode, needsHostApproval, SessionApprovals } from './sdkApproval.js';
 import { sdkGeneratedMedia, sdkToolResults, unlinkedSdkMedia } from './sdkToolResults.js';
 import {
   createStreamTextState,
@@ -209,6 +209,8 @@ const PREWARM_TIMEOUT = 60 * 1000;
 
 interface PoolEntry {
   session: SdkSession;
+  /** 当前这一轮的上下文。钩子随会话创建，权限与附件要按轮读取 */
+  turn: { current?: SendContext };
   /** 建池时的配置键（cwd/model/permissionMode/systemPrompt 指纹） */
   configKey: string;
   /** CLI 侧 session id（init 消息带回），跨重启 resume 与保上下文都用它 */
@@ -280,6 +282,14 @@ export function configKeyOf(ctx: SendContext, agentId?: string): string {
     nativeEffort('workbuddy', ctx.reasoningEffort) ?? '',
     directWorkbuddyMedia(ctx, agentId) ? 'direct-media' : '',
   ].join('\n');
+}
+
+/** SDK 会自行放行读取类工具。需要裁决的调用先由钩子转成询问，再走 canUseTool。 */
+function fileHooks(turn: () => SendContext | undefined) {
+  return { PreToolUse: [{ hooks: [async (input: { tool_name?: string; tool_input?: unknown }) => {
+    const ctx = turn();
+    return ctx && input.tool_name && needsHostApproval(ctx, input.tool_name, input.tool_input) ? ASK_HOST : {};
+  }] }] };
 }
 
 /** 两个配置键的差异档位。导出供验证脚本做纯函数层断言（L1）。 */
@@ -899,7 +909,9 @@ export class SdkAdapter implements AgentProvider {
     // 否则 SDK 的 process-transport.js 会直接抛错。
     const fallback = isCustomModelId(ctx.model) ? resolveFallbackModel(ctx.model) : undefined;
     const clabMcp = ctx.clabTools && !ctx.conversationOnly ? clabStdioMcpEntry(ctx.sessionId) : undefined;
+    const turn: PoolEntry['turn'] = {};
     const options = {
+      hooks: fileHooks(() => turn.current),
       // A155：产品三要素（environment / endpoint / env）必须跟着会话走。
       // 少这三项的后果不是报错，而是**连到另一个产品**上继续跑。
       ...this.runtime,
@@ -922,7 +934,7 @@ export class SdkAdapter implements AgentProvider {
             ),
             ctx.answerLanguage
           ),
-      permissionMode: ctx.permissionMode || 'default',
+      permissionMode: hostApprovedMode(ctx.permissionMode),
       mcpServers: {
         ...(ctx.historySearchTool ? { [KB_MCP_SERVER_NAME]: kbMcpServerSpec(ctx.sessionId, this.descriptor.id) } : {}),
         ...(clabMcp ? { [CLAB_MCP_SERVER_NAME]: clabMcp } : {}),
@@ -957,6 +969,7 @@ export class SdkAdapter implements AgentProvider {
       // 但新建/预热得到的仍是尚未落盘的占位 id，不能直接当 resume 令牌：
       // hasNativeSession 要等 resume 创建或本轮拿到 result 后才为真（见 ensureEntry）。
       cliSessionId: session.sessionId,
+      turn,
       hasNativeSession: resumeRequested,
       inflightToken: null,
       inflightInterrupt: null,
@@ -1119,6 +1132,7 @@ export class SdkAdapter implements AgentProvider {
       };
       // 每轮换上当轮的权限 handler（白名单/门禁/弹窗判定都绑在 ctx 上）
       entry.session.setCanUseTool(canUseTool);
+      entry.turn.current = ctx;
 
       // model / permissionMode 热更新。配置键只在 mode-only 时被改写，
       // 所以这里对比的是「CLI 当前状态」与「这一轮要求的状态」。
@@ -1128,7 +1142,7 @@ export class SdkAdapter implements AgentProvider {
       if (effectiveModel && entry.session.getModel?.() !== effectiveModel) {
         await entry.session.setModel(effectiveModel);
       }
-      const wantMode = ctx.permissionMode || 'default';
+      const wantMode = hostApprovedMode(ctx.permissionMode);
       if (entry.session.getPermissionMode?.() !== wantMode) {
         await entry.session.setPermissionMode(wantMode);
       }
@@ -1321,7 +1335,8 @@ export class SdkAdapter implements AgentProvider {
                 ),
                 ctx.answerLanguage
               ),
-          permissionMode: ctx.permissionMode || 'default',
+          permissionMode: hostApprovedMode(ctx.permissionMode),
+          hooks: fileHooks(() => ctx),
           canUseTool,
           // A176：one-shot 回退路径与池路径保持同一套工具面
           mcpServers: {
