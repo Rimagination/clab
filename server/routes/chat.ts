@@ -152,7 +152,7 @@ import { checkTeamDelivery, type TeamCheckScope } from '../team-checks.js';
 import { recordTeamLearning, teamMemoryContext } from '../team-memory.js';
 import { activeBlueprint, autoBlueprint, blueprintContext, canSetGroupModel, groupModelSettings, validMemberEffort } from '../team-blueprints.js';
 import { blueprintReviewPolicy } from '../../shared/team-lab.js';
-import { inferGroupDecision, matchSingle } from '../smart-group.js';
+import { availableForTurn, inferGroupDecision, matchSingle } from '../smart-group.js';
 import { decideGroup, discussionFollowUp, onlyMember, instructionText, requestedGroupMethod, wantsSingle } from '../../shared/smart-group.js';
 import type { GroupProgressStep } from '../../shared/group-progress.js';
 import { adjustGroup, GroupSchedule } from '../group-schedule.js';
@@ -3577,8 +3577,10 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       ac.abort();
       for (const id of executionMembers()) registry.abort(id, ownerName && id === ownerAgent ? assistantRunSession : session.id);
     };
+    const onDemand = loadPrefs().onDemandAgents === true;
+    if (onDemand) await registry.discoverLocal();
     const researchProgress = isResearch ? beginResearch(session.id, userMessageId, taskPrompt, abortRound, configuredTeam,
-      id => members.includes(id) && registry.canEnforce(id, 'plan') && registry.get(id)?.status.availability === 'ready') : undefined;
+      id => members.includes(id) && registry.canEnforce(id, 'plan') && availableForTurn(id)) : undefined;
     const researchTeam = researchProgress?.teamProfile;
     for (const agent of Object.values(researchTeam?.roles ?? {})) {
       if (!members.includes(agent)) members.push(agent);
@@ -3933,9 +3935,13 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
     // P1：先让前端拿到 group_init，再等探测。
     // 缓存热时不发 note，避免每轮都多一条噪声。
     const consult = !resuming && auto && decision.uncertain && !backgroundTurn && !req.header(PROJECT_TASK_RUN_HEADER) && MAX_TURNS >= 4 && members.length > 1;
-    const eligibleToProbe = isReview ? members.filter(id => registry.supportsIsolatedReview(id))
-      : invitation ? [invitation.agentId] : directed ? directRecipients : directReply && ownerAgent && !consult && !decision.skill && !decision.followUp ? [ownerAgent]
-        : isResearch ? researchMembersToProbe(members, registry) : executionMembers();
+    // Prove read-only support before a research assignment. Known compatible
+    // members can stay disconnected until selected. Direct mentions take priority.
+    const eligibleToProbe = invitation ? [invitation.agentId] : directed ? directRecipients
+      : isResearch ? researchMembersToProbe(members, registry, onDemand)
+      : onDemand ? [] : isReview ? members.filter(id => registry.supportsIsolatedReview(id))
+      : directReply && ownerAgent && !consult && !decision.skill && !decision.followUp ? [ownerAgent]
+        : executionMembers();
     const checking = !researchProgress?.experimentRequest && registry.needsProbe(eligibleToProbe);
     const prepareFiles = async () => {
       const start = Date.now();
@@ -4043,7 +4049,7 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
       const maxFanout = Math.min(Math.max(Math.floor(Number(process.env.CLAB_GROUP_MAX_FANOUT) || 4), 1), 12, MAX_TURNS - turnsUsed);
       if (schedule && members.length > maxFanout) {
         const eligible = schedule.rank(members,{
-          isUsable:id=>registry.get(id)?.status.availability==='ready',
+          isUsable: availableForTurn,
           canWork,
           history:id=>history?.get(id),
           economyCost:id=>turn.budget?.economyCost(id),
@@ -4277,10 +4283,10 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
             },
             canSearch: id => id === 'codex' || (registry.get(id)?.capabilities.includes('search') ?? false),
             canPlan: id => registry.canEnforce(id, 'plan'),
-            canReview: id => registry.supportsIsolatedReview(id) && registry.get(id)?.status.availability === 'ready',
+            canReview: id => registry.supportsIsolatedReview(id) && availableForTurn(id),
             canWork: isAiCross ? canWork :
               // A personal assistant outside the group may coordinate, but cannot pick up group work.
-              teamRound ? id => members.includes(id) && registry.get(id)?.status.availability === 'ready' &&
+              teamRound ? id => members.includes(id) && availableForTurn(id) &&
                 canWork(id) :
               effectiveMode === 'discussion' ? canWork : undefined,
             modelFor: reviewModels || crossModels ? id => (reviewModels ?? crossModels)?.[id] : undefined,
@@ -4293,8 +4299,8 @@ app.post("/api/group-chat", (req,res,next) => req.body?.assistantTeam === undefi
             isUsable: id => {
               if (isReview) return true;
               if (isResearch && !registry.canEnforce(id, 'plan')) return false;
-              const availability = registry.get(id)?.status.availability;
-              return availability === 'ready' || (id === ownerAgent && availability === 'unknown');
+              if (isResearch && registry.get(id)?.status.probeState === 'timeout') return false;
+              return availableForTurn(id) || (id === ownerAgent && registry.get(id)?.status.availability === 'unknown');
             },
             unavailableLabel: isResearch ? id => {
               const reason = researchSkipReason(registry.canEnforce(id, 'plan'), registry.get(id)?.status ?? {});

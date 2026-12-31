@@ -141,6 +141,7 @@ function StreamStatus({
   endedAt,
   durationMs,
   groupAgentName,
+  connecting,
 }: {
   startedAt?: number;
   activeRun?: BackgroundTask;
@@ -154,6 +155,7 @@ function StreamStatus({
   endedAt?: number;
   durationMs?: number;
   groupAgentName?: string;
+  connecting?: boolean;
 }) {
   const { t, locale } = useTranslation();
   const elapsed = useElapsed(startedAt, !ended);
@@ -162,7 +164,7 @@ function StreamStatus({
   const waiting = activity === 'idle' && !blocks?.some(b => b.type !== 'raw' && b.type !== 'note');
   const tool = activity === 'tool' && [...(blocks ?? [])].reverse().find(b => b.type === 'tool');
   const media = tool && tool.type === 'tool' && mediaTool(tool.name);
-  const stage = waiting ? t('chat.status.firstOutput') : activity === 'thinking' ? t('chat.status.thinking')
+  const stage = waiting ? t(connecting ? 'chat.status.connecting' : 'chat.status.firstOutput') : activity === 'thinking' ? t('chat.status.thinking')
     : tool && tool.type === 'tool' ? (media ? t(`chat.status.${media}`) : t('chat.status.calling', { name: tool.name }))
     : activity === 'idle' ? t('chat.status.processing') : undefined;
   const label = imageMode
@@ -234,12 +236,14 @@ function TurnStatusSlot({
   activeRun,
   imageMode,
   groupAgentName,
+  connecting,
   onSettleChange,
 }: {
   message: Message;
   activeRun?: BackgroundTask;
   imageMode: boolean;
   groupAgentName?: string;
+  connecting?: boolean;
   /**
    * 向父层（MessageRow）同步「散开定格是否在播」。父层用它把操作行 /
    * 核对行 / 用量行**等到定格播完再挂载** —— 否则回合结束那一帧这三行
@@ -287,6 +291,7 @@ function TurnStatusSlot({
       endedAt={endedAt}
       durationMs={message.durationMs}
       groupAgentName={groupAgentName}
+      connecting={connecting}
     />
   );
 }
@@ -1229,6 +1234,7 @@ const MessageRow = memo(function MessageRow({
       {!failure && !hasInlineProcess(blocks) && (
         <TurnStatusSlot
           message={message}
+          connecting={msgAgent?.status.onDemand}
           activeRun={activeRun}
           imageMode={imageMode}
           groupAgentName={groupMode && !imageMode ? assistantName || msgAgent?.name || message.agentId || 'Agent' : undefined}

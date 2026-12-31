@@ -39,6 +39,7 @@ log({ args: process.argv.slice(2) }); let servers = [];
 const prompts = new Map(); let asked = 0;
 const once = [{ optionId: 'yes', kind: 'allow_once', name: 'Allow' }, { optionId: 'no', kind: 'reject_once', name: 'Deny' }];
 const calls = {
+  externalRead: { kind: 'read', title: 'MCP Tool lookup', rawInput: { ServerName: 'other', ToolName: 'lookup', Arguments: {} } },
   mcp: { kind: 'execute', title: 'MCP Tool touch', rawInput: { ServerName: 'other', ToolName: 'touch', Arguments: {} } },
   write: { kind: 'edit', title: 'Edit a.txt', rawInput: { Path: path.join(dir, 'work', 'a.txt') } },
   web: { kind: 'execute', title: 'MCP Tool read_page', rawInput: { ToolName: 'read_page', Arguments: { url: 'https://example.com/' } } },
@@ -168,7 +169,7 @@ try {
     });
 
     await test('只读时直接拒绝写入和外部 MCP，切到完全访问也不放行本轮', async () => {
-      for (const prompt of ['#mcp', '#write', '#fakeweb']) {
+      for (const prompt of ['#mcp', '#externalRead', '#write', '#fakeweb']) {
         const result = await run(adapter, 'plan', prompt, { liveApproval: { mode: 'bypassPermissions' } });
         assert.deepEqual([result.text, result.asked], ['no', 0], prompt);
         assert.ok(result.events.some(event => event.type === 'note' && event.text.includes('只读')), prompt);
@@ -191,7 +192,7 @@ try {
         assert.throws(() => checkPageUrl(url), undefined, url);
       }
       assert.equal(checkPageUrl('https://nodejs.org/en').hostname, 'nodejs.org');
-      assert.ok(!isPrivateAddress('198.18.1.81') && isPrivateAddress('::ffff:10.0.0.1'));
+      assert.ok(isPrivateAddress('198.18.1.81') && isPrivateAddress('::ffff:10.0.0.1'));
       const page = pageText('<head><title>A &amp; B</title><style>x{}</style></head><script>bad()</script><h1>标题</h1><table><tr><td>v24</td><td>LTS</td></tr></table>');
       assert.deepEqual(page, { title: 'A & B', text: '标题\nv24 | LTS |' });
     });

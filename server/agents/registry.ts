@@ -9,7 +9,9 @@
  * 显式调用 probeAll(true) 才强制刷新。
  */
 
+import { existsSync } from 'node:fs';
 import { claimThread, nativeThreadBusy } from '../library/thread-guard.js';
+import { loadMiMoTargets, mimoGatewayPath } from './mimoDesktop.js';
 import { AGENT_DEFS, RETIRED_AGENT_IDS, findDef, eventSourceOf } from './definitions.js';
 import type { AgentDefinition } from './definitions.js';
 import { createProvider, AcpAdapter, CliAdapter, HttpAdapter } from './adapters/index.js';
@@ -39,6 +41,7 @@ import { withUserIdentity } from '../user-profile.js';
 // A209：回答语言偏好的唯一读取点。适配器不各自读 prefs，避免「有的通道生效、
 // 有的不生效」这种没有报错的静默分歧。
 import { loadAnswerLanguage } from '../answer-language.js';
+import { agentsOnDemand } from '../preferences.js';
 import { withGoodMotion } from '../extensions/inject.js';
 import type { EventSource } from '../../shared/blocks.js';
 // P0 诊断分类学契约：运行期错误 → 诊断分类（纯函数，shared 侧）
@@ -176,6 +179,10 @@ export function withProbeOutcome(status: AgentStatus): AgentStatus {
 class AgentRegistry {
   private providers = new Map<string, AgentProvider>();
   private statuses = new Map<string, AgentStatus>();
+  // 本地发现不写入真实探测状态、时间戳、诊断或模型缓存。
+  private localStatus = new Map<string, AgentStatus>();
+  private localScan?: Promise<void>;
+  private lastLocalScan = 0;
   private probedAt = new Map<string, number>();
   /**
    * 正在进行中的探测。
@@ -239,7 +246,7 @@ class AgentRegistry {
   list(): AgentInfo[] {
     const out: AgentInfo[] = [];
     for (const [id, provider] of this.providers) {
-      const status = this.statuses.get(id) ?? unknownStatus();
+      const status = this.currentStatus(id);
       out.push(this.toInfo(id, provider.descriptor, status));
     }
     return out;
@@ -251,8 +258,57 @@ class AgentRegistry {
     return this.toInfo(
       id,
       provider.descriptor,
-      this.statuses.get(id) ?? unknownStatus()
+      this.currentStatus(id)
     );
+  }
+
+  private currentStatus(id: string): AgentStatus {
+    return this.statuses.get(id) ?? (agentsOnDemand() ? this.localStatus.get(id) : undefined) ?? unknownStatus();
+  }
+
+  async discoverLocal(rescan = false): Promise<void> {
+    if (this.localScan) return this.localScan;
+    // 读取名册、发送群消息共用上一次发现结果。切回窗口或定时检查时再扫描路径。
+    if (!rescan && this.lastLocalScan) return;
+    if (Date.now() - this.lastLocalScan < 2000) return;
+    const present = createInstallScan();
+    this.localScan = Promise.all([...this.providers].map(async ([id, provider]) => {
+      const def = findDef(id);
+      if (!def) return;
+      const status = await this.localAvailability(def, provider, present);
+      if (this.providers.get(id) !== provider) return;
+      // 仅在确实从缺失变为存在时撤销旧的未安装结论。保留登录、连接与失败记录。
+      if (status.installed && this.localStatus.get(id)?.installed === false &&
+          this.statuses.get(id)?.availability === 'not-installed' && !this.inflight.has(id)) {
+        this.statuses.delete(id);
+        this.probedAt.delete(id);
+      }
+      this.localStatus.set(id, status);
+    })).then(() => { this.lastLocalScan = Date.now(); }).finally(() => { this.localScan = undefined; });
+    return this.localScan;
+  }
+
+  private async localAvailability(def: AgentDefinition, provider: AgentProvider, present: ReturnType<typeof createInstallScan>): Promise<AgentStatus> {
+    const { id, installHint } = provider.descriptor;
+    const missing = { installed: false, probedAt: '' };
+    const found = { installed: true, probedAt: '', availability: 'unknown', onDemand: true } as const;
+    if (def.unsupportedReason) return { ...missing, availability: 'unsupported', message: def.unsupportedReason };
+    if (provider instanceof HttpAdapter) {
+      return provider.hasLocalCredential() ? found : { ...missing, availability: 'needs-auth', message: '未配置 API 密钥' };
+    }
+    if (id === 'mimo-desktop') {
+      const gateway = mimoGatewayPath();
+      if (gateway && existsSync(gateway)) {
+        const { direct, group } = loadMiMoTargets();
+        return direct || group ? { ...found, binaryPath: gateway, groupReady: !!group }
+          : { installed: true, binaryPath: gateway, availability: 'needs-setup', probedAt: '', message: installHint };
+      }
+    }
+    const component = def.acp?.managedComponent;
+    // WorkBuddy 的 SDK 随应用分发。只检查外部运行组件的路径，不初始化 SDK 或 ACP。
+    if (id === 'workbuddy' || (id === 'claude' && locateClaudeSdk()) || activeRuntime(id) ||
+        (component && resolveVendorComponentBinary(component)) || await present(def)) return found;
+    return { ...missing, availability: 'not-installed', message: installHint };
   }
 
   /** 只判断是否存在，不组装 AgentInfo（A177：避免单探测链路顺带读别名册信息） */
@@ -359,6 +415,7 @@ class AgentRegistry {
     try {
       this.providers.set(id, createProvider(def));
       // 新条目没有探测记录，状态给 unknown 而不是沿用上一次的旧状态
+      this.lastLocalScan = 0;
       this.statuses.delete(id);
       this.probedAt.delete(id);
     } catch (err) {
@@ -369,6 +426,7 @@ class AgentRegistry {
   /** 注销一条自建 Agent。删配置时调，避免删完还能在名册里点到它 */
   unregisterCustom(id: string): void {
     forgetVerification(id);
+    this.localStatus.delete(id);
     this.providers.delete(id);
     this.discoveryStamps.delete(id);
     this.statuses.delete(id);
@@ -434,8 +492,9 @@ class AgentRegistry {
     // modelSelection: 'client'（即我们确实会调用 set_model 并验证过）时才暴露。
     if (def?.modelSelection === 'client') {
       const p = this.providers.get(id);
+      const cachedOnly = !refresh && agentsOnDemand();
       if (p instanceof AcpAdapter) {
-        if (id === 'deepseek-harness' || (def.acp?.probeSession && (refresh || !p.availableModels.length))) {
+        if (!cachedOnly && (id === 'deepseek-harness' || (def.acp?.probeSession && (refresh || !p.availableModels.length)))) {
           await (id === 'deepseek-harness' ? p.discoverModels(refresh) : this.probeOne(id, refresh)).catch(() => undefined);
         }
         if (p.availableModels.length) return p.availableModels;
@@ -443,7 +502,7 @@ class AgentRegistry {
     }
 
     const provider = this.providers.get(id);
-    if (provider instanceof ClaudeSdkAdapter) return provider.listModels(refresh);
+    if (provider instanceof ClaudeSdkAdapter) return provider.listModels(refresh, !refresh && agentsOnDemand());
 
     const declared = def?.models ?? [];
     const catalog = await getModelsForAgent(id, refresh);
@@ -464,11 +523,12 @@ class AgentRegistry {
     const provider = this.providers.get(id);
     const def = findDef(id);
     if (!(provider instanceof AcpAdapter) || def?.modelSelection === 'client') return;
-    if (def?.acp?.probeSession && (refresh || !this.statuses.has(id))) {
+    const cachedOnly = !refresh && agentsOnDemand();
+    if (!cachedOnly && def?.acp?.probeSession && (refresh || !this.statuses.has(id))) {
       await this.probeOne(id, refresh).catch(() => undefined);
     }
     if (this.statuses.get(id)?.availability !== 'ready') return;
-    if (!def?.acp?.probeSession && (refresh || (!provider.defaultModel && !provider.availableModels.length))) {
+    if (!cachedOnly && !def?.acp?.probeSession && (refresh || (!provider.defaultModel && !provider.availableModels.length))) {
       try { await provider.discoverModels(refresh); } catch { return; }
     }
     const current = provider.defaultModel;
@@ -731,6 +791,10 @@ class AgentRegistry {
    * @param force 忽略 TTL 强制重探
    */
   async probeAll(force = false): Promise<AgentInfo[]> {
+    if (!force && agentsOnDemand()) {
+      await this.discoverLocal(true);
+      return this.list();
+    }
     if (!force && this.probePass) return this.probePass;
     const pass = this.scanAgents(force);
     this.probePass = pass;
@@ -755,7 +819,7 @@ class AgentRegistry {
     const workers = Array.from(
       { length: Math.min(PROBE_CONCURRENCY, queue.length) },
       async () => {
-        while (queue.length) {
+        while (queue.length && (force || !agentsOnDemand())) {
           const id = queue.shift()!;
           if (!this.isSending(id)) await this.probeOne(id, force);
         }
@@ -764,7 +828,7 @@ class AgentRegistry {
     await Promise.all(workers);
     // A71：顺手刷新安装环境（60s 缓存，多数时候是空操作）
     this.installEnvCache = installEnv();
-    this.probedOnce = true;
+    this.probedOnce = !queue.length;
     return this.list();
   }
 
@@ -804,6 +868,7 @@ class AgentRegistry {
 
   /** 多窗口共用扫描。忙碌时不消费变化，留到下一次前台检查。 */
   async discoverInstalled(hidden: ReadonlySet<string>): Promise<void> {
+    if (agentsOnDemand()) return this.discoverLocal(true);
     if (this.installScan) return this.installScan;
     // 只对 PATH 扫描限频，刚安装后马上配置也能被识别。
     const present = Date.now() - this.lastInstallScan >= 2_000 ? createInstallScan() : undefined;
@@ -1008,6 +1073,30 @@ class AgentRegistry {
   stream(id: string, ctx: SendContext): AsyncIterable<AgentEvent> | null {
     const provider = this.providers.get(id);
     if (!provider || (ctx.isolatedReview && !this.supportsIsolatedReview(id))) return null;
+    if (agentsOnDemand() && !ctx.sessionId?.startsWith('canary:') && !this.isFresh(id)) {
+      return this.connectAndSend(id, provider, ctx);
+    }
+    return this.openStream(id, provider, ctx);
+  }
+
+  private async *connectAndSend(id: string, provider: AgentProvider, ctx: SendContext): AsyncIterable<AgentEvent> {
+    // 只合并无会话的连接检查。取消一轮不取消其他等待者，每轮独立保留 cwd、权限和续接令牌。
+    if (ctx.signal?.aborted) return;
+    const check = this.probeTask(id, provider);
+    let stop!: () => void;
+    const cancelled = new Promise<void>(resolve => { stop = resolve; });
+    ctx.signal?.addEventListener('abort', stop, { once: true });
+    try { await Promise.race([check, cancelled]); }
+    finally { ctx.signal?.removeEventListener('abort', stop); }
+    if (ctx.signal?.aborted) return;
+    if (this.providers.get(id) !== provider) {
+      yield { type: 'error', message: '助手配置已变化，请重新发送。' };
+      return;
+    }
+    yield* this.openStream(id, provider, ctx);
+  }
+
+  private openStream(id: string, provider: AgentProvider, ctx: SendContext): AsyncIterable<AgentEvent> {
     // The CLI adapter verifies the binary actually selected, including cold starts.
     if (provider.descriptor.kind !== 'cli') {
       const message=modeUnavailable(provider.descriptor,ctx,this.statuses.get(id)?.version);
@@ -1204,10 +1293,12 @@ class AgentRegistry {
    * 不该知道哪个 Agent 背后是 SDK、哪个是子进程 CLI。
    */
   prewarm(id: string, ctx: SendContext): void {
+    if (agentsOnDemand()) return;
     const selected = this.providers.get(id);
     if (!selected || this.activeSends.has(id)) return;
     try {
       const fire = () => {
+        if (agentsOnDemand()) return;
         try {
           if (this.activeSends.has(id) || this.providers.get(id) !== selected) return;
           selected.prewarm?.({

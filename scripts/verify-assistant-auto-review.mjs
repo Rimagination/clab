@@ -111,7 +111,7 @@ async function assign(...tasks) {
   await say('请安排 ' + randomUUID());
   return ids;
 }
-const policy = { auto: true, delegate: true, allowApi: false, allowUnknown: true, reserve: 10, reviewAgent: 'codex', agents: ['codex', 'claude'] };
+const policy = { auto: true, autoReview: true, delegate: true, allowApi: false, allowUnknown: true, reserve: 10, reviewAgent: 'codex', agents: ['codex', 'claude'] };
 const configure = change => request('/api/assistant/routing', { ...policy, ...change }, { method: 'PUT' });
 
 let failed = false;
@@ -137,7 +137,9 @@ try {
   ensureAssistantSession();
   updateSession(owner, { agent_id: 'codex', model: '', permission_mode: 'default' });
 
-  // 完成与失败，未保存过授权设置时默认开启
+  // 未保存过设置时不开启额外的模型调用。
+  assert.notEqual((await request('/api/assistant/routing')).policy.autoReview, true);
+  await configure({ auto: false });
   let [task] = await assign('整理成果');
   await ended(task);
   await idle();
@@ -156,7 +158,7 @@ try {
   await idle();
   assert.equal(reviews(), 2);
   assert.match(calls.findLast(c => c.review).prompt, /执行失败/);
-  console.log('PASS finished and failed assignments wake the assistant once, on by default');
+  console.log('PASS finished and failed assignments wake the assistant once after opt-in');
 
   // 助理自己取回过
   let start = reviews();
@@ -281,14 +283,16 @@ try {
   };
   const codex = agents.find(a => a.id === 'codex');
   await fallback('reserve', () => { quota.codex = 8; }, () => { quota.codex = 60; });
+  await fallback('not yet verified', () => { codex.status.availability = 'unknown'; }, () => { codex.status.availability = 'ready'; });
   await fallback('needs-auth', () => { codex.status.availability = 'needs-auth'; }, () => { codex.status.availability = 'ready'; });
   await fallback('unauthorized', () => configure({ agents: ['claude'] }), () => configure());
   await fallback('delegate off', () => configure({ delegate: false }), () => configure());
   await fallback('switch off', () => configure({ autoReview: false }), () => configure());
-  assert.equal((await configure({ autoReview: false })).policy.autoReview, false);
-  assert.notEqual((await configure({ autoReview: true })).policy.autoReview, false);
+  assert.notEqual((await configure({ autoReview: false })).policy.autoReview, true);
+  assert.ok(!String(db.prepare('SELECT config FROM assistant_routing').get().config).includes('autoReview'), 'disabled by default');
+  assert.equal((await configure({ autoReview: true })).policy.autoReview, true);
   await request('/api/assistant/routing', { ...policy, autoReview: 'no' }, { method: 'PUT', expected: 400 });
-  assert.ok(!String(db.prepare('SELECT config FROM assistant_routing').get().config).includes('autoReview'), 'a missing field means on');
+  await fallback('old settings', () => configure({ autoReview: undefined }), () => configure());
   // 叫醒后主控执行失败，也要补上摘要
   onOwner = async (_prompt, review) => {
     if (review) return null;

@@ -32,7 +32,7 @@ db.exec(`
 `);
 
 interface Entry {
-  id: number; version: number; kind: PersonalKind; title: string; target: string | null;
+  id: number; owner: string; version: number; kind: PersonalKind; title: string; target: string | null;
   run: string | null; due: number | null; repeat: PersonalRepeat; paused: number;
   notice: string | null; finished: number | null; outcome: string | null; delivery: string | null; automatic: number;
 }
@@ -222,8 +222,8 @@ function say(content: string, now: number) {
 
 /** The assistant has reported this run itself, or could not and the summary takes over. */
 function concludeReview(target: string, run: string, announce: boolean, now: number) {
-  const row = db.prepare('SELECT * FROM assistant_followups WHERE target=? AND run=? AND automatic=1 ORDER BY id DESC LIMIT 1')
-    .get(target, run) as unknown as Entry | undefined;
+  const row = db.prepare('SELECT * FROM assistant_followups WHERE owner=? AND target=? AND run=? AND automatic=1 ORDER BY id DESC LIMIT 1')
+    .get(owner, target, run) as unknown as Entry | undefined;
   if (!row) return;
   const item = observed(row, now);
   const summary = item.summary || reasons[item.state];
@@ -238,7 +238,7 @@ export function checkPersonal(now = Date.now()) {
   settleReviews((target, run, announce) => concludeReview(target, run, announce, now));
   const reviews: ReviewTask[] = [];
   for (const row of open()) {
-    if (row.paused) continue;
+    if (row.owner !== owner || row.paused) continue;
     const item = observed(row, now);
     const terminal = item.state === 'ready' || item.state === 'blocked';
     if (item.state === 'waiting' || item.state === 'working' || row.notice === item.state) continue;

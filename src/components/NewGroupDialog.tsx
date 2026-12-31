@@ -139,7 +139,7 @@ export function NewGroupDialog({
 
   // 与通讯录的「可用 / 已验证」一致。部分 Agent 单独配置群聊目标。
   const candidates = useMemo(() => new Map(agents
-    .filter(a => a.capabilities.includes('chat') && a.status.groupReady !== false && agentStatusViewOf(a).key === 'ready')
+    .filter(a => a.capabilities.includes('chat') && a.status.groupReady !== false && (a.status.onDemand || agentStatusViewOf(a).key === 'ready'))
     .map(a => [a.id, a])), [agents]);
   const assistant = groupAssistant?.agentId && candidates.has(groupAssistant.agentId) ? groupAssistant : undefined;
 

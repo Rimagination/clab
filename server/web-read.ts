@@ -20,10 +20,10 @@ const MAX_CHARS = 20_000;
 const MAX_REDIRECTS = 6;
 const TIMEOUT_MS = 25_000;
 
-// 198.18.0.0/15 不拦：常见代理软件的虚拟 IP 模式会把所有公网域名解析到这一段。
+// A public page must resolve to public addresses, including on redirects.
 const blocked = new BlockList();
 for (const [net, bits] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
-  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16], ['224.0.0.0', 4], ['240.0.0.0', 4]] as const) blocked.addSubnet(net, bits, 'ipv4');
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 4], ['240.0.0.0', 4]] as const) blocked.addSubnet(net, bits, 'ipv4');
 for (const [net, bits] of [['::', 128], ['::1', 128], ['64:ff9b::', 96], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]] as const) blocked.addSubnet(net, bits, 'ipv6');
 
 export function isPrivateAddress(address: string): boolean {
@@ -52,12 +52,8 @@ const usesProxy = (url: URL, env: NodeJS.ProcessEnv) => env.NO_PROXY !== '*' &&
 async function request(url: URL, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const proxied = usesProxy(url, env);
-  const addresses = await dns.promises.lookup(host, { all: true }).catch(error => {
-    // 走代理时由代理解析域名，本机解析不了也能访问。
-    if (proxied) return [];
-    throw error;
-  });
-  if (addresses.some(item => isPrivateAddress(item.address))) throw new Error('不能访问本机或内网地址。');
+  const addresses = await dns.promises.lookup(host, { all: true });
+  if (!addresses.length || addresses.some(item => isPrivateAddress(item.address))) throw new Error('不能访问本机或内网地址。');
   const client = url.protocol === 'https:' ? https : http;
   const agent = new client.Agent(proxied ? { proxyEnv: env } as http.AgentOptions : {});
   try {

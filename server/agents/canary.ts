@@ -196,7 +196,8 @@ export async function runCanary(
  * fire-and-forget：调用方（GET /api/agents）不等它，前端靠既有轮询收回结果。
  */
 export function scheduleAutoCanaries(agentIds: string[]): void {
-  if (loadPrefs().canaryEnabled !== true) return;
+  const prefs = loadPrefs();
+  if (prefs.onDemandAgents || prefs.canaryEnabled !== true) return;
   const now = Date.now();
   const runnable = agentIds.filter(id => {
     // MiMo 的真实调用会写入用户可见的桌面会话。

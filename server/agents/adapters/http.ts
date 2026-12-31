@@ -275,6 +275,10 @@ export class HttpAdapter implements AgentProvider {
     return key ? httpWindow(this.spec.baseUrl ?? this.spec.url, key, model ?? this.spec.defaultModel ?? '') : undefined;
   }
 
+  hasLocalCredential(): boolean {
+    return !!this.credential();
+  }
+
   private credential() {
     if (this.spec.sharedProviderId) {
       const p = sharedProviderById(this.spec.sharedProviderId);

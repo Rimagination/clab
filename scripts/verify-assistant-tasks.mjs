@@ -504,9 +504,9 @@ try {
     if (process.env.CLAB_ROUTING_PREVIEW) await routing.screenshot({path:'output/playwright/routing-preferred.png'});
     await choosePreferred('按能力和额度选择');
     assert.equal((await request('/api/assistant/routing')).policy.preferred,undefined);
-    // Finished assignments are reviewed by default. The hint must mention the cost.
+    // Review requires an explicit opt-in. The hint must mention the cost.
     const review=routing.getByRole('switch',{name:'完成后自动验收'});
-    assert.equal(await review.isChecked(),true);
+    assert.equal(await review.isChecked(),false);
     await routing.getByText(/每次验收都会使用主控额度/).waitFor();
     if (process.env.CLAB_ROUTING_PREVIEW) {
       await page.locator('.t-message').first().waitFor({state:'hidden'});
@@ -517,11 +517,11 @@ try {
       await page.screenshot({path:'output/playwright/auto-review-desktop.png'});
       await page.setViewportSize({width:390,height:740});
     }
-    for (const on of [false,true]) {
+    for (const on of [true,false]) {
       await review.click();
       await routing.getByText('保存设置').click();
       await routing.getByText('已保存，下次调用生效').waitFor();
-      assert.equal((await request('/api/assistant/routing')).policy.autoReview!==false,on);
+      assert.equal((await request('/api/assistant/routing')).policy.autoReview===true,on);
     }
     await routing.getByLabel('保留额度 (%)').fill('12');
     await routing.getByText(/主控为 Codex，当前为完全访问/).waitFor();

@@ -21,6 +21,7 @@ function section<K extends Key>(key: K, Icon: LucideIcon, targets: Target[] = []
 const groups = [
   { key: 'general', items: [
     section('profile', Settings2, [
+      target('settings.agents.onDemand', '[data-agent-connection-setting]', '连接 按需 启动 预热 探测 后台 进程 agent startup on demand'),
       target('settings.profile.nickname', '[data-profile] .settings-identity', '昵称 我的资料 profile nickname'),
       target('settings.profile.avatar', '[data-profile] details', '头像 上传 avatar upload'),
       target('settings.closeBehavior.label', '[data-close-behavior-setting]', '关闭 窗口 退出 托盘 悬浮窗 悬浮球 悬浮条 最小化 tray exit window'),

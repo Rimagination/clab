@@ -4,7 +4,7 @@ import { desktopMonitor } from '../monitor/bridge';
 import type { StartupMode, MonitorPreferences, MinimizeBehavior } from '../../shared/desktop-monitor';
 import { WorkspaceSettings } from './WorkspaceSettings';
 import { TeamLab } from './TeamLab';
-import { bootPref, pushPrefs, modifierRequiredForSend, saveSendWithModifier } from '../prefs';
+import { bootPref, pushPrefs, modifierRequiredForSend, saveSendWithModifier, saveOnDemandAgents } from '../prefs';
 import './settings-page.css';
 import { useSearchParams } from 'react-router-dom';
 import { PageScroll } from './PageShell';
@@ -650,6 +650,7 @@ export function SettingsPage({
               {desktopMonitor && <MonitorSetting />}
               {desktopMonitor?.createShortcut && <LightweightShortcut create={desktopMonitor.createShortcut} />}
               <LinkOpenModeSetting />
+              <AgentConnectionSetting />
               <TaskPreference name="keepAwakeWhileWorking" />
               <TaskPreference name="resumeInterruptedRuns" />
             </div>
@@ -929,6 +930,27 @@ function MonitorSetting() {
       <Switch className="tc-switch-hit" aria-label={t('settings.monitor')} aria-describedby="monitor-hint"
         disabled={enabled === undefined} aria-checked={!!enabled} value={!!enabled}
         onChange={value => { void desktopMonitor?.set(!!value).then(setEnabled); }} />
+    </div>
+  </div>;
+}
+
+function AgentConnectionSetting() {
+  const { t } = useTranslation();
+  const [enabled, setEnabled] = useState(() => bootPref('onDemandAgents') === true);
+  const [saving, setSaving] = useState(false);
+  return <div className="clab-enum-setting" data-agent-connection-setting>
+    <div className="clab-enum-setting__row">
+      <div className="clab-enum-setting__text">
+        <div className="clab-enum-setting__label">{t('settings.agents.onDemand')}</div>
+        <div className="mt-1 text-xs text-[var(--td-text-color-secondary)]" id="agent-connection-hint">{t('settings.agents.onDemandHint')}</div>
+      </div>
+      <Switch className="tc-switch-hit" aria-label={t('settings.agents.onDemand')} aria-describedby="agent-connection-hint"
+        value={enabled} aria-checked={enabled} disabled={saving} onChange={async value => {
+          setSaving(true);
+          try { await saveOnDemandAgents(!!value); setEnabled(!!value); }
+          catch { MessagePlugin.error(t('settings.agents.saveFailed')); }
+          finally { setSaving(false); }
+        }} />
     </div>
   </div>;
 }

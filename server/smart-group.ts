@@ -3,8 +3,14 @@ import { registry } from './agents/registry.js';
 import type { AgentTurnResult } from './orchestrator.js';
 import type { GroupDecision } from '../shared/smart-group.js';
 
+// 尚未连接的本机成员可以入选。真正执行时仍需单独检查连接和权限。
+export function availableForTurn(id: string) {
+  const status = registry.get(id)?.status;
+  return status?.availability === 'ready' || (status?.onDemand === true && status.groupReady !== false);
+}
+
 export function availableForPlanning(id: string) {
-  return registry.get(id)?.status.availability === 'ready' &&
+  return availableForTurn(id) &&
     (registry.supportsIsolatedReview(id) || registry.canEnforce(id,'plan'));
 }
 
@@ -12,7 +18,7 @@ export function availableForPlanning(id: string) {
 // model text becomes a command, role specification, or permission change.
 export async function inferGroupDecision(text:string, members:string[], lead:string,
   ask:(id:string,prompt:string)=>Promise<AgentTurnResult>) {
-  const ready=members.filter(id=>registry.get(id)?.status.availability==='ready');
+  const ready=members.filter(availableForTurn);
   const planner=[lead,...ready].find(id=>ready.includes(id) && availableForPlanning(id));
   if (!planner || ready.length<2) return;
   const reply=await ask(planner,[
@@ -35,9 +41,6 @@ export async function inferGroupDecision(text:string, members:string[], lead:str
 export function matchSingle(decision:GroupDecision, members:string[], lead:string, mode:PermissionMode) {
   const skill=decision.skill;
   if (!skill && !decision.followUp && !registry.modeError(lead, mode)) return lead;
-  const ready = [lead,...members].filter(id=>{
-    const a=registry.get(id);
-    return a?.status.availability==='ready' && !registry.modeError(id, mode);
-  });
+  const ready = [lead,...members].filter(id=>availableForTurn(id) && !registry.modeError(id, mode));
   return (skill && ready.find(id=>registry.get(id)?.capabilities.includes(skill))) ?? (decision.followUp || !ready.includes(lead) ? ready[0] ?? lead : lead);
 }

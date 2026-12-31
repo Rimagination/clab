@@ -45,7 +45,7 @@ const mark = (task: ReviewTask, state: string, origin?: string, message?: string
   db.prepare('INSERT OR IGNORE INTO assistant_reviews VALUES(?,?,?,?,?,?)')
     .run(task.target, task.run, state, origin ?? null, message ?? null, Date.now());
 
-export const autoReviewOn = () => currentPolicy()?.autoReview !== false;
+export const autoReviewOn = () => currentPolicy()?.autoReview === true;
 
 /** 助理在当前回合里派出或催办了这个会话。沿用这一轮最初的用户消息，后续验收算在同一条消息上。 */
 export function rememberTaskOrigin(target: string, runId = runHub.activeRuns().find(run => run.sessionId === owner)?.runId) {
@@ -73,7 +73,7 @@ export const noteSummarized = (target: string, run: string) => mark({ target, ru
 export function noteCollected(target: string) {
   db.prepare(`INSERT OR IGNORE INTO assistant_reviews(target,run,state,at)
     SELECT target, run, 'collected', ? FROM assistant_followups
-    WHERE target=? AND automatic=1 AND finished IS NULL AND run IS NOT NULL`).run(Date.now(), target);
+    WHERE owner=? AND target=? AND automatic=1 AND finished IS NULL AND run IS NOT NULL`).run(Date.now(), owner, target);
 }
 
 /** 验收会负责这一轮，notifyWhenIdle 不必再叫一次。 */
@@ -81,7 +81,7 @@ export function reviewCovers(watcher: string, target: string) {
   if (watcher !== owner || !autoReviewOn()) return false;
   const run = db.prepare('SELECT id FROM runs WHERE session_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1').get(target)?.id;
   return typeof run === 'string' && (!!reviewOf(target, run) || !!db.prepare(`SELECT 1 FROM assistant_followups
-    WHERE target=? AND run=? AND automatic=1 AND paused=0 AND finished IS NULL`).get(target, run));
+    WHERE owner=? AND target=? AND run=? AND automatic=1 AND paused=0 AND finished IS NULL`).get(owner, target, run));
 }
 
 const wakes = (origin: string) => Number(db.prepare('SELECT count(DISTINCT message) n FROM assistant_reviews WHERE origin=?').get(origin)?.n);
@@ -90,7 +90,7 @@ const wakes = (origin: string) => Number(db.prepare('SELECT count(DISTINCT messa
 export function canReview(target: string, run: string | null): run is string {
   if (!run || !autoReviewOn() || currentPolicy()?.delegate === false || reviewOf(target, run)) return false;
   const task = getSession(target), assistant = getSession(owner);
-  if (!task || task.archived_at || assistant?.paused_message_id) return false;
+  if (!task || task.archived_at || task.paused_message_id || !assistant || assistant.archived_at || assistant.paused_message_id) return false;
   const status = String(db.prepare('SELECT status FROM runs WHERE id=?').get(run)?.status);
   return ['finished', 'failed', 'interrupted'].includes(status) && wakes(originOf(target) ?? run) < MAX_AUTO_REVIEWS;
 }
@@ -124,7 +124,7 @@ async function blocked() {
   if (registry.needsProbe([agent])) await registry.ensureProbed([agent], PROBE_BUDGET_MS);
   await refreshAllowance(agent);
   const availability = registry.get(agent)?.status.availability ?? '';
-  if (!['ready', 'unknown', 'probe-timeout'].includes(availability)) return '主控不可用';
+  if (availability !== 'ready') return '主控尚未就绪';
   return permitMember(agent, assistantPermission(session.permission_mode), false, session.model || undefined);
 }
 
@@ -161,7 +161,7 @@ async function wake(tasks: ReviewTask[]) {
   }
   // 检查期间用户可能已经发言、取消跟进或关掉开关。
   const ready = batch.filter(task => canReview(task.target, task.run) && db.prepare(`SELECT 1 FROM assistant_followups
-    WHERE target=? AND run=? AND automatic=1 AND paused=0 AND finished IS NULL`).get(task.target, task.run));
+    WHERE owner=? AND target=? AND run=? AND automatic=1 AND paused=0 AND finished IS NULL`).get(owner, task.target, task.run));
   const session = getSession(owner);
   if (!ready.length || !session || session.archived_at || isSessionWorkActive(owner)) return;
   const message = randomUUID();

@@ -12,7 +12,7 @@ export function isFirstTask(sessions: Session[]) {
 }
 
 export function readyForFirstTask(agent: RegisteredAgent) {
-  return agent.capabilities.includes('chat') && agentStatusViewOf(agent).key === 'ready';
+  return agent.capabilities.includes('chat') && (agent.status.onDemand || agentStatusViewOf(agent).key === 'ready');
 }
 
 export function firstTaskSetup(agent: RegisteredAgent) {

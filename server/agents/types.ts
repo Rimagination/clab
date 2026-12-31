@@ -517,6 +517,8 @@ export interface AgentDescriptor {
 
 /** Agent 的动态状态（每次探测更新）。 */
 export interface AgentStatus {
+  /** 仅在本机发现，尚未连接或校验登录。 */
+  onDemand?: boolean;
   /** The resolved CLI advertised a per-invocation auto-approval flag. */
   nativeAutoApproval?: boolean;
   /** 本地配置变化时刷新模型清单，不把凭据文件信息传入前端。 */

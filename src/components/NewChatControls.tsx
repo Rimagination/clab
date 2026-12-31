@@ -21,7 +21,7 @@ export function NewChatControls({ agents, agentId, onSelectAgent, disabled = fal
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const agent = agents.find(entry => entry.id === agentId);
-  const available = agents.filter(entry => entry.status.availability === 'ready' || entry.id === agentId);
+  const available = agents.filter(entry => entry.status.onDemand || entry.status.availability === 'ready' || entry.id === agentId);
 
   return (
     <Popup trigger="click" placement="top-left" destroyOnClose overlayClassName="chat-choice-popup"

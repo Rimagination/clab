@@ -1,3 +1,4 @@
+import { versionedRestrictions } from './agents/native-modes.js';
 import type { AgentAvailability } from './agents/types.js';
 
 /** Research startup may tolerate slow CLI/ACP initialization, but never wait without a cap. */
@@ -22,14 +23,19 @@ export function ensureResearchMembersProbed(
 export function researchMembersToProbe(ids: string[], members: {
   canEnforce(id: string, mode: 'plan'): boolean;
   hasProbedResult(id: string): boolean;
-  get(id: string): { status: { version?: string } } | undefined;
-}): string[] {
-  return ids.filter(id => members.canEnforce(id, 'plan') || !members.hasProbedResult(id) || !members.get(id)?.status.version);
+  get(id: string): { status: { version?: string; onDemand?: boolean; availability?: string } } | undefined;
+}, onDemand = false): string[] {
+  return ids.filter(id => {
+    const status = members.get(id)?.status;
+    if (members.canEnforce(id, 'plan')) return !onDemand;
+    if (onDemand && !status?.onDemand) return false;
+    return versionedRestrictions(id) && (!members.hasProbedResult(id) || !status?.version);
+  });
 }
 
 /** An unfinished check says nothing about read-only support, so do not claim it is missing. */
 export function researchSkipReason(canPlan: boolean, status: Parameters<typeof researchProbeSkipReason>[0] & { version?: string }): string {
-  const undecided = status.probeState === 'timeout' && !status.version;
+  const undecided = status.probeState === 'timeout' || !!status.availability && !['ready', 'unknown'].includes(status.availability);
   return canPlan || undecided ? researchProbeSkipReason(status) : '无法保证只读';
 }
 

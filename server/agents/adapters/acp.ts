@@ -55,6 +55,7 @@ import { hasAgentGrant } from '../../permission-grants.js';
 import { appendFailureAdvice, classifyFailure, recoveryHintFor } from '../recovery.js';
 import { dataDirPath } from '../../paths.js';
 import { resolveVendorComponentBinary } from '../vendorComponents.js';
+import { WEB_READ_TOOL } from '../../web-read.js';
 import { prepareReadOnly, readOnlyPrompt } from '../antigravity-readonly.js';
 import { nativeRestrictions } from '../native-modes.js';
 import { checkDesktopWriters, reserveDesktopThread } from '../antigravity-desktop-thread.js';
@@ -1135,7 +1136,8 @@ export class AcpAdapter implements AgentProvider {
         outcome: option ? { outcome: 'selected', optionId: option.id } : { outcome: 'cancelled' },
       });
       const control = isClabMcpToolTitle(title);
-      const webRead = this.readOnly && (toolCall.rawInput as Json | undefined)?.ServerName === this.webServer;
+      const raw = toolCall.rawInput as Json | undefined;
+      const webRead = this.readOnly && raw?.ServerName === this.webServer && raw?.ToolName === WEB_READ_TOOL;
       const allowed = control ? permissions?.clabTools : decideAcpToolAccess(
         permissions?.allowedTools, webRead ? 'fetch' : toolCall.kind as string | undefined, title
       ).allowed;
@@ -1149,8 +1151,10 @@ export class AcpAdapter implements AgentProvider {
       // with structured arguments. A matching denial always takes precedence.
       const input = (toolCall.rawInput ?? {}) as Record<string, unknown>;
       // 只读轮次不交给用户或已有授权放行。MCP 工具无法判断会不会写入，只留 Clab 自己的。
-      if (this.readOnly && !control && !webRead && input.ServerName !== KB_MCP_SERVER_NAME &&
-          !['read', 'search', 'fetch'].includes(String(toolCall.kind))) {
+      // A third-party MCP request can also report kind 'read'. Only native
+      // operations and the two read-only Clab servers belong in this process.
+      const nativeRead = !input.ServerName && !input.ToolName && ['read', 'search', 'fetch'].includes(String(toolCall.kind));
+      if (this.readOnly && !webRead && input.ServerName !== KB_MCP_SERVER_NAME && !nativeRead) {
         queue.push({ type: 'note', level: 'warn', text: `只读模式已拦截「${title}」。` });
         reply(once('reject_once'));
         return;
@@ -1673,7 +1677,7 @@ export class AcpAdapter implements AgentProvider {
     const managed = !!(ctx.groupMember || ctx.directSession);
     const canLoad = () => managed && this.loadable.has(rpc);
     const historySearchTool = !!(ctx.historySearchTool && !ctx.conversationOnly && this.def.acp?.resumeSessions);
-    const clabSpec = ctx.clabTools && !ctx.conversationOnly && this.def.acp?.resumeSessions
+    const clabSpec = !this.readOnly && ctx.clabTools && !ctx.conversationOnly && this.def.acp?.resumeSessions
       ? clabMcpServerSpec(ctx.sessionId)
       : undefined;
     const clabTools = Boolean(clabSpec);

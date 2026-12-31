@@ -573,6 +573,7 @@ export interface AgentSkill {
 export type AgentAvailability = ProbeAvailability;
 
 export interface AgentStatus {
+  onDemand?: boolean;
   catalogRevision?: number;
   availability: AgentAvailability;
   /** 单聊和群聊分别配置时，单独报告群聊目标是否可用。 */
@@ -1009,11 +1010,14 @@ const DIAGNOSTIC_LABEL_ZH: Record<string, string> = {
 export function agentStatusViewOf(agent: {
   kind: AgentKind;
   apiKeyOnly?: boolean;
-  status: Pick<AgentStatus, 'availability' | 'probeState' | 'lastCanary' | 'lastError' | 'desktopInstallations' | 'desktopSignedIn' | 'sdkMissing' | 'version'>;
+  status: Pick<AgentStatus, 'availability' | 'onDemand' | 'probeState' | 'lastCanary' | 'lastError' | 'desktopInstallations' | 'desktopSignedIn' | 'sdkMissing' | 'version'>;
   /** P1：诊断事实（canary > 运行期 > 探测，服务端已合并）。非 ok 时优先于 availability 展示 */
   diagnostic?: Diagnostic;
 }): { key: string; label: string; color: string; dot: string; dotShape: StatusDotShape; labelKey?: string } {
   const { availability, probeState } = agent.status;
+  if (agent.status.onDemand) {
+    return { ...AVAILABILITY_META.unknown, key: 'on-demand', label: '已发现，按需连接', labelKey: 'contacts.onDemand' };
+  }
   const usesKey = agent.kind === 'http' || agent.apiKeyOnly;
   /**
    * 2026-11-15：缺 Key 单独一档。
@@ -1160,6 +1164,7 @@ export function contactName(agent: RegisteredAgent) {
 }
 
 export function contactStatusKey(agent: RegisteredAgent) {
+  if (agent.status.onDemand) return 'contacts.onDemand';
   const view = agentStatusViewOf(agent);
   if (agent.id === 'mimo-desktop' && agent.status.availability === 'needs-setup' && agent.diagnostic?.source === 'probe') return 'mimo.setup';
   const entry = agentEntryAction(agent, view.key);
@@ -1185,6 +1190,7 @@ export function agentEntryAction(
   agent: RegisteredAgent,
   statusKey = agentStatusViewOf(agent).key
 ): AgentSetupSection | 'chat' | 'details' {
+  if (agent.status.onDemand) return 'chat';
   if (agent.id === 'mimo-desktop' && agent.status.installed && statusKey !== 'ready' &&
       statusKey !== 'diag-unknown' && statusKey !== 'diag-degraded') return 'details';
   const usesKey = agent.kind === 'http' || (agent.id !== 'workbuddy' &&

@@ -129,7 +129,7 @@ export function useAgentRegistry(contactsOpen = false) {
    */
   const pollCount = useRef(0);
   useEffect(() => {
-    const hasUnknown = agents.some(a => a.status.availability === 'unknown');
+    const hasUnknown = agents.some(a => a.status.availability === 'unknown' && !a.status.onDemand);
     // P1：canary「检测中」同样驱动轮询——SDK 冷启动预算 120s，给足 50 拍（约 2.5 分钟）
     const hasChecking = agents.some(a => a.status.lastCanary?.state === 'checking');
     if (!hasUnknown && !hasChecking) {

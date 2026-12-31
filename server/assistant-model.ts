@@ -22,6 +22,7 @@ export function loadAssistantDefault(): AssistantModel {
   } catch { /* No saved model preference. */ }
   const candidates = chatAgents().filter(a=>a.kind!=='http' && !boundProvider(a.id));
   const ready = candidates.filter(a=>a.status.availability==='ready');
+  if (!ready.length) ready.push(...candidates.filter(a=>a.status.onDemand));
   const first=ready.find(a=>registry.canEnforce(a.id,'plan')) ?? ready[0] ?? candidates.find(a=>registry.canEnforce(a.id,'plan')) ?? candidates[0];
   return {agentId:first?.id ?? ''};
 }
@@ -49,7 +50,7 @@ export function assistantModelLabel({ agentId, model }: AssistantModel, name?: s
 }
 
 export async function assistantModelOptions(): Promise<AssistantModelOption[]> {
-  const entries = await Promise.all(chatAgents().filter(a=>a.status.availability==='ready').map(async ({id:agentId}) => {
+  const entries = await Promise.all(chatAgents().filter(a=>a.status.availability==='ready' || a.status.onDemand).map(async ({id:agentId}) => {
     const provider = boundProvider(agentId);
     const [defaultModel, listed] = await Promise.all([resolveAssistantModel({ agentId }),
       provider ? sharedModelOptions(agentId, provider) : registry.modelsFor(agentId).catch(()=>[])]);

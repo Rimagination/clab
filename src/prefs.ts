@@ -48,6 +48,7 @@ export interface Prefs {
   glow?: GlowPrefs;
   defaultModel?: string;
   keepAwakeWhileWorking?: boolean;
+  onDemandAgents?: boolean;
   resumeInterruptedRuns?: boolean;
   sendWithModifier?: boolean;
   /** 兼容旧版偏好。桌面端关闭主窗口时始终询问。 */
@@ -155,6 +156,12 @@ function flush(): void {
  */
 export function pushPrefs(patch: PrefsPatch): void {
   pending = { ...pending, ...patch };
+  rememberPrefs(patch);
+  if (timer) clearTimeout(timer);
+  timer = setTimeout(flush, 250);
+}
+
+function rememberPrefs(patch: PrefsPatch): void {
   const cur: Partial<Prefs> = { ...boot() };
   for (const [key, value] of Object.entries(patch) as Array<[keyof Prefs, unknown]>) {
     if (value === undefined || value === null) delete cur[key];
@@ -162,8 +169,17 @@ export function pushPrefs(patch: PrefsPatch): void {
   }
   booted = cur;
   if (typeof window !== 'undefined') window.__CLAB_PREFS__ = { ...cur };
-  if (timer) clearTimeout(timer);
-  timer = setTimeout(flush, 250);
+}
+
+// 连接模式由服务端执行。确认已落盘后再刷新名册，避免读到上一种模式。
+export async function saveOnDemandAgents(enabled: boolean) {
+  const patch = { onDemandAgents: enabled };
+  const response = await api.patch('/api/preferences', {
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
+  });
+  if (!response.ok) throw new Error(String(response.status));
+  rememberPrefs(patch);
+  window.dispatchEvent(new Event('clab:agent-runtime-settled'));
 }
 
 export function getAgentDefaultModels(): Record<string, string> {

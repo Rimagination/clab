@@ -5,6 +5,11 @@ export function isQoderCli(id: string) {
   return id === 'qoder' || id === 'qoder-cn';
 }
 
+// Preflight only clients whose read-only support can change after a version check.
+export function versionedRestrictions(id: string) {
+  return isQoderCli(id) || ['opencode', 'pi', 'antigravity', 'zcode'].includes(id);
+}
+
 // Keep older binaries on the conservative capability matrix. Versions below
 // these baselines have not been verified with the corresponding CLI switches.
 export function nativeRestrictions(id: string, version?: string) {

@@ -42,7 +42,7 @@ export function validatePolicy(value: AssistantPolicy, rows: AssistantRouteMembe
         route !== members.get(id)?.apiRoute)) throw new Error('成员的 API 连接已变更，请重新打开并核对授权。');
   return {auto,agents,delegate,allowApi,allowUnknown,reserve,reviewAgent,
     ...(preferred && { preferred }),
-    ...(value.autoReview === false && { autoReview: false }),
+    ...(value.autoReview === true && { autoReview: true }),
     ...(Object.keys(grants).length && { apiGrants: grants })};
 }
 

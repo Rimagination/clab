@@ -14,6 +14,7 @@ import path from 'node:path';
 import type { Express } from 'express';
 import { v4 as uuidv4, validate as isUuid } from 'uuid';
 import * as db from '../db.js';
+import { agentsOnDemand } from '../preferences.js';
 import { groupHistory } from '../child-records.js';
 import { sessionTaskState } from '../session-task-state.js';
 import { sessionHighlights } from '../handoff-attachments.js';
@@ -243,7 +244,7 @@ function prewarmForSession(session: {
   permission_mode?: string | null;
 }): void {
   try {
-    if (session.archived_at || nativeDeletionInProgress(session.id)) return;
+    if (agentsOnDemand() || session.archived_at || nativeDeletionInProgress(session.id)) return;
     const kind = session.kind ?? 'direct';
     if (kind !== 'direct' && kind !== 'group') return;
     const agent = kind === 'direct' ? session.agent_id

@@ -317,8 +317,8 @@ ok(argsOf('claude', 'plan', { model: 'sonnet' }).includes('sonnet'), 'claude 带
 // 不再假定「bypassPermissions 分支一定写在 sdk.ts 里」。
 {
   ok(
-    /permissionMode:\s*ctx\.permissionMode/.test(stripComments(SDK_SRC)),
-    'workbuddy 声称支持：SDK 源码里确实传了 permissionMode'
+    /permissionMode:\s*hostApprovedMode\(ctx\.permissionMode\)/.test(stripComments(SDK_SRC)),
+    'WorkBuddy 按本轮权限选择由主机逐次审批或原生只读'
   );
   ok(APPROVAL_SRC.length > 0, 'SDK 适配器 import 的审批桥文件真实存在');
   ok(
@@ -411,7 +411,7 @@ for (const [agent, option] of [
   ['gemini', 'yolo'], ['grok-build', 'bypassPermissions'], ['trae', '-y'], ['deveco', '--auto'], ['opencode', '--auto'],
 ] as const) {
   for (const mode of MODES) {
-    for (const resumeToken of [undefined, 'fixture']) {
+    for (const resumeToken of [undefined, agent === 'gemini' ? '71db7f9f-bbf2-42ab-b849-ce0799ce3217' : 'fixture']) {
       eq(argsOf(agent, mode, { resumeToken }).includes(option), mode === 'bypassPermissions',
         [agent, mode, resumeToken ? '续接' : '新建', '仅全放行带自动审批参数'].join(' '));
     }
@@ -702,7 +702,7 @@ for (const id of ['codex', 'opencode', 'gemini']) {
     ['SDK 没把 ctx 传进桥', SDK_SRC.replace(/^\s*ctx,\s*$/m, ''), APPROVAL_SRC],
     ['桥里删掉白名单 gate', SDK_SRC, APPROVAL_SRC.replace('const gate = decideToolAccess(ctx.allowedTools, toolName);', '// 故意删掉白名单')],
     ['白名单被拒时不 deny（只打日志）', SDK_SRC, APPROVAL_SRC.replace('if (!gate.allowed) {', 'if (false) {')],
-    ['审批桥忽略运行中的切换', SDK_SRC, APPROVAL_SRC.replace('toolApprovalMode(ctx)', 'ctx.permissionMode')],
+    ['审批桥忽略运行中的切换', SDK_SRC, APPROVAL_SRC.replace('const mode = toolApprovalMode(ctx)', 'const mode = ctx.permissionMode')],
     ['bypass 分支被改名', SDK_SRC, APPROVAL_SRC.replace("mode === 'bypassPermissions'", "mode === 'default'")],
     ['bypass 被提前到白名单之前（顺序反了）', SDK_SRC, bypassFirst],
   ];

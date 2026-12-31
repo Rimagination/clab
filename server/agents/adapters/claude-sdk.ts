@@ -291,8 +291,9 @@ export class ClaudeSdkAdapter implements AgentProvider {
   }
 
   /** 网关只认自己的模型名，本机账号的清单对它没有意义，交给用户手动填写。 */
-  async listModels(refresh = false): Promise<ModelOption[]> {
+  async listModels(refresh = false, cachedOnly = false): Promise<ModelOption[]> {
     if (claudeProfileEnv(process.env).ANTHROPIC_BASE_URL?.trim()) return [];
+    if (cachedOnly) return this.localStatus ? this.models : [];
     return await this.resolveLocalCli(refresh) ? this.models : [];
   }
 

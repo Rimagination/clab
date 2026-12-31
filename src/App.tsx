@@ -891,7 +891,7 @@ function AppContent() {
    */
   const platformAutoRefreshRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!usesPlatformModels || !currentAgentId || currentAgent?.status.availability !== 'ready') {
+    if (bootPref('onDemandAgents') || !usesPlatformModels || !currentAgentId || currentAgent?.status.availability !== 'ready') {
       platformAutoRefreshRef.current = null;
       return;
     }
@@ -2654,7 +2654,7 @@ function AppContent() {
             主界面继续渲染 —— 遮罩后面能看见原来的会话，关掉就接着看。 */}
         <>
           {fleet.dialog && <FleetDialogs onLocal={openWorkSession} onRefresh={fetchSessions} />}
-          {boardOpen && <TaskBoard agents={contactAgents.filter(agent => agent.status.availability === 'ready')}
+          {boardOpen && <TaskBoard agents={contactAgents.filter(agent => agent.status.availability === 'ready' || agent.status.onDemand)}
             initialTask={projectTaskId || undefined} initialProject={currentSession?.projectId}
             onOpen={(project, session, task) => { setBoardOpen(false); void openTaskWorkspace(project, session, task); }}
             onProjectsChanged={() => void fetchProjects()} onClose={() => setBoardOpen(false)} />}

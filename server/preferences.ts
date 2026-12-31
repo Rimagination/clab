@@ -107,6 +107,7 @@ export interface Prefs {
   canaryEnabled?: boolean;
   promptSuggestionsEnabled?: boolean;
   keepAwakeWhileWorking?: boolean;
+  onDemandAgents?: boolean;
   resumeInterruptedRuns?: boolean;
   sendWithModifier?: boolean;
   /** 缺省或 auto 自动选择已配置的共享模型，current 仅限本轮服务，UUID 固定服务。 */
@@ -252,6 +253,7 @@ export function normalizePrefs(input: unknown): Prefs {
   if (typography) out.typography = typography;
   if (typeof o.canaryEnabled === 'boolean') out.canaryEnabled = o.canaryEnabled;
   if (typeof o.keepAwakeWhileWorking === 'boolean') out.keepAwakeWhileWorking = o.keepAwakeWhileWorking;
+  if (typeof o.onDemandAgents === 'boolean') out.onDemandAgents = o.onDemandAgents;
   if (typeof o.resumeInterruptedRuns === 'boolean') out.resumeInterruptedRuns = o.resumeInterruptedRuns;
   if (typeof o.sendWithModifier === 'boolean') out.sendWithModifier = o.sendWithModifier;
   if (typeof o.promptSuggestionsEnabled === 'boolean') out.promptSuggestionsEnabled = o.promptSuggestionsEnabled;
@@ -301,6 +303,10 @@ export function loadPrefs(fresh = false): Prefs {
   return { ...cached };
 }
 
+export function agentsOnDemand(): boolean {
+  return loadPrefs().onDemandAgents === true;
+}
+
 export type PrefsValidation =
   | { ok: true; patch: PrefsPatch }
   /** `error` 直接回给前端（400），**不做静默纠正** —— 见 AGENTS.md 的会话设置四步 */
@@ -330,6 +336,7 @@ export function validatePrefsPatch(input: unknown): PrefsValidation {
         else return { ok: false, error: 'processPanel 必须是 { mode, x?, y?, minX?, minY?, lastMode? }，mode 为 right/top/floating/minimized' };
         break;
       case 'keepAwakeWhileWorking':
+      case 'onDemandAgents':
       case 'resumeInterruptedRuns':
         if (v === null || typeof v === 'boolean') patch[key] = v;
         else return { ok: false, error: '任务设置必须是布尔值' };

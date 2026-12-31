@@ -4,6 +4,7 @@ import './lib/temp-data-dir.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
+  researchMembersToProbe,
   ensureResearchMembersProbed,
   researchProbeSkipReason,
   RESEARCH_PROBE_BUDGET_MS,
@@ -15,6 +16,14 @@ function check(name: string, value: boolean) {
   assert.ok(value, name);
   passed.push(name);
 }
+
+const candidates = ['codex', 'opencode', 'antigravity', 'other', 'pi'];
+const needed = researchMembersToProbe(candidates, {
+  canEnforce: id => id === 'codex', hasProbedResult: () => false,
+  get: id => ({ status: { onDemand: id !== 'pi' } }),
+}, true);
+assert.deepEqual(needed, ['opencode', 'antigravity']);
+check('按需连接只预检已发现且只读能力取决于版本的成员', !needed.includes('codex'));
 
 const routeSource = fs.readFileSync(new URL('../server/routes/chat.ts', import.meta.url), 'utf8');
 check('仅研究预检接入研究专用预算',

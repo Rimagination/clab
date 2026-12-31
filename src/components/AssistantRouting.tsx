@@ -104,7 +104,7 @@ function RoutingDialog({ label, en, close }: { label: string; en: boolean; close
 
   function toggle(key: 'auto' | 'delegate' | 'autoReview' | 'allowUnknown' | 'allowApi', text: string, hint: string) {
     if (!draft) return;
-    const on = key === 'autoReview' ? draft.autoReview !== false : draft[key];
+    const on = key === 'autoReview' ? draft.autoReview === true : draft[key];
     return <div className="routing-rule">
       <div className="flex items-center justify-between gap-3">
         <span className="font-medium">{text}</span>

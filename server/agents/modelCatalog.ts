@@ -35,6 +35,7 @@ import { runtimeForCommand } from './runtimeFiles.js';
 import fs from 'fs';
 import path from 'path';
 import { dataDirPath } from '../paths.js';
+import { agentsOnDemand } from '../preferences.js';
 import { modelTagKind } from '../../shared/model-tag.js';
 import { makeProvenance, type Provenance } from '../../shared/provenance.js';
 import { findAgentExecutable, resolveAnyLaunchTarget, runCapture } from './probe.js';
@@ -1386,6 +1387,10 @@ export function loadCatalog(force = false): Promise<CatalogState> {
 /** 后台预热（启动时调用，让第一次打开模型菜单不必等 CLI） */
 export function ensureCatalogLoaded(): void {
   if (state) return;
+  if (agentsOnDemand()) {
+    state = readDiskCache({ allowStale: true });
+    return;
+  }
   void loadCatalog().catch(e =>
     console.warn('[ModelCatalog] 预热失败：', String(e))
   );
@@ -1449,7 +1454,10 @@ async function catalogForAgent(id: string, force = false, probeList?: string): P
 export async function getModelsForAgent(agentId: string, force = false): Promise<ModelOption[]> {
   const src = CATALOG_SOURCES[agentId];
   if (!src) return [];
-  const st = await (installRefreshes.get(agentId) ?? catalogForAgent(agentId, force));
+  const st = !force && agentsOnDemand()
+    ? state ?? readDiskCache({ allowStale: true })
+    : await (installRefreshes.get(agentId) ?? catalogForAgent(agentId, force));
+  if (!st) return [];
   const rawRefs = st.agents[agentId] ?? [];
   const refs = agentId === 'pi' ? filterPiModelRefsForConfig(rawRefs) : rawRefs;
   if ((src.format ?? 'provider-model') !== 'provider-model') {
@@ -1467,7 +1475,7 @@ export async function getModelsForAgent(agentId: string, force = false): Promise
  */
 export async function getDefaultModelForAgent(agentId: string): Promise<string | undefined> {
   if (!CATALOG_SOURCES[agentId]) return undefined;
-  if (agentId !== 'cursor') return getCachedDefaultModelForAgent(agentId);
+  if (agentId !== 'cursor' || agentsOnDemand()) return getCachedDefaultModelForAgent(agentId);
   return (await (installRefreshes.get(agentId) ?? catalogForAgent(agentId))).defaults?.[agentId];
 }
 

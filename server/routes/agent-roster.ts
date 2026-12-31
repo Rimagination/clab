@@ -11,6 +11,7 @@
 
 import type { Express } from 'express';
 import * as db from '../db.js';
+import { agentsOnDemand } from '../preferences.js';
 import { isValidAgentId, registry } from '../agents/registry.js';
 import { COMING_SOON_AGENTS } from '../agents/comingSoon.js';
 import { runCanary, scheduleAutoCanaries } from '../agents/canary.js';
@@ -226,7 +227,8 @@ export function registerAgentRosterRoutes(app: Express): void {
       }
       // 冷启动时缓存是空的，此时名册里全是 unknown（前端会显示成「未接入」）。
       // 这里把探测在后台启动起来，本次仍按当前缓存如实返回，由前端轮询补齐。
-      registry.ensureProbedInBackground();
+      if (agentsOnDemand()) await registry.discoverLocal();
+      else registry.ensureProbedInBackground();
       // P1：名册打开 = 自动 canary 的触发点。TTL/频控/开关都在 canary 模块内，
       // fire-and-forget——本次响应如实返回当前状态，前端既有轮询收回结果。
       scheduleAutoCanaries(registry.list().map(a => a.id));

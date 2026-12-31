@@ -8,6 +8,7 @@
 
 import type { Express } from 'express';
 import { getCatalogSummary, loadCatalog, waitForInstalledModels } from '../agents/modelCatalog.js';
+import { agentsOnDemand } from '../preferences.js';
 import { invalidateAllModelCaches } from '../model-cache.js';
 
 export interface ModelCatalogRoutesDeps {
@@ -27,7 +28,7 @@ export function registerModelCatalogRoutes(app: Express, deps: ModelCatalogRoute
   app.get("/api/model-catalog", async (req, res) => {
     try {
       // 首次访问时把目录带起来（启动预热通常已经完成，这里几乎瞬时返回）
-      await loadCatalog();
+      if (!agentsOnDemand()) await loadCatalog();
       await waitForInstalledModels();
       res.json({
         ...getCatalogSummary(),

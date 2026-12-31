@@ -268,6 +268,7 @@ import {
   SDK_MODEL_FALLBACK,
 } from "./model-routing.js";
 import { ensureCatalogLoaded, isCatalogModel, isStaleCatalogModel } from "./agents/modelCatalog.js";
+import { agentsOnDemand } from "./preferences.js";
 import { listCliConfiguredModels } from "./agents/cliConfiguredModels.js";
 // COMING_SOON_AGENTS 的下发已随名册路由迁 server/routes/agent-roster.ts（F0-02②）。
 import {
@@ -893,7 +894,7 @@ app.get("/api/models", async (req, res) => {
       if (models.length === 0) error = workbuddyModelUnavailableMessage(availability, true);
     } else {
       // 浏览历史和记忆时也会请求清单。Agent 尚未就绪时使用已有缓存或默认别名。
-      models = availability === 'ready'
+      models = !agentsOnDemand() && availability === 'ready'
         ? (await loadSdkModels()).models
         : cachedModelsGetter();
       if (models.length === 0) error = workbuddyModelUnavailableMessage(availability, false);
@@ -942,6 +943,10 @@ registerPreferencesRoutes(app);
 // configuredCache 与 reloadCustomDefs 是 index.ts 模块内状态，经 deps 注入：
 // 前者由 routes 侧重置，后者是启动注册块与路由共用的唯一重灌入口。
 registerCustomAgentRoutes(app, {
+  workbuddyModels: async refresh => {
+    if (!refresh && (agentsOnDemand() || registry.get('workbuddy')?.status.availability !== 'ready')) return cachedModelsGetter();
+    return (await loadSdkModels(refresh)).models;
+  },
   resetConfiguredCache: () => {
     configuredCache = null;
   },

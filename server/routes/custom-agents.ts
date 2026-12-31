@@ -49,7 +49,8 @@ import {
 } from '../agents/customAcpAgents.js';
 import { AcpRegistryError, getAcpRegistry, type AcpRegistryErrorReason } from '../agents/acpRegistry.js';
 import { isValidAgentId, registry } from '../agents/registry.js';
-import { getCatalogSummary, getDefaultModelForAgent } from '../agents/modelCatalog.js';
+import { getCatalogSummary, getDefaultModelForAgent, type ModelOption } from '../agents/modelCatalog.js';
+import { sdkDefaultModel } from '../model-cache.js';
 import { loadPrefs } from '../preferences.js';
 import {
   getPinnedProfile,
@@ -80,6 +81,7 @@ import { withObservedCapabilities } from './agent-roster.js';
 
 
 export interface CustomAgentRoutesDeps {
+  workbuddyModels?: (refresh: boolean) => Promise<ModelOption[]>;
   /** 清空「配置模型归属」缓存（index.ts 的 lookup 闭包持有；重置由 routes 侧触发） */
   resetConfiguredCache: () => void;
   /** 自建定义表统一重灌（index.ts 模块内函数；启动注册块与路由共用同一入口） */
@@ -736,14 +738,16 @@ app.get("/api/agents/:agentId/models", async (req, res) => {
       ...baseConfigured,
       ...userRoutes.filter(route => !configuredIds.has(route.id)),
     ].filter(model => agentId !== 'qoder' || qoderModelSettings(model.id).enabled);
-    const models = await registry.modelsFor(agentId, req.query.refresh === '1');
+    const refresh = req.query.refresh === '1';
+    const models = agentId === 'workbuddy' && deps.workbuddyModels
+      ? await deps.workbuddyModels(refresh) : await registry.modelsFor(agentId, refresh);
     // 一并给出该 Agent 自己的默认模型：列表按 provider 分组后，第一条
     // 不再等于「默认模型」（opencode 的默认是 zai/glm-4.7，而列表第一条
     // 是 OpenCode Zen 的免费模型）。前端据此选初始值，不靠下标猜。
     //
     // 两级来源：定义表里写死的（opencode）优先，其次是 CLI **自己声明的**
     // （codex 的 `~/.codex/config.toml`）。都没有就不给，前端退化成列表第一条。
-    const defaultModel = registry.runtimeDefaultModel(agentId) ??
+    const defaultModel = (agentId === 'workbuddy' ? sdkDefaultModel : undefined) ?? registry.runtimeDefaultModel(agentId) ??
       definition?.defaultModel ?? (await getDefaultModelForAgent(agentId));
 
     // 目录为空时，再问一次「这个 Agent 自己的配置里写了什么」。
