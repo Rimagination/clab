@@ -1,7 +1,7 @@
 {
   "name": "clab",
-  "version": "0.2.4+win.1",
-  "clabBuild": 6,
+  "version": "0.2.4+win.2",
+  "clabBuild": 7,
   "description": "本机多 Agent 团队协作桌面应用 —— 把本机安装的各类 Agent 当作通讯录里的联系人，可单聊也可拉群分派任务",
   "author": "Clab contributors",
   "license": "MIT",

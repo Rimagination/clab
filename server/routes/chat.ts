@@ -1310,7 +1310,7 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
   // 已批准的启动记忆只在首轮使用；判定必须在保存本条消息之前完成。
   let isFirstTurn = false;
   try {
-    isFirstTurn = !regenerate && db.getMessagesBySession(session.id).length === 0;
+    isFirstTurn = !regenerate && db.countMessages(session.id) === 0;
   } catch {
     isFirstTurn = false;
   }
@@ -1974,13 +1974,14 @@ app.post("/api/chat", withWorkspaceWork(async (req, res, ac, liveApproval) => {
       captureAssistantDecision(assistantMessageId, assistantResult);
     }
 
-    const messages = db.getMessagesBySession(session.id);
+    // Count after saving the reply. Guidance can add messages while the turn runs.
+    const firstExchange = !regenerate && db.countMessages(session.id) <= 2;
     // 重新生成不改标题：那条权重判据只对「新会话的第一轮」有意义
-    if (topic && runStatus === 'ok' && !regenerate && !backgroundTurn && messages.length <= 2 && db.getSession(session.id)?.title === '新对话') {
+    if (topic && runStatus === 'ok' && firstExchange && !backgroundTurn && db.getSession(session.id)?.title === '新对话') {
       const name = currentText.trim().split(/[。！？\n]/)[0].slice(0, 32);
       if (name && safeLearningSource(currentText)) db.updateSession(session.id, { title: name });
     }
-    if (!assistant && !regenerate && messages.length <= 2) {
+    if (!assistant && firstExchange) {
       db.updateSession(session.id, {
         // 保留已有的委派和定时任务名称，避免首轮结束后被指令正文覆盖。
         ...((!delegated && !scheduledAttempt && (!editedPrompt || session.title ===

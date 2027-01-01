@@ -116,7 +116,7 @@ function Remaining({ window, heading, poolName }: { window: QuotaWindow; heading
   const severity = value === 0 ? 'exhausted' : value <= 20 ? 'low' : 'normal';
   const period = window.label ?? windowLabel(window.durationMinutes);
   const showBoth = poolName && period !== poolName && window.durationMinutes != null;
-  const caption = showBoth ? poolName + ' · ' + period : poolName ?? period;
+  const caption = showBoth ? poolName + ' ' + period : poolName ?? period;
   return (
     <span className="quota-remaining" data-severity={severity}>
       <span className="quota-meter" aria-hidden="true">
@@ -125,7 +125,7 @@ function Remaining({ window, heading, poolName }: { window: QuotaWindow; heading
       <span className="quota-percent">{value > 0 && value < 0.1 ? '<0.1' : percentFormat.format(value)}%</span>
       {(!heading || window.label !== heading) && <span className="quota-muted"
         title={poolName ? caption + '（余量最低）' : window.label ? windowLabel(window.durationMinutes) : undefined}>
-        {showBoth ? <><span className="quota-caption-pool">{poolName} · </span>{period}</> : caption}
+        {showBoth ? <><span className="quota-caption-pool">{poolName} </span>{period}</> : caption}
       </span>}
     </span>
   );

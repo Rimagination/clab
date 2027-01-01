@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ChatMarkdown } from '@tdesign-react/chat';
 import katex, { type KatexOptions } from 'katex';
 import { useSmoothText } from '../hooks/useSmoothText';
+import { useMarkdownRef } from '../hooks/useMarkdownRef';
 import { useFileMentions } from '../hooks/useFileMentions';
 import { stripEmoji } from '../utils/plainText';
 import { useTranslation } from '../i18n';
@@ -217,6 +218,7 @@ function MarkdownSegment({ text, flushTail, answer = false, disableMedia = false
   const currentRefs = useRef(inlineRefs);
   currentRefs.current = inlineRefs;
   const boxRef = useRef<HTMLDivElement>(null);
+  const markdownRef = useMarkdownRef();
   const [flash, setFlash] = useState<{ top: number; right: number; ok: boolean } | null>(null);
   const flashTimer = useRef<number | null>(null);
   /** 还原被临时换成勾的图标；连点两次时先还原再存新值，避免把勾当成原图标 */
@@ -411,7 +413,7 @@ function MarkdownSegment({ text, flushTail, answer = false, disableMedia = false
 
   return (
     <div ref={boxRef} className="relative min-w-0 max-w-full">
-      <ChatMarkdown content={normalizeAnswerMarkdown(text)} options={disableMedia ? TEXT_ONLY_OPTIONS : MARKDOWN_OPTIONS} />
+      <ChatMarkdown ref={markdownRef} content={normalizeAnswerMarkdown(text)} options={disableMedia ? TEXT_ONLY_OPTIONS : MARKDOWN_OPTIONS} />
       {flash && (
         <span
           className="tc-copy-flash"

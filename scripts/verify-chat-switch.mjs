@@ -1,20 +1,19 @@
+import './lib/temp-data-dir.ts';
+import { closeTestDatabases } from './lib/close-test-databases.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import fs from 'node:fs';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { resolveChromePath } from './lib/chrome.mjs';
 
 // Real app, chat routes and storage. Model lists and Agent streams are scripted.
-process.env.CLAB_DATA_DIR = await mkdtemp(join(tmpdir(), 'clab-chat-switch-'));
 process.env.CLAB_HOST = '127.0.0.1';
 process.env.PORT = '0';
 delete process.env.CLAB_LOCAL_TOKEN;
 const db = await import('../server/db.ts');
 const { registry } = await import('../server/agents/registry.ts');
-const { startServer } = await import('../server/index.ts');
+const { app } = await import('../server/index.ts');
 const { ASSISTANT_SESSION_ID } = await import('../shared/assistant-session.ts');
 const { estimateTokens } = await import('../server/kb/chunk.ts');
 const { historySummary, SUMMARY_TOKEN_BUDGET, HISTORY_TOKEN_BUDGET } = await import('../server/history.ts');
@@ -176,7 +175,7 @@ const request = async (base, path, method, body) => fetch(`${base}${path}`, {
   body: body === undefined ? undefined : JSON.stringify(body),
 });
 
-const server = startServer();
+const server = app.listen(0, '127.0.0.1');
 if (!server.listening) await once(server, 'listening');
 const base = `http://127.0.0.1:${server.address().port}`;
 let browser;
@@ -352,6 +351,7 @@ try {
   const context = await browser.newContext({ viewport: { width: 1280, height: 850 } });
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
+  await page.route('**/api/metrics/quotas*', route => route.fulfill({ json: { groups: [] } }));
   await page.route('**/api/agents/*/models', route => {
     const agent = new URL(route.request().url()).pathname.split('/')[3];
     const list = modelCatalog[agent] ?? [];
@@ -464,7 +464,7 @@ try {
   const bounds = await tip.boundingBox();
   await tip.click({ position: { x: bounds.width - 6, y: bounds.height / 2 } });
   await stats.waitFor();
-  check(await stats.isVisible() && /新会话 · 1 条消息 · 约 [\d,]+ Token/.test(await stats.innerText()),
+  check(await stats.isVisible() && /新会话，1 条消息，约 [\d,]+ Token/.test(await stats.innerText()),
     '点击行末空白区域展开续接方式、消息数和预估 Token');
   await formatted.getByText('切换前的基础回复。', { exact: true }).first().waitFor();
   check(await formatted.isVisible() && await preview.getAttribute('aria-pressed') === 'true' &&
@@ -511,7 +511,7 @@ try {
   await formatted.waitFor();
   await markdown.click();
   check(await original.textContent() === storedText && lastCall.prompt.includes(storedText), '刷新后原文和实际传入快照一致');
-  check(/新会话 · 1 条消息 · 约 [\d,]+ Token/.test(await stats.innerText()), '刷新后保留切换时的上下文统计');
+  check(/新会话，1 条消息，约 [\d,]+ Token/.test(await stats.innerText()), '刷新后保留切换时的上下文统计');
   await tip.click();
   check(await switchRows().count() === 1, '自动解析与回退模型不会新增状态行');
   const orderAfter = await page.locator('[data-msg-list]').evaluate(root => Array.from(root.children).map(el => {
@@ -573,7 +573,7 @@ try {
   await resumed.getByText(historyPreamble, { exact: true }).first().waitFor();
   check(await resumed.getByText(historyPreamble, { exact: true }).count() === 1 &&
     await resumed.getByText(/上次答复后的新增记录/).count() === 0, '预览只省去开头的固定说明，保留消息内的同文引用');
-  check((await leadingRow.locator('p').first().innerText()).includes('续接会话 · 新增 2 条消息 · 约 90 Token · 2 条未带入 · 1 条已截短'),
+  check((await leadingRow.locator('p').first().innerText()).includes('续接会话，新增 2 条消息，约 90 Token，2 条未带入，1 条已截短'),
     '包含省略或截短时分别显示数量，连续切换仍能查看交接');
   await leadingRow.locator('summary').click();
   check(pageErrors.length === 0, '成功路径没有未捕获异常', pageErrors.slice(0, 2).join(' | '));
@@ -692,7 +692,8 @@ try {
 } finally {
   await browser?.close();
   server.closeAllConnections();
-  server.close();
+  await new Promise(resolve => server.close(resolve));
+  await closeTestDatabases(process.env.CLAB_DATA_DIR);
 }
 console.log(`\n=== 切换状态行：${passed} 项断言完成${failed ? '（存在失败）' : '，全部通过'} ===`);
 process.exit(failed ? 1 : 0);

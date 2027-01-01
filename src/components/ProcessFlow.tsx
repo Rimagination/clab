@@ -2,8 +2,9 @@
 import { memo, useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { Check, ChevronRight, Copy, SquareEqual } from 'lucide-react';
 import { MessagePlugin } from 'tdesign-react';
+import { api } from '../api';
 import { copyText } from '../clipboard';
-import { mergeAdjacentDuplicateTextBlocks, type Block } from '../../shared/blocks';
+import { mergeAdjacentDuplicateTextBlocks, type Block, type ToolBlock } from '../../shared/blocks';
 import {
   baseName,
   buildDiffHunks,
@@ -382,6 +383,7 @@ export function ProcessFlow({ blocks, pendingTools, isStreaming = false, memberN
             {!folded && (single ? <ThinkingNote id={stepsId} text={thought} /> : <div className="pf-steps" id={stepsId} data-flow-steps data-long-trace={stepCount > 60 || undefined}>
               {entry.items.map(item => (
                 <FlowRow key={item.id} item={item} cwd={cwd} open={openIds.has(item.id)} onToggle={toggleRow}
+                  sessionId={sessionId} messageId={messageId}
                   approval={!!item.block?.toolId && pendingTools?.has(item.block.toolId)}
                   activityId={groupOfStep?.get(item.id) ?? entry.id}
                   liveTick={item.kind === 'thinking' && item.status === 'running' ? tick : undefined} />
@@ -455,12 +457,74 @@ function ToolPath({ path, cwd }: { path: string; cwd?: string }) {
   </div>;
 }
 
+type OutputRead = { block: ToolBlock; url: string; output?: string };
+const savedOutputs = new WeakMap<ToolBlock, OutputRead>();
+
+function ToolResult({ block, sessionId, messageId, running, hunks, children }: {
+  block: ToolBlock;
+  sessionId?: string | null;
+  messageId?: string;
+  running: boolean;
+  hunks: DiffHunk[] | null;
+  children: React.ReactNode;
+}) {
+  const { t } = useTranslation();
+  const index = block.deferredOutputIndex;
+  const url = block.output === undefined && index !== undefined && sessionId && messageId
+    ? `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/tool-output?` +
+      new URLSearchParams({ index: String(index), blockId: block.id })
+    : undefined;
+  const [response, setResponse] = useState<OutputRead>();
+  const saved = response?.block === block ? response : savedOutputs.get(block);
+  const current = saved?.url === url ? saved : undefined;
+  const output = block.output ?? current?.output;
+
+  useEffect(() => {
+    if (!url || current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void api.get(url, { signal, cache: 'no-store' }).then(async res => {
+      const data = res.ok ? await res.json() : null;
+      if (signal.aborted) return;
+      if (typeof data?.output !== 'string') throw new Error('Missing tool output');
+      const value = { block, url, output: data.output };
+      savedOutputs.set(block, value);
+      setResponse(value);
+    }).catch(() => {
+      if (!signal.aborted) setResponse({ block, url });
+    });
+    return () => controller.abort();
+  }, [block, url, current]);
+
+  return <>
+    <div className="pf-tool-body">
+      {hunks && <div className="pf-tool-part">{renderDetailLines(detailOfEdit(hunks))}</div>}
+      <section className="pf-tool-part" aria-label={t('chat.trace.output')}>
+        {output ? <pre data-flow-output tabIndex={0}>{output}</pre>
+          : url && !current ? <p role="status">{t('chat.trace.loadingOutput')}</p>
+          : current && output === undefined ? <p role="alert">
+            {t('chat.trace.outputLoadFailed')}{' '}
+            <button type="button" className="pf-show-more" onClick={() => setResponse(undefined)}>{t('chat.error.retry')}</button>
+          </p>
+          : <p>{t(running ? 'chat.trace.outputting' : 'chat.flow.step.noOutput')}</p>}
+      </section>
+    </div>
+    <div className="pf-tool-foot">
+      {output && <ToolCopy label={t('chat.trace.copyOutput')} value={output} />}
+      {block.outputTruncated && <span>{t('chat.flow.outputTruncated')}</span>}
+      {children}
+    </div>
+  </>;
+}
+
 // ── 单行步骤（思考 / 工具） ─────────────────────────────────────────
 
 const FlowRow = memo(function FlowRow({
   item,
   approval,
   cwd,
+  sessionId,
+  messageId,
   open,
   activityId,
   onToggle,
@@ -468,6 +532,8 @@ const FlowRow = memo(function FlowRow({
   item: TraceItem & { completion?: StepCompletion };
   approval?: boolean;
   cwd?: string;
+  sessionId?: string | null;
+  messageId?: string;
   open: boolean;
   activityId: string;
   liveTick?: number;
@@ -506,7 +572,6 @@ const FlowRow = memo(function FlowRow({
       ? buildDiffHunks(item.toolName, item.block?.input)
       : null;
   const cmd = !isThink && SHELL_TOOL_NAMES.has(item.toolName) ? shellCommand(item.block?.input) : '';
-  const output = !isThink ? item.block?.output ?? '' : '';
   const path = !isThink ? item.path : undefined;
 
   const clickable = isThink ? !!(item.thinking?.text.trim() && !redacted) : !!item.block;
@@ -569,7 +634,7 @@ const FlowRow = memo(function FlowRow({
         {item.diff && item.verb !== '已读取' && <DiffTag diff={item.diff} />}
         {meta && <span className="pf-meta">{meta}</span>}
       </StepHead>
-      {detailVisible && !isThink && (
+      {detailVisible && !isThink && item.block && (
         <div id={detailId} className="pf-detail" data-flow-detail>
           {cmd ? <>
             <div className="pf-tool-head">
@@ -578,22 +643,13 @@ const FlowRow = memo(function FlowRow({
             </div>
             <pre data-flow-command tabIndex={0}>{cmd}</pre>
           </> : path ? <ToolPath path={path} cwd={cwd} /> : null}
-          <div className="pf-tool-body">
-            {hunks && <div className="pf-tool-part">{renderDetailLines(detailOfEdit(hunks))}</div>}
-            <section className="pf-tool-part" aria-label={t('chat.trace.output')}>
-              {output ? <pre data-flow-output tabIndex={0}>{output}</pre>
-                : <p>{t(running ? 'chat.trace.outputting' : 'chat.flow.step.noOutput')}</p>}
-            </section>
-          </div>
-          <div className="pf-tool-foot">
-            {output && <ToolCopy label={t('chat.trace.copyOutput')} value={output} />}
-            {item.block?.outputTruncated && <span>{t('chat.flow.outputTruncated')}</span>}
-            {(confirmed || state === 'error' || state === 'interrupted' || item.block?.status === 'cancelled') &&
+          <ToolResult block={item.block} sessionId={sessionId} messageId={messageId} running={running} hunks={hunks}>
+            {(confirmed || state === 'error' || state === 'interrupted' || item.block.status === 'cancelled') &&
               <span className="pf-tool-result" data-flow-result>
                 {confirmed && <Check size={14} strokeWidth={1.75} aria-hidden="true" />}
                 {confirmed ? t('chat.trace.outcome.ok') : state === 'error' ? t('chat.trace.failed') : meta}
               </span>}
-          </div>
+          </ToolResult>
         </div>
       )}
       {detailVisible && item.thinking && <ThinkingNote id={detailId} text={item.thinking.text} />}

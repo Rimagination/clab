@@ -36,7 +36,8 @@ async function retry(label, fn, count = 6) {
   }
 }
 
-const release = await retry('release', async () => {
+const candidate = process.argv.includes('--candidate');
+const release = candidate ? null : await retry('release', async () => {
   const res = await fetch('https://api.github.com/repos/' + repo + '/releases/latest',
     { headers: { Authorization: 'Bearer ' + token, 'User-Agent': 'Clab-release-check' } });
   assert.equal(res.status, 200);
@@ -46,8 +47,8 @@ const release = await retry('release', async () => {
   return json;
 });
 const setupName = version => 'Clab-' + version + '-x64-setup.exe';
-const latestDigest = release.assets.find(asset => asset.name === setupName(current))?.digest;
-assert.match(latestDigest, /^sha256:[0-9a-f]{64}$/);
+const latestDigest = release?.assets.find(asset => asset.name === setupName(current))?.digest;
+if (!candidate) assert.match(latestDigest, /^sha256:[0-9a-f]{64}$/);
 const oldDigest = 'sha256:55b00e77e2cb8875715d5d945a6a1d54bdbf3db30e5edec0b36fce2f87ed3c43';
 
 async function install(version, digest) {
@@ -64,6 +65,10 @@ async function install(version, digest) {
     assert.equal('sha256:' + sha.digest('hex'), digest);
   });
   console.log('Verified public installer', filename, digest);
+  runSetup(file, version);
+}
+
+function runSetup(file, version) {
   const install = spawnSync(file, ['/S', '/D=' + target], {
     windowsHide: true, stdio: 'ignore', timeout: 180000, windowsVerbatimArguments: true,
   });
@@ -137,6 +142,8 @@ async function launch(version, first) {
     }
     assert.equal(await composer.inputValue(), draft);
     console.log('PASS desktop', version, first ? 'old draft saved' : 'draft restored after upgrade');
+    // The public update channel still points to the last release during packaging.
+    if (candidate) return;
     const state = await retry('public update check', async () => {
       const snapshot = await page.evaluate(() => window.clab.update.check());
       if (snapshot.phase === 'checking' || snapshot.error?.code === 'network') {
@@ -167,6 +174,7 @@ async function launch(version, first) {
 
 await install(previous, oldDigest);
 await launch(previous, true);
-await install(current, latestDigest);
+if (candidate) runSetup(join(process.cwd(), 'release', setupName(current)), current);
+else await install(current, latestDigest);
 await launch(current, false);
-console.log('PASS published', previous, '->', current, 'Windows installation and online update checks');
+console.log(candidate ? 'PASS pre-publication install and upgrade' : 'PASS public installation and update checks', previous, '->', current);

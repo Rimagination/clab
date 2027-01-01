@@ -34,7 +34,7 @@ function Source({ source, en }: { source: ResearchProjectSource; en: boolean }) 
     {source.records.map((r, i) => <article key={i} className="rp-stack">
       {r.url ? <a href={r.url} target="_blank" rel="noreferrer noopener" className="underline">
         {r.title || r.url} <ArrowUpRight size={14} aria-hidden="true" className="inline" /></a> : <p>{r.title}</p>}
-      <p className="rp-muted">{[r.ref, r.locator, r.documentId, r.datasetId].filter(Boolean).join(' · ') || (en ? 'No locator recorded' : '未记录页码或位置')}</p>
+      <p className="rp-muted">{[r.ref, r.locator, r.documentId, r.datasetId].filter(Boolean).join('　') || (en ? 'No locator recorded' : '未记录页码或位置')}</p>
       {r.supplied && <p>{en ? 'Correction supplied in chat. The link refers to the original source.' : '更正来自群聊原话，链接指向更正前的来源。'}</p>}
       {r.relation && r.relation !== 'original' && <p>{en ? r.relation :
         ({ reprint:'转载', reanalysis:'再分析', correction:'勘误', retracted:'已撤稿' })[r.relation]}</p>}
@@ -255,7 +255,7 @@ function ClaimRow({ claim, number, ...ctx }: ResearchContext & { claim: Research
           ? { ...page, id: c.id, version: c.current ?? page.version, records: page.records.filter(r => r.ref === c.id) } : page;
         const original = source?.previous?.find(snapshot => snapshot.version === c.bound);
         return <div key={c.id} className="rp-stack">
-          <p className="rp-muted">{c.inherited && (en ? 'Via another statement · ' : '经其他结论引用　')}{c.id}　{en ? 'Bound' : '报告版本'} {c.bound ? <Version value={c.bound} /> : '—'}　
+          <p className="rp-muted">{c.inherited && (en ? 'Via another statement　' : '经其他结论引用　')}{c.id}　{en ? 'Bound' : '报告版本'} {c.bound ? <Version value={c.bound} /> : '—'}　
             {en ? 'Current' : '当前版本'} {c.current ? <Version value={c.current} /> : '—'}</p>
           {source && c.bound && c.bound !== c.current && <>
             {original ? <div className="rp-box">
@@ -314,7 +314,7 @@ export function ProjectDelivery({ en, task, path }: ResearchContext) {
     finally { setPending(false); }
   }
   return <>
-    <h4 className="font-semibold">{task.report?.direct ? (en ? 'Direct answer · no separate audit' : '直接答复，未单独复核') :
+    <h4 className="font-semibold">{task.report?.direct ? (en ? 'Direct answer without separate review' : '直接答复，未单独复核') :
       task.report?.accepted ? (en ? 'Report passed automated review' : '报告已通过自动复核') :
       task.report ? (en ? 'Draft awaiting review' : '报告草稿待复核') : en ? 'No report yet' : '尚未生成报告'}</h4>
     {task.report?.issue && <p role="status">{task.report.issue}</p>}

@@ -1,5 +1,6 @@
 import { type ReactNode, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { MessagePlugin } from 'tdesign-react';
+import { useMarkdownRef } from '../hooks/useMarkdownRef';
 import {
   ChevronLeft,
   ChevronRight,
@@ -238,7 +239,8 @@ function resolveMarkdownImage(file: string, source: string): string | null {
 }
 
 function WorkspaceMarkdown({ sessionId, path, content }: { sessionId: string; path: string; content: string }) {
-  const markdownRef = useRef<HTMLElement>(null);
+  const key = `${sessionId}:${path}`;
+  const markdownRef = useMarkdownRef(key);
   const images = useMemo(() => ({ urls: new Map<string, string | null>(), controller: null as AbortController | null }), [sessionId, path]);
   const options = useMemo(() => ({
     callback: {
@@ -271,7 +273,7 @@ function WorkspaceMarkdown({ sessionId, path, content }: { sessionId: string; pa
         return placeholder;
       },
     },
-  }), [images, path, sessionId]);
+  }), [images, markdownRef, path, sessionId]);
 
   useEffect(() => () => {
     images.controller?.abort();
@@ -280,7 +282,7 @@ function WorkspaceMarkdown({ sessionId, path, content }: { sessionId: string; pa
     images.urls.clear();
   }, [images]);
 
-  return <ChatMarkdown ref={markdownRef} key={`${sessionId}:${path}`} content={content} options={options} />;
+  return <ChatMarkdown ref={markdownRef} key={key} content={content} options={options} />;
 }
 
 interface WorkspacePanelProps {

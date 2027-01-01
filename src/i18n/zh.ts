@@ -2650,6 +2650,8 @@ export const zh = {
   'chat.trace.outcome.okRetried': '成功（重试 {n} 次）',
   'chat.trace.outcome.running': '进行中',
   'chat.trace.output': '输出',
+  'chat.trace.loadingOutput': '正在读取输出…',
+  'chat.trace.outputLoadFailed': '无法读取已保存的输出。',
   'chat.trace.outputting': '输出中',
   'chat.trace.parsedBadge': '文本解析',
   'chat.trace.parsedTitle': '该 Agent 只输出纯文本，工具事件由解析得出，可信度低一档',

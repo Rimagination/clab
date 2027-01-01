@@ -12,6 +12,7 @@ import { createMessage, createSession, getSession, updateSession } from '../serv
 import { completedHistoryRows, SUMMARY_TOKEN_BUDGET, HISTORY_TOKEN_BUDGET } from '../server/history.ts';
 import { agentHandoffSummary } from '../server/handoff-attachments.ts';
 import { FORMULA_REVIEW_PROMPT } from '../shared/formula-review.ts';
+import { FILE_WORK_PROMPT } from '../server/file-acceptance.ts';
 import { estimateTokens } from '../server/context-tokens.ts';
 
 process.env.CLAB_AUTO_REFLECT = '0';
@@ -137,8 +138,8 @@ try {
   assert.match(legacy, /TASK_3091/);
   assert.match(legacy, /XLSX/);
   assert.equal(legacy.split(lookup).length, 2, 'do not recall the old question as evidence');
-  assert.ok(legacy.startsWith('【本会话相关摘录】') && legacy.endsWith(lookup));
-  const background = legacy.slice(0, -lookup.length).replace(FORMULA_REVIEW_PROMPT, '').trimEnd();
+  assert.ok(legacy.startsWith(FILE_WORK_PROMPT + '\n\n【本会话相关摘录】') && legacy.endsWith(lookup));
+  const background = legacy.slice(FILE_WORK_PROMPT.length, -lookup.length).replace(FORMULA_REVIEW_PROMPT, '').trim();
   assert.ok(estimateTokens(background) <= HISTORY_TOKEN_BUDGET);
   seed('user', '表格批次 MAP-614，请保留数据。');
   seed('assistant', '编号,列名,读数\n' + Array.from({length: 240}, (_, i) =>

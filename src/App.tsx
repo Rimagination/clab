@@ -498,7 +498,8 @@ function AppContent() {
   const [libraryChange, setLibraryChange] = useState<{ revision: number; change?: LibraryChange }>({ revision: 0 });
   const libraryChannel = useRef<BroadcastChannel | null>(null);
   const closeConversationMenu = useCallback(() => setConversationMenu(null), []);
-  const openConversationMenu = useCallback<ConversationMenuTrigger>((id, event, source) => {
+  // 列表在触发菜单时读取最新处理器。按 sessions 缓存会让它与路由回调交替引用旧的渲染上下文。
+  const openConversationMenu: ConversationMenuTrigger = (id, event, source) => {
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
     const rect = event.currentTarget.getBoundingClientRect();
@@ -507,7 +508,7 @@ function AppContent() {
     const child = source && 'kind' in source ? source : undefined;
     if (child?.kind === 'delegated' && !sessions.some(session => session.id === id)) void fetchSessions();
     setConversationMenu({ id, x: pointer ? event.clientX : rect.left + 12, y: pointer ? event.clientY : rect.bottom, local, child });
-  }, [sessions, fetchSessions]);
+  };
 
   const applyLibraryChange = useCallback((change: LibraryChange) => {
     setLibraryChange(current => ({ revision: current.revision + 1, change }));

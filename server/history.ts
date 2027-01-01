@@ -59,6 +59,35 @@ function parseBlocks(raw: string | null | undefined): Array<Record<string, unkno
   }
 }
 
+// Failure checks and context assembly visit the same row several times. Keep
+// only the fields they need, so parsed tool output can be collected immediately.
+const summaries = new WeakMap<HistorySourceRow, {
+  raw: string;
+  hasError: boolean;
+  hasOutput: boolean;
+  text: string;
+  clabNote?: string;
+}>();
+
+function blockSummary(row: HistorySourceRow) {
+  const raw = row.blocks;
+  if (!raw) return;
+  const cached = summaries.get(row);
+  if (cached?.raw === raw) return cached;
+  const blocks = parseBlocks(raw);
+  if (!blocks?.length) return;
+  const only = blocks.length === 1 ? blocks[0] : undefined;
+  const summary = {
+    raw,
+    hasError: blocks.some(b => b?.type === 'error'),
+    hasOutput: blocks.some(b => b?.type === 'text' ? String(b.text ?? '').trim().length > 0 : b?.type !== 'raw'),
+    text: blocks.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n'),
+    clabNote: only?.type === 'note' && only.speaker === 'clab' && typeof only.text === 'string' ? only.text : undefined,
+  };
+  summaries.set(row, summary);
+  return summary;
+}
+
 /**
  * 这一条助手消息是否算「失败回合」。
  *
@@ -67,17 +96,9 @@ function parseBlocks(raw: string | null | undefined): Array<Record<string, unkno
  * 而且下一轮还会把「报错」误当成事实背景。
  */
 export function isFailedAssistantRow(row: HistorySourceRow): boolean {
-  const text = (row.content ?? '').trim();
-  const blocks = parseBlocks(row.blocks);
-  if (blocks && blocks.length > 0) {
-    if (blocks.some(b => b?.type === 'error')) return true;
-    // 有除 raw 之外的块（正文/思考/工具/图片）就算确实产出过内容；
-    // raw 块按设计不渲染，也不该算「回答」。
-    if (blocks.some(b => (b?.type === 'text' ? String(b.text ?? '').trim().length > 0 : b?.type !== 'raw'))) {
-      return false;
-    }
-  }
-  return text.length === 0;
+  const summary = blockSummary(row);
+  if (summary?.hasError) return true;
+  return !summary?.hasOutput && !(row.content ?? '').trim();
 }
 
 /** 先脱敏再截断，避免把凭据切成脱敏规则认不出的半截。只读取可见正文。 */
@@ -93,16 +114,15 @@ function safeText(text: string): string {
 
 export function visibleText(row: HistorySourceRow): string {
   if (row.role === 'assistant') {
-    const blocks = parseBlocks(row.blocks);
-    if (blocks?.length) {
+    const summary = blockSummary(row);
+    if (summary) {
       // Research handoffs are visible Clab answers. Other notes are transient process messages.
-      if (row.id.startsWith('research-summary-') && !row.author_agent_id && blocks.length === 1 &&
-          blocks[0]?.type === 'note' && blocks[0].speaker === 'clab' && blocks[0].text === row.content) {
+      if (row.id.startsWith('research-summary-') && !row.author_agent_id && summary.clabNote === row.content) {
         return safeText(row.content ?? '');
       }
       // 报错前已输出的正文仍可用，原始错误和推理块不传给下一位 Agent。
-      const text = safeText(blocks.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n'));
-      return text && blocks.some(b => b?.type === 'error') ? '（回复中断）' + text : text;
+      const text = safeText(summary.text);
+      return text && summary.hasError ? '（回复中断）' + text : text;
     }
   }
   return safeText(row.content ?? '');

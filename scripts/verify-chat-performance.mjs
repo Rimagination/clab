@@ -11,6 +11,7 @@ import { resolveChromePath } from './lib/chrome.mjs';
 
 process.env.CLAB_HOST = '127.0.0.1';
 process.env.PORT = '0';
+process.env.CLAB_AUTO_REFLECT = '0';
 delete process.env.CLAB_LOCAL_TOKEN;
 const db = await import('../server/db.ts');
 const { registry } = await import('../server/agents/registry.ts');
@@ -21,7 +22,10 @@ assert.ok(Number.isInteger(turns) && turns >= 80);
 const result = { turns };
 const at = i => new Date(1700000000000 + i * 1000).toISOString();
 const stepCount = 240;
-for (const id of ['short', 'long', 'tools', 'wheel']) {
+const stepOutput = n => 'Result ' + n + (n === 0 ? '\0' : '') + '\n' + 'x'.repeat(32000) + '\n末尾 ' + n;
+const histories = Array.from({ length: 7 }, (_, i) => 'history-' + i);
+const legacyCall = { id: 'old-call', name: 'bash', result: 'saved output'.repeat(600), status: 'completed' };
+for (const id of ['short', 'long', 'tools', 'wheel', 'legacy-error', ...histories]) {
   db.createSession({ id, title: 'Fixture ' + id, agent_id: 'codex', model: 'gpt-5.4',
     sdk_session_id: null, kind: 'direct', agent_ids: null, orchestration: null, cwd: null,
     reasoning_effort: null, scenario_id: null, system_prompt: null, created_at: at(0), updated_at: at(2 * turns) });
@@ -35,15 +39,18 @@ for (const id of ['short', 'long', 'tools', 'wheel']) {
         + (i % 9 === 1 ? '\n\n- first\n- second\n- third' : '');
     const blocks = id === 'tools' && !user ? [
       ...Array.from({ length: stepCount }, (_, n) => ({
-        type: 'tool', id: 'call-' + n, toolId: 'call-' + n, name: 'bash', status: 'completed',
-        input: { command: 'echo step-' + n }, output: 'Result ' + n + '\n' + 'x'.repeat(32000),
+        type: 'tool', id: 'block/' + n, toolId: 'call-' + n, name: n === 2 ? 'VideoGen' : 'bash', status: 'completed',
+        input: { command: 'echo step-' + n }, output: n === 1 ? 'small output' : stepOutput(n),
         startedAt: 1000 + n * 100, endedAt: 1090 + n * 100,
       })),
       { type: 'text', id: 'final-text', text: content, state: 'done' },
-    ] : null;
+    ] : !user && id === 'legacy-error' ? [{ type: 'error', message: 'Interrupted' }] : null;
+    const toolCalls = id === 'tools' && !user
+      ? blocks.filter(b => b.type === 'tool').map(({ id, name, status, input, output }) => ({ id, name, status, input, result: output }))
+      : id === 'legacy-error' && !user ? [legacyCall] : null;
     db.createMessage({ id: id + '-' + i, session_id: id, role: user ? 'user' : 'assistant', content,
       blocks: blocks && JSON.stringify(blocks),
-      model: 'gpt-5.4', author_agent_id: user ? null : 'codex', created_at: at(i), tool_calls: null });
+      model: 'gpt-5.4', author_agent_id: user ? null : 'codex', created_at: at(i), tool_calls: toolCalls && JSON.stringify(toolCalls) });
   }
 }
 const agents = registry.list().filter(agent => agent.id === 'codex')
@@ -86,6 +93,8 @@ try {
   page.setDefaultTimeout(30_000);
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
+  // A passive quota refresh would start a real Codex app-server during the benchmark.
+  await page.route('**/api/metrics/quotas*', route => route.fulfill({ json: { groups: [] } }));
   await page.route('**/api/agents/*/models', route => route.fulfill({ json: {
     models: [{ modelId: 'gpt-5.4', name: 'GPT 5.4' }], defaultModel: 'gpt-5.4',
   } }));
@@ -227,6 +236,14 @@ try {
   assert.equal(await scroller.evaluate(el => el.scrollTop), position[0], 'Small wheel input must suspend streaming follow');
   await page.locator('[data-jump-latest]').click();
   assert.ok(await hasBottom());
+  const historyReads = new Map();
+  page.on('request', request => {
+    const id = new URL(request.url()).pathname.match(/^\/api\/sessions\/([^/]+)$/)?.[1];
+    if (id && request.method() === 'GET') historyReads.set(id, (historyReads.get(id) ?? 0) + 1);
+  });
+  // The last answer is still streaming. Switching through enough other
+  // histories to evict a normal entry must leave this stream attached.
+  for (const id of histories) await show(id);
   await show('short');
   await delay(300);
   const commits = await page.evaluate(() => window.commits);
@@ -238,6 +255,7 @@ try {
   result.backgroundCommits = await page.evaluate(() => window.commits) - commits;
   await show('long');
   await scroller.getByText(/unit63 Complete\./).first().waitFor();
+  assert.ok(!historyReads.has('long'), 'An active stream must not be evicted and reloaded');
   assert.ok(await hasBottom(), 'Background completion must preserve the final frame');
   await page.goto(base + '/chat/long#msg-long-51');
   await page.locator('#msg-long-51 [data-answer-markdown]').waitFor();
@@ -247,7 +265,43 @@ try {
     const viewport = el.closest('[data-chat-scroll]').getBoundingClientRect();
     return box.top < viewport.bottom && box.bottom > viewport.top;
   }), 'Deep links should load and display historical Markdown');
+  historyReads.clear();
+  const outputReads = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/tool-output')) outputReads.push(url);
+  });
+  const toolsResponse = page.waitForResponse(base + '/api/sessions/tools');
   result.tools = { stepCount, openMs: await show('tools') };
+  const response = await toolsResponse;
+  result.tools.bytes = (await response.body()).length;
+  if (!baseline) {
+    const reply = (await response.json()).messages.at(-1);
+    assert.equal(reply.tool_calls, null);
+    assert.ok(result.tools.bytes < 128 * 1024, 'Initial history should not transfer megabytes of folded outputs');
+    assert.equal(reply.blocks.length, stepCount + 1);
+    assert.equal(reply.blocks.at(-1).text, reply.content);
+    assert.equal(reply.blocks[1].output, 'small output');
+    assert.equal(reply.blocks[2].output, stepOutput(2), 'Video task recovery reads the saved tool result');
+    assert.equal(reply.blocks.filter(b => b.type === 'tool' && b.output === undefined).length, stepCount - 2);
+    const original = await fetch(base + '/api/sessions/tools').then(r => r.json());
+    assert.equal(original.messages.at(-1).tool_calls.length, stepCount, 'Default API keeps legacy tool calls');
+    assert.equal(original.messages.at(-1).blocks[120].output, stepOutput(120));
+    const previous = await fetch(base + '/api/sessions/tools', { headers: { 'X-Clab-Prefer-Blocks': '1' } }).then(r => r.json());
+    assert.equal(previous.messages.at(-1).blocks[120].output, stepOutput(120), 'Older renderers need inline output');
+    assert.deepEqual({ ...reply, blocks: undefined }, { ...previous.messages.at(-1), blocks: undefined });
+    const legacy = await fetch(base + '/api/sessions/legacy-error', {
+      headers: { 'X-Clab-Prefer-Blocks': '1', 'X-Clab-Defer-Tool-Output': '1' },
+    }).then(r => r.json());
+    assert.deepEqual(legacy.messages.at(-1).tool_calls, [legacyCall], 'Retry review needs tools for error-only blocks');
+
+    const input = JSON.parse('['.repeat(1001) + '0' + ']'.repeat(1001));
+    db.createMessage({ id: 'deep', session_id: 'legacy-error', role: 'assistant', content: '', created_at: at(2),
+      blocks: JSON.stringify([{ type: 'tool', id: 'nested', name: 'bash', input, output: stepOutput(0) }]) });
+    const deep = await fetch(base + '/api/sessions/legacy-error/messages/deep/tool-output?index=0&blockId=nested');
+    assert.equal(deep.status, 200, 'Tool inputs can exceed the SQLite JSON nesting limit');
+    assert.equal((await deep.json()).output, stepOutput(0));
+  }
   const toolMessage = page.locator('#msg-tools-1');
   const summary = toolMessage.locator('[data-flow-summary]');
   assert.equal(await toolMessage.locator('[data-flow-row]').count(), 0);
@@ -264,12 +318,50 @@ try {
   assert.ok(await scroller.evaluate(el => el.scrollTop > 3200), 'Expect the expanded tool list to fill multiple screens');
   result.tools.scroll = await measureScroll();
   const selected = steps.nth(120);
+  assert.equal(outputReads.length, 0, 'Opening and scrolling the step list must not load outputs');
   await selected.locator('.pf-step-head').click();
-  assert.match(await selected.locator('[data-flow-output]').innerText(), /^Result 120\n/);
+  assert.equal(await selected.locator('[data-flow-output]').textContent(), stepOutput(120));
   assert.equal(await toolMessage.locator('[data-flow-output]').count(), 1);
+  if (!baseline) {
+    assert.equal(outputReads.length, 1);
+    const url = new URL(outputReads[0]);
+    assert.equal((await fetch(url.href.replace('/sessions/tools/', '/sessions/short/'))).status, 404);
+    url.searchParams.set('index', '0');
+    assert.equal((await fetch(url)).status, 404, 'Block ID must match the saved position');
+    url.searchParams.set('blockId', 'block/0');
+    assert.equal((await (await fetch(url)).json()).output, stepOutput(0));
+    await selected.locator('.pf-step-head').click();
+    await selected.locator('.pf-step-head').click();
+    assert.equal(await selected.locator('[data-flow-output]').textContent(), stepOutput(120));
+    assert.equal(outputReads.length, 1, 'Reopening a loaded step reuses its output');
+  }
   await summary.click();
   await toolMessage.locator('[data-flow-steps]').waitFor({ state: 'detached' });
   assert.ok(await toolMessage.locator('[data-flow-answer]').isVisible());
+  await toolMessage.locator('t-chat-md-content').first().evaluate(host => { window.previousAnswer = new WeakRef(host); });
+  await input.fill('Unsaved tools draft');
+  for (const id of histories) await show(id);
+  await show(histories.at(-2));
+  assert.equal(historyReads.get(histories.at(-2)), 1, 'Recent histories stay cached');
+  if (!baseline) {
+    await cdp.send('HeapProfiler.collectGarbage');
+    assert.ok(await page.evaluate(() => !window.previousAnswer.deref()), 'Detached Markdown must be collectible');
+  }
+  await show('tools');
+  if (!baseline) assert.equal(historyReads.get('tools'), 2, 'Old histories must be released and reloaded');
+  assert.equal(await input.inputValue(), 'Unsaved tools draft', 'Evicting a history must preserve its unsent draft');
+  await summary.click();
+  await selected.locator('.pf-step-head').click();
+  assert.equal(await selected.locator('[data-flow-output]').textContent(), stepOutput(120));
+  if (!baseline) {
+    assert.equal(outputReads.length, 2, 'A reloaded history fetches its own output');
+    const firstStep = steps.first();
+    await page.route('**/tool-output?*', route => route.fulfill({ status: 503 }), { times: 1 });
+    await firstStep.locator('.pf-step-head').click();
+    await firstStep.locator('[role=alert] button').click();
+    assert.equal(await firstStep.locator('[data-flow-output]').textContent(), stepOutput(0));
+    assert.equal(await selected.locator('[data-flow-output]').textContent(), stepOutput(120));
+  }
   assert.deepEqual(errors, []);
   console.log('CHAT_PERF ' + JSON.stringify(result));
   if (!baseline) {

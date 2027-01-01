@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FirstTaskAction } from '../firstTask';
 import {
   ArrowLeft,
@@ -42,6 +42,7 @@ import {
   ADD_ICON_SIZE,
 } from './columnHeader';
 import {
+  type SessionFlags,
   useSessionFlags,
   setManuallyUnread,
 } from '../sessionFlags';
@@ -162,6 +163,192 @@ interface ConversationListProps {
   onStartGroup: () => void;
 }
 
+type RowNotice = 'question' | 'decision' | 'failed' | 'interrupted';
+type RowActions = Pick<ConversationListProps, 'onSelect' | 'onConversationMenu' | 'onPinConversation' | 'onArchiveConversation'>;
+
+// 行的事件处理器会被 React 保留到下一次更新。只传展示字段，避免它们引用整段会话历史。
+const SessionRow = memo(function SessionRow({
+  id, kind, cwd, agentIds, agentId, pinned, archivedAt, clientSource, needsPreview, reconnecting, refusal,
+  agent, displayName, title, preview, lastAt, time, unread, waiting, isRunning, failure, dismissed,
+  isActive, authRequired, activeRuns, notice, finished, assistant, hidden, flags, getAgent, childUnread, rowClass, actions,
+}: Pick<Session, 'id' | 'kind' | 'cwd' | 'agentIds' | 'agentId' | 'pinned' | 'archivedAt' | 'clientSource'> & {
+  needsPreview: boolean;
+  reconnecting: boolean;
+  refusal: boolean;
+  agent?: RegisteredAgent;
+  displayName: string;
+  title: string;
+  preview: string;
+  lastAt: Date;
+  time: string;
+  unread: number;
+  waiting: boolean;
+  isRunning: boolean;
+  failure: boolean;
+  dismissed: boolean;
+  isActive: boolean;
+  authRequired: boolean;
+  activeRuns?: BackgroundTask[];
+  notice?: RowNotice;
+  finished: boolean;
+  assistant?: AssistantPresence;
+  hidden: boolean;
+  flags?: SessionFlags;
+  getAgent: ConversationListProps['getAgent'];
+  childUnread?: number;
+  rowClass: string;
+  actions: { current: RowActions };
+}) {
+  const { t, locale } = useTranslation();
+  const sessionRuns = isRunning ? activeRuns?.filter(run => run.sessionId === id) : undefined;
+  const activity = isRunning ? sessionRuns?.find(run => run.activity === 'approval')?.activity
+    ?? sessionRuns?.[0]?.activity ?? 'idle' : undefined;
+  const needsReply = notice === 'question' || notice === 'decision' ? notice : undefined;
+  const progress = !assistant || reconnecting ? undefined : assistant.members ? 'running' :
+    assistant.delivered && !activity ? 'finished' : undefined;
+  const phase = waiting || activity === 'approval' ? 'approval' : needsReply ?? assistant?.phase ?? progress ??
+    (reconnecting ? 'reconnecting' : activity ?? (refusal ? undefined : failure ? 'failed' :
+      finished ? 'finished' : dismissed && notice === 'failed' ? undefined : notice));
+  return (
+    <ConversationHoverRow className={`${rowClass}${isActive ? ' is-active' : ''}`}
+      preview={{
+        title, updated: lastAt, cwd,
+        text: preview,
+        url: needsPreview
+          ? `/api/sessions/${encodeURIComponent(id)}/preview` : undefined,
+        fallback: isRunning ? t('chat.status.turnRunning') : undefined,
+      }}
+      data-assistant-coordinating={assistant && assistant.members > 1 && phase === 'running' || undefined}
+      data-conversation-item={id} onContextMenu={event => actions.current.onConversationMenu(id, event)}>
+      <div role="button"
+        tabIndex={0}
+        aria-current={isActive ? 'true' : undefined}
+        aria-haspopup="menu"
+        onClick={() => {
+          // 点开即清掉「手动未读」标记，否则红点会一直挂着
+          setManuallyUnread(id, false);
+          actions.current.onSelect(id);
+        }}
+        onKeyDown={e => {
+          if (e.target === e.currentTarget && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) {
+            actions.current.onConversationMenu(id, e);
+          } else if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            e.currentTarget.click();
+          }
+        }}
+        className="tc-task-row flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[inherit] px-2.5 py-2"
+      >
+        <ActivityAvatar phase={phase}>
+        {/* 头像悬停出名片：扫列表时想确认「这是谁」不必点进会话。
+            未注册的 Agent（后端已下线）没有资料可看，就不挂名片。 */}
+        {isAssistantChat(id) ? (
+          <ClabAvatar name={title} />
+        ) : kind === 'group' ? (
+          // 群聊没有单一 Agent。A115：换成 GroupAvatar；2026-11-12 起
+          // 渲染链是 自定义图片 > 预设 > 成员拼贴（最多九位）> 兜底图标，
+          // 图片与预设读 sessionFlags，成员按 agentIds 反查注册表。
+          <GroupAvatar
+            sessionId={id}
+            avatar={flags?.avatar}
+            image={flags?.avatarImage}
+            members={groupAvatarMembersOf(agentIds, getAgent)}
+            activeMembers={sessionRuns?.flatMap(run => run.agentId && run.activity !== 'approval' ? [run.agentId] : [])}
+          />
+        ) : agent ? (
+          <AgentHoverCard agent={agent}>
+            <AgentAvatar
+              id={agent.id}
+              name={displayName}
+              icon={agent.icon}
+              src={agent.logoUrl}
+              color={agent.color}
+              showStatus={(!phase && !refusal) || (!!activity && phase === activity && activity !== 'approval')}
+              availability={isActive && authRequired ? 'needs-auth' : undefined}
+              statusView={isActive && authRequired ? undefined : agentStatusViewOf(agent)}
+            />
+          </AgentHoverCard>
+        ) : (
+          <AgentAvatar id={agentId} name={displayName} />
+        )}
+        {unread > 0 && <span className="tc-unread-count text-caption tabular-nums" data-unread-count={unread}
+          aria-label={t('chat.history.unreadCount', { count: unread })} role="img">
+          {unread > 99 ? '99+' : unread}
+        </span>}
+        </ActivityAvatar>
+
+        <div className="min-w-0 flex-1">
+          <div className="tc-conversation-row-heading flex items-baseline gap-2">
+            <span
+              className="tc-sidebar-row-title truncate text-body font-medium leading-[1.3]"
+            >
+              {title}
+            </span>
+            {!!childUnread && <ChildUnread count={childUnread} summary />}
+            {/* 置顶标记：不标的话用户看不出「这条为什么排在最上面」 */}
+            {pinned && (
+              <Pin
+                size={11}
+                className="shrink-0"
+                style={{ color: 'var(--td-text-color-placeholder)' }}
+                aria-label={t('chat.history.pinned')}
+              />
+            )}
+            {assistant?.offer && !isActive && !hidden && <AssistantIdea key={assistant.offer} id={assistant.offer} />}
+            <span
+              className="tc-conversation-row-time ml-auto shrink-0 text-caption tabular-nums"
+              style={{ color: 'var(--td-text-color-placeholder)' }}
+            >
+              {time}
+            </span>
+          </div>
+          <div className="mt-0.5 flex items-center gap-2">
+            {waiting || activity === 'approval' ? (
+              <span
+                className="truncate text-caption font-normal"
+                data-permission-waiting={id}
+                style={{ color: 'var(--td-warning-color)' }}
+                title={waiting ? preview : t('chat.tasks.approval')}
+              >
+                {waiting ? preview : t('chat.tasks.approval')}
+              </span>
+            ) : assistant && (assistant.count || progress) ? (
+              <AssistantPreview state={assistant} />
+            ) : needsReply || reconnecting ? (
+              <span className="truncate text-caption text-[var(--td-warning-color-active)]" data-waiting-preview={phase}>
+                {t(needsReply === 'question' ? 'chat.busy.question' : needsReply === 'decision' ? 'chat.busy.decision' : 'chat.status.reconnecting')}
+              </span>
+            ) : phase === 'finished' ? (
+              <span className="truncate text-caption text-[var(--td-success-color-active)]" data-finished-preview>
+                {t('chat.busy.done')}
+              </span>
+            ) : assistant?.offer && !isActive && !activity && !failure ? (
+              <AssistantPreview state={assistant} />
+            ) : activity ? (
+              <>
+                <RunningPreview key={activity} phase={activity} run={oldestProgress(sessionRuns ?? [])} />
+                <span className="ml-auto shrink-0 text-secondary tabular-nums empty:hidden" title={t('chat.speed.estimate')} data-live-tps>
+                  {formatTps(totalTps(sessionRuns ?? []))}
+                </span>
+              </>
+            ) : (
+              <>
+                {clientSource && <span data-client-source={clientSource}
+                  className="shrink-0 text-caption text-[var(--td-text-color-secondary)]">
+                  {locale === 'en' ? 'Via ' : '来自 '}{clientSource}
+                </span>}
+                <ConversationSummary title={title} text={preview} />
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+      <ConversationRowActions pinned={pinned} archived={!!archivedAt} running={isRunning}
+        onPin={pinned => actions.current.onPinConversation(id, pinned)} onArchive={archived => actions.current.onArchiveConversation(id, archived)} />
+    </ConversationHoverRow>
+  );
+});
+
 /** 按需处理的状态优先，每个会话只出现在一个分区。 */
 export function ConversationList({
   archivedOnly: showArchived = false,
@@ -196,6 +383,11 @@ export function ConversationList({
   hidden = false,
   onStartGroup,
 }: ConversationListProps) {
+  // 导航和菜单依赖当前路由及会话列表。行只在点击时读取最新回调。
+  const rowActions = useRef({ onSelect, onConversationMenu, onPinConversation, onArchiveConversation });
+  useLayoutEffect(() => {
+    rowActions.current = { onSelect, onConversationMenu, onPinConversation, onArchiveConversation };
+  }, [onSelect, onConversationMenu, onPinConversation, onArchiveConversation]);
   const [keyword, setKeyword] = useState(initialQuery);
   const selectedSession = sessions.find(item=>item.id === currentSessionId);
   const [scope, setScope] = useState(initialScope);
@@ -342,7 +534,7 @@ export function ConversationList({
   const permissionItems = usePermissionSnapshot().items;
   const finished = useFinishedTurns();
   const attention = useMemo(() => {
-    const states = new Map<string, 'question' | 'decision' | 'failed' | 'interrupted'>();
+    const states = new Map<string, RowNotice>();
     for (const row of assistantInbox.pending) {
       if (row.host) continue;
       if (row.type === 'research') states.set(row.item.sessionId, 'decision');
@@ -448,7 +640,7 @@ export function ConversationList({
       .sort((a, b) => showArchived
         ? (b.session.archivedAt ?? '').localeCompare(a.session.archivedAt ?? '')
         : a.section - b.section || (a.sectionName ?? '').localeCompare(b.sectionName ?? '') || b.lastAt.getTime() - a.lastAt.getTime());
-  }, [sessions, getAgent, unreadReplies, currentSessionId, keyword, flags, remarks, permissionItems, runningIds, t, locale, scope, showArchived, showLocalHistory, fleet.local, stages, nestChildren, childRows, skipped]);
+  }, [sessions, getAgent, unreadReplies, keyword, flags, remarks, permissionItems, runningIds, t, locale, scope, showArchived, showLocalHistory, fleet.local, stages, nestChildren, childRows, skipped]);
 
   const grouped = useMemo(() => {
     type Block = { key: string; section: number; name?: string; local: typeof items; peers: typeof fleet.groups };
@@ -717,21 +909,9 @@ export function ConversationList({
               {local.map(({ session, agent, displayName, title, preview, lastAt, unread, waiting, isRunning, failure, dismissed }) => {
                 const isActive = session.id === currentSessionId;
                 if (collapsed && !isActive) return null;
-                const sessionRuns = isRunning ? activeRuns?.filter(run => run.sessionId === session.id) : undefined;
-                const activity = isRunning ? sessionRuns?.find(run => run.activity === 'approval')?.activity
-                  ?? sessionRuns?.[0]?.activity ?? 'idle' : undefined;
-                const notice = attention.get(session.id);
-                const needsReply = notice === 'question' || notice === 'decision' ? notice : undefined;
-                const reconnecting = isRunning && session.messages.at(-1)?.reconnecting;
-                const assistant = session.id === ASSISTANT_SESSION_ID && !showArchived ? assistantPresence : undefined;
-                const progress = !assistant || reconnecting ? undefined : assistant.members ? 'running' :
-                  assistant.delivered && !activity ? 'finished' : undefined;
                 const refusal = session.kind === 'direct' && (session.messages.length
                   ? failure && failure.native && openCodeRefusalOnly(session.messages.at(-1)?.blocks)
                   : session.previewFailure);
-                const phase = waiting || activity === 'approval' ? 'approval' : needsReply ?? assistant?.phase ?? progress ??
-                  (reconnecting ? 'reconnecting' : activity ?? (refusal ? undefined : failure ? 'failed' :
-                    finished.has(session.id) ? 'finished' : dismissed && notice === 'failed' ? undefined : notice));
                 const meta = stages.get(session.id);
                 return <Fragment key={session.id}>
                 {deferred && <div className="flex items-center justify-between gap-1 pl-2.5 text-caption text-[var(--td-text-color-secondary)]">
@@ -743,142 +923,17 @@ export function ConversationList({
                       .catch(() => MessagePlugin.error(t('organize.failed')))}>{t('organize.wake')}</button>
                 </div>}
                 <ConversationBranch parent={session.id} hub={nestChildren ? childHub : undefined} hover={canHover}>
-                <ConversationHoverRow className={`${rowClass}${isActive ? ' is-active' : ''}`}
-                  preview={{
-                    title, updated: lastAt, cwd: session.cwd,
-                    text: preview,
-                    url: !preview && !session.messages.length && !session.isLocal && session.messageCount !== 0
-                      ? `/api/sessions/${encodeURIComponent(session.id)}/preview` : undefined,
-                    fallback: isRunning ? t('chat.status.turnRunning') : undefined,
-                  }}
-                  data-assistant-coordinating={assistant && assistant.members > 1 && phase === 'running' || undefined}
-                  data-conversation-item={session.id} onContextMenu={event => onConversationMenu(session.id, event)}>
-                  <div role="button"
-                    tabIndex={0}
-                    aria-current={isActive ? 'true' : undefined}
-                    aria-haspopup="menu"
-                    onClick={() => {
-                      // 点开即清掉「手动未读」标记，否则红点会一直挂着
-                      setManuallyUnread(session.id, false);
-                      onSelect(session.id);
-                    }}
-                    onKeyDown={e => {
-                      if (e.target === e.currentTarget && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) {
-                        onConversationMenu(session.id, e);
-                      } else if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                        e.preventDefault();
-                        e.currentTarget.click();
-                      }
-                    }}
-                    className="tc-task-row flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-[inherit] px-2.5 py-2"
-                  >
-                    <ActivityAvatar phase={phase}>
-                    {/* 头像悬停出名片：扫列表时想确认「这是谁」不必点进会话。
-                        未注册的 Agent（后端已下线）没有资料可看，就不挂名片。 */}
-                    {isAssistantChat(session.id) ? (
-                      <ClabAvatar name={title} />
-                    ) : session.kind === 'group' ? (
-                      // 群聊没有单一 Agent。A115：换成 GroupAvatar；2026-11-12 起
-                      // 渲染链是 自定义图片 > 预设 > 成员拼贴（最多九位）> 兜底图标，
-                      // 图片与预设读 sessionFlags，成员按 agentIds 反查注册表。
-                      <GroupAvatar
-                        sessionId={session.id}
-                        avatar={flags[session.id]?.avatar}
-                        image={flags[session.id]?.avatarImage}
-                        members={groupAvatarMembersOf(session.agentIds, getAgent)}
-                        activeMembers={sessionRuns?.flatMap(run => run.agentId && run.activity !== 'approval' ? [run.agentId] : [])}
-                      />
-                    ) : agent ? (
-                      <AgentHoverCard agent={agent}>
-                        <AgentAvatar
-                          id={agent.id}
-                          name={displayName}
-                          icon={agent.icon}
-                          src={agent.logoUrl}
-                          color={agent.color}
-                          showStatus={(!phase && !refusal) || (!!activity && phase === activity && activity !== 'approval')}
-                          availability={isActive && authRequired ? 'needs-auth' : undefined}
-                          statusView={isActive && authRequired ? undefined : agentStatusViewOf(agent)}
-                        />
-                      </AgentHoverCard>
-                    ) : (
-                      <AgentAvatar id={session.agentId} name={displayName} />
-                    )}
-                    {unread > 0 && <span className="tc-unread-count text-caption tabular-nums" data-unread-count={unread}
-                      aria-label={t('chat.history.unreadCount', { count: unread })} role="img">
-                      {unread > 99 ? '99+' : unread}
-                    </span>}
-                    </ActivityAvatar>
-
-                    <div className="min-w-0 flex-1">
-                      <div className="tc-conversation-row-heading flex items-baseline gap-2">
-                        <span
-                          className="tc-sidebar-row-title truncate text-body font-medium leading-[1.3]"
-                        >
-                          {title}
-                        </span>
-                        {nestChildren && canHover && <ChildUnread count={childUnread.totals.get(session.id)} summary />}
-                        {/* 置顶标记：不标的话用户看不出「这条为什么排在最上面」 */}
-                        {session.pinned && (
-                          <Pin
-                            size={11}
-                            className="shrink-0"
-                            style={{ color: 'var(--td-text-color-placeholder)' }}
-                            aria-label={t('chat.history.pinned')}
-                          />
-                        )}
-                        {assistant?.offer && !isActive && !hidden && <AssistantIdea key={assistant.offer} id={assistant.offer} />}
-                        <span
-                          className="tc-conversation-row-time ml-auto shrink-0 text-caption tabular-nums"
-                          style={{ color: 'var(--td-text-color-placeholder)' }}
-                        >
-                          {formatTime(lastAt)}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 flex items-center gap-2">
-                        {waiting || activity === 'approval' ? (
-                          <span
-                            className="truncate text-caption font-normal"
-                            data-permission-waiting={session.id}
-                            style={{ color: 'var(--td-warning-color)' }}
-                            title={waiting ? preview : t('chat.tasks.approval')}
-                          >
-                            {waiting ? preview : t('chat.tasks.approval')}
-                          </span>
-                        ) : assistant && (assistant.count || progress) ? (
-                          <AssistantPreview state={assistant} />
-                        ) : needsReply || reconnecting ? (
-                          <span className="truncate text-caption text-[var(--td-warning-color-active)]" data-waiting-preview={phase}>
-                            {t(needsReply === 'question' ? 'chat.busy.question' : needsReply === 'decision' ? 'chat.busy.decision' : 'chat.status.reconnecting')}
-                          </span>
-                        ) : phase === 'finished' ? (
-                          <span className="truncate text-caption text-[var(--td-success-color-active)]" data-finished-preview>
-                            {t('chat.busy.done')}
-                          </span>
-                        ) : assistant?.offer && !isActive && !activity && !failure ? (
-                          <AssistantPreview state={assistant} />
-                        ) : activity ? (
-                          <>
-                            <RunningPreview key={activity} phase={activity} run={oldestProgress(sessionRuns ?? [])} />
-                            <span className="ml-auto shrink-0 text-secondary tabular-nums empty:hidden" title={t('chat.speed.estimate')} data-live-tps>
-                              {formatTps(totalTps(sessionRuns ?? []))}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            {session.clientSource && <span data-client-source={session.clientSource}
-                              className="shrink-0 text-caption text-[var(--td-text-color-secondary)]">
-                              {locale === 'en' ? 'Via ' : '来自 '}{session.clientSource}
-                            </span>}
-                            <ConversationSummary title={title} text={preview} />
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  <ConversationRowActions pinned={session.pinned} archived={!!session.archivedAt} running={isRunning}
-                    onPin={pinned => onPinConversation(session.id, pinned)} onArchive={archived => onArchiveConversation(session.id, archived)} />
-                </ConversationHoverRow>
+                  <SessionRow id={session.id} kind={session.kind} cwd={session.cwd} agentId={session.agentId}
+                    agentIds={session.agentIds} pinned={session.pinned} archivedAt={session.archivedAt} clientSource={session.clientSource}
+                    needsPreview={!preview && !session.messages.length && !session.isLocal && session.messageCount !== 0}
+                    reconnecting={isRunning && !!session.messages.at(-1)?.reconnecting} refusal={!!refusal}
+                    agent={agent} displayName={displayName} title={title} preview={preview}
+                    lastAt={lastAt} time={formatTime(lastAt)} unread={unread} waiting={!!waiting} isRunning={isRunning}
+                    failure={!!failure} dismissed={dismissed} isActive={isActive} authRequired={isActive && authRequired}
+                    activeRuns={isRunning ? activeRuns : undefined} notice={attention.get(session.id)} finished={finished.has(session.id)}
+                    assistant={session.id === ASSISTANT_SESSION_ID && !showArchived ? assistantPresence : undefined}
+                    hidden={hidden} flags={flags[session.id]} getAgent={getAgent} rowClass={rowClass} actions={rowActions}
+                    childUnread={nestChildren && canHover ? childUnread.totals.get(session.id) : undefined} />
                 </ConversationBranch>
                 {session.id === ASSISTANT_SESSION_ID && topics.length > 0 && <div data-assistant-topics
                   className="ml-7 mb-1 border-l border-[var(--tc-edge-strong)] pl-2">

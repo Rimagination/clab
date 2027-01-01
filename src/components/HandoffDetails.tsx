@@ -49,7 +49,7 @@ function contextPreviewLabel(info: SessionSwitch['handoffPreview'], en: boolean)
   return [session, count, estimate,
     omitted && (en ? omitted + ' omitted' : omitted + ' 条未带入'),
     clipped && (en ? clipped + ' shortened' : clipped + ' 条已截短'),
-  ].filter(Boolean).join(' · ');
+  ].filter(Boolean).join(en ? ', ' : '，');
 }
 
 export function HandoffDetails({ event, label, children }: {
@@ -69,7 +69,7 @@ export function HandoffDetails({ event, label, children }: {
     <details data-handoff-summary className="group/handoff"
       onToggle={e => setView(e.currentTarget.open ? 'rich' : 'closed')}>
       <summary className="flex min-h-[38px] w-full cursor-pointer list-none items-center gap-2 rounded py-1.5 hover:text-[var(--td-text-color-primary)] focus-visible:shadow-[var(--tc-focus-shadow)] [&::-webkit-details-marker]:hidden"
-        aria-label={[label, warning, t('chat.switch.handoff')].filter(Boolean).join(' · ')}>
+        aria-label={[label, warning, t('chat.switch.handoff')].filter(Boolean).join(en ? ', ' : '，')}>
         {children}
         {warning && <span title={warning} className="shrink-0 text-[var(--td-warning-color)]">
           <TriangleAlert size={14} aria-hidden="true" />

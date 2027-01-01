@@ -1,7 +1,7 @@
 // node --import tsx scripts/verify-context-policy.mjs
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
-import { assembleHistory, assembleGroupTranscript, historySummary, recallHistory } from '../server/history.ts';
+import { assembleHistory, assembleGroupTranscript, historySummary, isFailedAssistantRow, recallHistory, visibleText } from '../server/history.ts';
 import { historyBudget, reportedWindow, windowSize } from '../server/context-budget.ts';
 import { agentHandoffSummary, fitHandoff, sessionHighlights } from '../server/handoff-attachments.ts';
 import { estimateTokens } from '../server/context-tokens.ts';
@@ -18,6 +18,27 @@ function fixtures(n, pos) {
 }
 
 const text = messages => messages.map(m => m.content).join('\n');
+{
+  // A streaming reply can be patched in place. Recheck the current blocks and
+  // keep the visible partial answer separate from a completed history pair.
+  const pair = fixtures(1, 1);
+  const reply = pair[1];
+  reply.blocks = JSON.stringify([{ type: 'tool', output: 'PRIVATE' }, { type: 'text', text: '初稿' }]);
+  assert.equal(assembleHistory(pair).messages.at(-1).content, '初稿');
+  reply.blocks = JSON.stringify([{ type: 'text', text: '修订稿' }, { type: 'error', message: 'PRIVATE' }]);
+  assert.equal(isFailedAssistantRow(reply), true);
+  assert.equal(visibleText(reply), '（回复中断）修订稿');
+  assert.deepEqual(assembleHistory(pair).messages, []);
+  reply.blocks = '{';
+  assert.equal(visibleText(reply), reply.content);
+  assert.equal(isFailedAssistantRow(reply), false);
+
+  const note = { id: 'research-summary-1', role: 'assistant', content: '研究摘要',
+    blocks: JSON.stringify([{ type: 'note', speaker: 'clab', text: '研究摘要' }]) };
+  assert.equal(visibleText(note), '研究摘要');
+  note.author_agent_id = 'codex';
+  assert.equal(visibleText(note), '');
+}
 {
   const body = 'UNIQUE_LONG_ANSWER ' + '完整内容'.repeat(38);
   const same = fixtures(3,2);

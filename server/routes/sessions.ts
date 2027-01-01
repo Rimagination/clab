@@ -49,6 +49,7 @@ import { completedHistoryRows } from '../history.js';
 import { ASSISTANT_SESSION_ID, isAssistantChat } from '../../shared/assistant-session.js';
 import { ensureStarterGroup } from '../starter-group.js';
 import { chatVideoMime } from '../../shared/chat-video.js';
+import { mediaTool } from '../../shared/media.js';
 import { LIBRARY_FILE_PREFIX, answerFileReferences, chatAudioMime, chatProseLines, citesChatDocument, documentExtension, localFileReferences } from '../../shared/chat-media.js';
 import { getConversation } from '../library/store.js';
 import { localDraftId } from '../library/continuation.js';
@@ -194,6 +195,26 @@ function chatMessageBlocks(message: db.DbMessage, session: db.DbSession): unknow
   return message.role === 'assistant' && (message.author_agent_id ?? session.agent_id) === 'workbuddy'
     ? restoreSdkMedia(blocks, message.content)
     : blocks;
+}
+
+type HistoryRow = db.DbMessage & { callBytes?: number | null };
+function historyRows(sessionId: string, deferOutput: boolean): HistoryRow[] {
+  if (!deferOutput) return db.getMessagesBySession(sessionId);
+  return db.default.prepare(`SELECT id, session_id, role, content, model, author_agent_id, assistant_name,
+    created_at, images, duration_ms, cost, tokens, blocks, kb_refs, steered_run_id,
+    CASE WHEN octet_length(blocks) > 0 AND octet_length(tool_calls) > 4096 THEN NULL ELSE tool_calls END AS tool_calls,
+    octet_length(tool_calls) AS callBytes FROM messages WHERE session_id = ? ORDER BY created_at, rowid`)
+    .all(sessionId) as unknown as HistoryRow[];
+}
+
+function deferToolOutputs(blocks: unknown) {
+  if (!Array.isArray(blocks)) return;
+  blocks.forEach((block, index) => {
+    if (block?.type !== 'tool' || typeof block.id !== 'string' || !block.id || mediaTool(block.name) ||
+        typeof block.output !== 'string' || block.output.length <= 4096) return;
+    block.deferredOutputIndex = index;
+    block.output = undefined;
+  });
 }
 
 // The renderer supplies only a reference. Re-read the original row and directory for every
@@ -393,6 +414,29 @@ export function registerSessionRoutes(app: Express): void {
     res.set('Cache-Control', 'no-store').json(db.getSessionPreview(req.params.sessionId) ?? { text: '' });
   });
 
+  app.get('/api/sessions/:sessionId/messages/:messageId/tool-output', localManagement, (req, res) => {
+    if (res.locals.device) return res.sendStatus(403);
+    const { index, blockId } = req.query;
+    if (typeof index !== 'string' || !/^(0|[1-9]\d{0,8})$/.test(index) ||
+        typeof blockId !== 'string' || !blockId) return res.sendStatus(400);
+    // 只把选中的一步读入 JS。用 JSON 数组返回字段，保留输出中的换行和空字符。
+    const row = db.default.prepare(`SELECT CASE WHEN json_valid(blocks) THEN
+      json_extract(blocks, $path || '.type', $path || '.id', $path || '.output') END AS detail
+      FROM messages WHERE session_id = ? AND id = ? AND role = 'assistant'`)
+      .get({ $path: `$[${index}]` }, req.params.sessionId, req.params.messageId);
+    let detail = typeof row?.detail === 'string' ? parseJsonColumn(row.detail) : null;
+    if (row?.detail === null) {
+      // SQLite 的 JSON 嵌套上限低于 JS。用历史接口的解析方式读取过深的旧记录。
+      const blocks = parseJsonColumn(db.getMessage(req.params.messageId)?.blocks);
+      const block = Array.isArray(blocks) && blocks[Number(index)];
+      if (block) detail = [block.type, block.id, block.output];
+    }
+    if (!Array.isArray(detail)) return res.sendStatus(404);
+    const [type, id, output] = detail;
+    if (type !== 'tool' || id !== blockId || typeof output !== 'string') return res.sendStatus(404);
+    res.json({ output });
+  });
+
   // 获取单个会话及其消息
   app.get("/api/sessions/:sessionId", (req, res) => {
     try {
@@ -403,7 +447,10 @@ export function registerSessionRoutes(app: Express): void {
         return res.status(404).json({ error: "会话不存在" });
       }
 
-      const messages = db.getMessagesBySession(sessionId);
+      const preferBlocks = req.get('X-Clab-Prefer-Blocks') === '1';
+      const deferOutput = preferBlocks && !res.locals.device && req.get('X-Clab-Defer-Tool-Output') === '1';
+      res.vary('X-Clab-Prefer-Blocks').vary('X-Clab-Defer-Tool-Output');
+      const messages = historyRows(sessionId, deferOutput);
       const actions = db.sessionChanges.actions(sessionId);
       const senders = new Map(actions.filter(a => a.message_id).map(a => [a.message_id, a.source]));
       const speeds = messageSpeeds(sessionId);
@@ -411,17 +458,24 @@ export function registerSessionRoutes(app: Express): void {
 
       // 解析 tool_calls / images / blocks 的 JSON。
       // 坏值（历史遗留、手改过库）不能让整个会话打不开，所以逐条兜住。
-      const parsedMessages = messages.map(({ kb_refs, ...msg }) => ({
-        ...msg,
-        client_source: senders.get(msg.id),
-        tokensPerSecond: speeds.get(msg.id),
-        providerReceipt: receipts?.get(msg.id),
-        kbRefs: kb_refs ? parseJsonColumn(kb_refs) : undefined,
-        tool_calls: parseJsonColumn(msg.tool_calls),
-        images: parseJsonColumn(msg.images),
-        // 有序块序列（E2）。老消息为 NULL，前端会退回旧字段还原
-        blocks: chatMessageBlocks(msg, session),
-      }));
+      const parsedMessages = messages.map(({ kb_refs, callBytes, ...msg }) => {
+        const blocks = chatMessageBlocks(msg, session);
+        if (deferOutput && msg.role === 'assistant') deferToolOutputs(blocks);
+        // 桌面端有工具块即可还原输出。老记录和仅含错误块的重试仍需 tool_calls。
+        const hasTools = preferBlocks && (msg.tool_calls || callBytes) &&
+          Array.isArray(blocks) && blocks.some(b => b?.type === 'tool');
+        if (!hasTools && callBytes && msg.tool_calls === null) msg.tool_calls = db.getMessage(msg.id)?.tool_calls ?? null;
+        return {
+          ...msg,
+          client_source: senders.get(msg.id),
+          tokensPerSecond: speeds.get(msg.id),
+          providerReceipt: receipts?.get(msg.id),
+          kbRefs: kb_refs ? parseJsonColumn(kb_refs) : undefined,
+          tool_calls: hasTools ? null : parseJsonColumn(msg.tool_calls),
+          images: parseJsonColumn(msg.images),
+          blocks,
+        };
+      });
 
       // A98：顺带返回所属项目。前端据此在会话头部显示「当前项目」，
       // 也据此知道「这个会话有没有项目记忆」。取不到就是没绑目录，正常。

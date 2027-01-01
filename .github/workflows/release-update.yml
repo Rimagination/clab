@@ -166,6 +166,9 @@ jobs:
       - name: 从同一目录生成 Windows 安装包
         run: node scripts/build-installer.mjs --prepackaged release/win-unpacked --win nsis --publish never
 
+      - name: 发布前验证安装、启动、跨版本升级和草稿恢复
+        run: node scripts/check-published-windows.mjs --candidate
+
       - name: 上传打包日志（失败时）
         if: failure()
         uses: actions/upload-artifact@v4

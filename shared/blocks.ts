@@ -124,6 +124,8 @@ export interface ToolBlock {
   inputRaw?: string;
   /** 输出（bash 的 stdout、工具返回的文本） */
   output?: string;
+  /** 仅用于桌面历史响应。展开时按原始块位置和 id 取回输出，不写入存档。 */
+  deferredOutputIndex?: number;
   /** 输出被截断时置真，UI 提示「仅显示前 N 字」 */
   outputTruncated?: boolean;
   status: ToolBlockStatus;

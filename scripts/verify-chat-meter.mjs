@@ -1,7 +1,7 @@
+import './lib/temp-data-dir.ts';
+import { closeTestDatabases } from './lib/close-test-databases.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { resolveChromePath } from './lib/chrome.mjs';
@@ -18,13 +18,12 @@ assert.equal(openAiTextPrice(api,'gpt-5.4',20,null,8).estimateUsd,undefined);
 assert.equal(openAiTextPrice(api,'gpt-5.4',20,0,8,'priority').estimateUsd,undefined);
 assert.equal(openAiTextPrice('https://proxy.example/v1','gpt-5.4',20,0,8),undefined);
 
-process.env.CLAB_DATA_DIR = await mkdtemp(join(tmpdir(),'clab-meter-'));
 process.env.CLAB_HOST = '127.0.0.1';
 process.env.PORT = '0';
 delete process.env.CLAB_LOCAL_TOKEN;
 const db = await import('../server/db.ts');
 const { registry } = await import('../server/agents/registry.ts');
-const { startServer } = await import('../server/index.ts');
+const { app } = await import('../server/index.ts');
 const { startTurnUsage, finishTurnUsage } = await import('../server/turn-records.ts');
 const assistant = (await import('../server/assistant-session.ts')).ensureAssistantSession().id;
 const date = new Date().toISOString();
@@ -55,7 +54,7 @@ startTurnUsage({id:'g2',sessionId:group,agentId:'antigravity',model:'gemini-4-ne
 finishTurnUsage('g2','ok',{tokens:8040,outputTokens:300,textSpanMs:3000,meter:{window:{kind:'request',used:7740,size:100000,parts:{system:500,history:6900,prompt:340}}}});
 startTurnUsage({id:'s',sessionId:group,agentId:'codex',phase:'prompt-suggestion',roundId:'s'});
 finishTurnUsage('s','ok',{tokens:30,meter:{estimateUsd:.003}});
-const server=startServer();
+const server=app.listen(0, '127.0.0.1');
 if(!server.listening)await once(server,'listening');
 const base='http://127.0.0.1:'+server.address().port;
 const browser=await chromium.launch({executablePath:resolveChromePath()});
@@ -75,6 +74,7 @@ try{
   page.setDefaultTimeout(7000);
   page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/*',r=>r.request().url().startsWith(base)?r.continue():r.abort());
+  await page.route('**/api/metrics/quotas*', route => route.fulfill({ json: { groups: [] } }));
   const button=page.locator('[data-chat-meter]');
   const panel=page.locator('.cm-panel');
   const shot=async name=>{if(process.env.CLAB_METER_SHOTS)await page.locator('.clab-feature-card:has(.cm-panel)').screenshot({path:join(process.env.CLAB_METER_SHOTS,name+'.png')})};
@@ -96,6 +96,12 @@ try{
     assert.equal(await panel.locator('.cm-chart i[data-compacted=true]').count(),1);
     await shot(id);
     if (id === direct) {
+      assert.match(await button.innerText(), /33\.7%/);
+      assert.equal(await panel.locator('.cm-reading .cm-ring').evaluate(el => {
+        const style = getComputedStyle(el);
+        return style.width === '16px' && style.height === '16px' && style.backgroundImage.includes('33.7%') &&
+          style.maskImage !== 'none';
+      }), true, 'The context ring should show the reported fraction');
       const tones = await panel.evaluate(el => ['i[data-peak=true]', 'i[data-compacted=true]', '.cm-chart span:last-child i']
         .map(selector=>getComputedStyle(el.querySelector(selector)).backgroundColor));
       assert.equal(new Set(tones).size,3);
@@ -115,6 +121,19 @@ try{
     await page.setViewportSize({width:1280,height:810});
     console.log('PASS',id);
   }
+  startTurnUsage({id:'high',sessionId:direct,agentId:'codex',model:'gpt-5.4',roundId:'high'});
+  finishTurnUsage('high','ok',{meter:{window:{kind:'native',used:180000,size:200000}}});
+  await page.goto(base+'/chat/'+direct);
+  await button.filter({hasText:'90%'}).waitFor();
+  assert.ok(await button.locator('.cm-ring').evaluate(el => {
+    const style = getComputedStyle(el);
+    const warning = style.getPropertyValue('--td-warning-color').trim();
+    return warning && style.getPropertyValue('--cm-fill').trim() === warning;
+  }), 'Context usage at 90% should show the warning color');
+  await button.click();
+  await shot('meter-warning');
+  await page.keyboard.press('Escape');
+  console.log('PASS 90% context warning');
   await page.route('**/api/runs/active*', r=>r.fulfill({json:{runs:ids.map((agentId,i)=>({
     runId:'sim'+i,agentId,sessionId:group,startedAt:Date.now(),liveTps:20+i,approvals:0
   }))}}));
@@ -134,5 +153,10 @@ try{
   assert.doesNotMatch(await panel.innerText(),/\$0|NaN|Infinity|%/);
   assert.deepEqual(errors,[]);
   console.log('PASS parallel rates and unknown usage');
-}catch(e){failed=true;console.error(e)}finally{await browser.close();server.closeAllConnections();server.close()}
+}catch(e){failed=true;console.error(e)}finally{
+  await browser.close();
+  server.closeAllConnections();
+  await new Promise(resolve=>server.close(resolve));
+  await closeTestDatabases(process.env.CLAB_DATA_DIR);
+}
 process.exit(failed?1:0);

@@ -17,6 +17,7 @@ import { branchBusy, branchNote, branchDelta, formatPairs } from '../server/agen
 import { withoutNativeSession } from '../server/agents/types.ts';
 import { registerChatRoutes } from '../server/routes/chat.ts';
 import { registerSessionRoutes } from '../server/routes/sessions.ts';
+import { isJimeng } from '../shared/media.ts';
 
 process.env.CLAB_AUTO_REFLECT = '0';
 const app = express();
@@ -41,7 +42,7 @@ registry.stream = async function* (agent, ctx) {
   const token = fork ? randomUUID() : ctx.resumeToken || randomUUID();
   if (fork) ctx.codexSync.link = { source: ctx.resumeToken, branch: token, inbound: 'base' };
   calls.push({ ...ctx, agent, token });
-  if (agent !== 'doubao') yield { type: 'init', sessionId: ctx.sessionId, resumeToken: token };
+  if (agent !== 'doubao') yield { type: 'init', sessionId: ctx.sessionId, resumeToken: isJimeng(agent) ? undefined : token };
   if (fork) yield { type: 'note', text: branchNote };
   if (fail) yield { type: 'error', message: busyBranch ? branchBusy : 'fixture failure' };
   else yield { type: 'text', content: 'RESULT_' + calls.length };
@@ -174,8 +175,18 @@ try {
   assert.match(newAccount.prompt, /CLEAN/);
   assert.doesNotMatch(newAccount.prompt, /fixture-key/);
   await post(base, { permissionMode: 'bypassPermissions' }, 'PATCH');
+  // Jimeng keeps a media project and receives chat history without a native chat token.
+  for (const id of ['jimeng-canvas', 'jimeng-drama']) {
+    await change(id);
+    await ask('ROUND_1_' + id);
+    const next = await ask('ROUND_2_' + id);
+    assert.equal(next.resumeToken, null, id);
+    assert.equal(state(id), undefined, id);
+    assert.equal(next.history.at(-2).content, 'ROUND_1_' + id);
+    assert.equal(next.jimengInput, 'ROUND_2_' + id);
+  }
   const native = AGENT_DEFS.map(d => d.descriptor)
-    .filter(d => !RETIRED_AGENT_IDS.includes(d.id) && ['cli', 'sdk', 'acp'].includes(d.kind));
+    .filter(d => !RETIRED_AGENT_IDS.includes(d.id) && !isJimeng(d.id) && ['cli', 'sdk', 'acp'].includes(d.kind));
   const tokens = new Map();
   for (const { id } of native) {
     await change(id);

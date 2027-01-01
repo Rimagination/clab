@@ -2650,6 +2650,8 @@ export const en: Record<MessageKey, string> = {
   'chat.trace.outcome.okRetried': 'Done ({n} retries)',
   'chat.trace.outcome.running': 'In progress',
   'chat.trace.output': 'Output',
+  'chat.trace.loadingOutput': 'Loading output…',
+  'chat.trace.outputLoadFailed': 'Could not load the saved output.',
   'chat.trace.outputting': 'Streaming',
   'chat.trace.parsedBadge': 'Parsed',
   'chat.trace.parsedTitle': 'Plain-text agent; tool events are parsed, lower confidence',

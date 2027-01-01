@@ -98,7 +98,7 @@ function CodexHandoff({ url, en }: { url: string; en: boolean }) {
       <p>{en ? 'New replies from the original chat are read on your next Codex turn.' : '下次向 Codex 提问时，自动补入原会话的新问答。'}</p>
       {text ? <details className="mt-1" key={receipt}>
         <summary className="cursor-pointer text-[var(--td-text-color-primary)]">
-          {en ? 'Preview handoff · ' + count + ' turn(s)' : '预览交接内容 · ' + count + ' 轮'}
+          {en ? `Preview handoff (${count} ${count === 1 ? 'turn' : 'turns'})` : `预览交接内容（${count} 轮）`}
           {more && (en ? ' (more pending)' : '（还有后续）')}
         </summary>
         <pre className="my-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-all font-sans select-text">{text}</pre>
@@ -238,7 +238,7 @@ export function ConversationDetails({ session, childHub, onMessage, onSchedules,
       </Section>}
       {!!session.clientActions?.length && <Section label={en ? 'Recent external activity' : '近期外部操作'}>
         {session.clientActions.slice(-5).reverse().map(({ source, action, message_id, created_at }, index) => {
-          const label = source + ' · ' + (clientOperations[action]?.[en ? 1 : 0] ?? action);
+          const label = source + ' ' + (clientOperations[action]?.[en ? 1 : 0] ?? action);
           const time = new Date(created_at).toLocaleString(locale);
           return message_id
             ? <Row key={message_id} jump icon={MessageSquare} label={label} hint={time} onClick={jump(message_id)} />

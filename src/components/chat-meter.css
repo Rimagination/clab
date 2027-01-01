@@ -19,6 +19,14 @@
   background: var(--tc-hover-chrome);
   color: var(--td-text-color-primary);
 }
+.cm-ring {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  background: conic-gradient(var(--cm-fill, currentColor) var(--cm-used), color-mix(in srgb, currentColor 20%, transparent) 0);
+  mask: radial-gradient(closest-side, transparent 62%, currentColor 74% 86%, transparent 98%);
+}
+.cm-ring[data-warning=true] { --cm-fill: var(--td-warning-color); }
 .cm-price, .cm-speed { margin-inline-start: 3px; }
 .cm-speed[data-live-tps] { color: var(--td-text-color-primary); }
 .cm-trigger:not([data-width=wide]) .cm-price,

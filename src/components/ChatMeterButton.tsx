@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Activity, Coins, Gauge, Layers3, MessagesSquare, RefreshCw, Zap } from 'lucide-react';
 import { jimengContacts, type JimengCredits } from '../../shared/jimeng';
 import { formatTps, totalTps } from '../../shared/output-speed';
@@ -18,12 +18,9 @@ const money = (n?: number) => n == null ? '—' : n > 0 && n < .0001 ? '<$0.0001
 const percent = (n: number) => (n * 100).toLocaleString('en-US', { maximumFractionDigits: 1 }) + '%';
 const costLabel = (s?: UsageSum) => s?.cost != null ? money(s.cost) : s?.estimated != null ? '≈' + money(s.estimated) : '';
 
-function Ring({ ratio }: { ratio?: number }) {
-  return <svg width="16" height="16" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2.4">
-    <circle cx="10" cy="10" r="8" opacity=".2"/>
-    {ratio != null && <circle cx="10" cy="10" r="8" pathLength="1" transform="rotate(-90 10 10)"
-      strokeDasharray={Math.min(1, ratio) + ' 1'} stroke={ratio >= .9 ? 'var(--td-warning-color)' : 'currentColor'}/>}
-  </svg>;
+function Ring({ ratio }: { ratio: number }) {
+  return <span className="cm-ring" aria-hidden="true" data-warning={ratio >= .9}
+    style={{ '--cm-used': Math.min(1, Math.max(0, ratio)) * 100 + '%' } as CSSProperties} />;
 }
 
 function Breakdown({ title, rows }: { title: string; rows: [string, number | undefined][] }) {
@@ -81,7 +78,7 @@ function Stats({ sum, en }: { sum: UsageSum; en: boolean }) {
       {sum.estimated != null && <div><dt>{en ? 'OpenAI estimate' : 'OpenAI 估算'}</dt><dd>{money(sum.estimated)}</dd></div>}
       {sum.credits != null && <div><dt>Qoder Credits</dt><dd>{number(sum.credits)}</dd></div>}
     </dl>
-    <p>{en ? `Token reports: ${sum.tokenReports}/${sum.calls} · Priced calls: ${sum.priced}/${sum.calls}`
+    <p>{en ? `Of ${sum.calls} calls, ${sum.tokenReports} reported tokens and ${sum.priced} reported costs.`
       : `共 ${sum.calls} 次调用，${sum.tokenReports} 次有 Token 记录，${sum.priced} 次有费用数据。`}</p>
   </>;
 }
@@ -101,8 +98,8 @@ function History({ member, en }: { member: MemberMeter; en: boolean }) {
         <button key={label} type="button" className="tc-btn-ghost" aria-pressed={useWindow === !!i} onClick={() => setMode(!!i)}>{label}</button>)}</div>}</div>
     <div className="cm-chart">{points.map((n,i) => {
       const p = member.history[i];
-      const tip = '#' + (member.calls - points.length + i + 1) + ' · ' + (p.model ? modelName(p.model) + ' · ' : '') + number(n) + ' Token' +
-        (p.compacted ? en ? ' · Compacted' : ' · 已压缩' : '');
+      const tip = ['#' + (member.calls - points.length + i + 1), p.model && modelName(p.model), number(n) + ' Token',
+        p.compacted && (en ? 'Compacted' : '已压缩')].filter(Boolean).join(en ? ', ' : '，');
       return <span key={i} role="img" aria-label={tip} title={tip}>
         <i data-empty={n == null} data-peak={markPeak && n === peak} data-compacted={!!p.compacted} style={{height: (n ?? 0) / max * 100 + '%'}}/>
       </span>;
@@ -205,7 +202,7 @@ export function ChatMeterButton({ session, busy, runs, getAgent }: Props) {
             {speed && <strong className="cm-reading"><Zap size={14}/>{live ? en ? 'Live ≈' : '实时 ≈' : en ? 'Last ' : '最近输出 '}{speed}</strong>}</div>
           {total?.calls ? <Stats sum={total} en={en}/> : !failed && <p>{data ? en ? 'No completed calls recorded.' : '暂无已完成的调用记录。' : en ? 'Loading…' : '正在读取用量…'}</p>}
           {failed && <p role="status">{en ? 'Usage unavailable. Reopen to retry.' : '暂时无法读取用量，重新打开可重试。'}</p>}
-          {data?.suggestions && <p>{en ? 'Includes Clab suggestions' : '含 Clab 下一句建议'} · {number(data.suggestions.tokens)} Token {costLabel(data.suggestions)}</p>}
+          {data?.suggestions && <p>{en ? 'Includes Clab suggestions' : '含 Clab 下一句建议'} {number(data.suggestions.tokens)} Token {costLabel(data.suggestions)}</p>}
         </section>
         {(group || all.length > 1) && <section>
           <h3><MessagesSquare size={16}/>{group ? en ? 'Member windows' : '成员上下文' : en ? 'By agent' : '按 Agent 查看'}</h3>
@@ -225,7 +222,7 @@ export function ChatMeterButton({ session, busy, runs, getAgent }: Props) {
           {group && <p>{en ? 'Each agent has its own window. Live TPS sums simultaneous outputs.' : '每位成员独立使用上下文窗口。实时 TPS 合计当前正在输出的成员。'}</p>}
         </section>}
         <section>
-          <div className="cm-heading"><h3><Layers3 size={16}/>{member && (group || all.length > 1) && names(member.id) + ' · '}
+          <div className="cm-heading"><h3><Layers3 size={16}/>{member && (group || all.length > 1) && names(member.id) + ' '}
             {reading?.kind === 'request' ? en ? 'Last input' : '最近一次输入' : en ? 'Context window' : '上下文窗口'}</h3>
             {ratio != null && <strong className="cm-reading"><Ring ratio={ratio}/>{percent(ratio)}</strong>}</div>
           {reading ? <>
@@ -235,18 +232,18 @@ export function ChatMeterButton({ session, busy, runs, getAgent }: Props) {
             {reading.kind === 'request' && <p>{en ? 'Based on the latest request before output. Available space may change.' : '按上次请求的输入计算，未计入随后生成的回复及预留空间。'}</p>}
           </> : <p>{!group && !sameModel ? en ? 'Model changed. Waiting for a new report.' : '模型已切换，等待新模型返回用量。' :
             en ? 'No window report. Cumulative tokens do not indicate remaining context.' : '未收到窗口数据，无法从累计 Token 推算剩余空间。'}</p>}
-          {!!member?.compactions && <p>{en ? 'Calls with native compaction' : '发生原生压缩的调用'} · {member.compactions}</p>}
+          {!!member?.compactions && <p>{en ? 'Calls with native compaction' : '发生原生压缩的调用'} {member.compactions}</p>}
           {member?.last?.trimmed && <p>{en ? 'Clab trimmed history for this request.' : 'Clab 已按窗口预算裁剪本次请求的历史记录。'}</p>}
         </section>
-        {parts && <Breakdown title={en ? 'Clab input text · estimated tokens' : 'Clab 输入文本 · 估算 Token'} rows={[
+        {parts && <Breakdown title={en ? 'Estimated tokens in Clab input' : 'Clab 输入文本（估算 Token）'} rows={[
           [en ? 'History' : '历史消息',parts.history], [en ? 'Current prompt' : '本轮提示',parts.prompt], [en ? 'System' : '系统指令',parts.system]]}/>}
         {member && <>
           <History key={member.id} member={member} en={en}/>
-          <Breakdown title={(all.length > 1 ? names(member.id) + ' · ' : '') + (en ? 'Recorded tokens' : '累计用量明细')} rows={breakdown}/>
+          <Breakdown title={(all.length > 1 ? names(member.id) + ' ' : '') + (en ? 'Recorded tokens' : '累计用量明细')} rows={breakdown}/>
           {!!member.cacheBase && member.input !== member.cacheBase &&
-            <p>{en ? 'Cached input (partial reports)' : '其中缓存读取（部分回执）'} · {number(member.cached)} Token</p>}
+            <p>{en ? 'Cached input (partial reports)' : '其中缓存读取（部分回执）'} {number(member.cached)} Token</p>}
           {all.length > 1 && <Stats sum={member} en={en}/>}
-          {member.model && <p>{en ? 'Last model' : '最近使用的模型'} · {modelName(member.model)}</p>}
+          {member.model && <p>{en ? 'Last model' : '最近使用的模型'} {modelName(member.model)}</p>}
         </>}
         <footer>{en ? 'TPS measures output tokens per second. Live values estimate the last 5 s. Missing data is shown as —.' :
           'TPS 表示每秒输出的 Token 数。实时值按近 5 秒正文估算，完成后按输出计数和计时计算。未上报的数值以 — 显示。'}

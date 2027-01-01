@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Session, SessionSwitch, Message, PermissionMode } from '../types';
 import { readHandoffPreview } from '../../shared/session-context';
+import { conversationExcerpt } from '../../shared/conversation-preview';
 import { api } from '../api';
 import { saveSessionPermission } from '../lib/session-permissions';
 import { restoreDraftSessions } from '../draftStorage';
@@ -12,6 +13,7 @@ const STORAGE_KEYS = {
   sessionModels: 'sessionModels',
 };
 const JSON_REQUEST = { 'Content-Type': 'application/json' };
+const INACTIVE_HISTORY_LIMIT = 5;
 type ConversationFields = Partial<Pick<Session, 'title' | 'sidebarSection' | 'cwd' | 'pinned'>>;
 type ConversationChange = { id: string; patch: Partial<Session> | null };
 
@@ -130,6 +132,30 @@ export function useSessions(discussionReady = false, announced?: string) {
    * 对尚未收到消息的持久会话，拉过一轮之后才确认历史为空，等待期间显示骨架。
    */
   const [loadedSessions, setLoadedSessions] = useState<Set<string>>(() => new Set());
+
+  // 只回收从数据库原样读回的数组。发送、流式更新和重试都会换数组，
+  // 此后消息可能尚未落库，不能按会话 id 直接清空。
+  const historyAccess = useRef(new WeakMap<Message[], number>()).current;
+  useEffect(() => {
+    const current = sessionSnapshot.current.find(s => s.id === currentSessionId);
+    if (current && historyAccess.has(current.messages)) historyAccess.set(current.messages, performance.now());
+    if (loadedSessions.size <= INACTIVE_HISTORY_LIMIT) return;
+    const inactive = sessionSnapshot.current.filter(s =>
+      s.id !== currentSessionId && !s.isLocal && historyAccess.has(s.messages) && !messageRequests.current.has(s.id));
+    if (inactive.length <= INACTIVE_HISTORY_LIMIT) return;
+    inactive.sort((a, b) => historyAccess.get(b.messages)! - historyAccess.get(a.messages)!);
+    const oldest = inactive.slice(INACTIVE_HISTORY_LIMIT);
+    const evicted = new Set(oldest.map(s => s.messages));
+    for (const s of oldest) attemptedLoads.current.delete(s.id);
+    setLoadedSessions(previous => {
+      const next = new Set(previous);
+      for (const s of oldest) next.delete(s.id);
+      return next;
+    });
+    setSessions(previous => previous.map(s => evicted.has(s.messages)
+      ? { ...s, preview: conversationExcerpt(s.messages.at(-1)?.content), messages: [], switches: [], clientActions: undefined }
+      : s));
+  }, [currentSessionId, loadedSessions, historyAccess]);
 
   const markLoaded = useCallback((sessionId: string) => {
     setLoadedSessions(prev => {
@@ -353,7 +379,9 @@ export function useSessions(discussionReady = false, announced?: string) {
     messageRequests.current.set(sessionId, controller);
 
     try {
-      const res = await api.get(`/api/sessions/${encodeURIComponent(sessionId)}`, { signal: controller.signal });
+      const res = await api.get(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+        signal: controller.signal, headers: { 'X-Clab-Prefer-Blocks': '1', 'X-Clab-Defer-Tool-Output': '1' },
+      });
       const data = await sessionResult(res);
       if (controller.signal.aborted) return;
       if (!Array.isArray(data.messages)) throw new Error('会话消息格式无效');
@@ -398,6 +426,11 @@ export function useSessions(discussionReady = false, announced?: string) {
 
         const switches = parseSessionSwitches(data.switches);
         const assistant = isAssistantChat(sessionId) ? data.session : null;
+        const last = messages.at(-1);
+        // 失败和纯图片消息的侧栏提示依赖完整的最后一条消息。
+        if (!assistant && last && !last.blocks?.some(b => b.type === 'error') && (last.content || !last.images?.length)) {
+          historyAccess.set(messages, performance.now());
+        }
         if (assistant) setSessionModels(prev => prev[sessionId] === assistant.model
           ? prev : { ...prev, [sessionId]: assistant.model });
         setSessions(prev => prev.map(s =>
@@ -433,7 +466,7 @@ export function useSessions(discussionReady = false, announced?: string) {
     } finally {
       if (messageRequests.current.get(sessionId) === controller) messageRequests.current.delete(sessionId);
     }
-  }, [markLoaded, markMessageLoadFailed]);
+  }, [historyAccess, markLoaded, markMessageLoadFailed]);
 
   const saveConversation = useCallback(async (id: string, fields: ConversationFields, archived?: boolean) => {
     const target = sessionSnapshot.current.find(session => session.id === id);
@@ -569,7 +602,7 @@ export function useSessions(discussionReady = false, announced?: string) {
    */
   const setSessionPinned = useCallback(
     async (sessionId: string, pinned: boolean) => {
-      const prev = sessions.find(s => s.id === sessionId)?.pinned ?? false;
+      const prev = sessionSnapshot.current.find(s => s.id === sessionId)?.pinned ?? false;
       setSessions(p => p.map(s => (s.id === sessionId ? { ...s, pinned } : s)));
 
       try {
@@ -583,7 +616,7 @@ export function useSessions(discussionReady = false, announced?: string) {
         setSessions(p => p.map(s => (s.id === sessionId ? { ...s, pinned: prev } : s)));
       }
     },
-    [sessions]
+    []
   );
 
   /**
@@ -599,10 +632,10 @@ export function useSessions(discussionReady = false, announced?: string) {
    */
   const setSessionReasoningEffort = useCallback(
     async (sessionId: string, value: string) => {
-      const prev = sessions.find(s => s.id === sessionId)?.reasoningEffort ?? undefined;
+      const target = sessionSnapshot.current.find(s => s.id === sessionId);
+      const prev = target?.reasoningEffort;
       setSessions(p => p.map(s => (s.id === sessionId ? { ...s, reasoningEffort: value } : s)));
 
-      const target = sessions.find(s => s.id === sessionId);
       if (target?.isLocal) return;
 
       try {
@@ -616,13 +649,13 @@ export function useSessions(discussionReady = false, announced?: string) {
         setSessions(p => p.map(s => (s.id === sessionId ? { ...s, reasoningEffort: prev } : s)));
       }
     },
-    [sessions]
+    []
   );
 
   // 本地空会话仍由首条消息落库。已有会话按点击顺序保存，失败回到最后成功的档位。
   const setSessionPermissionMode = useCallback(
     async (sessionId: string, value: PermissionMode) => {
-      const target = sessions.find(s => s.id === sessionId);
+      const target = sessionSnapshot.current.find(s => s.id === sessionId);
       if (!target) return;
       const show = (permissionMode?: PermissionMode) => setSessions(previous =>
         previous.map(s => s.id === sessionId ? { ...s, permissionMode } : s)
@@ -636,7 +669,7 @@ export function useSessions(discussionReady = false, announced?: string) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
       }, show, target.isLocal);
     },
-    [sessions]
+    []
   );
 
   /**
@@ -649,7 +682,7 @@ export function useSessions(discussionReady = false, announced?: string) {
    */
   const setSessionCwd = useCallback(
     async (sessionId: string, value: string) => {
-      const target = sessions.find(s => s.id === sessionId);
+      const target = sessionSnapshot.current.find(s => s.id === sessionId);
       let projectId: string | undefined;
       if (!target?.isLocal) {
         const res = await api.patch(`/api/sessions/${sessionId}`, {
@@ -662,7 +695,7 @@ export function useSessions(discussionReady = false, announced?: string) {
       }
       setSessions(p => p.map(s => s.id === sessionId ? { ...s, cwd: value || undefined, projectId } : s));
     },
-    [sessions]
+    []
   );
 
   // 当切换会话时，加载该会话的消息
@@ -682,11 +715,11 @@ export function useSessions(discussionReady = false, announced?: string) {
   const isMessagesLoaded = useCallback(
     (sessionId: string | null | undefined): boolean => {
       if (!sessionId) return false;
-      const session = sessions.find(s => s.id === sessionId);
+      const session = sessionSnapshot.current.find(s => s.id === sessionId);
       if (session?.isLocal || session?.messages.length) return true;
       return loadedSessions.has(sessionId);
     },
-    [sessions, loadedSessions]
+    [loadedSessions]
   );
 
   return {
