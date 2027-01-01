@@ -1,5 +1,12 @@
 const releaseBase = 'https://github.com/Rimagination/clab/releases/download';
 const downloads = new Map([
+  ['/download/Clab-0.2.4.2-x64-setup.exe', {
+    installer: 'Clab-0.2.4.2-x64-setup.exe',
+    installerSize: '169296978',
+    build: '627004dc',
+    releaseTag: 'v0.2.4.2',
+    contentType: 'application/octet-stream',
+  }],
   ['/download/Clab-0.2.4.1-x64-setup.exe', {
     installer: 'Clab-0.2.4.1-x64-setup.exe',
     installerSize: '169278463',
@@ -54,6 +61,13 @@ const downloads = new Map([
     installerSize: '185165034',
     releaseTag: '0.1.0',
     contentType: 'application/octet-stream',
+  }],
+  ['/download/Clab-0.2.4-arm64.dmg', {
+    installer: 'Clab-0.2.4-arm64.dmg',
+    installerSize: '198197697',
+    build: '604e6376',
+    releaseTag: '0.2.4-macos',
+    contentType: 'application/x-apple-diskimage',
   }],
   ['/download/Clab-0.1.0-arm64.dmg', {
     installer: 'Clab-0.1.0-arm64.dmg',
